@@ -1,0 +1,1584 @@
+/**
+ * Shared protocol types, defaults, URI helpers, and runtime validators for FloatPlay.
+ *
+ * Consumed by the Tauri desktop React UI, `@floatplay/web-sdk`, and the MV3 browser
+ * extension, mirroring the Rust backend schemas across `mpv-bridge`, `media-intel`,
+ * `overlay-win32`, and `local-rpc`.
+ */
+
+// ---------------------------------------------------------------------------
+// Network, Port, & Limit Constants
+// ---------------------------------------------------------------------------
+
+/** Localhost HTTP/WebSocket RPC port used by `@floatplay/web-sdk` and the MV3 extension. */
+export const FLOATPLAY_RPC_PORT = 21470 as const;
+
+/** Default local torrent streaming port exposed by Stremio Desktop. */
+export const STREMIO_STREAM_PORT = 11470 as const;
+
+/** Loopback host bound by the local RPC server. */
+export const FLOATPLAY_RPC_HOST = '127.0.0.1' as const;
+
+/** Base HTTP origin for the local RPC server. */
+export const FLOATPLAY_RPC_HTTP_URL = `http://${FLOATPLAY_RPC_HOST}:${FLOATPLAY_RPC_PORT}` as const;
+
+/** WebSocket endpoint URL for live bidirectional RPC control and state events. */
+export const FLOATPLAY_RPC_WS_URL = `ws://${FLOATPLAY_RPC_HOST}:${FLOATPLAY_RPC_PORT}/v1/ws` as const;
+
+/** Custom OS deep-link URI scheme registered by FloatPlay. */
+export const FLOATPLAY_URI_SCHEME = 'floatplay' as const;
+
+/** URI prefix for custom deep links. */
+export const FLOATPLAY_URI_PREFIX = `${FLOATPLAY_URI_SCHEME}://` as const;
+
+/** Canonical wake URI used to launch/focus a single-instance FloatPlay window. */
+export const FLOATPLAY_URI_WAKE = `${FLOATPLAY_URI_PREFIX}wake` as const;
+
+/** Supported `floatplay://` URI action hosts. */
+export const FLOATPLAY_URI_ACTIONS = ['wake', 'play', 'open'] as const;
+export type FloatPlayUriAction = (typeof FLOATPLAY_URI_ACTIONS)[number];
+
+/** Playback speed bounds supported by `libmpv` scaletempo2/rubberband filters. */
+export const SPEED_MIN = 0.1;
+export const SPEED_MAX = 8.0;
+
+/** Volume percentage bounds (`300%` max software boost). */
+export const VOLUME_MIN = 0;
+export const VOLUME_MAX = 300;
+
+/** Floating overlay opacity bounds (`15%` - `100%`). */
+export const OPACITY_MIN = 0.15;
+export const OPACITY_MAX = 1.0;
+
+/** Center frequencies (Hz) for the 10-band `superequalizer` filter. */
+export const EQ_BAND_FREQUENCIES_HZ = [
+  31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000,
+] as const;
+
+// ---------------------------------------------------------------------------
+// Core Enumerated Unions & Tuple Constants
+// ---------------------------------------------------------------------------
+
+export const WINDOW_MODES = ['overlay', 'standard', 'fullscreen', 'game_hook'] as const;
+export type WindowMode = (typeof WINDOW_MODES)[number];
+
+export const PITCH_CORRECTION_MODES = ['scaletempo2', 'rubberband'] as const;
+export type PitchCorrectionMode = (typeof PITCH_CORRECTION_MODES)[number];
+
+export const SHADER_PRESETS = [
+  'none',
+  'anime4k-fast',
+  'anime4k-hq',
+  'fsr',
+  'fsrcnnx',
+] as const;
+export type ShaderPreset = (typeof SHADER_PRESETS)[number];
+
+export const ASPECT_RATIO_PRESETS = ['auto', '16:9', '21:9', '4:3'] as const;
+export type AspectRatioPreset = (typeof ASPECT_RATIO_PRESETS)[number];
+
+export const SKIP_SEGMENT_SOURCES = ['sponsorblock', 'aniskip', 'chapter', 'manual'] as const;
+export type SkipSegmentSource = (typeof SKIP_SEGMENT_SOURCES)[number];
+
+export const SKIP_SEGMENT_CATEGORIES = [
+  'intro',
+  'op',
+  'ed',
+  'outro',
+  'recap',
+  'preview',
+  'sponsor',
+  'selfpromo',
+  'interaction',
+  'music_offtopic',
+  'filler',
+  'credits',
+  'chapter',
+] as const;
+export type SkipSegmentCategory = (typeof SKIP_SEGMENT_CATEGORIES)[number];
+
+export const TRACK_TYPES = ['video', 'audio', 'sub'] as const;
+export type TrackType = (typeof TRACK_TYPES)[number];
+
+export const GRAPHICS_APIS = ['dx9', 'dx11', 'dx12', 'opengl', 'vulkan', 'unknown'] as const;
+export type GraphicsApi = (typeof GRAPHICS_APIS)[number];
+
+// ---------------------------------------------------------------------------
+// Shared Media, Modifier, Intelligence, & State Interfaces
+// ---------------------------------------------------------------------------
+
+/** External subtitle track input passed alongside media open payloads. */
+export interface SubtitleInput {
+  url: string;
+  lang: string;
+  label: string;
+  isDefault?: boolean;
+  source?: 'embedded' | 'stremio' | 'opensubtitles' | 'ytdlp' | 'local' | 'external';
+}
+
+/** Payload required to open a local file, Stremio stream, or authenticated web stream. */
+export interface OpenMediaPayload {
+  url: string;
+  title?: string;
+  headers?: Record<string, string>; // Cookie, Referer, User-Agent, Authorization
+  subtitles?: SubtitleInput[];
+  imdbId?: string;
+  season?: number;
+  episode?: number;
+  startTimeSec?: number;
+  sourceOrigin?: string; // e.g. 'stremio-m3u' | 'stremio-web' | 'youtube.com'
+}
+
+/** Smart Silence Skipper state-machine parameters (`lavfi` `silencedetect`). */
+export interface SilenceSkipConfig {
+  enabled: boolean;
+  thresholdDb: number;
+  minSilenceSec: number;
+  skipSpeed: number;
+}
+
+/** Explicit pixel crop rectangle applied via `@crop:crop=w:h:x:y`. */
+export interface CropRect {
+  w: number;
+  h: number;
+  x: number;
+  y: number;
+}
+
+export type CropSetting = CropRect | 'auto';
+
+/** Live `libmpv` video equalizer properties. */
+export interface ColorSettings {
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  gamma: number;
+  hue: number;
+}
+
+/** Fixed 10-band equalizer gain tuple in decibels. */
+export type EqBandsDb = [
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+];
+
+/** Audio output volume, night-mode normalization, EQ, and A/V sync offset. */
+export interface AudioSettings {
+  volume: number;
+  nightMode: boolean;
+  eqBandsDb: EqBandsDb;
+  delayMs: number;
+}
+
+/** Full real-time video/audio modifier state synchronized across UI and `mpv-bridge`. */
+export interface VideoModifiers {
+  speed: number; // 0.10 .. 8.00
+  pitchCorrection: PitchCorrectionMode;
+  silenceSkip: SilenceSkipConfig;
+  zoom: number; // log2 scale, 0 = 100%
+  panX: number;
+  panY: number;
+  crop?: CropSetting;
+  aspectOverride?: string; // 'auto' | '16:9' | '21:9' | '4:3'
+  rotateDeg: number; // 0..359
+  flipH: boolean;
+  flipV: boolean;
+  color: ColorSettings;
+  sharpen: number;
+  deband: boolean;
+  shaderPreset: ShaderPreset;
+  audio: AudioSettings;
+  subDelayMs: number;
+}
+
+/** Deep-partial update payload for mutating a subset of `VideoModifiers`. */
+export type PartialVideoModifiers = Omit<
+  Partial<VideoModifiers>,
+  'silenceSkip' | 'color' | 'audio'
+> & {
+  silenceSkip?: Partial<SilenceSkipConfig>;
+  color?: Partial<ColorSettings>;
+  audio?: Partial<AudioSettings>;
+};
+
+/** Unified timeline skip segment from SponsorBlock, AniSkip, or MKV chapters. */
+export interface SkipSegment {
+  id: string;
+  startSec: number;
+  endSec: number;
+  category: SkipSegmentCategory;
+  source: SkipSegmentSource;
+  label?: string;
+  autoSkip?: boolean;
+  actionType?: 'skip' | 'mute' | 'poi';
+}
+
+/** Track metadata reported by `libmpv`'s `track-list` property. */
+export interface TrackInfo {
+  id: number;
+  type: TrackType;
+  title?: string;
+  lang?: string;
+  codec?: string;
+  selected: boolean;
+  default?: boolean;
+  forced?: boolean;
+  external?: boolean;
+  channels?: number;
+  sampleRateHz?: number;
+  width?: number;
+  height?: number;
+}
+
+/** Chapter marker extracted from container metadata or `yt-dlp`. */
+export interface ChapterInfo {
+  index: number;
+  title: string;
+  startSec: number;
+  endSec?: number;
+}
+
+/** Persistent user timestamp bookmark bound to a media key. */
+export interface Bookmark {
+  id: string;
+  mediaKey: string;
+  timeSec: number;
+  label: string;
+  note?: string;
+  createdAt: string;
+}
+
+/** A-B loop interval bounds in seconds. */
+export interface AbLoopState {
+  aSec: number | null;
+  bSec: number | null;
+  enabled: boolean;
+}
+
+export type ContextProfileKeyType = 'domain' | 'imdb' | 'preset';
+
+/** Per-domain, per-series, or named preset profile storing modifier defaults. */
+export interface ContextProfile {
+  id: string;
+  keyType: ContextProfileKeyType;
+  key: string;
+  name: string;
+  modifiers: PartialVideoModifiers;
+  autoSkipCategories?: SkipSegmentCategory[];
+  preferredAudioLang?: string;
+  preferredSubLang?: string;
+  updatedAt: string;
+}
+
+/** Enumerated running desktop/game process candidate for opt-in game hook attachment. */
+export interface GameProcessInfo {
+  pid: number;
+  exeName: string;
+  windowTitle: string;
+  graphicsApi?: GraphicsApi;
+  isFullscreen?: boolean;
+  blockedByAntiCheat: boolean;
+  antiCheatReason?: string;
+  attached?: boolean;
+}
+
+/** Complete synchronized player state broadcast over Tauri IPC and local RPC. */
+export interface PlaybackState {
+  idle: boolean;
+  media: OpenMediaPayload | null;
+  timePosSec: number;
+  durationSec: number;
+  paused: boolean;
+  buffering: boolean;
+  eofReached: boolean;
+  windowMode: WindowMode;
+  opacity: number;
+  modifiers: VideoModifiers;
+  effectiveSpeed: number;
+  silenceActive: boolean;
+  holdBoostActive: boolean;
+  tracks: TrackInfo[];
+  chapters: ChapterInfo[];
+  skipSegments: SkipSegment[];
+  abLoop: AbLoopState;
+  attachedGame: GameProcessInfo | null;
+  error?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Localhost WebSocket / HTTP RPC Protocol
+// ---------------------------------------------------------------------------
+
+/** Client-to-player RPC command messages sent to `127.0.0.1:21470`. */
+export type RpcRequest =
+  | {
+      type: 'hello';
+      requestId?: string;
+      clientName: string;
+      clientVersion?: string;
+      origin?: string;
+      token?: string;
+    }
+  | {
+      type: 'ping';
+      requestId?: string;
+    }
+  | {
+      type: 'getState';
+      requestId?: string;
+    }
+  | {
+      type: 'openMedia';
+      requestId?: string;
+      payload: OpenMediaPayload;
+      resolveWithYtdlp?: boolean;
+    }
+  | {
+      type: 'setPaused';
+      requestId?: string;
+      paused: boolean;
+    }
+  | {
+      type: 'togglePause';
+      requestId?: string;
+    }
+  | {
+      type: 'seek';
+      requestId?: string;
+      timeSec: number;
+      relative?: boolean;
+    }
+  | {
+      type: 'frameStep';
+      requestId?: string;
+      direction: 'forward' | 'backward';
+    }
+  | {
+      type: 'setModifiers';
+      requestId?: string;
+      modifiers: PartialVideoModifiers;
+    }
+  | {
+      type: 'resetModifiers';
+      requestId?: string;
+    }
+  | {
+      type: 'setWindowMode';
+      requestId?: string;
+      mode: WindowMode;
+    }
+  | {
+      type: 'setOpacity';
+      requestId?: string;
+      opacity: number;
+    }
+  | {
+      type: 'selectTrack';
+      requestId?: string;
+      trackType: TrackType;
+      trackId: number | null;
+    }
+  | {
+      type: 'addSubtitle';
+      requestId?: string;
+      subtitle: SubtitleInput;
+    }
+  | {
+      type: 'closeMedia';
+      requestId?: string;
+    };
+
+/** Player-to-client RPC event and acknowledgement messages emitted from `127.0.0.1:21470`. */
+export type RpcEvent =
+  | {
+      type: 'ready';
+      version: string;
+      rpcPort: number;
+      authenticated: boolean;
+    }
+  | {
+      type: 'pong';
+      requestId?: string;
+      timestampMs: number;
+    }
+  | {
+      type: 'ack';
+      requestId: string;
+      ok: true;
+    }
+  | {
+      type: 'error';
+      requestId?: string;
+      code: string;
+      message: string;
+    }
+  | {
+      type: 'authRequired';
+      origin: string;
+      message: string;
+    }
+  | {
+      type: 'authResult';
+      origin: string;
+      approved: boolean;
+      token?: string;
+    }
+  | {
+      type: 'state';
+      state: PlaybackState;
+    }
+  | {
+      type: 'timePos';
+      timePosSec: number;
+      durationSec?: number;
+    }
+  | {
+      type: 'paused';
+      paused: boolean;
+    }
+  | {
+      type: 'speed';
+      speed: number;
+      effectiveSpeed: number;
+      silenceActive?: boolean;
+      holdBoostActive?: boolean;
+    }
+  | {
+      type: 'tracksChanged';
+      tracks: TrackInfo[];
+    }
+  | {
+      type: 'skipSegments';
+      segments: SkipSegment[];
+    }
+  | {
+      type: 'windowModeChanged';
+      mode: WindowMode;
+    }
+  | {
+      type: 'closed';
+      lastTimePosSec: number;
+      url?: string;
+    };
+
+// ---------------------------------------------------------------------------
+// Default Configurations & Clone Helpers
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_SILENCE_SKIP_CONFIG: Readonly<SilenceSkipConfig> = Object.freeze({
+  enabled: false,
+  thresholdDb: -35,
+  minSilenceSec: 0.35,
+  skipSpeed: 3.0,
+});
+
+export const DEFAULT_COLOR_SETTINGS: Readonly<ColorSettings> = Object.freeze({
+  brightness: 0,
+  contrast: 0,
+  saturation: 0,
+  gamma: 0,
+  hue: 0,
+});
+
+export const DEFAULT_EQ_BANDS_DB: Readonly<EqBandsDb> = Object.freeze([
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]) as Readonly<EqBandsDb>;
+
+export const DEFAULT_AUDIO_SETTINGS: Readonly<AudioSettings> = Object.freeze({
+  volume: 100,
+  nightMode: false,
+  eqBandsDb: DEFAULT_EQ_BANDS_DB as EqBandsDb,
+  delayMs: 0,
+});
+
+export const DEFAULT_VIDEO_MODIFIERS: Readonly<VideoModifiers> = Object.freeze({
+  speed: 1.0,
+  pitchCorrection: 'scaletempo2',
+  silenceSkip: DEFAULT_SILENCE_SKIP_CONFIG,
+  zoom: 0,
+  panX: 0,
+  panY: 0,
+  aspectOverride: 'auto',
+  rotateDeg: 0,
+  flipH: false,
+  flipV: false,
+  color: DEFAULT_COLOR_SETTINGS,
+  sharpen: 0,
+  deband: false,
+  shaderPreset: 'none',
+  audio: DEFAULT_AUDIO_SETTINGS,
+  subDelayMs: 0,
+});
+
+/** Creates a fresh mutable deep copy of `DEFAULT_VIDEO_MODIFIERS`. */
+export function createDefaultVideoModifiers(): VideoModifiers {
+  return {
+    ...DEFAULT_VIDEO_MODIFIERS,
+    silenceSkip: { ...DEFAULT_SILENCE_SKIP_CONFIG },
+    color: { ...DEFAULT_COLOR_SETTINGS },
+    audio: {
+      ...DEFAULT_AUDIO_SETTINGS,
+      eqBandsDb: [...DEFAULT_EQ_BANDS_DB] as EqBandsDb,
+    },
+  };
+}
+
+/** Creates an idle `PlaybackState` initialized with default modifiers. */
+export function createInitialPlaybackState(): PlaybackState {
+  return {
+    idle: true,
+    media: null,
+    timePosSec: 0,
+    durationSec: 0,
+    paused: false,
+    buffering: false,
+    eofReached: false,
+    windowMode: 'overlay',
+    opacity: 1.0,
+    modifiers: createDefaultVideoModifiers(),
+    effectiveSpeed: 1.0,
+    silenceActive: false,
+    holdBoostActive: false,
+    tracks: [],
+    chapters: [],
+    skipSegments: [],
+    abLoop: { aSec: null, bSec: null, enabled: false },
+    attachedGame: null,
+    error: null,
+  };
+}
+
+/** Merges a deep-partial modifier patch onto a base `VideoModifiers` object. */
+export function mergeVideoModifiers(
+  base: VideoModifiers,
+  patch: PartialVideoModifiers,
+): VideoModifiers {
+  return {
+    ...base,
+    ...patch,
+    silenceSkip: patch.silenceSkip
+      ? { ...base.silenceSkip, ...patch.silenceSkip }
+      : { ...base.silenceSkip },
+    color: patch.color ? { ...base.color, ...patch.color } : { ...base.color },
+    audio: patch.audio
+      ? {
+          ...base.audio,
+          ...patch.audio,
+          eqBandsDb: patch.audio.eqBandsDb
+            ? ([...patch.audio.eqBandsDb] as EqBandsDb)
+            : ([...base.audio.eqBandsDb] as EqBandsDb),
+        }
+      : {
+          ...base.audio,
+          eqBandsDb: [...base.audio.eqBandsDb] as EqBandsDb,
+        },
+  };
+}
+
+/** Clamps numeric `VideoModifiers` fields to safe operational bounds. */
+export function clampVideoModifiers(modifiers: VideoModifiers): VideoModifiers {
+  const clamp = (value: number, min: number, max: number): number =>
+    Math.min(max, Math.max(min, value));
+  const normalizeDeg = (deg: number): number => ((deg % 360) + 360) % 360;
+
+  return {
+    ...modifiers,
+    speed: clamp(modifiers.speed, SPEED_MIN, SPEED_MAX),
+    silenceSkip: {
+      ...modifiers.silenceSkip,
+      thresholdDb: clamp(modifiers.silenceSkip.thresholdDb, -90, 0),
+      minSilenceSec: clamp(modifiers.silenceSkip.minSilenceSec, 0.05, 30),
+      skipSpeed: clamp(modifiers.silenceSkip.skipSpeed, 0.5, 16),
+    },
+    zoom: clamp(modifiers.zoom, -5, 5),
+    panX: clamp(modifiers.panX, -5, 5),
+    panY: clamp(modifiers.panY, -5, 5),
+    rotateDeg: normalizeDeg(modifiers.rotateDeg),
+    color: {
+      brightness: clamp(modifiers.color.brightness, -100, 100),
+      contrast: clamp(modifiers.color.contrast, -100, 100),
+      saturation: clamp(modifiers.color.saturation, -100, 100),
+      gamma: clamp(modifiers.color.gamma, -100, 100),
+      hue: clamp(modifiers.color.hue, -100, 100),
+    },
+    sharpen: clamp(modifiers.sharpen, 0, 5),
+    audio: {
+      ...modifiers.audio,
+      volume: clamp(modifiers.audio.volume, VOLUME_MIN, VOLUME_MAX),
+      eqBandsDb: modifiers.audio.eqBandsDb.map((db) => clamp(db, -24, 24)) as EqBandsDb,
+      delayMs: clamp(modifiers.audio.delayMs, -10000, 10000),
+    },
+    subDelayMs: clamp(modifiers.subDelayMs, -60000, 60000),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// URI Builders & Parsers (`floatplay://`)
+// ---------------------------------------------------------------------------
+
+export type ParsedFloatPlayUri =
+  | {
+      action: 'wake';
+      origin?: string;
+      client?: string;
+    }
+  | {
+      action: 'play' | 'open';
+      payload: OpenMediaPayload;
+    };
+
+/** Builds a `floatplay://wake` URI with optional caller metadata. */
+export function buildWakeUri(options?: { origin?: string; client?: string }): string {
+  const params = new URLSearchParams();
+  if (options?.origin) {
+    params.set('origin', options.origin);
+  }
+  if (options?.client) {
+    params.set('client', options.client);
+  }
+  const query = params.toString();
+  return query ? `${FLOATPLAY_URI_WAKE}?${query}` : FLOATPLAY_URI_WAKE;
+}
+
+/** Builds a `floatplay://play?...` URI encoding an `OpenMediaPayload`. */
+export function buildPlayUri(payload: OpenMediaPayload): string {
+  const validation = validateOpenMediaPayload(payload);
+  if (!validation.ok) {
+    throw new Error(`Invalid OpenMediaPayload for floatplay:// URI: ${validation.errors.join('; ')}`);
+  }
+
+  const params = new URLSearchParams();
+  params.set('url', payload.url);
+  if (payload.title !== undefined) {
+    params.set('title', payload.title);
+  }
+  if (payload.startTimeSec !== undefined) {
+    params.set('startTimeSec', String(payload.startTimeSec));
+  }
+  if (payload.imdbId !== undefined) {
+    params.set('imdbId', payload.imdbId);
+  }
+  if (payload.season !== undefined) {
+    params.set('season', String(payload.season));
+  }
+  if (payload.episode !== undefined) {
+    params.set('episode', String(payload.episode));
+  }
+  if (payload.sourceOrigin !== undefined) {
+    params.set('sourceOrigin', payload.sourceOrigin);
+  }
+  if (payload.headers && Object.keys(payload.headers).length > 0) {
+    params.set('headers', JSON.stringify(payload.headers));
+  }
+  if (payload.subtitles && payload.subtitles.length > 0) {
+    params.set('subtitles', JSON.stringify(payload.subtitles));
+  }
+
+  return `${FLOATPLAY_URI_PREFIX}play?${params.toString()}`;
+}
+
+/** Parses and validates a `floatplay://` deep-link URI. */
+export function parseFloatPlayUri(
+  uri: string,
+  options?: { allowFileUrl?: boolean },
+): ValidationResult<ParsedFloatPlayUri> {
+  if (typeof uri !== 'string' || uri.trim().length === 0) {
+    return fail(['URI must be a non-empty string']);
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(uri);
+  } catch {
+    return fail(['Malformed URI']);
+  }
+
+  if (parsed.protocol !== `${FLOATPLAY_URI_SCHEME}:`) {
+    return fail([`Unsupported URI scheme "${parsed.protocol}"; expected "${FLOATPLAY_URI_SCHEME}:"`]);
+  }
+
+  const rawAction = (parsed.hostname || parsed.pathname.replace(/^\/+/, '')).toLowerCase();
+  if (rawAction === 'wake') {
+    const origin = parsed.searchParams.get('origin') ?? undefined;
+    const client = parsed.searchParams.get('client') ?? undefined;
+    return {
+      ok: true,
+      value: {
+        action: 'wake',
+        ...(origin !== undefined ? { origin } : {}),
+        ...(client !== undefined ? { client } : {}),
+      },
+    };
+  }
+
+  if (rawAction !== 'play' && rawAction !== 'open') {
+    return fail([`Unsupported floatplay:// action "${rawAction}"`]);
+  }
+
+  const urlParam = parsed.searchParams.get('url');
+  if (!urlParam) {
+    return fail(['Missing required "url" query parameter']);
+  }
+
+  const candidate: Record<string, unknown> = { url: urlParam };
+  const title = parsed.searchParams.get('title');
+  if (title !== null) candidate.title = title;
+
+  const imdbId = parsed.searchParams.get('imdbId');
+  if (imdbId !== null) candidate.imdbId = imdbId;
+
+  const sourceOrigin = parsed.searchParams.get('sourceOrigin');
+  if (sourceOrigin !== null) candidate.sourceOrigin = sourceOrigin;
+
+  const startTimeRaw = parsed.searchParams.get('startTimeSec') ?? parsed.searchParams.get('t');
+  if (startTimeRaw !== null) {
+    const num = Number(startTimeRaw);
+    if (!Number.isFinite(num)) {
+      return fail(['Query parameter "startTimeSec" must be a finite number']);
+    }
+    candidate.startTimeSec = num;
+  }
+
+  const seasonRaw = parsed.searchParams.get('season');
+  if (seasonRaw !== null) {
+    const num = Number(seasonRaw);
+    if (!Number.isInteger(num)) {
+      return fail(['Query parameter "season" must be an integer']);
+    }
+    candidate.season = num;
+  }
+
+  const episodeRaw = parsed.searchParams.get('episode');
+  if (episodeRaw !== null) {
+    const num = Number(episodeRaw);
+    if (!Number.isInteger(num)) {
+      return fail(['Query parameter "episode" must be an integer']);
+    }
+    candidate.episode = num;
+  }
+
+  const headersRaw = parsed.searchParams.get('headers');
+  if (headersRaw !== null) {
+    try {
+      candidate.headers = JSON.parse(headersRaw);
+    } catch {
+      return fail(['Query parameter "headers" must be valid JSON']);
+    }
+  }
+
+  const subtitlesRaw = parsed.searchParams.get('subtitles');
+  if (subtitlesRaw !== null) {
+    try {
+      candidate.subtitles = JSON.parse(subtitlesRaw);
+    } catch {
+      return fail(['Query parameter "subtitles" must be valid JSON']);
+    }
+  }
+
+  const validated = validateOpenMediaPayload(candidate, options);
+  if (!validated.ok) {
+    return validated;
+  }
+
+  return {
+    ok: true,
+    value: {
+      action: rawAction,
+      payload: validated.value,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Runtime Validation Helpers & Type Guards
+// ---------------------------------------------------------------------------
+
+export type ValidationResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; errors: string[] };
+
+const ALLOWED_MEDIA_PROTOCOLS = new Set([
+  'http:',
+  'https:',
+  'rtsp:',
+  'rtmp:',
+  'rtmps:',
+  'srt:',
+  'udp:',
+  'mms:',
+  'mmsh:',
+  'file:',
+]);
+
+const SUBTITLE_SOURCES = new Set([
+  'embedded',
+  'stremio',
+  'opensubtitles',
+  'ytdlp',
+  'local',
+  'external',
+]);
+
+const CONTEXT_PROFILE_KEY_TYPES = new Set(['domain', 'imdb', 'preset']);
+
+function fail<T>(errors: string[]): ValidationResult<T> {
+  return { ok: false, errors };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isFiniteInRange(value: unknown, min: number, max: number): value is number {
+  return isFiniteNumber(value) && value >= min && value <= max;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isStringEnum<T extends readonly string[]>(
+  allowed: T,
+  value: unknown,
+): value is T[number] {
+  return typeof value === 'string' && (allowed as readonly string[]).includes(value);
+}
+
+function validateMediaUrl(
+  rawUrl: unknown,
+  fieldName: string,
+  options?: { allowFileUrl?: boolean },
+): string | null {
+  if (!isNonEmptyString(rawUrl)) {
+    return `${fieldName} must be a non-empty string`;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return `${fieldName} must be a valid URL`;
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  if (!ALLOWED_MEDIA_PROTOCOLS.has(protocol)) {
+    return `${fieldName} uses unsupported protocol "${protocol}"`;
+  }
+
+  if (protocol === 'file:' && options?.allowFileUrl === false) {
+    return `${fieldName} cannot use file:// for remote or web callers`;
+  }
+
+  return null;
+}
+
+function validateCropSetting(crop: unknown, errors: string[]): void {
+  if (crop === 'auto') {
+    return;
+  }
+  if (!isRecord(crop)) {
+    errors.push('crop must be "auto" or { w, h, x, y }');
+    return;
+  }
+  if (!isFiniteNumber(crop.w) || crop.w <= 0) {
+    errors.push('crop.w must be a positive finite number');
+  }
+  if (!isFiniteNumber(crop.h) || crop.h <= 0) {
+    errors.push('crop.h must be a positive finite number');
+  }
+  if (!isFiniteNumber(crop.x) || crop.x < 0) {
+    errors.push('crop.x must be a non-negative finite number');
+  }
+  if (!isFiniteNumber(crop.y) || crop.y < 0) {
+    errors.push('crop.y must be a non-negative finite number');
+  }
+}
+
+function validateColorFields(
+  color: unknown,
+  partial: boolean,
+  errors: string[],
+): void {
+  if (!isRecord(color)) {
+    errors.push('color must be an object');
+    return;
+  }
+  const fields: Array<keyof ColorSettings> = [
+    'brightness',
+    'contrast',
+    'saturation',
+    'gamma',
+    'hue',
+  ];
+  for (const field of fields) {
+    const val = color[field];
+    if (val === undefined) {
+      if (!partial) {
+        errors.push(`color.${field} is required`);
+      }
+      continue;
+    }
+    if (!isFiniteInRange(val, -100, 100)) {
+      errors.push(`color.${field} must be between -100 and 100`);
+    }
+  }
+}
+
+function validateSilenceSkipFields(
+  silenceSkip: unknown,
+  partial: boolean,
+  errors: string[],
+): void {
+  if (!isRecord(silenceSkip)) {
+    errors.push('silenceSkip must be an object');
+    return;
+  }
+  if (silenceSkip.enabled === undefined) {
+    if (!partial) errors.push('silenceSkip.enabled is required');
+  } else if (typeof silenceSkip.enabled !== 'boolean') {
+    errors.push('silenceSkip.enabled must be a boolean');
+  }
+
+  if (silenceSkip.thresholdDb === undefined) {
+    if (!partial) errors.push('silenceSkip.thresholdDb is required');
+  } else if (!isFiniteInRange(silenceSkip.thresholdDb, -90, 0)) {
+    errors.push('silenceSkip.thresholdDb must be between -90 and 0');
+  }
+
+  if (silenceSkip.minSilenceSec === undefined) {
+    if (!partial) errors.push('silenceSkip.minSilenceSec is required');
+  } else if (!isFiniteNumber(silenceSkip.minSilenceSec) || silenceSkip.minSilenceSec <= 0 || silenceSkip.minSilenceSec > 30) {
+    errors.push('silenceSkip.minSilenceSec must be > 0 and <= 30');
+  }
+
+  if (silenceSkip.skipSpeed === undefined) {
+    if (!partial) errors.push('silenceSkip.skipSpeed is required');
+  } else if (!isFiniteInRange(silenceSkip.skipSpeed, 0.5, 16)) {
+    errors.push('silenceSkip.skipSpeed must be between 0.5 and 16');
+  }
+}
+
+function validateAudioFields(
+  audio: unknown,
+  partial: boolean,
+  errors: string[],
+): void {
+  if (!isRecord(audio)) {
+    errors.push('audio must be an object');
+    return;
+  }
+  if (audio.volume === undefined) {
+    if (!partial) errors.push('audio.volume is required');
+  } else if (!isFiniteInRange(audio.volume, VOLUME_MIN, VOLUME_MAX)) {
+    errors.push(`audio.volume must be between ${VOLUME_MIN} and ${VOLUME_MAX}`);
+  }
+
+  if (audio.nightMode === undefined) {
+    if (!partial) errors.push('audio.nightMode is required');
+  } else if (typeof audio.nightMode !== 'boolean') {
+    errors.push('audio.nightMode must be a boolean');
+  }
+
+  if (audio.eqBandsDb === undefined) {
+    if (!partial) errors.push('audio.eqBandsDb is required');
+  } else if (
+    !Array.isArray(audio.eqBandsDb) ||
+    audio.eqBandsDb.length !== 10 ||
+    !audio.eqBandsDb.every((band) => isFiniteInRange(band, -24, 24))
+  ) {
+    errors.push('audio.eqBandsDb must be a 10-element array of numbers between -24 and 24');
+  }
+
+  if (audio.delayMs === undefined) {
+    if (!partial) errors.push('audio.delayMs is required');
+  } else if (!isFiniteInRange(audio.delayMs, -10000, 10000)) {
+    errors.push('audio.delayMs must be between -10000 and 10000');
+  }
+}
+
+function validateModifiersCore(
+  value: unknown,
+  partial: boolean,
+  errors: string[],
+): void {
+  if (!isRecord(value)) {
+    errors.push('VideoModifiers must be an object');
+    return;
+  }
+
+  if (value.speed === undefined) {
+    if (!partial) errors.push('speed is required');
+  } else if (!isFiniteInRange(value.speed, SPEED_MIN, SPEED_MAX)) {
+    errors.push(`speed must be between ${SPEED_MIN} and ${SPEED_MAX}`);
+  }
+
+  if (value.pitchCorrection === undefined) {
+    if (!partial) errors.push('pitchCorrection is required');
+  } else if (!isPitchCorrectionMode(value.pitchCorrection)) {
+    errors.push('pitchCorrection must be "scaletempo2" or "rubberband"');
+  }
+
+  if (value.silenceSkip === undefined) {
+    if (!partial) errors.push('silenceSkip is required');
+  } else {
+    validateSilenceSkipFields(value.silenceSkip, partial, errors);
+  }
+
+  if (value.zoom === undefined) {
+    if (!partial) errors.push('zoom is required');
+  } else if (!isFiniteInRange(value.zoom, -5, 5)) {
+    errors.push('zoom must be between -5 and 5');
+  }
+
+  if (value.panX === undefined) {
+    if (!partial) errors.push('panX is required');
+  } else if (!isFiniteInRange(value.panX, -5, 5)) {
+    errors.push('panX must be between -5 and 5');
+  }
+
+  if (value.panY === undefined) {
+    if (!partial) errors.push('panY is required');
+  } else if (!isFiniteInRange(value.panY, -5, 5)) {
+    errors.push('panY must be between -5 and 5');
+  }
+
+  if (value.crop !== undefined) {
+    validateCropSetting(value.crop, errors);
+  }
+
+  if (value.aspectOverride !== undefined && !isNonEmptyString(value.aspectOverride)) {
+    errors.push('aspectOverride must be a non-empty string when provided');
+  }
+
+  if (value.rotateDeg === undefined) {
+    if (!partial) errors.push('rotateDeg is required');
+  } else if (!isFiniteNumber(value.rotateDeg) || value.rotateDeg < 0 || value.rotateDeg >= 360) {
+    errors.push('rotateDeg must be >= 0 and < 360');
+  }
+
+  if (value.flipH === undefined) {
+    if (!partial) errors.push('flipH is required');
+  } else if (typeof value.flipH !== 'boolean') {
+    errors.push('flipH must be a boolean');
+  }
+
+  if (value.flipV === undefined) {
+    if (!partial) errors.push('flipV is required');
+  } else if (typeof value.flipV !== 'boolean') {
+    errors.push('flipV must be a boolean');
+  }
+
+  if (value.color === undefined) {
+    if (!partial) errors.push('color is required');
+  } else {
+    validateColorFields(value.color, partial, errors);
+  }
+
+  if (value.sharpen === undefined) {
+    if (!partial) errors.push('sharpen is required');
+  } else if (!isFiniteInRange(value.sharpen, 0, 5)) {
+    errors.push('sharpen must be between 0 and 5');
+  }
+
+  if (value.deband === undefined) {
+    if (!partial) errors.push('deband is required');
+  } else if (typeof value.deband !== 'boolean') {
+    errors.push('deband must be a boolean');
+  }
+
+  if (value.shaderPreset === undefined) {
+    if (!partial) errors.push('shaderPreset is required');
+  } else if (!isShaderPreset(value.shaderPreset)) {
+    errors.push('shaderPreset must be a valid preset');
+  }
+
+  if (value.audio === undefined) {
+    if (!partial) errors.push('audio is required');
+  } else {
+    validateAudioFields(value.audio, partial, errors);
+  }
+
+  if (value.subDelayMs === undefined) {
+    if (!partial) errors.push('subDelayMs is required');
+  } else if (!isFiniteInRange(value.subDelayMs, -60000, 60000)) {
+    errors.push('subDelayMs must be between -60000 and 60000');
+  }
+}
+
+export function isWindowMode(value: unknown): value is WindowMode {
+  return isStringEnum(WINDOW_MODES, value);
+}
+
+export function isPitchCorrectionMode(value: unknown): value is PitchCorrectionMode {
+  return isStringEnum(PITCH_CORRECTION_MODES, value);
+}
+
+export function isShaderPreset(value: unknown): value is ShaderPreset {
+  return isStringEnum(SHADER_PRESETS, value);
+}
+
+export function isTrackType(value: unknown): value is TrackType {
+  return isStringEnum(TRACK_TYPES, value);
+}
+
+export function isSubtitleInput(
+  value: unknown,
+  options?: { allowFileUrl?: boolean },
+): value is SubtitleInput {
+  if (!isRecord(value)) return false;
+  if (validateMediaUrl(value.url, 'subtitle.url', options) !== null) return false;
+  if (!isNonEmptyString(value.lang) || !isNonEmptyString(value.label)) return false;
+  if (value.isDefault !== undefined && typeof value.isDefault !== 'boolean') return false;
+  if (value.source !== undefined && (typeof value.source !== 'string' || !SUBTITLE_SOURCES.has(value.source))) {
+    return false;
+  }
+  return true;
+}
+
+/** Validates an `OpenMediaPayload` and collects descriptive error messages. */
+export function validateOpenMediaPayload(
+  value: unknown,
+  options?: { allowFileUrl?: boolean },
+): ValidationResult<OpenMediaPayload> {
+  if (!isRecord(value)) {
+    return fail(['OpenMediaPayload must be an object']);
+  }
+
+  const errors: string[] = [];
+  const urlErr = validateMediaUrl(value.url, 'url', options);
+  if (urlErr !== null) {
+    errors.push(urlErr);
+  }
+
+  if (value.title !== undefined && typeof value.title !== 'string') {
+    errors.push('title must be a string');
+  }
+
+  if (value.headers !== undefined) {
+    if (!isRecord(value.headers)) {
+      errors.push('headers must be a string-to-string record');
+    } else {
+      for (const [k, v] of Object.entries(value.headers)) {
+        if (!isNonEmptyString(k) || typeof v !== 'string') {
+          errors.push(`headers["${k}"] must map a non-empty header name to a string value`);
+        }
+      }
+    }
+  }
+
+  if (value.subtitles !== undefined) {
+    if (!Array.isArray(value.subtitles)) {
+      errors.push('subtitles must be an array');
+    } else {
+      value.subtitles.forEach((sub, idx) => {
+        if (!isSubtitleInput(sub, options)) {
+          errors.push(`subtitles[${idx}] must be a valid SubtitleInput`);
+        }
+      });
+    }
+  }
+
+  if (value.imdbId !== undefined && !isNonEmptyString(value.imdbId)) {
+    errors.push('imdbId must be a non-empty string');
+  }
+
+  if (value.season !== undefined && (!Number.isInteger(value.season) || (value.season as number) < 0)) {
+    errors.push('season must be a non-negative integer');
+  }
+
+  if (value.episode !== undefined && (!Number.isInteger(value.episode) || (value.episode as number) < 0)) {
+    errors.push('episode must be a non-negative integer');
+  }
+
+  if (
+    value.startTimeSec !== undefined &&
+    (!isFiniteNumber(value.startTimeSec) || value.startTimeSec < 0)
+  ) {
+    errors.push('startTimeSec must be a non-negative finite number');
+  }
+
+  if (value.sourceOrigin !== undefined && typeof value.sourceOrigin !== 'string') {
+    errors.push('sourceOrigin must be a string');
+  }
+
+  return errors.length > 0 ? fail(errors) : { ok: true, value: value as unknown as OpenMediaPayload };
+}
+
+export function isOpenMediaPayload(
+  value: unknown,
+  options?: { allowFileUrl?: boolean },
+): value is OpenMediaPayload {
+  return validateOpenMediaPayload(value, options).ok;
+}
+
+/** Validates a complete `VideoModifiers` object. */
+export function validateVideoModifiers(value: unknown): ValidationResult<VideoModifiers> {
+  const errors: string[] = [];
+  validateModifiersCore(value, false, errors);
+  return errors.length > 0 ? fail(errors) : { ok: true, value: value as VideoModifiers };
+}
+
+export function isVideoModifiers(value: unknown): value is VideoModifiers {
+  return validateVideoModifiers(value).ok;
+}
+
+/** Validates a partial `VideoModifiers` patch object. */
+export function validatePartialVideoModifiers(
+  value: unknown,
+): ValidationResult<PartialVideoModifiers> {
+  const errors: string[] = [];
+  validateModifiersCore(value, true, errors);
+  return errors.length > 0 ? fail(errors) : { ok: true, value: value as PartialVideoModifiers };
+}
+
+export function isPartialVideoModifiers(value: unknown): value is PartialVideoModifiers {
+  return validatePartialVideoModifiers(value).ok;
+}
+
+export function isSkipSegment(value: unknown): value is SkipSegment {
+  if (!isRecord(value)) return false;
+  if (!isNonEmptyString(value.id)) return false;
+  if (!isFiniteNumber(value.startSec) || !isFiniteNumber(value.endSec)) return false;
+  if (value.startSec < 0 || value.endSec < value.startSec) return false;
+  if (!isStringEnum(SKIP_SEGMENT_CATEGORIES, value.category)) return false;
+  if (!isStringEnum(SKIP_SEGMENT_SOURCES, value.source)) return false;
+  if (value.label !== undefined && typeof value.label !== 'string') return false;
+  if (value.autoSkip !== undefined && typeof value.autoSkip !== 'boolean') return false;
+  if (
+    value.actionType !== undefined &&
+    value.actionType !== 'skip' &&
+    value.actionType !== 'mute' &&
+    value.actionType !== 'poi'
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isTrackInfo(value: unknown): value is TrackInfo {
+  if (!isRecord(value)) return false;
+  if (!Number.isInteger(value.id) || (value.id as number) < 0) return false;
+  if (!isTrackType(value.type)) return false;
+  if (typeof value.selected !== 'boolean') return false;
+  if (value.title !== undefined && typeof value.title !== 'string') return false;
+  if (value.lang !== undefined && typeof value.lang !== 'string') return false;
+  if (value.codec !== undefined && typeof value.codec !== 'string') return false;
+  return true;
+}
+
+export function isChapterInfo(value: unknown): value is ChapterInfo {
+  if (!isRecord(value)) return false;
+  if (!Number.isInteger(value.index) || (value.index as number) < 0) return false;
+  if (typeof value.title !== 'string') return false;
+  if (!isFiniteNumber(value.startSec) || value.startSec < 0) return false;
+  if (
+    value.endSec !== undefined &&
+    (!isFiniteNumber(value.endSec) || value.endSec < value.startSec)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isBookmark(value: unknown): value is Bookmark {
+  if (!isRecord(value)) return false;
+  if (!isNonEmptyString(value.id) || !isNonEmptyString(value.mediaKey)) return false;
+  if (!isFiniteNumber(value.timeSec) || value.timeSec < 0) return false;
+  if (!isNonEmptyString(value.label) || !isNonEmptyString(value.createdAt)) return false;
+  if (value.note !== undefined && typeof value.note !== 'string') return false;
+  return true;
+}
+
+export function isContextProfile(value: unknown): value is ContextProfile {
+  if (!isRecord(value)) return false;
+  if (!isNonEmptyString(value.id) || !isNonEmptyString(value.key) || !isNonEmptyString(value.name)) {
+    return false;
+  }
+  if (typeof value.keyType !== 'string' || !CONTEXT_PROFILE_KEY_TYPES.has(value.keyType)) {
+    return false;
+  }
+  if (!isPartialVideoModifiers(value.modifiers)) return false;
+  if (value.autoSkipCategories !== undefined) {
+    if (
+      !Array.isArray(value.autoSkipCategories) ||
+      !value.autoSkipCategories.every((cat) => isStringEnum(SKIP_SEGMENT_CATEGORIES, cat))
+    ) {
+      return false;
+    }
+  }
+  if (!isNonEmptyString(value.updatedAt)) return false;
+  return true;
+}
+
+export function isGameProcessInfo(value: unknown): value is GameProcessInfo {
+  if (!isRecord(value)) return false;
+  if (!Number.isInteger(value.pid) || (value.pid as number) <= 0) return false;
+  if (!isNonEmptyString(value.exeName) || typeof value.windowTitle !== 'string') return false;
+  if (typeof value.blockedByAntiCheat !== 'boolean') return false;
+  if (value.graphicsApi !== undefined && !isStringEnum(GRAPHICS_APIS, value.graphicsApi)) {
+    return false;
+  }
+  if (value.isFullscreen !== undefined && typeof value.isFullscreen !== 'boolean') return false;
+  if (value.antiCheatReason !== undefined && typeof value.antiCheatReason !== 'string') return false;
+  if (value.attached !== undefined && typeof value.attached !== 'boolean') return false;
+  return true;
+}
+
+export function isPlaybackState(value: unknown): value is PlaybackState {
+  if (!isRecord(value)) return false;
+  if (typeof value.idle !== 'boolean') return false;
+  if (value.media !== null && !isOpenMediaPayload(value.media)) return false;
+  if (!isFiniteNumber(value.timePosSec) || value.timePosSec < 0) return false;
+  if (!isFiniteNumber(value.durationSec) || value.durationSec < 0) return false;
+  if (
+    typeof value.paused !== 'boolean' ||
+    typeof value.buffering !== 'boolean' ||
+    typeof value.eofReached !== 'boolean' ||
+    typeof value.silenceActive !== 'boolean' ||
+    typeof value.holdBoostActive !== 'boolean'
+  ) {
+    return false;
+  }
+  if (!isWindowMode(value.windowMode)) return false;
+  if (!isFiniteInRange(value.opacity, OPACITY_MIN, OPACITY_MAX)) return false;
+  if (!isVideoModifiers(value.modifiers)) return false;
+  if (!isFiniteNumber(value.effectiveSpeed) || value.effectiveSpeed <= 0) return false;
+  if (!Array.isArray(value.tracks) || !value.tracks.every(isTrackInfo)) return false;
+  if (!Array.isArray(value.chapters) || !value.chapters.every(isChapterInfo)) return false;
+  if (!Array.isArray(value.skipSegments) || !value.skipSegments.every(isSkipSegment)) return false;
+  if (!isRecord(value.abLoop) || typeof value.abLoop.enabled !== 'boolean') return false;
+  if (value.abLoop.aSec !== null && !isFiniteNumber(value.abLoop.aSec)) return false;
+  if (value.abLoop.bSec !== null && !isFiniteNumber(value.abLoop.bSec)) return false;
+  if (value.attachedGame !== null && !isGameProcessInfo(value.attachedGame)) return false;
+  if (value.error !== undefined && value.error !== null && typeof value.error !== 'string') {
+    return false;
+  }
+  return true;
+}
+
+/** Validates an incoming client-to-player `RpcRequest` payload. */
+export function validateRpcRequest(
+  value: unknown,
+  options?: { allowFileUrl?: boolean },
+): ValidationResult<RpcRequest> {
+  if (!isRecord(value) || !isNonEmptyString(value.type)) {
+    return fail(['RpcRequest must be an object with a non-empty string "type"']);
+  }
+
+  if (value.requestId !== undefined && !isNonEmptyString(value.requestId)) {
+    return fail(['requestId must be a non-empty string when provided']);
+  }
+
+  switch (value.type) {
+    case 'hello':
+      if (!isNonEmptyString(value.clientName)) {
+        return fail(['hello.clientName must be a non-empty string']);
+      }
+      return { ok: true, value: value as unknown as RpcRequest };
+
+    case 'ping':
+    case 'getState':
+    case 'togglePause':
+    case 'resetModifiers':
+    case 'closeMedia':
+      return { ok: true, value: value as unknown as RpcRequest };
+
+    case 'openMedia': {
+      const payloadRes = validateOpenMediaPayload(value.payload, options);
+      if (!payloadRes.ok) return payloadRes;
+      if (value.resolveWithYtdlp !== undefined && typeof value.resolveWithYtdlp !== 'boolean') {
+        return fail(['openMedia.resolveWithYtdlp must be a boolean']);
+      }
+      return { ok: true, value: value as unknown as RpcRequest };
+    }
+
+    case 'setPaused':
+      if (typeof value.paused !== 'boolean') {
+        return fail(['setPaused.paused must be a boolean']);
+      }
+      return { ok: true, value: value as unknown as RpcRequest };
+
+    case 'seek':
+      if (!isFiniteNumber(value.timeSec)) {
+        return fail(['seek.timeSec must be a finite number']);
+      }
+      if (!value.relative && value.timeSec < 0) {
+        return fail(['seek.timeSec must be >= 0 for absolute seeks']);
+      }
+      if (value.relative !== undefined && typeof value.relative !== 'boolean') {
+        return fail(['seek.relative must be a boolean']);
+      }
+      return { ok: true, value: value as unknown as RpcRequest };
+
+    case 'frameStep':
+      if (value.direction !== 'forward' && value.direction !== 'backward') {
+        return fail(['frameStep.direction must be "forward" or "backward"']);
+      }
+      return { ok: true, value: value as unknown as RpcRequest };
+
+    case 'setModifiers': {
+      const modRes = validatePartialVideoModifiers(value.modifiers);
+      if (!modRes.ok) return modRes;
+      return { ok: true, value: value as unknown as RpcRequest };
+    }
+
+    case 'setWindowMode':
+      if (!isWindowMode(value.mode)) {
+        return fail(['setWindowMode.mode must be a valid WindowMode']);
+      }
+      return { ok: true, value: value as unknown as RpcRequest };
+
+    case 'setOpacity':
+      if (!isFiniteInRange(value.opacity, OPACITY_MIN, OPACITY_MAX)) {
+        return fail([`setOpacity.opacity must be between ${OPACITY_MIN} and ${OPACITY_MAX}`]);
+      }
+      return { ok: true, value: value as unknown as RpcRequest };
+
+    case 'selectTrack':
+      if (!isTrackType(value.trackType)) {
+        return fail(['selectTrack.trackType must be "video", "audio", or "sub"']);
+      }
+      if (value.trackId !== null && (!Number.isInteger(value.trackId) || (value.trackId as number) < 0)) {
+        return fail(['selectTrack.trackId must be null or a non-negative integer']);
+      }
+      return { ok: true, value: value as unknown as RpcRequest };
+
+    case 'addSubtitle':
+      if (!isSubtitleInput(value.subtitle, options)) {
+        return fail(['addSubtitle.subtitle must be a valid SubtitleInput']);
+      }
+      return { ok: true, value: value as unknown as RpcRequest };
+
+    default:
+      return fail([`Unsupported RpcRequest type "${String(value.type)}"`]);
+  }
+}
+
+export function isRpcRequest(
+  value: unknown,
+  options?: { allowFileUrl?: boolean },
+): value is RpcRequest {
+  return validateRpcRequest(value, options).ok;
+}
+
+/** Validates an outbound player-to-client `RpcEvent` payload. */
+export function validateRpcEvent(value: unknown): ValidationResult<RpcEvent> {
+  if (!isRecord(value) || !isNonEmptyString(value.type)) {
+    return fail(['RpcEvent must be an object with a non-empty string "type"']);
+  }
+
+  switch (value.type) {
+    case 'ready':
+      if (
+        !isNonEmptyString(value.version) ||
+        !Number.isInteger(value.rpcPort) ||
+        typeof value.authenticated !== 'boolean'
+      ) {
+        return fail(['ready event requires version, integer rpcPort, and boolean authenticated']);
+      }
+      return { ok: true, value: value as unknown as RpcEvent };
+
+    case 'pong':
+      if (!isFiniteNumber(value.timestampMs)) {
+        return fail(['pong.timestampMs must be a finite number']);
+      }
+      return { ok: true, value: value as unknown as RpcEvent };
+
+    case 'ack':
+      if (!isNonEmptyString(value.requestId) || value.ok !== true) {
+        return fail(['ack requires non-empty requestId and ok: true']);
+      }
+      return { ok: true, value: value as unknown as RpcEvent };
+
+    case 'error':
+      if (!isNonEmptyString(value.code) || !isNonEmptyString(value.message)) {
+        return fail(['error event requires non-empty code and message']);
+      }
+      return { ok: true, value: value as unknown as RpcEvent };
+
+    case 'authRequired':
+      if (!isNonEmptyString(value.origin) || !isNonEmptyString(value.message)) {
+        return fail(['authRequired event requires non-empty origin and message']);
+      }
+      return { ok: true, value: value as unknown as RpcEvent };
+
+    case 'authResult':
+      if (!isNonEmptyString(value.origin) || typeof value.approved !== 'boolean') {
+        return fail(['authResult event requires non-empty origin and boolean approved']);
+      }
+      return { ok: true, value: value as unknown as RpcEvent };
+
+    case 'state':
+      if (!isPlaybackState(value.state)) {
+        return fail(['state event requires a valid PlaybackState']);
+      }
+      return { ok: true, value: value as unknown as RpcEvent };
+
+    case 'timePos':
+      if (!isFiniteNumber(value.timePosSec) || value.timePosSec < 0) {
+        return fail(['timePos.timePosSec must be a non-negative finite number']);
+      }
+      if (
+        value.durationSec !== undefined &&
+        (!isFiniteNumber(value.durationSec) || value.durationSec < 0)
+      ) {
+        return fail(['timePos.durationSec must be a non-negative finite number']);
+      }
+      return { ok: true, value: value as unknown as RpcEvent };
+
+    case 'paused':
+      if (typeof value.paused !== 'boolean') {
+        return fail(['paused.paused must be a boolean']);
+      }
+      return { ok: true, value: value as unknown as RpcEvent };
+
+    case 'speed':
+      if (!isFiniteNumber(value.speed) || !isFiniteNumber(value.effectiveSpeed)) {
+        return fail(['speed event requires finite speed and effectiveSpeed']);
+      }
+      return { ok: true, value: value as unknown as RpcEvent };
+
+    case 'tracksChanged':
+      if (!Array.isArray(value.tracks) || !value.tracks.every(isTrackInfo)) {
+        return fail(['tracksChanged.tracks must be an array of TrackInfo']);
+      }
+      return { ok: true, value: value as unknown as RpcEvent };
+
+    case 'skipSegments':
+      if (!Array.isArray(value.segments) || !value.segments.every(isSkipSegment)) {
+        return fail(['skipSegments.segments must be an array of SkipSegment']);
+      }
+      return { ok: true, value: value as unknown as RpcEvent };
+
+    case 'windowModeChanged':
+      if (!isWindowMode(value.mode)) {
+        return fail(['windowModeChanged.mode must be a valid WindowMode']);
+      }
+      return { ok: true, value: value as unknown as RpcEvent };
+
+    case 'closed':
+      if (!isFiniteNumber(value.lastTimePosSec) || value.lastTimePosSec < 0) {
+        return fail(['closed.lastTimePosSec must be a non-negative finite number']);
+      }
+      return { ok: true, value: value as unknown as RpcEvent };
+
+    default:
+      return fail([`Unsupported RpcEvent type "${String(value.type)}"`]);
+  }
+}
+
+export function isRpcEvent(value: unknown): value is RpcEvent {
+  return validateRpcEvent(value).ok;
+}

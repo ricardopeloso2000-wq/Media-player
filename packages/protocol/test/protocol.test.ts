@@ -1,0 +1,340 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  DEFAULT_VIDEO_MODIFIERS,
+  FLOATPLAY_RPC_HTTP_URL,
+  FLOATPLAY_RPC_PORT,
+  FLOATPLAY_RPC_WS_URL,
+  FLOATPLAY_URI_WAKE,
+  STREMIO_STREAM_PORT,
+  buildPlayUri,
+  buildWakeUri,
+  clampVideoModifiers,
+  createDefaultVideoModifiers,
+  createInitialPlaybackState,
+  isBookmark,
+  isChapterInfo,
+  isContextProfile,
+  isGameProcessInfo,
+  isPlaybackState,
+  isRpcEvent,
+  isRpcRequest,
+  isSkipSegment,
+  isTrackInfo,
+  isWindowMode,
+  mergeVideoModifiers,
+  parseFloatPlayUri,
+  validateOpenMediaPayload,
+  validatePartialVideoModifiers,
+  validateRpcEvent,
+  validateRpcRequest,
+  validateVideoModifiers,
+} from '../src/index.ts';
+
+describe('@floatplay/protocol constants & defaults', () => {
+  it('exposes canonical ports and localhost endpoints', () => {
+    assert.equal(FLOATPLAY_RPC_PORT, 21470);
+    assert.equal(STREMIO_STREAM_PORT, 11470);
+    assert.equal(FLOATPLAY_RPC_HTTP_URL, 'http://127.0.0.1:21470');
+    assert.equal(FLOATPLAY_RPC_WS_URL, 'ws://127.0.0.1:21470/v1/ws');
+    assert.equal(FLOATPLAY_URI_WAKE, 'floatplay://wake');
+  });
+
+  it('creates isolated mutable clones of DEFAULT_VIDEO_MODIFIERS', () => {
+    const first = createDefaultVideoModifiers();
+    const second = createDefaultVideoModifiers();
+
+    first.speed = 2.5;
+    first.color.brightness = 20;
+    first.audio.eqBandsDb[0] = 6;
+    first.silenceSkip.enabled = true;
+
+    assert.equal(DEFAULT_VIDEO_MODIFIERS.speed, 1.0);
+    assert.equal(second.speed, 1.0);
+    assert.equal(second.color.brightness, 0);
+    assert.equal(second.audio.eqBandsDb[0], 0);
+    assert.equal(second.silenceSkip.enabled, false);
+    assert.equal(validateVideoModifiers(second).ok, true);
+  });
+
+  it('merges partial updates and clamps numeric bounds safely', () => {
+    const base = createDefaultVideoModifiers();
+    const merged = mergeVideoModifiers(base, {
+      speed: 12,
+      rotateDeg: 450,
+      color: { contrast: 150 },
+      audio: { volume: 450, nightMode: true },
+    });
+
+    const clamped = clampVideoModifiers(merged);
+    assert.equal(clamped.speed, 8.0);
+    assert.equal(clamped.rotateDeg, 90);
+    assert.equal(clamped.color.contrast, 100);
+    assert.equal(clamped.color.brightness, 0);
+    assert.equal(clamped.audio.volume, 300);
+    assert.equal(clamped.audio.nightMode, true);
+    assert.equal(validateVideoModifiers(clamped).ok, true);
+  });
+});
+
+describe('@floatplay/protocol URI helpers', () => {
+  it('builds and parses wake URIs', () => {
+    assert.equal(buildWakeUri(), 'floatplay://wake');
+
+    const wakeWithMeta = buildWakeUri({
+      origin: 'https://web.stremio.com',
+      client: 'browser-extension',
+    });
+    const parsed = parseFloatPlayUri(wakeWithMeta);
+    assert.equal(parsed.ok, true);
+    if (parsed.ok) {
+      assert.deepEqual(parsed.value, {
+        action: 'wake',
+        origin: 'https://web.stremio.com',
+        client: 'browser-extension',
+      });
+    }
+  });
+
+  it('round-trips full OpenMediaPayload through floatplay://play URIs', () => {
+    const uri = buildPlayUri({
+      url: 'http://127.0.0.1:11470/hash/0',
+      title: 'Example Show S01E02',
+      headers: {
+        Cookie: 'session=abc',
+        Referer: 'https://web.stremio.com/',
+      },
+      subtitles: [
+        { url: 'https://subs.example/en.srt', lang: 'eng', label: 'English' },
+      ],
+      imdbId: 'tt0944947',
+      season: 1,
+      episode: 2,
+      startTimeSec: 142.5,
+      sourceOrigin: 'stremio-web',
+    });
+
+    const parsed = parseFloatPlayUri(uri);
+    assert.equal(parsed.ok, true);
+    if (parsed.ok && parsed.value.action === 'play') {
+      assert.equal(parsed.value.payload.url, 'http://127.0.0.1:11470/hash/0');
+      assert.equal(parsed.value.payload.title, 'Example Show S01E02');
+      assert.equal(parsed.value.payload.imdbId, 'tt0944947');
+      assert.equal(parsed.value.payload.season, 1);
+      assert.equal(parsed.value.payload.episode, 2);
+      assert.equal(parsed.value.payload.startTimeSec, 142.5);
+      assert.equal(parsed.value.payload.sourceOrigin, 'stremio-web');
+      assert.deepEqual(parsed.value.payload.headers, {
+        Cookie: 'session=abc',
+        Referer: 'https://web.stremio.com/',
+      });
+      assert.equal(parsed.value.payload.subtitles?.length, 1);
+    }
+  });
+
+  it('supports t query alias and blocks file:// when allowFileUrl is false', () => {
+    const withAlias = parseFloatPlayUri(
+      'floatplay://open?url=https%3A%2F%2Fexample.com%2Fvideo.m3u8&t=35',
+    );
+    assert.equal(withAlias.ok, true);
+    if (withAlias.ok && withAlias.value.action === 'open') {
+      assert.equal(withAlias.value.payload.startTimeSec, 35);
+    }
+
+    const fileBlocked = parseFloatPlayUri(
+      'floatplay://play?url=file%3A%2F%2F%2FC%3A%2Fmovie.mkv',
+      { allowFileUrl: false },
+    );
+    assert.equal(fileBlocked.ok, false);
+
+    const fileAllowed = parseFloatPlayUri(
+      'floatplay://play?url=file%3A%2F%2F%2FC%3A%2Fmovie.mkv',
+      { allowFileUrl: true },
+    );
+    assert.equal(fileAllowed.ok, true);
+  });
+
+  it('rejects malformed or wrong-scheme URIs', () => {
+    assert.equal(parseFloatPlayUri('').ok, false);
+    assert.equal(parseFloatPlayUri('https://example.com/watch').ok, false);
+    assert.equal(parseFloatPlayUri('floatplay://play').ok, false);
+    assert.equal(parseFloatPlayUri('floatplay://unknown?url=https://a.b/v.mp4').ok, false);
+    assert.equal(
+      parseFloatPlayUri('floatplay://play?url=https://a.b/v.mp4&headers=not-json').ok,
+      false,
+    );
+  });
+});
+
+describe('@floatplay/protocol runtime validators', () => {
+  it('validates WindowMode and OpenMediaPayload security constraints', () => {
+    assert.equal(isWindowMode('overlay'), true);
+    assert.equal(isWindowMode('game_hook'), true);
+    assert.equal(isWindowMode('pip'), false);
+
+    assert.equal(
+      validateOpenMediaPayload({ url: 'javascript:alert(1)' }).ok,
+      false,
+    );
+    assert.equal(
+      validateOpenMediaPayload(
+        { url: 'file:///C:/Users/Public/video.mkv' },
+        { allowFileUrl: false },
+      ).ok,
+      false,
+    );
+    assert.equal(
+      validateOpenMediaPayload({
+        url: 'https://cdn.example.com/master.m3u8',
+        headers: { Referer: 'https://example.com' },
+        startTimeSec: 0,
+      }).ok,
+      true,
+    );
+  });
+
+  it('validates VideoModifiers and PartialVideoModifiers bounds', () => {
+    const validPartial = validatePartialVideoModifiers({
+      speed: 1.75,
+      crop: { w: 1920, h: 800, x: 0, y: 140 },
+      shaderPreset: 'anime4k-hq',
+      audio: { volume: 180 },
+    });
+    assert.equal(validPartial.ok, true);
+
+    const badSpeed = validatePartialVideoModifiers({ speed: 15 });
+    assert.equal(badSpeed.ok, false);
+
+    const badEq = validatePartialVideoModifiers({
+      audio: { eqBandsDb: [0, 1, 2] as unknown as VideoModifiersEq },
+    });
+    assert.equal(badEq.ok, false);
+
+    const badCrop = validatePartialVideoModifiers({
+      crop: { w: 0, h: 100, x: 0, y: 0 },
+    });
+    assert.equal(badCrop.ok, false);
+  });
+
+  it('validates media intelligence, overlay process, and PlaybackState records', () => {
+    const segment = {
+      id: 'sb-1',
+      startSec: 12.5,
+      endSec: 98.0,
+      category: 'intro',
+      source: 'sponsorblock',
+      autoSkip: true,
+    };
+    assert.equal(isSkipSegment(segment), true);
+    assert.equal(isSkipSegment({ ...segment, endSec: 5 }), false);
+
+    const track = {
+      id: 1,
+      type: 'audio',
+      lang: 'jpn',
+      title: 'Japanese 5.1',
+      selected: true,
+    };
+    assert.equal(isTrackInfo(track), true);
+
+    const chapter = { index: 0, title: 'Opening', startSec: 0, endSec: 90 };
+    assert.equal(isChapterInfo(chapter), true);
+
+    const bookmark = {
+      id: 'bm-1',
+      mediaKey: 'tt0944947:1:2',
+      timeSec: 420,
+      label: 'Key scene',
+      createdAt: '2026-11-30T12:00:00Z',
+    };
+    assert.equal(isBookmark(bookmark), true);
+
+    const profile = {
+      id: 'prof-1',
+      keyType: 'domain',
+      key: 'youtube.com',
+      name: 'YouTube Fast',
+      modifiers: { speed: 1.5, silenceSkip: { enabled: true } },
+      updatedAt: '2026-11-30T12:00:00Z',
+    };
+    assert.equal(isContextProfile(profile), true);
+
+    const game = {
+      pid: 4242,
+      exeName: 'eldenring.exe',
+      windowTitle: 'ELDEN RING',
+      graphicsApi: 'dx12',
+      blockedByAntiCheat: true,
+      antiCheatReason: 'EasyAntiCheat service active',
+    };
+    assert.equal(isGameProcessInfo(game), true);
+
+    const state = createInitialPlaybackState();
+    assert.equal(isPlaybackState(state), true);
+  });
+
+  it('validates RpcRequest and RpcEvent discriminated unions', () => {
+    assert.equal(
+      isRpcRequest({
+        type: 'openMedia',
+        requestId: 'req-1',
+        payload: { url: 'https://example.com/stream.mp4' },
+        resolveWithYtdlp: false,
+      }),
+      true,
+    );
+    assert.equal(
+      validateRpcRequest(
+        {
+          type: 'openMedia',
+          payload: { url: 'file:///C:/secret.mp4' },
+        },
+        { allowFileUrl: false },
+      ).ok,
+      false,
+    );
+    assert.equal(
+      isRpcRequest({ type: 'seek', timeSec: -5, relative: false }),
+      false,
+    );
+    assert.equal(
+      isRpcRequest({ type: 'seek', timeSec: -5, relative: true }),
+      true,
+    );
+
+    assert.equal(
+      isRpcEvent({
+        type: 'ready',
+        version: '0.1.0',
+        rpcPort: FLOATPLAY_RPC_PORT,
+        authenticated: true,
+      }),
+      true,
+    );
+    assert.equal(
+      isRpcEvent({
+        type: 'state',
+        state: createInitialPlaybackState(),
+      }),
+      true,
+    );
+    assert.equal(
+      validateRpcEvent({ type: 'timePos', timePosSec: -1 }).ok,
+      false,
+    );
+  });
+});
+
+type VideoModifiersEq = [
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+];

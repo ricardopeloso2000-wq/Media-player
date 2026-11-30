@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/mpv-bridge",
+  "crates/media-intel",
+  "crates/overlay-win32",
+  "crates/local-rpc",
+  "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["FloatPlay Contributors"]
+
+[workspace.dependencies]
+# Internal workspace crates
+mpv-bridge = { path = "crates/mpv-bridge" }
+media-intel = { path = "crates/media-intel" }
+overlay-win32 = { path = "crates/overlay-win32" }
+local-rpc = { path = "crates/local-rpc" }
+
+# Async runtime & serialization
+tokio = { version = "1.43", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Errors & observability
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+async-trait = "0.1"
+
+# HTTP / WebSocket server & client (pure-Rust rustls TLS)
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["cors"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+# Parsing, FFI & utilities
+url = "2.5"
+regex = "1.11"
+libloading = "0.8"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+
+# Win32 / DWM bindings (used in target.'cfg(windows)'.dependencies)
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Services",
+  "Win32_System_Threading",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+] }
