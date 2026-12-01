@@ -73,6 +73,7 @@ mod linux_impl {
         EventMask, PropMode, WindowClass,
     };
     use x11rb::rust_connection::RustConnection;
+    use x11rb::wrapper::ConnectionExt as _;
     use x11rb::COPY_DEPTH_FROM_PARENT;
 
     use crate::compositor::{clamp_opacity, opacity_to_alpha_u8, OverlayHost, WindowMode};
