@@ -304,8 +304,13 @@ function initVideoDetector(): void {
     try {
       const result = (await chrome.runtime.sendMessage(msg)) as PopOutResult | undefined;
       if (result?.ok) {
+        pill.button.title = 'Pop out to FloatPlay';
         pill.setStatus('Opened in FloatPlay', false);
       } else {
+        if (result?.error) {
+          pill.button.title = result.error;
+          console.warn('[FloatPlay] pop-out failed:', result.error);
+        }
         pill.setStatus(result?.error ? 'Launch Failed' : 'Pop out to FloatPlay', false);
       }
     } catch {
@@ -420,6 +425,25 @@ function initVideoDetector(): void {
   }
 
   scanVideos();
+
+  // Redirect site/player Picture-in-Picture triggers into FloatPlay instead of browser PiP.
+  let handlingPip = false;
+  document.addEventListener(
+    'enterpictureinpicture',
+    (event) => {
+      if (handlingPip) return;
+      const target = event.target;
+      if (!(target instanceof HTMLVideoElement)) return;
+      handlingPip = true;
+      if (document.pictureInPictureElement === target && typeof document.exitPictureInPicture === 'function') {
+        void document.exitPictureInPicture().catch(() => undefined);
+      }
+      void triggerPopOut(target).finally(() => {
+        handlingPip = false;
+      });
+    },
+    true,
+  );
 
   chrome.runtime.onMessage.addListener(
     (

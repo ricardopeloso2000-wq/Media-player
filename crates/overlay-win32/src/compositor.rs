@@ -70,6 +70,11 @@ pub trait OverlayHost: Send + Sync {
 
     /// Whether the host window is currently always-on-top.
     fn is_topmost(&self) -> bool;
+
+    /// Shows or hides the backing video surface alongside the parent overlay window.
+    fn set_visible(&mut self, _visible: bool) -> Result<(), OverlayError> {
+        Ok(())
+    }
 }
 
 /// Cross-platform deterministic stub implementing [`OverlayHost`] for Linux,
@@ -187,12 +192,11 @@ mod win32_impl {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow,
-        EndDeferWindowPos, GetClientRect, GetWindowLongPtrW, RegisterClassExW,
-        SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HDWP,
-        HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOW_EX_STYLE, WNDCLASSEXW, WNDCLASS_STYLES,
-        WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, RegisterClassExW,
+        SetLayeredWindowAttributes, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST,
+        LWA_ALPHA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+        SW_SHOWNOACTIVATE, WNDCLASSEXW, WNDCLASS_STYLES, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
     };
 
     use super::{opacity_to_alpha_u8, OverlayHost, Win32OverlayHost, WindowMode};
@@ -226,24 +230,6 @@ mod win32_impl {
         #[inline]
         fn into_win32_result(self) -> windows::core::Result<()> {
             self.ok()
-        }
-    }
-
-    impl IntoWin32Result<HDWP> for windows::core::Result<HDWP> {
-        #[inline]
-        fn into_win32_result(self) -> windows::core::Result<HDWP> {
-            self
-        }
-    }
-
-    impl IntoWin32Result<HDWP> for HDWP {
-        #[inline]
-        fn into_win32_result(self) -> windows::core::Result<HDWP> {
-            if self == HDWP::default() {
-                Err(windows::core::Error::from_win32())
-            } else {
-                Ok(self)
-            }
         }
     }
 
@@ -287,9 +273,9 @@ mod win32_impl {
     }
 
     impl Win32OverlayHost {
-        /// Creates a `WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS` child `HWND`
-        /// inside `parent_hwnd_raw` and positions it at the bottom of the child Z-order
-        /// behind WebView2.
+        /// Creates a borderless `WS_POPUP` backdrop `HWND` (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED`)
+        /// positioned at the exact screen rect of `parent_hwnd_raw` and immediately behind it in Z-order.
+        /// This avoids Win32 `WS_CLIPSIBLINGS` occlusion by WebView2's `Chrome_WidgetWin_0` child window.
         pub fn attach_new_child(parent_hwnd_raw: isize) -> Result<Self, OverlayError> {
             if parent_hwnd_raw == 0 {
                 return Err(OverlayError::InvalidHandle("parent HWND cannot be null"));
@@ -301,25 +287,25 @@ mod win32_impl {
             let hinstance = HINSTANCE::from(hmodule);
             ensure_child_class_registered(hinstance)?;
 
-            let mut client = RECT::default();
-            unsafe { GetClientRect(parent_hwnd, &mut client) }
+            let mut parent_rect = RECT::default();
+            unsafe { GetWindowRect(parent_hwnd, &mut parent_rect) }
                 .into_win32_result()
-                .map_err(|e| OverlayError::win32("GetClientRect", e))?;
+                .map_err(|e| OverlayError::win32("GetWindowRect", e))?;
 
-            let width = (client.right - client.left).max(1);
-            let height = (client.bottom - client.top).max(1);
+            let width = (parent_rect.right - parent_rect.left).max(1);
+            let height = (parent_rect.bottom - parent_rect.top).max(1);
 
             let child_hwnd = unsafe {
                 CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                     CHILD_CLASS_NAME,
                     w!("FloatPlayMpvSurface"),
-                    WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-                    0,
-                    0,
+                    WS_POPUP | WS_VISIBLE,
+                    parent_rect.left,
+                    parent_rect.top,
                     width,
                     height,
-                    parent_hwnd,
+                    None,
                     None,
                     hinstance,
                     None,
@@ -331,20 +317,24 @@ mod win32_impl {
                 return Err(OverlayError::win32_last_error("CreateWindowExW"));
             }
 
-            // Place libmpv's surface at Z-bottom so the transparent WebView2 HUD stays on top.
+            unsafe { SetLayeredWindowAttributes(child_hwnd, COLORREF(0), 255, LWA_ALPHA) }
+                .into_win32_result()
+                .map_err(|e| OverlayError::win32("SetLayeredWindowAttributes(init)", e))?;
+
+            // Place libmpv's backdrop HWND immediately below parent_hwnd in Z-order.
             unsafe {
                 SetWindowPos(
                     child_hwnd,
-                    HWND_BOTTOM,
-                    0,
-                    0,
+                    parent_hwnd,
+                    parent_rect.left,
+                    parent_rect.top,
                     width,
                     height,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 )
             }
             .into_win32_result()
-            .map_err(|e| OverlayError::win32("SetWindowPos(HWND_BOTTOM)", e))?;
+            .map_err(|e| OverlayError::win32("SetWindowPos(below parent)", e))?;
 
             let mut host = Self {
                 parent_hwnd_raw,
@@ -389,60 +379,35 @@ mod win32_impl {
             HWND(self.mpv_child_hwnd_raw as *mut c_void)
         }
 
-        /// Atomically resizes `mpv_child_hwnd` and an optional sibling WebView2 `HWND`
-        /// inside the same parent via `BeginDeferWindowPos`/`DeferWindowPos`/`EndDeferWindowPos`.
+        /// Synchronizes the backdrop `video_hwnd` screen bounds and Z-order immediately
+        /// behind `parent_hwnd`.
         pub fn defer_resize_children(
             &mut self,
             width: i32,
             height: i32,
-            hud_sibling_hwnd_raw: Option<isize>,
+            _hud_sibling_hwnd_raw: Option<isize>,
         ) -> Result<(), OverlayError> {
-            let safe_w = width.max(1);
-            let safe_h = height.max(1);
-            let count = if hud_sibling_hwnd_raw.is_some() { 2 } else { 1 };
-
-            let hdwp = unsafe { BeginDeferWindowPos(count) }
+            let mut parent_rect = RECT::default();
+            unsafe { GetWindowRect(self.parent_hwnd(), &mut parent_rect) }
                 .into_win32_result()
-                .map_err(|e| OverlayError::win32("BeginDeferWindowPos", e))?;
+                .map_err(|e| OverlayError::win32("GetWindowRect", e))?;
 
-            let hdwp = unsafe {
-                DeferWindowPos(
-                    hdwp,
+            let safe_w = (parent_rect.right - parent_rect.left).max(width).max(1);
+            let safe_h = (parent_rect.bottom - parent_rect.top).max(height).max(1);
+
+            unsafe {
+                SetWindowPos(
                     self.child_hwnd_win32(),
-                    HWND_BOTTOM,
-                    0,
-                    0,
+                    self.parent_hwnd(),
+                    parent_rect.left,
+                    parent_rect.top,
                     safe_w,
                     safe_h,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    SWP_NOACTIVATE,
                 )
             }
             .into_win32_result()
-            .map_err(|e| OverlayError::win32("DeferWindowPos(mpv_child)", e))?;
-
-            let hdwp = if let Some(hud_raw) = hud_sibling_hwnd_raw.filter(|&h| h != 0) {
-                let hud_hwnd = HWND(hud_raw as *mut c_void);
-                unsafe {
-                    DeferWindowPos(
-                        hdwp,
-                        hud_hwnd,
-                        None,
-                        0,
-                        0,
-                        safe_w,
-                        safe_h,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    )
-                }
-                .into_win32_result()
-                .map_err(|e| OverlayError::win32("DeferWindowPos(hud_sibling)", e))?
-            } else {
-                hdwp
-            };
-
-            unsafe { EndDeferWindowPos(hdwp) }
-                .into_win32_result()
-                .map_err(|e| OverlayError::win32("EndDeferWindowPos", e))?;
+            .map_err(|e| OverlayError::win32("SetWindowPos(sync_backdrop)", e))?;
 
             Ok(())
         }
@@ -455,19 +420,21 @@ mod win32_impl {
                 }
             };
 
-            let res = unsafe {
-                DwmSetWindowAttribute(
-                    self.parent_hwnd(),
-                    DWMWA_WINDOW_CORNER_PREFERENCE,
-                    (&pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast::<c_void>(),
-                    size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-                )
-            }
-            .into_win32_result();
+            for target in [self.parent_hwnd(), self.child_hwnd_win32()] {
+                let res = unsafe {
+                    DwmSetWindowAttribute(
+                        target,
+                        DWMWA_WINDOW_CORNER_PREFERENCE,
+                        (&pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast::<c_void>(),
+                        size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+                    )
+                }
+                .into_win32_result();
 
-            if let Err(err) = res {
-                // Supported on Windows 11 (build 22000+); log and ignore on Windows 10.
-                tracing::debug!(error = %err, ?mode, "DwmSetWindowAttribute corner preference skipped");
+                if let Err(err) = res {
+                    // Supported on Windows 11 (build 22000+); log and ignore on Windows 10.
+                    tracing::debug!(error = %err, ?mode, "DwmSetWindowAttribute corner preference skipped");
+                }
             }
         }
     }
@@ -507,14 +474,7 @@ mod win32_impl {
             .into_win32_result()
             .map_err(|e| OverlayError::win32("SetWindowPos(bounds)", e))?;
 
-            let mut client = RECT::default();
-            unsafe { GetClientRect(self.parent_hwnd(), &mut client) }
-                .into_win32_result()
-                .map_err(|e| OverlayError::win32("GetClientRect", e))?;
-
-            let child_w = (client.right - client.left).max(1);
-            let child_h = (client.bottom - client.top).max(1);
-            self.sync_bounds(child_w, child_h)
+            self.sync_bounds(safe_w, safe_h)
         }
 
         fn set_window_mode(&mut self, mode: WindowMode) -> Result<(), OverlayError> {
@@ -546,20 +506,14 @@ mod win32_impl {
             .map_err(|e| OverlayError::win32("SetWindowPos(topmost)", e))?;
 
             self.topmost = topmost;
-            Ok(())
+            self.sync_bounds(1, 1)
         }
 
         fn set_opacity(&mut self, opacity: f32) -> Result<(), OverlayError> {
             let alpha = opacity_to_alpha_u8(opacity);
-            let parent = self.parent_hwnd();
+            let video_hwnd = self.child_hwnd_win32();
 
-            let ex_style = unsafe { GetWindowLongPtrW(parent, GWL_EXSTYLE) };
-            let layered_bit = WS_EX_LAYERED.0 as isize;
-            if (ex_style & layered_bit) == 0 {
-                unsafe { SetWindowLongPtrW(parent, GWL_EXSTYLE, ex_style | layered_bit) };
-            }
-
-            unsafe { SetLayeredWindowAttributes(parent, COLORREF(0), alpha, LWA_ALPHA) }
+            unsafe { SetLayeredWindowAttributes(video_hwnd, COLORREF(0), alpha, LWA_ALPHA) }
                 .into_win32_result()
                 .map_err(|e| OverlayError::win32("SetLayeredWindowAttributes", e))?;
 
@@ -577,6 +531,17 @@ mod win32_impl {
 
         fn is_topmost(&self) -> bool {
             self.topmost
+        }
+
+        fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
+            let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
+            unsafe {
+                let _ = ShowWindow(self.child_hwnd_win32(), cmd);
+            }
+            if visible {
+                let _ = self.sync_bounds(1, 1);
+            }
+            Ok(())
         }
     }
 }

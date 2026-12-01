@@ -1,16 +1,12 @@
 import { useEffect, useState } from 'react';
 import {
-  AudioLines,
-  Bookmark as BookmarkIcon,
   Check,
   Crop,
   FlipHorizontal,
   FlipVertical,
   Gamepad2,
   Keyboard,
-  Plus,
   RefreshCw,
-  Repeat,
   RotateCcw,
   RotateCw,
   Search,
@@ -18,27 +14,19 @@ import {
   ShieldCheck,
   Sparkles,
   Sun,
-  Trash2,
   Tv,
   X,
   Zap,
 } from 'lucide-react';
 import {
   ASPECT_RATIO_PRESETS,
-  EQ_BAND_FREQUENCIES_HZ,
   SPEED_MAX,
   SPEED_MIN,
-  VOLUME_MAX,
-  VOLUME_MIN,
-  type EqBandsDb,
 } from '@floatplay/protocol';
 import {
-  EQ_PRESETS,
   SHADER_CARDS,
   formatDelayMs,
-  formatEqFrequencyLabel,
   formatZoomMultiplier,
-  getEqPresetBands,
   parseCropInputs,
   stepDelayMs,
   type InspectorTabId,
@@ -47,7 +35,6 @@ import type {
   DesktopBridgeSnapshot,
   FloatPlayDesktopBridge,
 } from '../lib/ipc.ts';
-import { formatTimestamp } from '../lib/timeline.ts';
 
 export interface InspectorPopoverProps {
   bridge: FloatPlayDesktopBridge;
@@ -60,8 +47,7 @@ export interface InspectorPopoverProps {
 const TABS: Array<{ id: InspectorTabId; label: string; icon: typeof Zap }> = [
   { id: 'speed', label: 'Speed', icon: Zap },
   { id: 'transform', label: 'Crop', icon: Crop },
-  { id: 'color', label: 'Color', icon: Sun },
-  { id: 'audio', label: 'Audio', icon: AudioLines },
+  { id: 'color', label: 'Shaders', icon: Sun },
   { id: 'sync', label: 'Sync', icon: Tv },
 ];
 
@@ -72,14 +58,17 @@ export function InspectorPopover({
   initialTab,
   onClose,
 }: InspectorPopoverProps) {
-  const { state, bookmarks, games, skipPrefs, trakt, openSubtitlesResults, openSubtitlesLoading } =
+  const { state, games, skipPrefs, trakt, openSubtitlesResults, openSubtitlesLoading } =
     snapshot;
   const mods = state.modifiers;
 
   const [activeTab, setActiveTab] = useState<InspectorTabId>(
-    initialTab ?? snapshot.inspectorTab ?? 'speed',
+    initialTab && initialTab !== 'audio'
+      ? initialTab
+      : snapshot.inspectorTab && snapshot.inspectorTab !== 'audio'
+        ? snapshot.inspectorTab
+        : 'speed',
   );
-  const [bookmarkLabel, setBookmarkLabel] = useState('');
   const [cropW, setCropW] = useState('1920');
   const [cropH, setCropH] = useState('804');
   const [cropX, setCropX] = useState('0');
@@ -436,118 +425,6 @@ export function InspectorPopover({
                 </button>
               </div>
             </section>
-
-            {/* A-B Loop & Bookmarks */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-1 font-medium text-zinc-200">
-                  <Repeat className="h-3.5 w-3.5 text-amber-300" />
-                  A–B Loop
-                </span>
-                <span className="font-mono text-[10px] text-zinc-400">
-                  {state.abLoop.aSec !== null
-                    ? formatTimestamp(state.abLoop.aSec)
-                    : '--:--'}{' '}
-                  →{' '}
-                  {state.abLoop.bSec !== null
-                    ? formatTimestamp(state.abLoop.bSec)
-                    : '--:--'}
-                </span>
-              </div>
-              <div className="mt-2 grid grid-cols-4 gap-1 text-[10px]">
-                <button
-                  type="button"
-                  onClick={() => void bridge.setAbLoopPoint('a')}
-                  className="rounded-md border border-white/10 bg-white/5 py-1 font-semibold hover:bg-white/10"
-                >
-                  Set A
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void bridge.setAbLoopPoint('b')}
-                  className="rounded-md border border-white/10 bg-white/5 py-1 font-semibold hover:bg-white/10"
-                >
-                  Set B
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void bridge.setAbLoopPoint('toggle')}
-                  className={`rounded-md border py-1 font-semibold ${
-                    state.abLoop.enabled
-                      ? 'border-amber-400/50 bg-amber-400/20 text-amber-200'
-                      : 'border-white/10 bg-white/5 text-zinc-300'
-                  }`}
-                >
-                  {state.abLoop.enabled ? 'Active' : 'Toggle'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void bridge.setAbLoopPoint('clear')}
-                  className="rounded-md border border-white/10 bg-white/5 py-1 text-zinc-400 hover:bg-white/10 hover:text-white"
-                >
-                  Clear
-                </button>
-              </div>
-
-              {/* Bookmarks */}
-              <div className="mt-3 border-t border-white/10 pt-2">
-                <div className="mb-1.5 flex items-center gap-1 font-medium text-zinc-200">
-                  <BookmarkIcon className="h-3.5 w-3.5 text-amber-300" />
-                  Bookmarks ({bookmarks.length})
-                </div>
-                <form
-                  className="flex gap-1"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void bridge.addBookmark(bookmarkLabel);
-                    setBookmarkLabel('');
-                  }}
-                >
-                  <input
-                    type="text"
-                    value={bookmarkLabel}
-                    onChange={(e) => setBookmarkLabel(e.target.value)}
-                    placeholder={`Bookmark at ${formatTimestamp(state.timePosSec)}…`}
-                    className="min-w-0 flex-1 rounded-lg border border-white/10 bg-black/40 px-2 py-1 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:border-cyan-400/40 focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    title="Add bookmark"
-                    className="rounded-lg bg-amber-400/20 px-2 py-1 text-amber-200 hover:bg-amber-400/30"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                  </button>
-                </form>
-
-                <div className="mt-2 max-h-28 space-y-1 overflow-y-auto fp-scroll">
-                  {bookmarks.map((bm) => (
-                    <div
-                      key={bm.id}
-                      className="flex items-center justify-between gap-1.5 rounded-lg bg-white/5 px-2 py-1"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => void bridge.seek(bm.timeSec, false)}
-                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-cyan-200"
-                      >
-                        <span className="font-mono text-[10px] text-amber-300">
-                          {formatTimestamp(bm.timeSec)}
-                        </span>
-                        <span className="truncate text-[11px]">{bm.label}</span>
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`Delete ${bm.label}`}
-                        onClick={() => void bridge.removeBookmark(bm.id)}
-                        className="rounded p-0.5 text-zinc-500 hover:bg-rose-500/20 hover:text-rose-300"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </section>
           </div>
         )}
 
@@ -755,97 +632,9 @@ export function InspectorPopover({
           </div>
         )}
 
-        {/* TAB 3: COLOR & SHADERS */}
+        {/* TAB 3: SHADERS */}
         {activeTab === 'color' && (
           <div className="space-y-3">
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5 space-y-2">
-              {(
-                [
-                  ['brightness', 'Brightness', -100, 100, 1, mods.color.brightness],
-                  ['contrast', 'Contrast', -100, 100, 1, mods.color.contrast],
-                  ['saturation', 'Saturation', -100, 100, 1, mods.color.saturation],
-                  ['gamma', 'Gamma', -100, 100, 1, mods.color.gamma],
-                  ['hue', 'Hue', -100, 100, 1, mods.color.hue],
-                ] as const
-              ).map(([key, label, min, max, step, value]) => (
-                <div key={key}>
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-zinc-300">{label}</span>
-                    <button
-                      type="button"
-                      title={`Reset ${label}`}
-                      onClick={() =>
-                        void bridge.setModifiers({ color: { [key]: 0 } })
-                      }
-                      className="font-mono text-zinc-300 hover:text-cyan-300"
-                    >
-                      {value > 0 ? `+${value}` : value}
-                    </button>
-                  </div>
-                  <input
-                    type="range"
-                    aria-label={label}
-                    min={min}
-                    max={max}
-                    step={step}
-                    value={value}
-                    onChange={(e) =>
-                      void bridge.setModifiers({
-                        color: { [key]: Number(e.target.value) },
-                      })
-                    }
-                    className="fp-slider w-full"
-                  />
-                </div>
-              ))}
-
-              <div>
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-zinc-300">Sharpen</span>
-                  <button
-                    type="button"
-                    onClick={() => void bridge.setModifiers({ sharpen: 0 })}
-                    className="font-mono text-zinc-300 hover:text-cyan-300"
-                  >
-                    {mods.sharpen.toFixed(1)}
-                  </button>
-                </div>
-                <input
-                  type="range"
-                  aria-label="Sharpen"
-                  min={0}
-                  max={5}
-                  step={0.1}
-                  value={mods.sharpen}
-                  onChange={(e) =>
-                    void bridge.setModifiers({ sharpen: Number(e.target.value) })
-                  }
-                  className="fp-slider w-full"
-                />
-              </div>
-
-              <div className="flex items-center justify-between border-t border-white/10 pt-2">
-                <span className="text-[11px] font-medium text-zinc-200">
-                  Deband Filter
-                </span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={mods.deband}
-                  onClick={() =>
-                    void bridge.setModifiers({ deband: !mods.deband })
-                  }
-                  className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
-                    mods.deband
-                      ? 'border border-cyan-400/40 bg-cyan-400/20 text-cyan-200'
-                      : 'border border-white/10 bg-white/5 text-zinc-400'
-                  }`}
-                >
-                  {mods.deband ? 'On' : 'Off'}
-                </button>
-              </div>
-            </section>
-
             {/* 1-Click Shader Cards */}
             <section className="space-y-1.5">
               <div className="font-medium text-zinc-200">GLSL Shader Presets</div>
@@ -879,169 +668,6 @@ export function InspectorPopover({
                     </button>
                   );
                 })}
-              </div>
-            </section>
-          </div>
-        )}
-
-        {/* TAB 4: AUDIO & EQ */}
-        {activeTab === 'audio' && (
-          <div className="space-y-3">
-            {/* Volume 0-300% + Night Mode */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
-              <div className="flex items-center justify-between">
-                <span className="font-medium text-zinc-200">
-                  Volume {mods.audio.volume > 100 ? '(Boost)' : ''}
-                </span>
-                <span
-                  className={`font-mono text-xs font-semibold ${
-                    mods.audio.volume > 100 ? 'text-amber-300' : 'text-cyan-300'
-                  }`}
-                >
-                  {mods.audio.volume}%
-                </span>
-              </div>
-              <input
-                type="range"
-                aria-label="Volume percentage"
-                min={VOLUME_MIN}
-                max={VOLUME_MAX}
-                step={5}
-                value={mods.audio.volume}
-                onChange={(e) =>
-                  void bridge.setModifiers({
-                    audio: { volume: Number(e.target.value) },
-                  })
-                }
-                className="fp-slider mt-1.5 w-full"
-              />
-
-              <div className="mt-2.5 flex items-center justify-between border-t border-white/10 pt-2">
-                <div>
-                  <div className="text-[11px] font-medium text-zinc-200">
-                    Night Mode (dynaudnorm)
-                  </div>
-                  <div className="text-[10px] text-zinc-400">
-                    Dynamic loudness compression
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={mods.audio.nightMode}
-                  onClick={() =>
-                    void bridge.setModifiers({
-                      audio: { nightMode: !mods.audio.nightMode },
-                    })
-                  }
-                  className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
-                    mods.audio.nightMode
-                      ? 'border border-emerald-400/40 bg-emerald-500/20 text-emerald-200'
-                      : 'border border-white/10 bg-white/5 text-zinc-400'
-                  }`}
-                >
-                  {mods.audio.nightMode ? 'On' : 'Off'}
-                </button>
-              </div>
-            </section>
-
-            {/* 10-Band EQ + Presets */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="font-medium text-zinc-200">10-Band EQ</span>
-                <div className="flex flex-wrap gap-1">
-                  {EQ_PRESETS.map((preset) => (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      onClick={() =>
-                        void bridge.setModifiers({
-                          audio: { eqBandsDb: getEqPresetBands(preset.id) },
-                        })
-                      }
-                      className="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-[9px] font-medium text-zinc-300 hover:bg-white/12 hover:text-white"
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-5 gap-2">
-                {EQ_BAND_FREQUENCIES_HZ.map((hz, idx) => {
-                  const val = mods.audio.eqBandsDb[idx] ?? 0;
-                  return (
-                    <div key={hz} className="flex flex-col items-center gap-1">
-                      <span className="font-mono text-[9px] text-zinc-400">
-                        {val > 0 ? `+${val}` : val}
-                      </span>
-                      <input
-                        type="range"
-                        aria-label={`EQ ${hz}Hz`}
-                        min={-24}
-                        max={24}
-                        step={1}
-                        value={val}
-                        onChange={(e) => {
-                          const nextBands = [...mods.audio.eqBandsDb] as EqBandsDb;
-                          nextBands[idx] = Number(e.target.value);
-                          void bridge.setModifiers({
-                            audio: { eqBandsDb: nextBands },
-                          });
-                        }}
-                        className="fp-slider w-full"
-                      />
-                      <span className="text-[9px] text-zinc-400">
-                        {formatEqFrequencyLabel(hz)}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-
-            {/* Audio Delay (±50ms steps) */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
-              <div className="flex items-center justify-between">
-                <span className="font-medium text-zinc-200">Audio Delay</span>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void bridge.setModifiers({
-                        audio: {
-                          delayMs: stepDelayMs(mods.audio.delayMs, -50, -10000, 10000),
-                        },
-                      })
-                    }
-                    className="rounded border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] hover:bg-white/10"
-                  >
-                    -50ms
-                  </button>
-                  <button
-                    type="button"
-                    title="Reset audio delay"
-                    onClick={() =>
-                      void bridge.setModifiers({ audio: { delayMs: 0 } })
-                    }
-                    className="min-w-[54px] text-center font-mono text-[11px] text-cyan-300"
-                  >
-                    {formatDelayMs(mods.audio.delayMs)}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void bridge.setModifiers({
-                        audio: {
-                          delayMs: stepDelayMs(mods.audio.delayMs, 50, -10000, 10000),
-                        },
-                      })
-                    }
-                    className="rounded border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] hover:bg-white/10"
-                  >
-                    +50ms
-                  </button>
-                </div>
               </div>
             </section>
           </div>

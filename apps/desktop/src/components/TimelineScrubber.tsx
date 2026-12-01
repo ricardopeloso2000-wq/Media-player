@@ -1,13 +1,6 @@
 import { useRef, useState } from 'react';
-import type {
-  AbLoopState,
-  Bookmark,
-  ChapterInfo,
-  SkipSegment,
-} from '@floatplay/protocol';
+import type { ChapterInfo, SkipSegment } from '@floatplay/protocol';
 import {
-  computeAbLoopBand,
-  computeBookmarkMarkers,
   computeChapterDividers,
   computeSegmentRects,
   describeTimelineHover,
@@ -21,11 +14,8 @@ export interface TimelineScrubberProps {
   durationSec: number;
   chapters: readonly ChapterInfo[];
   skipSegments: readonly SkipSegment[];
-  bookmarks: readonly Bookmark[];
-  abLoop: AbLoopState;
   onSeek: (timeSec: number) => void;
   onSkipSegmentClick?: (segment: SkipSegment) => void;
-  onBookmarkClick?: (bookmark: Bookmark) => void;
 }
 
 export function TimelineScrubber({
@@ -33,11 +23,8 @@ export function TimelineScrubber({
   durationSec,
   chapters,
   skipSegments,
-  bookmarks,
-  abLoop,
   onSeek,
   onSkipSegmentClick,
-  onBookmarkClick,
 }: TimelineScrubberProps) {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -46,8 +33,6 @@ export function TimelineScrubber({
   const progressPct = timeToPercent(timePosSec, durationSec);
   const segments = computeSegmentRects(skipSegments, durationSec);
   const chapterDividers = computeChapterDividers(chapters, durationSec);
-  const bookmarkMarkers = computeBookmarkMarkers(bookmarks, durationSec);
-  const abBand = computeAbLoopBand(abLoop, durationSec);
 
   const hoverInfo =
     hoverRatio !== null
@@ -56,7 +41,7 @@ export function TimelineScrubber({
           durationSec,
           chapters,
           skipSegments,
-          bookmarks,
+          [],
         )
       : null;
 
@@ -100,11 +85,6 @@ export function TimelineScrubber({
                 }}
               >
                 {hoverInfo.segment.label ?? hoverInfo.segment.category}
-              </span>
-            )}
-            {hoverInfo.bookmark && (
-              <span className="rounded bg-amber-400/20 px-1 py-0.5 text-[10px] text-amber-200">
-                ★ {hoverInfo.bookmark.label}
               </span>
             )}
           </div>
@@ -174,19 +154,6 @@ export function TimelineScrubber({
             style={{ width: `${progressPct}%` }}
           />
 
-          {/* A-B Loop highlight band */}
-          {abBand.bandLeftPct !== null && abBand.bandWidthPct !== null && (
-            <div
-              className={`pointer-events-none absolute inset-y-0 rounded-full ${
-                abBand.enabled ? 'bg-amber-400/45 ring-1 ring-amber-300/80' : 'bg-amber-400/20'
-              }`}
-              style={{
-                left: `${abBand.bandLeftPct}%`,
-                width: `${abBand.bandWidthPct}%`,
-              }}
-            />
-          )}
-
           {/* Color-coded SponsorBlock / AniSkip / Chapter skip segments */}
           {segments.map((seg) => (
             <button
@@ -222,47 +189,6 @@ export function TimelineScrubber({
               title={ch.title}
               className="pointer-events-none absolute -top-0.5 -bottom-0.5 w-0.5 bg-zinc-950/90"
               style={{ left: `${ch.leftPct}%` }}
-            />
-          ))}
-
-          {/* A-B Loop markers ([A and B]) */}
-          {abBand.aPct !== null && (
-            <div
-              title={`Loop A: ${formatTimestamp(abLoop.aSec ?? 0)}`}
-              className="pointer-events-none absolute -top-3.5 -translate-x-1/2 rounded bg-amber-400 px-1 text-[9px] font-bold leading-tight text-zinc-950 shadow"
-              style={{ left: `${abBand.aPct}%` }}
-            >
-              [A
-            </div>
-          )}
-          {abBand.bPct !== null && (
-            <div
-              title={`Loop B: ${formatTimestamp(abLoop.bSec ?? 0)}`}
-              className="pointer-events-none absolute -top-3.5 -translate-x-1/2 rounded bg-amber-400 px-1 text-[9px] font-bold leading-tight text-zinc-950 shadow"
-              style={{ left: `${abBand.bPct}%` }}
-            >
-              B]
-            </div>
-          )}
-
-          {/* Bookmark pins */}
-          {bookmarkMarkers.map((bm) => (
-            <button
-              key={bm.id}
-              type="button"
-              title={`Bookmark: ${bm.label} (${formatTimestamp(bm.timeSec)})`}
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                const full = bookmarks.find((item) => item.id === bm.id);
-                if (full && onBookmarkClick) {
-                  onBookmarkClick(full);
-                } else {
-                  onSeek(bm.timeSec);
-                }
-              }}
-              className="absolute top-1/2 z-10 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rotate-45 rounded-[2px] border border-zinc-950 bg-amber-300 shadow transition-transform hover:scale-125"
-              style={{ left: `${bm.leftPct}%` }}
             />
           ))}
 

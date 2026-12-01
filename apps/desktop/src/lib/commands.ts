@@ -1,12 +1,10 @@
 import type {
   AspectRatioPreset,
-  Bookmark,
   GameProcessInfo,
   PlaybackState,
   ShaderPreset,
   WindowMode,
 } from '@floatplay/protocol';
-import type { EqPresetId } from './inspector.ts';
 
 export type CommandCategory =
   | 'playback'
@@ -14,7 +12,6 @@ export type CommandCategory =
   | 'transform'
   | 'shaders'
   | 'audio'
-  | 'bookmarks'
   | 'window';
 
 export interface PaletteCommand {
@@ -26,7 +23,7 @@ export interface PaletteCommand {
   keywords: string[];
   active?: boolean;
   disabled?: boolean;
-  promptKind?: 'openUrl' | 'addBookmark';
+  promptKind?: 'openUrl';
   run: () => void | Promise<void>;
 }
 
@@ -38,7 +35,6 @@ export interface CommandHandlers {
   closeMedia: () => void | Promise<void>;
   setSpeed: (speed: number) => void | Promise<void>;
   toggleSilenceSkip: () => void | Promise<void>;
-  setAbPoint: (point: 'a' | 'b' | 'clear') => void | Promise<void>;
   autoCrop: () => void | Promise<void>;
   clearCrop: () => void | Promise<void>;
   setAspectRatio: (preset: AspectRatioPreset) => void | Promise<void>;
@@ -47,10 +43,7 @@ export interface CommandHandlers {
   toggleFlipV: () => void | Promise<void>;
   resetZoomPan: () => void | Promise<void>;
   setShaderPreset: (preset: ShaderPreset) => void | Promise<void>;
-  toggleDeband: () => void | Promise<void>;
   resetModifiers: () => void | Promise<void>;
-  toggleNightMode: () => void | Promise<void>;
-  applyEqPreset: (preset: EqPresetId) => void | Promise<void>;
   toggleMute: () => void | Promise<void>;
   setWindowMode: (mode: WindowMode) => void | Promise<void>;
   toggleInspector: () => void | Promise<void>;
@@ -149,7 +142,6 @@ export function filterAndRankCommands<T extends PaletteCommand>(
 export function buildDefaultCommandList(
   handlers: CommandHandlers,
   state: PlaybackState,
-  bookmarks: readonly Bookmark[],
   games: readonly GameProcessInfo[],
 ): PaletteCommand[] {
   const mods = state.modifiers;
@@ -233,27 +225,6 @@ export function buildDefaultCommandList(
       keywords: ['silence', 'skipper', 'silencedetect', 'lecture', 'podcast'],
       run: () => handlers.toggleSilenceSkip(),
     },
-    {
-      id: 'modifiers.ab-set-a',
-      title: 'Set A–B Loop Point A',
-      category: 'modifiers',
-      keywords: ['ab', 'loop', 'point a', 'repeat'],
-      run: () => handlers.setAbPoint('a'),
-    },
-    {
-      id: 'modifiers.ab-set-b',
-      title: 'Set A–B Loop Point B',
-      category: 'modifiers',
-      keywords: ['ab', 'loop', 'point b', 'repeat'],
-      run: () => handlers.setAbPoint('b'),
-    },
-    {
-      id: 'modifiers.ab-clear',
-      title: 'Clear A–B Loop',
-      category: 'modifiers',
-      keywords: ['ab', 'loop', 'clear', 'reset'],
-      run: () => handlers.setAbPoint('clear'),
-    },
 
     // Transform & Crop
     {
@@ -312,7 +283,7 @@ export function buildDefaultCommandList(
       run: () => handlers.resetZoomPan(),
     },
 
-    // Shaders & Color
+    // Shaders
     ...(
       [
         ['none', 'None (Bypass)'],
@@ -330,14 +301,6 @@ export function buildDefaultCommandList(
       run: () => handlers.setShaderPreset(preset),
     })),
     {
-      id: 'shaders.deband',
-      title: mods.deband ? 'Disable Deband Filter' : 'Enable Deband Filter',
-      category: 'shaders',
-      active: mods.deband,
-      keywords: ['deband', 'banding', 'color', 'gradient'],
-      run: () => handlers.toggleDeband(),
-    },
-    {
       id: 'modifiers.reset-all',
       title: 'Reset All Video & Audio Modifiers',
       category: 'modifiers',
@@ -345,17 +308,7 @@ export function buildDefaultCommandList(
       run: () => handlers.resetModifiers(),
     },
 
-    // Audio & EQ
-    {
-      id: 'audio.night-mode',
-      title: mods.audio.nightMode
-        ? 'Disable Night Mode (dynaudnorm)'
-        : 'Enable Night Mode (dynaudnorm)',
-      category: 'audio',
-      active: mods.audio.nightMode,
-      keywords: ['night', 'loudness', 'dynaudnorm', 'normalize', 'audio'],
-      run: () => handlers.toggleNightMode(),
-    },
+    // Audio
     {
       id: 'audio.mute',
       title: mods.audio.volume === 0 ? 'Restore Volume (100%)' : 'Mute Audio',
@@ -363,30 +316,6 @@ export function buildDefaultCommandList(
       shortcut: 'M',
       keywords: ['mute', 'volume', 'audio', 'sound'],
       run: () => handlers.toggleMute(),
-    },
-    ...(
-      [
-        ['flat', 'Flat'],
-        ['vocal', 'Vocal Clarity'],
-        ['bass', 'Bass Boost'],
-        ['late_night', 'Late Night'],
-      ] as const
-    ).map(([presetId, label]) => ({
-      id: `audio.eq.${presetId}`,
-      title: `EQ Preset: ${label}`,
-      category: 'audio' as const,
-      keywords: ['eq', 'equalizer', 'audio', label.toLowerCase()],
-      run: () => handlers.applyEqPreset(presetId),
-    })),
-
-    // Bookmarks
-    {
-      id: 'bookmarks.add',
-      title: 'Add Bookmark at Current Time…',
-      category: 'bookmarks',
-      promptKind: 'addBookmark',
-      keywords: ['bookmark', 'marker', 'save', 'timestamp'],
-      run: () => undefined,
     },
 
     // Window & Game Attach
@@ -448,17 +377,6 @@ export function buildDefaultCommandList(
       active: true,
       keywords: ['detach', 'game', 'hook', 'unhook'],
       run: () => handlers.detachFromGame(),
-    });
-  }
-
-  for (const bm of bookmarks) {
-    baseCommands.push({
-      id: `bookmarks.jump.${bm.id}`,
-      title: `Jump to Bookmark: ${bm.label}`,
-      subtitle: `${Math.floor(bm.timeSec)}s`,
-      category: 'bookmarks',
-      keywords: ['bookmark', 'jump', 'goto', bm.label.toLowerCase()],
-      run: () => handlers.seekAbsolute(bm.timeSec),
     });
   }
 

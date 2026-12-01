@@ -603,6 +603,11 @@ pub fn toggle_main_visibility(app: &AppHandle) {
         let visible = win.is_visible().unwrap_or(true);
         if visible {
             let _ = win.hide();
+            if let Some(state) = app.try_state::<Arc<AppState>>() {
+                if let Ok(mut host) = state.overlay_host.lock() {
+                    let _ = host.set_visible(false);
+                }
+            }
             if let Some(inspector) = app.get_webview_window("inspector") {
                 let _ = inspector.hide();
             }
@@ -610,6 +615,11 @@ pub fn toggle_main_visibility(app: &AppHandle) {
             let _ = win.show();
             let _ = win.unminimize();
             let _ = win.set_focus();
+            if let Some(state) = app.try_state::<Arc<AppState>>() {
+                if let Ok(mut host) = state.overlay_host.lock() {
+                    let _ = host.set_visible(true);
+                }
+            }
         }
     }
 }
@@ -1141,16 +1151,14 @@ pub async fn handle_cli_args(
                     }
                 }
                 ParsedFloatPlayUri::Play { payload } | ParsedFloatPlayUri::Open { payload } => {
-                    if let Err(err) = open_media_unified(
-                        Some(app),
-                        state,
-                        payload,
-                        false,
-                        false,
-                        None,
-                        Vec::new(),
-                    )
-                    .await
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.show();
+                        let _ = win.unminimize();
+                        let _ = win.set_focus();
+                    }
+                    if let Err(err) =
+                        open_media_unified(Some(app), state, payload, true, false, None, Vec::new())
+                            .await
                     {
                         warn!(error = %err, "failed to open deep-link payload");
                     }

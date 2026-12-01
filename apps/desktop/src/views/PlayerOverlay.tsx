@@ -21,7 +21,8 @@ import {
 import {
   OPACITY_MAX,
   OPACITY_MIN,
-  type Bookmark,
+  VOLUME_MAX,
+  VOLUME_MIN,
   type SkipSegment,
   type WindowMode,
 } from '@floatplay/protocol';
@@ -31,7 +32,7 @@ import { TimelineScrubber } from '../components/TimelineScrubber.tsx';
 import { buildDefaultCommandList } from '../lib/commands.ts';
 import type { WheelGestureAction } from '../lib/gestures.ts';
 import { IDLE_HIDE_TIMEOUT_MS, shouldKeepHudVisible } from '../lib/hudState.ts';
-import { getEqPresetBands, type InspectorTabId } from '../lib/inspector.ts';
+import { type InspectorTabId } from '../lib/inspector.ts';
 import {
   isTauriRuntime,
   type DesktopBridgeSnapshot,
@@ -55,7 +56,7 @@ export function PlayerOverlay({
   snapshot,
   onOpenInspectorTab,
 }: PlayerOverlayProps) {
-  const { state, bookmarks, games, alwaysOnTop, inspectorOpen, authPrompt, undoSkipToast } =
+  const { state, games, alwaysOnTop, inspectorOpen, authPrompt, undoSkipToast } =
     snapshot;
   const mods = state.modifiers;
   const inTauri = isTauriRuntime();
@@ -118,9 +119,6 @@ export function PlayerOverlay({
             bridge.setModifiers({
               silenceSkip: { enabled: !mods.silenceSkip.enabled },
             }),
-          setAbPoint: async (point) => {
-            await bridge.setAbLoopPoint(point);
-          },
           autoCrop: () => bridge.autoBlackBarCrop(),
           clearCrop: () => bridge.setModifiers({ crop: undefined }),
           setAspectRatio: (preset) => bridge.setModifiers({ aspectOverride: preset }),
@@ -130,14 +128,7 @@ export function PlayerOverlay({
           toggleFlipV: () => bridge.setModifiers({ flipV: !mods.flipV }),
           resetZoomPan: () => bridge.setModifiers({ zoom: 0, panX: 0, panY: 0 }),
           setShaderPreset: (preset) => bridge.setModifiers({ shaderPreset: preset }),
-          toggleDeband: () => bridge.setModifiers({ deband: !mods.deband }),
           resetModifiers: () => bridge.resetModifiers(),
-          toggleNightMode: () =>
-            bridge.setModifiers({ audio: { nightMode: !mods.audio.nightMode } }),
-          applyEqPreset: (preset) =>
-            bridge.setModifiers({
-              audio: { eqBandsDb: getEqPresetBands(preset) },
-            }),
           toggleMute: () => bridge.toggleMute(),
           setWindowMode: (mode) => bridge.setWindowMode(mode),
           toggleInspector: () => bridge.toggleInspector(),
@@ -149,10 +140,9 @@ export function PlayerOverlay({
           detachFromGame: () => bridge.detachFromGame(),
         },
         state,
-        bookmarks,
         games,
       ),
-    [bridge, state, bookmarks, games, alwaysOnTop, mods, openGamePicker],
+    [bridge, state, games, alwaysOnTop, mods, openGamePicker],
   );
 
   // Global hotkeys inside Overlay
@@ -660,14 +650,9 @@ export function PlayerOverlay({
                 durationSec={state.durationSec}
                 chapters={state.chapters}
                 skipSegments={state.skipSegments}
-                bookmarks={bookmarks}
-                abLoop={state.abLoop}
                 onSeek={(sec) => void bridge.seek(sec, false)}
                 onSkipSegmentClick={(seg: SkipSegment) =>
                   void bridge.triggerSkipSegment(seg)
-                }
-                onBookmarkClick={(bm: Bookmark) =>
-                  void bridge.seek(bm.timeSec, false)
                 }
               />
 
@@ -726,20 +711,38 @@ export function PlayerOverlay({
               </span>
             )}
 
-            {/* Mute toggle (compact) */}
-            <button
-              type="button"
-              title={`Volume ${mods.audio.volume}%`}
-              aria-label="Toggle Mute"
-              onClick={() => void bridge.toggleMute()}
-              className="hidden shrink-0 rounded-full p-1 text-zinc-300 hover:bg-white/10 hover:text-white sm:inline-flex"
+            {/* Volume Mute + Slider (main player) */}
+            <div
+              title={`Volume: ${mods.audio.volume}%`}
+              className="flex shrink-0 items-center gap-1"
             >
-              {mods.audio.volume === 0 ? (
-                <VolumeX className="h-3.5 w-3.5 text-rose-300" />
-              ) : (
-                <Volume2 className="h-3.5 w-3.5" />
-              )}
-            </button>
+              <button
+                type="button"
+                aria-label="Toggle Mute"
+                onClick={() => void bridge.toggleMute()}
+                className="rounded-full p-1 text-zinc-300 hover:bg-white/10 hover:text-white"
+              >
+                {mods.audio.volume === 0 ? (
+                  <VolumeX className="h-3.5 w-3.5 text-rose-300" />
+                ) : (
+                  <Volume2 className="h-3.5 w-3.5" />
+                )}
+              </button>
+              <input
+                type="range"
+                aria-label="Volume"
+                min={VOLUME_MIN}
+                max={VOLUME_MAX}
+                step={5}
+                value={mods.audio.volume}
+                onChange={(e) =>
+                  void bridge.setModifiers({
+                    audio: { volume: Number(e.target.value) },
+                  })
+                }
+                className="fp-slider w-14"
+              />
+            </div>
 
             {/* Opacity Mini-Slider */}
             <div
@@ -877,9 +880,6 @@ export function PlayerOverlay({
         onSubmitOpenUrl={(url) =>
           bridge.openMedia({ url, sourceOrigin: 'command-palette' }, true)
         }
-        onSubmitAddBookmark={async (label) => {
-          await bridge.addBookmark(label);
-        }}
       />
     </div>
   );

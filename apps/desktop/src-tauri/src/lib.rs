@@ -185,11 +185,13 @@ pub fn run() {
 
             let auth_store = OriginAuthStore::load_or_init(
                 app_data_dir.join("approved_origins.json"),
-                AuthConfig::default(),
+                AuthConfig::default().with_trust_any_extension_scheme(true),
             )
             .unwrap_or_else(|err| {
                 warn!(error = %err, "failed to load origin auth store; using ephemeral store");
-                OriginAuthStore::in_memory(AuthConfig::default())
+                OriginAuthStore::in_memory(
+                    AuthConfig::default().with_trust_any_extension_scheme(true),
+                )
             });
 
             let ytdlp = Arc::new(YtDlpManager::new(&app_data_dir));
@@ -239,11 +241,11 @@ pub fn run() {
             spawn_engine_event_loop(app.handle().clone(), Arc::clone(&app_state));
             spawn_auth_prompt_forwarder(app.handle().clone(), Arc::clone(&app_state));
 
-            // Register deep links & runtime URL callback.
-            #[cfg(any(target_os = "linux", all(debug_assertions, windows)))]
+            // Register deep links & runtime URL callback (also supports portable Windows .exe).
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             {
                 if let Err(err) = app.deep_link().register_all() {
-                    warn!(error = %err, "failed to register deep-link schemes in dev mode");
+                    warn!(error = %err, "failed to register deep-link schemes");
                 }
             }
             {
@@ -299,16 +301,29 @@ pub fn run() {
                             reposition_inspector_if_open(window.app_handle(), state.inner());
                         }
                     }
-                    WindowEvent::Moved(_) => {
+                    WindowEvent::Moved(_) | WindowEvent::Focused(true) => {
                         if let Some(state) = window.app_handle().try_state::<Arc<AppState>>() {
+                            let (w, h) = window
+                                .outer_size()
+                                .map(|s| {
+                                    (
+                                        i32::try_from(s.width).unwrap_or(480),
+                                        i32::try_from(s.height).unwrap_or(270),
+                                    )
+                                })
+                                .unwrap_or((480, 270));
+                            if let Ok(mut host) = state.overlay_host.lock() {
+                                let _ = host.sync_bounds(w, h);
+                            }
                             reposition_inspector_if_open(window.app_handle(), state.inner());
                         }
                     }
                     WindowEvent::CloseRequested { .. } => {
                         if let Some(inspector) = window.app_handle().get_webview_window("inspector")
                         {
-                            let _ = inspector.close();
+                            let _ = inspector.destroy();
                         }
+                        window.app_handle().exit(0);
                     }
                     _ => {}
                 }

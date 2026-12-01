@@ -50,5 +50,13 @@
       "js": ["content/stremioWebAdapter.js"],
       "run_at": "document_idle"
     }
-  ]
+  ],
+  "commands": {
+    "popout-floatplay": {
+      "suggested_key": {
+        "default": "Alt+Shift+P"
+      },
+      "description": "Pop out active video to FloatPlay"
+    }
+  }
 }

@@ -48,10 +48,16 @@ let activeSession: ActivePopOutSession | null = null;
 let authRequiredOrigin: string | undefined;
 let lastWakeTargetTabId: number | undefined;
 
-const extensionOrigin =
-  typeof chrome !== 'undefined' && chrome.runtime?.id
-    ? `chrome-extension://${chrome.runtime.id}`
-    : 'chrome-extension://floatplay';
+const extensionOrigin = (() => {
+  try {
+    if (typeof chrome !== 'undefined' && chrome.runtime?.getURL) {
+      return new URL(chrome.runtime.getURL('')).origin;
+    }
+  } catch {
+    // Fall back to static extension origin outside browser runtime.
+  }
+  return 'chrome-extension://floatplay';
+})();
 
 const rpcClient = new FloatPlayClient({
   httpUrl: FLOATPLAY_RPC_HTTP_URL,
@@ -60,6 +66,8 @@ const rpcClient = new FloatPlayClient({
   clientVersion: '0.1.0',
   origin: extensionOrigin,
   persistToken: false,
+  requestTimeoutMs: 20_000,
+  wakeTimeoutMs: 15_000,
   launchUri: async (uri: string) => {
     await launchFloatPlayUri(uri, lastWakeTargetTabId);
   },
@@ -373,7 +381,7 @@ async function handlePopOut(
   try {
     await rpcClient.open(resolved.payload, {
       resolveWithYtdlp: resolved.resolveWithYtdlp,
-      wakeFallback: 'wake',
+      wakeFallback: 'play',
     });
     return {
       ok: true,
@@ -381,6 +389,16 @@ async function handlePopOut(
       resolveWithYtdlp: resolved.resolveWithYtdlp,
     };
   } catch (err) {
+    const code = (err as { code?: string } | null)?.code;
+    // If floatplay://play already launched the desktop app, don't fail just because
+    // the background WebSocket timed out waiting on the browser protocol dialog.
+    if (code === 'CONNECT_TIMEOUT' || code === 'WAKE_TIMEOUT') {
+      return {
+        ok: true,
+        launchedUrl: resolved.payload.url,
+        resolveWithYtdlp: resolved.resolveWithYtdlp,
+      };
+    }
     activeSession = null;
     const message = err instanceof Error ? err.message : 'Failed to open media in FloatPlay';
     return { ok: false, error: message };
@@ -467,3 +485,35 @@ chrome.runtime.onMessage.addListener(
     }
   },
 );
+
+chrome.commands?.onCommand.addListener((command) => {
+  if (command !== 'popout-floatplay') return;
+  void (async () => {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id || !tab.url) return;
+    let videoState: ActiveTabVideoState | null = null;
+    try {
+      videoState = (await chrome.tabs.sendMessage(tab.id, {
+        type: 'floatplay:getVideoState',
+      })) as ActiveTabVideoState;
+      if (videoState?.hasVideo) {
+        await chrome.tabs.sendMessage(tab.id, { type: 'floatplay:pauseVideo' });
+      }
+    } catch {
+      // Content script may not be injected on restricted pages; fall back to tab URL/sniffed streams.
+    }
+    await handlePopOut(
+      {
+        type: 'floatplay:popOut',
+        pageUrl: tab.url,
+        pageTitle: videoState?.title ?? tab.title,
+        ...(videoState?.src ? { videoSrc: videoState.src } : {}),
+        ...(videoState && Number.isFinite(videoState.currentTime)
+          ? { startTimeSec: videoState.currentTime }
+          : {}),
+        ...(videoState?.subtitles?.length ? { subtitles: videoState.subtitles } : {}),
+      },
+      tab,
+    );
+  })();
+});

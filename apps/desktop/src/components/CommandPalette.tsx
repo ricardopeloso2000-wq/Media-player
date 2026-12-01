@@ -11,7 +11,6 @@ export interface CommandPaletteProps {
   commands: readonly PaletteCommand[];
   onClose: () => void;
   onSubmitOpenUrl: (url: string) => void | Promise<void>;
-  onSubmitAddBookmark: (label: string) => void | Promise<void>;
 }
 
 const CATEGORY_LABELS: Record<CommandCategory | 'all', string> = {
@@ -20,8 +19,7 @@ const CATEGORY_LABELS: Record<CommandCategory | 'all', string> = {
   modifiers: 'Speed & Skip',
   transform: 'Crop & Transform',
   shaders: 'Shaders',
-  audio: 'Audio & EQ',
-  bookmarks: 'Bookmarks',
+  audio: 'Audio',
   window: 'Window & Game',
 };
 
@@ -31,7 +29,6 @@ const CATEGORY_BADGE_STYLES: Record<CommandCategory, string> = {
   transform: 'bg-violet-500/15 text-violet-300 border-violet-400/20',
   shaders: 'bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-400/20',
   audio: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/20',
-  bookmarks: 'bg-amber-500/15 text-amber-300 border-amber-400/20',
   window: 'bg-rose-500/15 text-rose-300 border-rose-400/20',
 };
 
@@ -40,12 +37,11 @@ export function CommandPalette({
   commands,
   onClose,
   onSubmitOpenUrl,
-  onSubmitAddBookmark,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<CommandCategory | 'all'>('all');
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const [promptMode, setPromptMode] = useState<'openUrl' | 'addBookmark' | null>(null);
+  const [promptMode, setPromptMode] = useState<'openUrl' | null>(null);
   const [promptValue, setPromptValue] = useState('');
   const inputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -103,8 +99,6 @@ export function CommandPalette({
     onClose();
     if (mode === 'openUrl') {
       await onSubmitOpenUrl(trimmed);
-    } else if (mode === 'addBookmark') {
-      await onSubmitAddBookmark(trimmed);
     }
   };
 
@@ -182,9 +176,7 @@ export function CommandPalette({
             placeholder={
               promptMode === 'openUrl'
                 ? 'Paste media URL (https://, http://127.0.0.1:11470/..., file://)…'
-                : promptMode === 'addBookmark'
-                  ? 'Bookmark label (e.g. Key Scene, Chorus)…'
-                  : 'Search playback, shaders, crop, bookmarks, games…'
+                : 'Search playback, shaders, crop, games…'
             }
             className="w-full bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
           />

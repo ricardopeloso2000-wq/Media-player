@@ -78,6 +78,29 @@ function buildMv3EntriesPlugin(): Plugin {
           },
         });
       }
+
+      // Emit Firefox MV3 compatible bundle into dist-firefox/
+      const firefoxOutDir = resolve(rootDir, 'dist-firefox');
+      fs.rmSync(firefoxOutDir, { recursive: true, force: true });
+      fs.cpSync(outDir, firefoxOutDir, { recursive: true });
+      const manifestPath = resolve(firefoxOutDir, 'manifest.json');
+      if (fs.existsSync(manifestPath)) {
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<
+          string,
+          unknown
+        >;
+        manifest.background = {
+          scripts: ['background.js'],
+          type: 'module',
+        };
+        manifest.browser_specific_settings = {
+          gecko: {
+            id: 'companion@floatplay.app',
+            strict_min_version: '121.0',
+          },
+        };
+        fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+      }
     },
   };
 }

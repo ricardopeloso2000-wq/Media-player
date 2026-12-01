@@ -20,7 +20,7 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 10
+          version: 12
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -47,18 +47,22 @@ jobs:
           pnpm --filter @floatplay/web-sdk --if-present build
           pnpm --filter @floatplay/browser-extension --if-present build
 
-      - name: Package MV3 Browser Extension zip
+      - name: Package MV3 Browser Extension zips (Chrome & Firefox)
         shell: pwsh
         run: |
           $stageDir = Join-Path $PWD "release-assets"
           New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
           $extDist = Join-Path $PWD "apps\browser-extension\dist"
           if (Test-Path -LiteralPath $extDist) {
-            $zipPath = Join-Path $stageDir "floatplay-browser-extension-mv3.zip"
+            $zipPath = Join-Path $stageDir "floatplay-browser-extension-chrome-mv3.zip"
             Compress-Archive -Path "$extDist\*" -DestinationPath $zipPath -Force
-            Write-Host "Packaged MV3 extension archive at $zipPath"
-          } else {
-            Write-Warning "apps/browser-extension/dist not found; skipping MV3 zip packaging."
+            Write-Host "Packaged Chrome MV3 extension archive at $zipPath"
+          }
+          $extFirefoxDist = Join-Path $PWD "apps\browser-extension\dist-firefox"
+          if (Test-Path -LiteralPath $extFirefoxDist) {
+            $ffZipPath = Join-Path $stageDir "floatplay-browser-extension-firefox-mv3.zip"
+            Compress-Archive -Path "$extFirefoxDist\*" -DestinationPath $ffZipPath -Force
+            Write-Host "Packaged Firefox MV3 extension archive at $ffZipPath"
           }
 
       - name: Download libmpv-2.dll and verify GLSL shaders
@@ -88,7 +92,7 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "FloatPlay ${{ github.ref_name }}"
           releaseBody: "Windows installers bundling libmpv-2.dll, GLSL shaders, and the MV3 browser extension."
-          releaseDraft: true
+          releaseDraft: false
           prerelease: false
           updaterJsonPreferNsis: true
           args: --bundles msi,nsis
@@ -112,15 +116,17 @@ jobs:
           }
           Get-ChildItem -Path $stageDir -File
 
-      - name: Attach MV3 extension archive to GitHub Release
+      - name: Attach MV3 extension archives to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $zipPath = "release-assets\floatplay-browser-extension-mv3.zip"
-          if (Test-Path -LiteralPath $zipPath) {
-            gh release upload "${{ github.ref_name }}" $zipPath --clobber
+          foreach ($name in @("floatplay-browser-extension-chrome-mv3.zip", "floatplay-browser-extension-firefox-mv3.zip")) {
+            $zipPath = Join-Path "release-assets" $name
+            if (Test-Path -LiteralPath $zipPath) {
+              gh release upload "${{ github.ref_name }}" $zipPath --clobber
+            }
           }
 
       - name: Upload build artifacts
