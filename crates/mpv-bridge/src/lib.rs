@@ -6,12 +6,12 @@ pub mod filters;
 pub mod types;
 
 pub use engine::{
-    parse_mpv_chapter_list, parse_mpv_track_list, LibMpvConfig, LibMpvEngine, MediaEngine,
-    MockCommand, MockMpvEngine,
+    parse_mpv_chapter_list, parse_mpv_track_list, LazyMpvEngine, LibMpvConfig, LibMpvEngine,
+    MediaEngine, MockCommand, MockMpvEngine,
 };
 pub use ffi::{
-    build_discovery_candidates, platform_library_filenames, MpvContext, MpvLibrary,
-    MpvPropertyValue, RawMpvEvent,
+    build_discovery_candidates, build_priority_candidates, platform_library_filenames, MpvContext,
+    MpvLibrary, MpvPropertyValue, RawMpvEvent,
 };
 pub use filters::{
     build_crop_filter_command, build_cropdetect_attach_command, build_cropdetect_remove_command,
@@ -209,12 +209,24 @@ mod tests {
     fn init_options_include_windows_d3d11_and_embedding() {
         let win_opts = build_init_options_for_platform(Some(0x1234), true);
         assert!(win_opts.contains(&("wid", "4660".to_string())));
+        assert!(win_opts.contains(&("config", "no".to_string())));
+        assert!(win_opts.contains(&("load-scripts", "no".to_string())));
+        assert!(win_opts.contains(&("ytdl", "no".to_string())));
         assert!(win_opts.contains(&("vo", "gpu-next".to_string())));
         assert!(win_opts.contains(&("gpu-api", "d3d11".to_string())));
         assert!(win_opts.contains(&("hwdec", "auto-safe".to_string())));
         assert!(win_opts.contains(&("keep-open", "yes".to_string())));
         assert!(win_opts.contains(&("volume-max", "300".to_string())));
         assert!(win_opts.contains(&("sub-ass-override", "scale".to_string())));
+        assert!(win_opts.contains(&("cache", "yes".to_string())));
+        assert!(win_opts.contains(&("demuxer-max-bytes", "67108864".to_string())));
+        assert!(win_opts.contains(&("demuxer-max-back-bytes", "16777216".to_string())));
+        assert!(win_opts.contains(&("demuxer-readahead-secs", "5".to_string())));
+        assert!(win_opts.contains(&("network-timeout", "10".to_string())));
+        assert!(win_opts.contains(&(
+            "stream-lavf-o",
+            "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2".to_string()
+        )));
 
         let linux_opts = build_init_options_for_platform(None, false);
         assert!(!linux_opts.iter().any(|(k, _)| *k == "wid"));

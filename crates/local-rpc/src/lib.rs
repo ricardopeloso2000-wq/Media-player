@@ -25,9 +25,10 @@ pub use uri::{
     FLOATPLAY_URI_SCHEME, FLOATPLAY_URI_WAKE, STREMIO_STREAM_PORT,
 };
 pub use ytdlp::{
-    extract_youtube_id_from_url, find_ytdlp_binary, find_ytdlp_in_dirs, managed_ytdlp_path,
-    parse_ytdlp_json, preferred_release_asset_names, ytdlp_binary_name, YtDlpManager,
-    YtDlpMediaInfo, YtDlpUpdateInfo, YTDLP_LATEST_RELEASE_API,
+    extract_youtube_id_from_url, find_ytdlp_binary, find_ytdlp_in_dirs, is_direct_stream_url,
+    managed_ytdlp_path, parse_ytdlp_json, preferred_release_asset_names, ytdlp_binary_name,
+    YtDlpManager, YtDlpMediaInfo, YtDlpUpdateInfo, YTDLP_CACHE_MAX_ENTRIES,
+    YTDLP_DEFAULT_CACHE_TTL, YTDLP_LATEST_RELEASE_API, YTDLP_LIVE_CACHE_TTL,
 };
 
 /// Returns the crate identifier and confirms upstream crate linkage.

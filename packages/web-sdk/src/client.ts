@@ -29,7 +29,39 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 3000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
 const DEFAULT_AVAILABILITY_TIMEOUT_MS = 1500;
 const DEFAULT_WAKE_TIMEOUT_MS = 8000;
-const DEFAULT_WAKE_RETRY_INTERVAL_MS = 250;
+const DEFAULT_WAKE_RETRY_INTERVAL_MS = 50;
+/** Health-probe budget used before WebSocket connects in `open()` and the wake retry loop. */
+const FAST_HEALTH_PROBE_TIMEOUT_MS = 150;
+
+/** Stepped wake-retry schedule used when the caller does not pin `wakeRetryIntervalMs`. */
+const WAKE_RETRY_SCHEDULE: ReadonlyArray<{ untilElapsedMs: number; delayMs: number }> = [
+  { untilElapsedMs: 1000, delayMs: DEFAULT_WAKE_RETRY_INTERVAL_MS },
+  { untilElapsedMs: 3000, delayMs: 100 },
+];
+const WAKE_RETRY_MAX_DELAY_MS = 200;
+
+/**
+ * Returns the delay before the next WebSocket reconnect attempt while waking FloatPlay:
+ * `50 ms` for the first second, `100 ms` up to three seconds, then capped at `200 ms`.
+ */
+export function computeWakeRetryDelayMs(elapsedMs: number): number {
+  for (const step of WAKE_RETRY_SCHEDULE) {
+    if (elapsedMs < step.untilElapsedMs) {
+      return step.delayMs;
+    }
+  }
+  return WAKE_RETRY_MAX_DELAY_MS;
+}
+
+/**
+ * Outcome of a localhost health probe:
+ * - `up`: `/v1/health` answered with a 2xx status.
+ * - `timeout`: nothing answered within the budget (e.g. Windows loopback SYN retries on a closed port).
+ * - `error`: the request failed fast or returned non-2xx (connection refused, CORS/private-network
+ *   block, server still starting). A WebSocket attempt is still worthwhile in this case.
+ * - `unsupported`: no `fetch` implementation is available.
+ */
+export type HealthProbeResult = 'up' | 'timeout' | 'error' | 'unsupported';
 const DEFAULT_TOKEN_STORAGE_KEY = 'floatplay:rpc-token';
 
 /** All typed events emitted by {@link FloatPlayClient}. */
@@ -105,10 +137,16 @@ export interface FloatPlayClientOptions {
   requestTimeoutMs?: number;
   /** Total time to wait for FloatPlay to start after triggering `floatplay://`. */
   wakeTimeoutMs?: number;
-  /** Delay between WebSocket reconnect attempts while waking FloatPlay. */
+  /**
+   * Fixed delay between WebSocket reconnect attempts while waking FloatPlay. When omitted, a fast
+   * stepped schedule is used (`50 ms` for the first second, `100 ms` up to three seconds, `200 ms` cap).
+   */
   wakeRetryIntervalMs?: number;
-  /** Custom `fetch` implementation (useful for Node/tests). */
-  fetch?: typeof globalThis.fetch;
+  /**
+   * Custom `fetch` implementation (useful for Node/tests). Defaults to `globalThis.fetch`;
+   * pass `null` to disable HTTP health probes and rely on WebSocket connects only.
+   */
+  fetch?: typeof globalThis.fetch | null;
   /** Custom `WebSocket` constructor (useful for Node/tests). */
   WebSocket?: WebSocketConstructorLike;
   /** Custom `WebSocket` factory function (takes precedence over `WebSocket`). */
@@ -129,7 +167,7 @@ export interface OpenMediaOptions {
   wakeFallback?: 'play' | 'wake' | 'none';
   /** Overrides default wake timeout for this call (ms). */
   wakeTimeoutMs?: number;
-  /** Overrides default wake retry interval for this call (ms). */
+  /** Overrides the wake retry interval for this call with a fixed delay (ms). */
   wakeRetryIntervalMs?: number;
   /**
    * When `wakeFallback === 'play'`, controls whether WS `openMedia` is also dispatched
@@ -176,8 +214,9 @@ export class FloatPlayClient {
   private readonly connectTimeoutMs: number;
   private readonly requestTimeoutMs: number;
   private readonly wakeTimeoutMs: number;
-  private readonly wakeRetryIntervalMs: number;
+  private readonly wakeRetryIntervalMs?: number;
   private readonly fetchImpl?: typeof globalThis.fetch;
+  private readonly hasCustomFetch: boolean;
   private readonly wsFactory: WebSocketFactory;
   private readonly launchUriImpl?: UriLauncher;
 
@@ -205,8 +244,15 @@ export class FloatPlayClient {
     this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.wakeTimeoutMs = options.wakeTimeoutMs ?? DEFAULT_WAKE_TIMEOUT_MS;
-    this.wakeRetryIntervalMs = options.wakeRetryIntervalMs ?? DEFAULT_WAKE_RETRY_INTERVAL_MS;
-    this.fetchImpl = options.fetch ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : undefined);
+    this.wakeRetryIntervalMs = options.wakeRetryIntervalMs;
+    this.hasCustomFetch = typeof options.fetch === 'function';
+    if (options.fetch === null) {
+      this.fetchImpl = undefined;
+    } else {
+      this.fetchImpl =
+        options.fetch ??
+        (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : undefined);
+    }
     this.launchUriImpl = options.launchUri;
 
     if (options.createWebSocket) {
@@ -250,23 +296,42 @@ export class FloatPlayClient {
 
   /** Probes `GET http://127.0.0.1:21470/v1/health` to check whether FloatPlay is running. */
   async isAvailable(timeoutMs = DEFAULT_AVAILABILITY_TIMEOUT_MS): Promise<boolean> {
-    if (!this.fetchImpl) {
-      return false;
+    return (await this.probeHealth(timeoutMs)) === 'up';
+  }
+
+  /**
+   * Probes `/v1/health` and classifies the outcome. Always settles within `timeoutMs`, even when
+   * the `fetch` implementation ignores `AbortSignal`.
+   */
+  async probeHealth(timeoutMs = DEFAULT_AVAILABILITY_TIMEOUT_MS): Promise<HealthProbeResult> {
+    const fetchImpl = this.fetchImpl;
+    if (!fetchImpl) {
+      return 'unsupported';
     }
 
     const controller = typeof AbortController === 'function' ? new AbortController() : undefined;
-    const timer = setTimeout(() => {
-      controller?.abort();
-    }, timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => {
+        controller?.abort();
+        resolve('timeout');
+      }, Math.max(0, timeoutMs));
+    });
+
+    const request = (async (): Promise<HealthProbeResult> => {
+      try {
+        const response = await fetchImpl(`${this.httpUrl}/v1/health`, {
+          method: 'GET',
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+        return response.ok ? 'up' : 'error';
+      } catch {
+        return controller?.signal.aborted ? 'timeout' : 'error';
+      }
+    })();
 
     try {
-      const response = await this.fetchImpl(`${this.httpUrl}/v1/health`, {
-        method: 'GET',
-        ...(controller ? { signal: controller.signal } : {}),
-      });
-      return response.ok;
-    } catch {
-      return false;
+      return await Promise.race([request, timeout]);
     } finally {
       clearTimeout(timer);
     }
@@ -475,13 +540,28 @@ export class FloatPlayClient {
       return;
     }
 
-    try {
-      await this.connect();
-      await this.sendOpenMedia(payload, options.resolveWithYtdlp);
-      return;
-    } catch (connectErr) {
-      if (wakeFallback === 'none') {
-        throw connectErr;
+    // Fast health probe: when nothing is listening on 127.0.0.1:21470 (Windows loopback keeps
+    // retrying SYNs for seconds), skip the full WebSocket connect timeout and launch
+    // `floatplay://` within FAST_HEALTH_PROBE_TIMEOUT_MS.
+    const probe: HealthProbeResult =
+      wakeFallback !== 'none' && this.fetchImpl
+        ? await this.probeHealth(FAST_HEALTH_PROBE_TIMEOUT_MS)
+        : 'unsupported';
+
+    const shouldAttemptInitialConnect =
+      probe === 'up' ||
+      probe === 'unsupported' ||
+      (probe === 'error' && !this.hasCustomFetch);
+
+    if (shouldAttemptInitialConnect) {
+      try {
+        await this.connect();
+        await this.sendOpenMedia(payload, options.resolveWithYtdlp);
+        return;
+      } catch (connectErr) {
+        if (wakeFallback === 'none') {
+          throw connectErr;
+        }
       }
     }
 
@@ -733,26 +813,49 @@ export class FloatPlayClient {
     });
   }
 
-  private async connectWithRetry(timeoutMs: number, retryIntervalMs: number): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
+  /**
+   * Reconnects after a `floatplay://` launch until the handshake succeeds or `timeoutMs` elapses.
+   * Uses a fixed delay when `fixedRetryIntervalMs` is provided, otherwise the fast stepped
+   * schedule from {@link computeWakeRetryDelayMs}. When `fetch` is available, each iteration first
+   * runs a short health probe so a still-closed port never costs a full WebSocket connect timeout.
+   */
+  private async connectWithRetry(
+    timeoutMs: number,
+    fixedRetryIntervalMs?: number,
+  ): Promise<void> {
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
     let lastError: unknown;
 
     while (true) {
-      try {
-        await this.connect();
-        return;
-      } catch (err) {
-        lastError = err;
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          throw toFloatPlayError(
-            lastError,
-            'WAKE_TIMEOUT',
-            `FloatPlay did not become reachable over WebSocket within ${timeoutMs}ms`,
-          );
-        }
-        await delay(Math.min(retryIntervalMs, remaining));
+      let probe: HealthProbeResult = 'unsupported';
+      if (this.fetchImpl) {
+        const remainingForProbe = deadline - Date.now();
+        probe = await this.probeHealth(
+          Math.max(1, Math.min(FAST_HEALTH_PROBE_TIMEOUT_MS, remainingForProbe)),
+        );
       }
+
+      if (probe !== 'timeout') {
+        try {
+          await this.connect();
+          return;
+        } catch (err) {
+          lastError = err;
+        }
+      }
+
+      const now = Date.now();
+      const remaining = deadline - now;
+      if (remaining <= 0) {
+        throw toFloatPlayError(
+          lastError,
+          'WAKE_TIMEOUT',
+          `FloatPlay did not become reachable over WebSocket within ${timeoutMs}ms`,
+        );
+      }
+      const stepDelay = fixedRetryIntervalMs ?? computeWakeRetryDelayMs(now - startedAt);
+      await delay(Math.min(Math.max(0, stepDelay), remaining));
     }
   }
 

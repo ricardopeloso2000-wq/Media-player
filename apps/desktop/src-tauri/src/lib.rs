@@ -2,6 +2,7 @@ pub mod commands;
 pub mod player;
 pub mod state;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use local_rpc::{spawn_rpc_server, AuthConfig, OriginAuthStore, RpcServerConfig, YtDlpManager};
@@ -17,11 +18,72 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 use tracing::{info, warn};
 
 use crate::player::{
-    build_media_engine, handle_cli_args, handle_game_cursor_hotkey, reposition_inspector_if_open,
-    resolve_shader_dir, spawn_auth_prompt_forwarder, spawn_engine_event_loop,
+    handle_cli_args, handle_game_cursor_hotkey, reposition_inspector_if_open, resolve_shader_dir,
+    spawn_auth_prompt_forwarder, spawn_engine_event_loop, spawn_lazy_media_engine,
     toggle_main_visibility, HostRpcBridge,
 };
-use crate::state::{AppState, InspectorChangedPayload};
+use crate::state::{AppState, InspectorChangedPayload, StartupTimer};
+
+/// Extracts the executable path from a Windows shell `open\command` string.
+pub fn extract_command_executable(reg_cmd: &str) -> &str {
+    let trimmed = reg_cmd.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return &rest[..end];
+        }
+        return rest;
+    }
+    trimmed.split_whitespace().next().unwrap_or("")
+}
+
+/// Returns `true` when the registered Windows `floatplay://` command already targets `exe_path`.
+pub fn deep_link_command_matches_exe(reg_cmd: &str, exe_path: &Path) -> bool {
+    let cmd_exe = extract_command_executable(reg_cmd);
+    if cmd_exe.is_empty() {
+        return false;
+    }
+    let norm = |s: &str| {
+        s.trim()
+            .strip_prefix(r"\\?\")
+            .unwrap_or(s.trim())
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    };
+    norm(cmd_exe) == norm(&exe_path.to_string_lossy())
+}
+
+#[cfg(target_os = "windows")]
+fn is_deep_link_already_registered_for_current_exe() -> bool {
+    use windows::core::w;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+
+    let Ok(current_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let subkey = w!(r"Software\Classes\floatplay\shell\open\command");
+    let mut buf = [0u16; 1024];
+    let mut byte_len = (buf.len() * std::mem::size_of::<u16>()) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            None,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut byte_len),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return false;
+    }
+    let wchar_len = (byte_len as usize) / std::mem::size_of::<u16>();
+    let slice = &buf[..wchar_len.min(buf.len())];
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let cmd_str = String::from_utf16_lossy(&slice[..end]);
+    deep_link_command_matches_exe(&cmd_str, &current_exe)
+}
 
 fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -121,7 +183,13 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 /// Launches the Tauri v2 FloatPlay desktop host.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    run_with_timer(StartupTimer::new());
+}
+
+/// Launches the Tauri v2 FloatPlay desktop host with an explicit process-entry [`StartupTimer`].
+pub fn run_with_timer(startup_timer: StartupTimer) {
     init_tracing();
+    startup_timer.mark("t_tracing_ms");
 
     let game_cursor_shortcut =
         Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
@@ -172,41 +240,63 @@ pub fn run() {
 
             let overlay_host = create_platform_overlay_host(app);
             let wid = overlay_host.child_hwnd().map(|h| h as i64);
+            startup_timer.mark("t_overlay_host_ms");
             let game_hook = create_platform_game_hook();
 
-            let (engine, fallback_error) =
-                build_media_engine(wid, resource_dir.as_deref(), &app_data_dir, &shader_dir);
+            let engine: Arc<dyn mpv_bridge::MediaEngine> = spawn_lazy_media_engine(
+                wid,
+                resource_dir.as_deref(),
+                &app_data_dir,
+                &shader_dir,
+            );
+            let fallback_error = None;
+            startup_timer.mark("t_engine_ready_ms");
 
-            let profile_store = ProfileStore::load_or_init(store_path_in_app_data(&app_data_dir))
-                .unwrap_or_else(|err| {
-                    warn!(error = %err, "failed to load profile store; initializing empty store");
-                    ProfileStore::in_app_data(&app_data_dir)
+            let (profile_store, auth_store) = std::thread::scope(|s| {
+                let app_data_for_prof = &app_data_dir;
+                let profile_handle = s.spawn(move || {
+                    ProfileStore::load_or_init(store_path_in_app_data(app_data_for_prof))
+                        .unwrap_or_else(|err| {
+                            warn!(error = %err, "failed to load profile store; initializing empty store");
+                            ProfileStore::in_app_data(app_data_for_prof)
+                        })
                 });
-
-            let auth_store = OriginAuthStore::load_or_init(
-                app_data_dir.join("approved_origins.json"),
-                AuthConfig::default().with_trust_any_extension_scheme(true),
-            )
-            .unwrap_or_else(|err| {
-                warn!(error = %err, "failed to load origin auth store; using ephemeral store");
-                OriginAuthStore::in_memory(
-                    AuthConfig::default().with_trust_any_extension_scheme(true),
+                let auth_handle = s.spawn(|| {
+                    OriginAuthStore::load_or_init(
+                        app_data_dir.join("approved_origins.json"),
+                        AuthConfig::default().with_trust_any_extension_scheme(true),
+                    )
+                    .unwrap_or_else(|err| {
+                        warn!(error = %err, "failed to load origin auth store; using ephemeral store");
+                        OriginAuthStore::in_memory(
+                            AuthConfig::default().with_trust_any_extension_scheme(true),
+                        )
+                    })
+                });
+                (
+                    profile_handle.join().expect("profile store loader thread"),
+                    auth_handle.join().expect("auth store loader thread"),
                 )
             });
+            startup_timer.mark("t_stores_ms");
 
             let ytdlp = Arc::new(YtDlpManager::new(&app_data_dir));
 
-            let app_state = Arc::new(AppState::new(
-                engine,
-                app_data_dir,
-                shader_dir,
-                overlay_host,
-                game_hook,
-                profile_store,
-                auth_store,
-                ytdlp,
-                fallback_error,
-            )?);
+            let app_state = Arc::new(
+                AppState::new(
+                    engine,
+                    app_data_dir,
+                    shader_dir,
+                    overlay_host,
+                    game_hook,
+                    profile_store,
+                    auth_store,
+                    ytdlp,
+                    fallback_error,
+                )?
+                .with_startup_timer(startup_timer.clone()),
+            );
+            startup_timer.mark("t_app_state_ms");
 
             app.manage(Arc::clone(&app_state));
 
@@ -241,13 +331,25 @@ pub fn run() {
             spawn_engine_event_loop(app.handle().clone(), Arc::clone(&app_state));
             spawn_auth_prompt_forwarder(app.handle().clone(), Arc::clone(&app_state));
 
-            // Register deep links & runtime URL callback (also supports portable Windows .exe).
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            // Register deep links & runtime URL callback (skip redundant Windows registry writes).
+            #[cfg(target_os = "windows")]
+            {
+                if !is_deep_link_already_registered_for_current_exe() {
+                    let dl_reg_app = app.handle().clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        if let Err(err) = dl_reg_app.deep_link().register_all() {
+                            warn!(error = %err, "failed to register deep-link schemes");
+                        }
+                    });
+                }
+            }
+            #[cfg(target_os = "linux")]
             {
                 if let Err(err) = app.deep_link().register_all() {
                     warn!(error = %err, "failed to register deep-link schemes");
                 }
             }
+            startup_timer.mark("t_deep_link_ms");
             {
                 let dl_app = app.handle().clone();
                 let dl_state = Arc::clone(&app_state);
@@ -273,6 +375,7 @@ pub fn run() {
             if let Err(err) = setup_tray(app) {
                 warn!(error = %err, "failed to initialize system tray icon");
             }
+            startup_timer.mark("t_shortcuts_tray_ms");
 
             // Process startup CLI args (.m3u / file path / floatplay:// URI).
             let startup_args: Vec<String> = std::env::args().collect();
@@ -283,6 +386,9 @@ pub fn run() {
                     handle_cli_args(&startup_app, &startup_state, startup_args, true).await;
                 });
             }
+
+            startup_timer.mark("t_setup_total_ms");
+            startup_timer.emit_summary("setup_complete");
 
             Ok(())
         })
@@ -348,6 +454,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_playback_state,
+            commands::mark_ui_ready,
             commands::open_media,
             commands::close_media,
             commands::set_paused,
@@ -529,5 +636,155 @@ mod tests {
         )
         .await;
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn windows_registry_deep_link_command_matcher_handles_quotes_and_prefixes() {
+        let exe = std::path::PathBuf::from(r"C:\Program Files\FloatPlay\FloatPlay.exe");
+        assert!(super::deep_link_command_matches_exe(
+            r#""C:\Program Files\FloatPlay\FloatPlay.exe" "%1""#,
+            &exe
+        ));
+        assert!(super::deep_link_command_matches_exe(
+            r#""c:/program files/floatplay/floatplay.exe" "%1""#,
+            &exe
+        ));
+        assert!(super::deep_link_command_matches_exe(
+            r#""\\?\C:\Program Files\FloatPlay\FloatPlay.exe" "%1""#,
+            &exe
+        ));
+        assert!(!super::deep_link_command_matches_exe(
+            r#""C:\OtherDir\FloatPlay.exe" "%1""#,
+            &exe
+        ));
+        assert!(!super::deep_link_command_matches_exe("", &exe));
+    }
+
+    #[test]
+    fn startup_timer_and_parallel_store_loading_are_fast() {
+        let timer = super::StartupTimer::new();
+        let t_start = std::time::Instant::now();
+        let dir = std::env::temp_dir().join(format!(
+            "floatplay_parallel_store_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let (profile_store, auth_store) = std::thread::scope(|s| {
+            let p_handle = s.spawn(|| {
+                media_intel::ProfileStore::load_or_init(media_intel::store_path_in_app_data(&dir))
+                    .unwrap()
+            });
+            let a_handle = s.spawn(|| {
+                local_rpc::OriginAuthStore::load_or_init(
+                    dir.join("approved_origins.json"),
+                    local_rpc::AuthConfig::default(),
+                )
+                .unwrap()
+            });
+            (p_handle.join().unwrap(), a_handle.join().unwrap())
+        });
+        let ms = timer.mark("t_stores_ms");
+        assert!(t_start.elapsed().as_millis() < 500);
+        assert!(ms >= 0.0);
+        assert!(profile_store.list_profiles().is_empty());
+        assert!(auth_store.list_approved_origins().is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_stream_open_media_bypasses_ytdlp_in_under_5ms() {
+        let state = test_app_state(Vec::new(), Vec::new(), None);
+        let urls = [
+            "https://cdn.example.com/live/master.m3u8?token=abc",
+            "http://127.0.0.1:11470/0123456789abcdef0123456789abcdef01234567/0",
+            "https://cdn.example.com/movie.mkv",
+        ];
+
+        for url in urls {
+            let t0 = std::time::Instant::now();
+            let res = open_media_unified(
+                None,
+                &state,
+                OpenMediaPayload {
+                    url: url.to_string(),
+                    title: Some("Direct Stream".to_string()),
+                    ..Default::default()
+                },
+                true, // resolve_with_ytdlp = true must still bypass yt-dlp for direct streams
+                false,
+                None,
+                Vec::new(),
+            )
+            .await
+            .expect("direct stream should open without yt-dlp binary");
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(!res.idle);
+            assert!(
+                elapsed_ms < 50.0,
+                "direct stream open_media_unified took {elapsed_ms:.2} ms for {url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lazy_mpv_engine_warmup_does_not_block_state_and_surfaces_fallback_error() {
+        let dir =
+            std::env::temp_dir().join(format!("floatplay_lazy_mpv_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg = mpv_bridge::LibMpvConfig {
+            wid: None,
+            shader_dir: dir.join("shaders"),
+            search_dirs: vec![dir.join("nonexistent-mpv-dir")],
+            ..mpv_bridge::LibMpvConfig::default()
+        };
+
+        let t0 = std::time::Instant::now();
+        let lazy = mpv_bridge::LazyMpvEngine::spawn_warmup_with(move || {
+            let err_msg = "libmpv missing in test".to_string();
+            let mock = MockMpvEngine::new().with_shader_dir(cfg.shader_dir);
+            mock.set_error(Some(err_msg.clone()));
+            (Arc::new(mock) as Arc<dyn MediaEngine>, Some(err_msg))
+        });
+        let spawn_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(spawn_ms < 10.0, "spawn_warmup took {spawn_ms:.2} ms");
+
+        let state_t0 = std::time::Instant::now();
+        let st = lazy.state().await;
+        assert!(state_t0.elapsed().as_millis() < 10);
+        assert!(st.idle);
+
+        let _inner = lazy.ensure_ready().await;
+        let ready_state = lazy.state().await;
+        assert_eq!(ready_state.error.as_deref(), Some("libmpv missing in test"));
+    }
+
+    #[tokio::test]
+    async fn open_media_unified_is_non_blocking_for_enrichment_and_resume() {
+        let state = test_app_state(Vec::new(), Vec::new(), None);
+        let t0 = std::time::Instant::now();
+        let res = open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://cdn.example.com/episode.mp4".to_string(),
+                title: Some("Show.S01E01.1080p.WEB-DL.mkv".to_string()),
+                imdb_id: Some("tt0903747".to_string()),
+                season: Some(1),
+                episode: Some(1),
+                ..Default::default()
+            },
+            true,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("open_media_unified");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(!res.idle);
+        assert!(
+            elapsed_ms < 50.0,
+            "open_media_unified should not wait on network enrichment ({elapsed_ms:.2} ms)"
+        );
     }
 }

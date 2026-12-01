@@ -35,5 +35,8 @@ tauri-plugin-deep-link.workspace = true
 tauri-plugin-global-shortcut.workspace = true
 tauri-plugin-single-instance.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
 [features]
 custom-protocol = ["tauri/custom-protocol"]

@@ -2,15 +2,16 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use tokio::sync::{broadcast, Mutex};
-use tracing::{debug, warn};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, Mutex, Notify};
+use tracing::{debug, info, warn};
 
 use crate::ffi::{
     MpvContext, MpvLibrary, MpvPropertyValue, RawMpvEvent, MPV_END_FILE_REASON_EOF,
@@ -121,7 +122,7 @@ impl Default for LibMpvConfig {
             wid: None,
             shader_dir: PathBuf::from("shaders"),
             search_dirs: Vec::new(),
-            log_level: "v".to_string(),
+            log_level: "error".to_string(),
         }
     }
 }
@@ -134,6 +135,8 @@ pub struct LibMpvEngine {
     pending_subtitles: Arc<std::sync::Mutex<Vec<SubtitleInput>>>,
     events_tx: broadcast::Sender<EngineEvent>,
     op_lock: Mutex<()>,
+    had_custom_headers: AtomicBool,
+    silence_log_enabled: AtomicBool,
     shutdown: Arc<AtomicBool>,
     event_thread: std::sync::Mutex<Option<JoinHandle<()>>>,
 }
@@ -233,9 +236,30 @@ impl LibMpvEngine {
             pending_subtitles,
             events_tx,
             op_lock: Mutex::new(()),
+            had_custom_headers: AtomicBool::new(false),
+            silence_log_enabled: AtomicBool::new(false),
             shutdown,
             event_thread: std::sync::Mutex::new(Some(handle)),
         })
+    }
+
+    fn sync_silence_log_level(&self, silence_enabled: bool) -> Result<(), EngineError> {
+        let prev = self.silence_log_enabled.load(Ordering::Acquire);
+        if prev != silence_enabled {
+            let level = if silence_enabled {
+                if matches!(self.config.log_level.as_str(), "v" | "debug" | "trace") {
+                    self.config.log_level.as_str()
+                } else {
+                    "info"
+                }
+            } else {
+                self.config.log_level.as_str()
+            };
+            self.ctx.request_log_messages(level)?;
+            self.silence_log_enabled
+                .store(silence_enabled, Ordering::Release);
+        }
+        Ok(())
     }
 
     fn emit_event(&self, event: EngineEvent) {
@@ -324,8 +348,15 @@ impl MediaEngine for LibMpvEngine {
 
         let _guard = self.op_lock.lock().await;
 
-        let header_ops = translate_payload_headers(&payload).to_mpv_ops();
-        self.apply_ops(&header_ops)?;
+        let translated = translate_payload_headers(&payload);
+        let has_headers = !translated.is_empty();
+        let had_headers = self.had_custom_headers.load(Ordering::Acquire);
+        if has_headers || had_headers {
+            let header_ops = translated.to_mpv_ops();
+            self.apply_ops(&header_ops)?;
+            self.had_custom_headers
+                .store(has_headers, Ordering::Release);
+        }
 
         let title_str = payload.title.clone().unwrap_or_default();
         self.ctx
@@ -501,6 +532,7 @@ impl MediaEngine for LibMpvEngine {
 
         let ops = build_modifier_ops(Some(&prev), &next, Some(&self.config.shader_dir));
         self.apply_ops(&ops)?;
+        self.sync_silence_log_level(next.silence_skip.enabled)?;
 
         let (speed_changed, updated_state) = {
             let mut state = self
@@ -540,6 +572,7 @@ impl MediaEngine for LibMpvEngine {
 
         let ops = build_modifier_ops(Some(&prev), &next, Some(&self.config.shader_dir));
         self.apply_ops(&ops)?;
+        self.sync_silence_log_level(next.silence_skip.enabled)?;
 
         let updated_state = {
             let mut state = self
@@ -1210,6 +1243,7 @@ struct MockInner {
     shader_dir: PathBuf,
     crop_detect_result: Result<CropRect, String>,
     next_sub_id: u64,
+    had_custom_headers: bool,
 }
 
 /// Deterministic headless [`MediaEngine`] implementation for unit and CI integration tests.
@@ -1245,6 +1279,7 @@ impl MockMpvEngine {
                     y: 140,
                 }),
                 next_sub_id: 100,
+                had_custom_headers: false,
             }),
             events_tx,
             op_lock: Mutex::new(()),
@@ -1360,6 +1395,19 @@ impl MockMpvEngine {
         });
     }
 
+    /// Sets or clears the `error` field in [`PlaybackState`] (used when falling back from `libmpv`).
+    pub fn set_error(&self, error: Option<String>) {
+        let snapshot = if let Ok(mut guard) = self.inner.write() {
+            guard.state.error = error;
+            guard.state.clone()
+        } else {
+            return;
+        };
+        let _ = self
+            .events_tx
+            .send(EngineEvent::StateChanged { state: snapshot });
+    }
+
     /// Simulates end-of-file (or playback error) and emits [`EngineEvent::Eof`].
     pub fn simulate_eof(&self, reason_error: Option<String>) {
         let snapshot = if let Ok(mut guard) = self.inner.write() {
@@ -1396,7 +1444,14 @@ impl MediaEngine for MockMpvEngine {
             inner
                 .commands
                 .push_back(MockCommand::LoadMedia(payload.clone()));
-            let mut ops = translate_payload_headers(&payload).to_mpv_ops();
+            let translated = translate_payload_headers(&payload);
+            let has_headers = !translated.is_empty();
+            let mut ops = if has_headers || inner.had_custom_headers {
+                inner.had_custom_headers = has_headers;
+                translated.to_mpv_ops()
+            } else {
+                Vec::new()
+            };
             ops.push(MpvOp::Command(vec![
                 "loadfile".to_string(),
                 payload.url.clone(),
@@ -1954,5 +2009,332 @@ impl MockMpvEngine {
             .events_tx
             .send(EngineEvent::StateChanged { state: snapshot });
         Ok(rect)
+    }
+}
+
+/// Non-blocking [`MediaEngine`] wrapper that discovers and initializes `libmpv`
+/// on a background blocking thread while letting the desktop UI render immediately.
+pub struct LazyMpvEngine {
+    inner: Arc<RwLock<Option<Arc<dyn MediaEngine>>>>,
+    ready_notify: Arc<Notify>,
+    events_tx: broadcast::Sender<EngineEvent>,
+    fallback_error: Arc<RwLock<Option<String>>>,
+    warmup_ms: Arc<AtomicU64>,
+    warmup_done: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for LazyMpvEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LazyMpvEngine")
+            .field("ready", &self.is_ready())
+            .field("warmup_duration_ms", &self.warmup_duration_ms())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for LazyMpvEngine {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.inner.write() {
+            *guard = None;
+        }
+    }
+}
+
+impl LazyMpvEngine {
+    /// Immediately returns a [`LazyMpvEngine`] handle while running `MpvLibrary::discover_and_load`
+    /// and `LibMpvEngine::from_library` in the background (`spawn_blocking` or OS worker thread).
+    ///
+    /// Falls back to [`MockMpvEngine`] with `PlaybackState.error` populated if `libmpv` is missing
+    /// or fails to initialize.
+    #[must_use]
+    pub fn spawn_warmup(cfg: LibMpvConfig, fallback_shader_dir: PathBuf) -> Arc<Self> {
+        Self::spawn_warmup_with(
+            move || match MpvLibrary::discover_and_load(&cfg.search_dirs) {
+                Ok(lib) => {
+                    let wid = cfg.wid;
+                    match LibMpvEngine::from_library(lib, cfg) {
+                        Ok(engine) => {
+                            info!("Initialized LibMpvEngine asynchronously (wid={wid:?})");
+                            (Arc::new(engine) as Arc<dyn MediaEngine>, None)
+                        }
+                        Err(err) => {
+                            let msg =
+                                format!("libmpv init failed ({err}); running in fallback mode");
+                            warn!("{msg}");
+                            let mock = MockMpvEngine::new().with_shader_dir(&fallback_shader_dir);
+                            mock.set_error(Some(msg.clone()));
+                            (Arc::new(mock) as Arc<dyn MediaEngine>, Some(msg))
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = format!(
+                    "libmpv not found ({err}); running in fallback mode — run scripts/setup-mpv-windows.ps1 or bundle libmpv-2.dll"
+                );
+                    warn!("{msg}");
+                    let mock = MockMpvEngine::new().with_shader_dir(&fallback_shader_dir);
+                    mock.set_error(Some(msg.clone()));
+                    (Arc::new(mock) as Arc<dyn MediaEngine>, Some(msg))
+                }
+            },
+        )
+    }
+
+    /// Spawns background engine initialization using a custom blocking `loader` closure.
+    #[must_use]
+    pub fn spawn_warmup_with<F>(loader: F) -> Arc<Self>
+    where
+        F: FnOnce() -> (Arc<dyn MediaEngine>, Option<String>) + Send + 'static,
+    {
+        let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let engine = Arc::new(Self {
+            inner: Arc::new(RwLock::new(None)),
+            ready_notify: Arc::new(Notify::new()),
+            events_tx,
+            fallback_error: Arc::new(RwLock::new(None)),
+            warmup_ms: Arc::new(AtomicU64::new(0)),
+            warmup_done: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        });
+
+        let inner_ref = Arc::clone(&engine.inner);
+        let notify_ref = Arc::clone(&engine.ready_notify);
+        let events_ref = engine.events_tx.clone();
+        let err_ref = Arc::clone(&engine.fallback_error);
+        let ms_ref = Arc::clone(&engine.warmup_ms);
+        let done_ref = Arc::clone(&engine.warmup_done);
+        let shutdown_ref = Arc::clone(&engine.shutdown);
+
+        let rt_handle = tokio::runtime::Handle::try_current().ok();
+        let rt_for_forwarder = rt_handle.clone();
+
+        let run_warmup = move || {
+            let started = Instant::now();
+            let (backend, fallback_err) = loader();
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+            if shutdown_ref.load(Ordering::SeqCst) {
+                return;
+            }
+
+            let mut rx = backend.subscribe_events();
+            if let Ok(mut err_guard) = err_ref.write() {
+                *err_guard = fallback_err.clone();
+            }
+            if let Ok(mut guard) = inner_ref.write() {
+                *guard = Some(Arc::clone(&backend));
+            }
+            ms_ref.store(elapsed_ms, Ordering::Release);
+            done_ref.store(true, Ordering::Release);
+            notify_ref.notify_waiters();
+
+            if let Some(err_msg) = fallback_err {
+                let fallback_state = PlaybackState {
+                    error: Some(err_msg),
+                    ..Default::default()
+                };
+                let _ = events_ref.send(EngineEvent::StateChanged {
+                    state: fallback_state,
+                });
+            }
+
+            if let Some(handle) = rt_for_forwarder {
+                handle.spawn(async move {
+                    loop {
+                        if shutdown_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match rx.recv().await {
+                            Ok(ev) => {
+                                let _ = events_ref.send(ev);
+                            }
+                            Err(RecvError::Lagged(_)) => continue,
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                });
+            } else {
+                let _ = thread::Builder::new()
+                    .name("floatplay-lazy-events".to_string())
+                    .spawn(move || loop {
+                        if shutdown_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match rx.blocking_recv() {
+                            Ok(ev) => {
+                                let _ = events_ref.send(ev);
+                            }
+                            Err(RecvError::Lagged(_)) => continue,
+                            Err(RecvError::Closed) => break,
+                        }
+                    });
+            }
+        };
+
+        if let Some(handle) = rt_handle {
+            handle.spawn_blocking(run_warmup);
+        } else if let Err(err) = thread::Builder::new()
+            .name("floatplay-mpv-warmup".to_string())
+            .spawn(run_warmup)
+        {
+            warn!(error = %err, "failed to spawn warmup thread; running inline");
+            let started = Instant::now();
+            let mock = MockMpvEngine::new();
+            let msg = format!("failed to spawn mpv warmup thread ({err}); using fallback mode");
+            mock.set_error(Some(msg.clone()));
+            let backend: Arc<dyn MediaEngine> = Arc::new(mock);
+            if let Ok(mut err_guard) = engine.fallback_error.write() {
+                *err_guard = Some(msg);
+            }
+            if let Ok(mut guard) = engine.inner.write() {
+                *guard = Some(backend);
+            }
+            engine.warmup_ms.store(
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+                Ordering::Release,
+            );
+            engine.warmup_done.store(true, Ordering::Release);
+            engine.ready_notify.notify_waiters();
+        }
+
+        engine
+    }
+
+    /// Returns `true` once background warmup (or fallback initialization) has completed.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.warmup_done.load(Ordering::Acquire)
+    }
+
+    /// Returns background warmup wall-clock duration in milliseconds once complete.
+    #[must_use]
+    pub fn warmup_duration_ms(&self) -> Option<u64> {
+        if self.is_ready() {
+            Some(self.warmup_ms.load(Ordering::Acquire))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the fallback error message if `libmpv` could not be loaded/initialized.
+    #[must_use]
+    pub fn fallback_error(&self) -> Option<String> {
+        self.fallback_error
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn current_engine(&self) -> Option<Arc<dyn MediaEngine>> {
+        self.inner.read().ok().and_then(|guard| guard.clone())
+    }
+
+    /// Awaits background warmup completion and returns the initialized [`MediaEngine`].
+    pub async fn ensure_ready(&self) -> Arc<dyn MediaEngine> {
+        loop {
+            let notified = self.ready_notify.notified();
+            if let Some(engine) = self.current_engine() {
+                return engine;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[async_trait]
+impl MediaEngine for LazyMpvEngine {
+    async fn load_media(&self, payload: OpenMediaPayload) -> Result<(), EngineError> {
+        self.ensure_ready().await.load_media(payload).await
+    }
+
+    async fn set_paused(&self, paused: bool) -> Result<(), EngineError> {
+        self.ensure_ready().await.set_paused(paused).await
+    }
+
+    async fn toggle_pause(&self) -> Result<bool, EngineError> {
+        self.ensure_ready().await.toggle_pause().await
+    }
+
+    async fn seek(&self, time_sec: f64, relative: bool) -> Result<(), EngineError> {
+        self.ensure_ready().await.seek(time_sec, relative).await
+    }
+
+    async fn frame_step(&self, direction: FrameStepDirection) -> Result<(), EngineError> {
+        self.ensure_ready().await.frame_step(direction).await
+    }
+
+    async fn apply_modifiers(
+        &self,
+        patch: PartialVideoModifiers,
+    ) -> Result<VideoModifiers, EngineError> {
+        self.ensure_ready().await.apply_modifiers(patch).await
+    }
+
+    async fn reset_modifiers(&self) -> Result<VideoModifiers, EngineError> {
+        self.ensure_ready().await.reset_modifiers().await
+    }
+
+    async fn set_speed(&self, speed: f64) -> Result<(), EngineError> {
+        self.ensure_ready().await.set_speed(speed).await
+    }
+
+    async fn set_effective_speed(
+        &self,
+        effective_speed: f64,
+        silence_active: bool,
+        hold_boost_active: bool,
+    ) -> Result<(), EngineError> {
+        self.ensure_ready()
+            .await
+            .set_effective_speed(effective_speed, silence_active, hold_boost_active)
+            .await
+    }
+
+    async fn set_zoom_pan(&self, zoom: f64, pan_x: f64, pan_y: f64) -> Result<(), EngineError> {
+        self.ensure_ready()
+            .await
+            .set_zoom_pan(zoom, pan_x, pan_y)
+            .await
+    }
+
+    async fn select_track(
+        &self,
+        track_type: TrackType,
+        track_id: Option<u64>,
+    ) -> Result<(), EngineError> {
+        self.ensure_ready()
+            .await
+            .select_track(track_type, track_id)
+            .await
+    }
+
+    async fn add_subtitle(&self, subtitle: SubtitleInput) -> Result<(), EngineError> {
+        self.ensure_ready().await.add_subtitle(subtitle).await
+    }
+
+    async fn detect_crop(&self) -> Result<CropRect, EngineError> {
+        self.ensure_ready().await.detect_crop().await
+    }
+
+    async fn clear_crop(&self) -> Result<VideoModifiers, EngineError> {
+        self.ensure_ready().await.clear_crop().await
+    }
+
+    async fn state(&self) -> PlaybackState {
+        if let Some(engine) = self.current_engine() {
+            engine.state().await
+        } else {
+            PlaybackState::default()
+        }
+    }
+
+    async fn close_media(&self) -> Result<(), EngineError> {
+        self.ensure_ready().await.close_media().await
+    }
+
+    fn subscribe_events(&self) -> broadcast::Receiver<EngineEvent> {
+        self.events_tx.subscribe()
     }
 }

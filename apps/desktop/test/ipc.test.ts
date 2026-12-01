@@ -1,6 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { isPlaybackState } from '@floatplay/protocol';
+import {
+  createInitialPlaybackState,
+  isPlaybackState,
+  type Bookmark,
+  type GameProcessInfo,
+  type PlaybackState,
+} from '@floatplay/protocol';
 import { shouldKeepHudVisible } from '../src/lib/hudState.ts';
 import {
   formatDelayMs,
@@ -10,7 +16,9 @@ import {
 } from '../src/lib/inspector.ts';
 import {
   FloatPlayDesktopBridge,
+  createDemoGames,
   createDemoPlaybackState,
+  type TauriApiAdapter,
 } from '../src/lib/ipc.ts';
 
 describe('IPC Bridge, state helpers & HUD visibility', () => {
@@ -141,5 +149,169 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     assert.equal(stepDelayMs(50, -100, -10000, 10000), -50);
     assert.equal(formatDelayMs(150), '+150 ms');
     assert.equal(getEqPresetBands('vocal').length, 10);
+  });
+
+  it('runs initTauri listeners and initial fetches concurrently without invoking list_game_processes at startup', async () => {
+    const invokedCommands: string[] = [];
+    const listenedEvents: string[] = [];
+    const deferredResolvers: Array<() => void> = [];
+
+    const hydratedState: PlaybackState = {
+      ...createInitialPlaybackState(),
+      idle: false,
+      paused: true,
+      timePosSec: 42,
+      durationSec: 600,
+    };
+    const hydratedBookmarks: Bookmark[] = [
+      {
+        id: 'bm-tauri-1',
+        mediaKey: 'tt999',
+        timeSec: 42,
+        label: 'Saved spot',
+        createdAt: '2026-12-01T00:00:00Z',
+      },
+    ];
+    const gameList: GameProcessInfo[] = createDemoGames();
+
+    const mockTauriApi: TauriApiAdapter = {
+      invoke: <T>(command: string): Promise<T> => {
+        invokedCommands.push(command);
+        return new Promise<T>((resolve) => {
+          deferredResolvers.push(() => {
+            if (command === 'get_playback_state') {
+              resolve(hydratedState as unknown as T);
+            } else if (command === 'get_bookmarks') {
+              resolve(hydratedBookmarks as unknown as T);
+            } else if (command === 'list_game_processes') {
+              resolve(gameList as unknown as T);
+            } else {
+              resolve(undefined as unknown as T);
+            }
+          });
+        });
+      },
+      listen: <T>(
+        event: string,
+        _handler: (event: { payload: T }) => void,
+      ): Promise<() => void> => {
+        listenedEvents.push(event);
+        return new Promise<() => void>((resolve) => {
+          deferredResolvers.push(() => resolve(() => undefined));
+        });
+      },
+    };
+
+    const bridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: mockTauriApi,
+    });
+
+    assert.deepEqual(bridge.getSnapshot().games, []);
+
+    const startPromise = bridge.start();
+    // Yield a microtask tick so all parallel calls inside initTauri() have started
+    await Promise.resolve();
+
+    // All 6 listeners + get_playback_state + get_bookmarks must be dispatched in parallel before any resolve
+    assert.equal(listenedEvents.length, 6);
+    assert.deepEqual(invokedCommands, ['get_playback_state', 'get_bookmarks']);
+    assert.equal(invokedCommands.includes('list_game_processes'), false);
+
+    // Resolve all pending startup promises
+    while (deferredResolvers.length > 0) {
+      deferredResolvers.shift()?.();
+    }
+    await startPromise;
+
+    assert.equal(invokedCommands.includes('list_game_processes'), false);
+    assert.equal(bridge.getSnapshot().mode, 'tauri');
+    assert.equal(bridge.getSnapshot().state.timePosSec, 42);
+    assert.equal(bridge.getSnapshot().bookmarks.length, 1);
+    assert.equal(bridge.getSnapshot().games.length, 0);
+
+    // Lazy game load (singleflight across concurrent calls)
+    const p1 = bridge.ensureGameProcessesLoaded();
+    const p2 = bridge.refreshGameProcesses();
+    assert.deepEqual(invokedCommands, [
+      'get_playback_state',
+      'get_bookmarks',
+      'list_game_processes',
+    ]);
+    while (deferredResolvers.length > 0) {
+      deferredResolvers.shift()?.();
+    }
+    const [res1, res2] = await Promise.all([p1, p2]);
+    assert.equal(res1.length, gameList.length);
+    assert.equal(res2.length, gameList.length);
+    assert.equal(bridge.getSnapshot().games.length, gameList.length);
+
+    // Subsequent ensureGameProcessesLoaded() returns cached games without re-invoking IPC
+    const cached = await bridge.ensureGameProcessesLoaded();
+    assert.equal(cached.length, gameList.length);
+    assert.equal(
+      invokedCommands.filter((c) => c === 'list_game_processes').length,
+      1,
+    );
+
+    // Explicit refreshGameProcesses() still re-queries OS processes on demand
+    const p3 = bridge.refreshGameProcesses();
+    while (deferredResolvers.length > 0) {
+      deferredResolvers.shift()?.();
+    }
+    await p3;
+    assert.equal(
+      invokedCommands.filter((c) => c === 'list_game_processes').length,
+      2,
+    );
+
+    bridge.dispose();
+  });
+
+  it('lazily loads game processes when opening Sync tab in Tauri mode', async () => {
+    const invokedCommands: string[] = [];
+    const gameList = createDemoGames();
+
+    const mockTauriApi: TauriApiAdapter = {
+      invoke: async <T>(command: string): Promise<T> => {
+        invokedCommands.push(command);
+        if (command === 'get_playback_state') {
+          return createInitialPlaybackState() as unknown as T;
+        }
+        if (command === 'get_bookmarks') {
+          return [] as unknown as T;
+        }
+        if (command === 'list_game_processes') {
+          return gameList as unknown as T;
+        }
+        return undefined as unknown as T;
+      },
+      listen: async () => () => undefined,
+    };
+
+    const bridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: mockTauriApi,
+    });
+
+    await bridge.start();
+    assert.equal(invokedCommands.includes('list_game_processes'), false);
+
+    // Switching to 'transform' tab does not trigger game process scan
+    bridge.setInspectorTab('transform');
+    await Promise.resolve();
+    assert.equal(invokedCommands.includes('list_game_processes'), false);
+
+    // Switching to 'sync' tab triggers lazy game process scan
+    bridge.setInspectorTab('sync');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(invokedCommands.includes('list_game_processes'), true);
+    assert.equal(bridge.getSnapshot().games.length, gameList.length);
+
+    bridge.dispose();
   });
 });

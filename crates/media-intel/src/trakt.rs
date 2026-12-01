@@ -310,9 +310,17 @@ impl TraktClient {
         Ok(Self { config, http })
     }
 
+    /// Creates a [`TraktClient`] reusing a shared `reqwest::Client`.
+    pub fn with_client(client: reqwest::Client, config: TraktConfig) -> Self {
+        Self {
+            config,
+            http: client,
+        }
+    }
+
     /// Creates a [`TraktClient`] reusing an existing `reqwest::Client`.
     pub fn with_http_client(config: TraktConfig, http: reqwest::Client) -> Self {
-        Self { config, http }
+        Self::with_client(http, config)
     }
 
     /// Returns a reference to the client's configuration.

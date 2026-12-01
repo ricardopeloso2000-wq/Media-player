@@ -100,11 +100,20 @@ export interface DesktopBridgeSnapshot {
   contextProfiles: ContextProfile[];
 }
 
+export interface TauriApiAdapter {
+  invoke: <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
+  listen: <T>(
+    event: string,
+    handler: (event: { payload: T }) => void,
+  ) => Promise<() => void>;
+}
+
 export interface BridgeOptions {
   enableWebSocket?: boolean;
   enableBroadcastSync?: boolean;
   seedDemoMedia?: boolean;
   wsUrl?: string;
+  tauriApi?: TauriApiAdapter;
 }
 
 interface TauriLikeWindow {
@@ -321,16 +330,22 @@ export class FloatPlayDesktopBridge {
   private unlistenTauri: Array<() => void> = [];
   private disposed = false;
   private started = false;
+  private gamesLoadedFromTauri = false;
+  private gameRefreshInFlight: Promise<GameProcessInfo[]> | null = null;
   private preMuteVolume = 100;
   private skippedSegmentIds = new Set<string>();
-  private readonly options: Required<BridgeOptions>;
+  private readonly options: Omit<Required<BridgeOptions>, 'tauriApi'> & {
+    tauriApi?: TauriApiAdapter;
+  };
 
   constructor(options: BridgeOptions = {}) {
+    const tauriActive = Boolean(options.tauriApi) || isTauriRuntime();
     this.options = {
-      enableWebSocket: options.enableWebSocket ?? !isTauriRuntime(),
+      enableWebSocket: options.enableWebSocket ?? !tauriActive,
       enableBroadcastSync: options.enableBroadcastSync ?? (typeof BroadcastChannel !== 'undefined'),
       seedDemoMedia: options.seedDemoMedia ?? true,
       wsUrl: options.wsUrl ?? FLOATPLAY_RPC_WS_URL,
+      tauriApi: options.tauriApi,
     };
 
     const initialState = this.options.seedDemoMedia
@@ -338,11 +353,11 @@ export class FloatPlayDesktopBridge {
       : createInitialPlaybackState();
 
     this.snapshot = {
-      mode: isTauriRuntime() ? 'tauri' : 'demo',
+      mode: tauriActive ? 'tauri' : 'demo',
       wsConnected: false,
       state: initialState,
       bookmarks: this.options.seedDemoMedia ? createDemoBookmarks() : [],
-      games: createDemoGames(),
+      games: tauriActive ? [] : createDemoGames(),
       alwaysOnTop: true,
       inspectorOpen: false,
       inspectorTab: 'speed',
@@ -360,6 +375,10 @@ export class FloatPlayDesktopBridge {
       trakt: { connected: false, pendingCode: null },
       contextProfiles: [],
     };
+  }
+
+  private isTauriActive(): boolean {
+    return Boolean(this.options.tauriApi) || isTauriRuntime();
   }
 
   getSnapshot(): DesktopBridgeSnapshot {
@@ -406,7 +425,7 @@ export class FloatPlayDesktopBridge {
       }
     }
 
-    if (isTauriRuntime()) {
+    if (this.isTauriActive()) {
       await this.initTauri();
       return;
     }
@@ -456,7 +475,7 @@ export class FloatPlayDesktopBridge {
     for (const listener of this.listeners) {
       listener(this.snapshot);
     }
-    if (broadcast && this.broadcast && !isTauriRuntime()) {
+    if (broadcast && this.broadcast && !this.isTauriActive()) {
       try {
         this.broadcast.postMessage({ type: 'sync', snapshot: this.snapshot });
       } catch {
@@ -474,10 +493,13 @@ export class FloatPlayDesktopBridge {
   }
 
   private async invokeTauri<T>(command: string, args?: Record<string, unknown>): Promise<T | null> {
-    if (!isTauriRuntime()) {
+    if (!this.isTauriActive()) {
       return null;
     }
     try {
+      if (this.options.tauriApi) {
+        return await this.options.tauriApi.invoke<T>(command, args);
+      }
       const { invoke } = await import('@tauri-apps/api/core');
       return await invoke<T>(command, args);
     } catch {
@@ -487,81 +509,91 @@ export class FloatPlayDesktopBridge {
 
   private async initTauri(): Promise<void> {
     try {
-      const { listen } = await import('@tauri-apps/api/event');
+      const listen = this.options.tauriApi
+        ? this.options.tauriApi.listen
+        : (await import('@tauri-apps/api/event')).listen;
 
-      const stateUnlisten = await listen<PlaybackState>('floatplay://state', (ev) => {
-        this.updateSnapshot((prev) => ({
-          ...prev,
-          mode: 'tauri',
-          state: ev.payload,
-        }), false);
-      });
-      this.unlistenTauri.push(stateUnlisten);
-
-      const timeUnlisten = await listen<{ timePosSec: number; durationSec?: number }>(
-        'floatplay://time-pos',
-        (ev) => {
-          this.updateSnapshot((prev) => ({
-            ...prev,
-            state: {
-              ...prev.state,
-              timePosSec: ev.payload.timePosSec,
-              durationSec: ev.payload.durationSec ?? prev.state.durationSec,
+      const [unlisteners, initial, bookmarks] = await Promise.all([
+        Promise.all([
+          listen<PlaybackState>('floatplay://state', (ev) => {
+            this.updateSnapshot((prev) => ({
+              ...prev,
+              mode: 'tauri',
+              state: ev.payload,
+            }), false);
+          }),
+          listen<{ timePosSec: number; durationSec?: number }>(
+            'floatplay://time-pos',
+            (ev) => {
+              this.updateSnapshot((prev) => ({
+                ...prev,
+                state: {
+                  ...prev.state,
+                  timePosSec: ev.payload.timePosSec,
+                  durationSec: ev.payload.durationSec ?? prev.state.durationSec,
+                },
+              }), false);
             },
-          }), false);
-        },
-      );
-      this.unlistenTauri.push(timeUnlisten);
+          ),
+          listen<RpcAuthPrompt>('floatplay://auth-required', (ev) => {
+            this.updateSnapshot((prev) => ({
+              ...prev,
+              authPrompt: ev.payload,
+            }), false);
+          }),
+          listen<SkipUndoToast>('floatplay://skip-toast', (ev) => {
+            this.updateSnapshot((prev) => ({
+              ...prev,
+              undoSkipToast: ev.payload,
+            }), false);
+          }),
+          listen<{ open: boolean; tab?: InspectorTabId }>(
+            'floatplay://inspector-changed',
+            (ev) => {
+              this.updateSnapshot((prev) => ({
+                ...prev,
+                inspectorOpen: ev.payload.open,
+                inspectorTab: ev.payload.tab ?? prev.inspectorTab,
+              }), false);
+              if (ev.payload.open && ev.payload.tab === 'sync') {
+                void this.ensureGameProcessesLoaded();
+              }
+            },
+          ),
+          listen<Bookmark[]>('floatplay://bookmarks-changed', (ev) => {
+            this.updateSnapshot((prev) => ({
+              ...prev,
+              bookmarks: ev.payload,
+            }), false);
+          }),
+        ]),
+        this.invokeTauri<PlaybackState>('get_playback_state'),
+        this.invokeTauri<Bookmark[]>('get_bookmarks'),
+      ]);
 
-      const authUnlisten = await listen<RpcAuthPrompt>('floatplay://auth-required', (ev) => {
-        this.updateSnapshot((prev) => ({
-          ...prev,
-          authPrompt: ev.payload,
-        }), false);
-      });
-      this.unlistenTauri.push(authUnlisten);
+      if (this.disposed) {
+        for (const unlisten of unlisteners) {
+          try {
+            unlisten();
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
 
-      const skipToastUnlisten = await listen<SkipUndoToast>('floatplay://skip-toast', (ev) => {
-        this.updateSnapshot((prev) => ({
-          ...prev,
-          undoSkipToast: ev.payload,
-        }), false);
-      });
-      this.unlistenTauri.push(skipToastUnlisten);
+      this.unlistenTauri.push(...unlisteners);
 
-      const inspectorUnlisten = await listen<{ open: boolean; tab?: InspectorTabId }>(
-        'floatplay://inspector-changed',
-        (ev) => {
-          this.updateSnapshot((prev) => ({
+      if (initial || bookmarks) {
+        this.updateSnapshot(
+          (prev) => ({
             ...prev,
-            inspectorOpen: ev.payload.open,
-            inspectorTab: ev.payload.tab ?? prev.inspectorTab,
-          }), false);
-        },
-      );
-      this.unlistenTauri.push(inspectorUnlisten);
-
-      const bookmarksUnlisten = await listen<Bookmark[]>('floatplay://bookmarks-changed', (ev) => {
-        this.updateSnapshot((prev) => ({
-          ...prev,
-          bookmarks: ev.payload,
-        }), false);
-      });
-      this.unlistenTauri.push(bookmarksUnlisten);
-
-      const initial = await this.invokeTauri<PlaybackState>('get_playback_state');
-      if (initial) {
-        this.updateSnapshot((prev) => ({ ...prev, state: initial }), false);
-      }
-
-      const bookmarks = await this.invokeTauri<Bookmark[]>('get_bookmarks');
-      if (bookmarks) {
-        this.updateSnapshot((prev) => ({ ...prev, bookmarks }), false);
-      }
-
-      const games = await this.invokeTauri<GameProcessInfo[]>('list_game_processes');
-      if (games) {
-        this.updateSnapshot((prev) => ({ ...prev, games }), false);
+            mode: 'tauri',
+            state: initial ?? prev.state,
+            bookmarks: bookmarks ?? prev.bookmarks,
+          }),
+          false,
+        );
       }
     } catch {
       // If Tauri APIs fail, keep existing snapshot gracefully.
@@ -1062,26 +1094,30 @@ export class FloatPlayDesktopBridge {
   }
 
   async setAlwaysOnTop(alwaysOnTop: boolean): Promise<void> {
-    if (isTauriRuntime()) {
+    if (this.isTauriActive()) {
       await this.invokeTauri('set_always_on_top', { alwaysOnTop });
-      try {
-        const { getCurrentWindow } = await import('@tauri-apps/api/window');
-        await getCurrentWindow().setAlwaysOnTop(alwaysOnTop);
-      } catch {
-        // ignore if handled by Rust command
+      if (isTauriRuntime()) {
+        try {
+          const { getCurrentWindow } = await import('@tauri-apps/api/window');
+          await getCurrentWindow().setAlwaysOnTop(alwaysOnTop);
+        } catch {
+          // ignore if handled by Rust command
+        }
       }
     }
     this.updateSnapshot((prev) => ({ ...prev, alwaysOnTop }));
   }
 
   async closeOverlayWindow(): Promise<void> {
-    if (isTauriRuntime()) {
-      try {
-        const { getCurrentWindow } = await import('@tauri-apps/api/window');
-        await getCurrentWindow().close();
-        return;
-      } catch {
-        // fallback to closeMedia
+    if (this.isTauriActive()) {
+      if (isTauriRuntime()) {
+        try {
+          const { getCurrentWindow } = await import('@tauri-apps/api/window');
+          await getCurrentWindow().close();
+          return;
+        } catch {
+          // fallback to closeMedia
+        }
       }
     }
     await this.closeMedia();
@@ -1090,7 +1126,7 @@ export class FloatPlayDesktopBridge {
   async toggleInspector(open?: boolean, tab?: InspectorTabId): Promise<void> {
     const targetOpen = open ?? !this.snapshot.inspectorOpen;
     const targetTab = tab ?? this.snapshot.inspectorTab;
-    if (isTauriRuntime()) {
+    if (this.isTauriActive()) {
       await this.invokeTauri('toggle_inspector', {
         open: targetOpen,
         tab: targetTab,
@@ -1101,10 +1137,16 @@ export class FloatPlayDesktopBridge {
       inspectorOpen: targetOpen,
       inspectorTab: targetTab,
     }));
+    if (targetOpen && targetTab === 'sync') {
+      void this.ensureGameProcessesLoaded();
+    }
   }
 
   setInspectorTab(tab: InspectorTabId): void {
     this.updateSnapshot((prev) => ({ ...prev, inspectorTab: tab }));
+    if (tab === 'sync') {
+      void this.ensureGameProcessesLoaded();
+    }
   }
 
   async selectTrack(trackType: TrackType, trackId: number | null): Promise<void> {
@@ -1462,7 +1504,7 @@ export class FloatPlayDesktopBridge {
   }
 
   async disconnectTrakt(): Promise<void> {
-    if (isTauriRuntime()) {
+    if (this.isTauriActive()) {
       await this.invokeTauri('disconnect_trakt');
     }
     this.updateSnapshot((prev) => ({
@@ -1471,17 +1513,37 @@ export class FloatPlayDesktopBridge {
     }));
   }
 
-  async refreshGameProcesses(): Promise<GameProcessInfo[]> {
-    if (isTauriRuntime()) {
-      const list = await this.invokeTauri<GameProcessInfo[]>('list_game_processes');
-      if (list) {
-        this.updateSnapshot((prev) => ({ ...prev, games: list }));
-        return list;
-      }
+  async ensureGameProcessesLoaded(): Promise<GameProcessInfo[]> {
+    if (!this.isTauriActive() || this.gamesLoadedFromTauri) {
+      return this.snapshot.games;
     }
-    const demo = createDemoGames();
-    this.updateSnapshot((prev) => ({ ...prev, games: demo }));
-    return demo;
+    return this.refreshGameProcesses();
+  }
+
+  async refreshGameProcesses(): Promise<GameProcessInfo[]> {
+    if (this.gameRefreshInFlight) {
+      return this.gameRefreshInFlight;
+    }
+
+    const run = async (): Promise<GameProcessInfo[]> => {
+      if (this.isTauriActive()) {
+        const list = await this.invokeTauri<GameProcessInfo[]>('list_game_processes');
+        if (list) {
+          this.gamesLoadedFromTauri = true;
+          this.updateSnapshot((prev) => ({ ...prev, games: list }));
+          return list;
+        }
+        return this.snapshot.games;
+      }
+      const demo = createDemoGames();
+      this.updateSnapshot((prev) => ({ ...prev, games: demo }));
+      return demo;
+    };
+
+    this.gameRefreshInFlight = run().finally(() => {
+      this.gameRefreshInFlight = null;
+    });
+    return this.gameRefreshInFlight;
   }
 
   async attachToGame(pid: number): Promise<{ ok: boolean; error?: string }> {
@@ -1496,7 +1558,7 @@ export class FloatPlayDesktopBridge {
       };
     }
 
-    if (isTauriRuntime()) {
+    if (this.isTauriActive()) {
       const next = await this.invokeTauri<PlaybackState>('attach_game_overlay', { pid });
       if (next) {
         this.updateSnapshot((prev) => ({
@@ -1522,7 +1584,7 @@ export class FloatPlayDesktopBridge {
   }
 
   async detachFromGame(): Promise<void> {
-    if (isTauriRuntime()) {
+    if (this.isTauriActive()) {
       const next = await this.invokeTauri<PlaybackState>('detach_game_overlay');
       if (next) {
         this.updateSnapshot((prev) => ({

@@ -1,10 +1,12 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use mpv_bridge::types::{ChapterInfo, OpenMediaPayload, SubtitleInput, SubtitleSource};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
+use tokio::sync::watch;
 use url::Url;
 use uuid::Uuid;
 
@@ -15,8 +17,61 @@ pub const YTDLP_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
 
 const DEFAULT_EXTRACT_TIMEOUT_SECS: u64 = 30;
+/// Maximum number of resolved `yt-dlp` extraction entries retained in memory.
+pub const YTDLP_CACHE_MAX_ENTRIES: usize = 64;
+/// Default in-memory TTL for VOD `yt-dlp` extractions (5 minutes).
+pub const YTDLP_DEFAULT_CACHE_TTL: Duration = Duration::from_secs(300);
+/// Short in-memory TTL for live stream `yt-dlp` extractions (15 seconds).
+pub const YTDLP_LIVE_CACHE_TTL: Duration = Duration::from_secs(15);
+
 const SUBTITLE_EXT_PRIORITY: &[&str] = &["ass", "ssa", "srt", "vtt", "lrc", "ttml"];
 const SKIPPED_SUBTITLE_EXTS: &[&str] = &["json3", "srv1", "srv2", "srv3"];
+const DIRECT_STREAM_SCHEMES: &[&str] =
+    &["file", "rtsp", "rtmp", "rtmps", "srt", "udp", "mms", "mmsh"];
+const DIRECT_MEDIA_EXTENSIONS: &[&str] = &[
+    ".m3u8", ".m3u", ".mpd", ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m2ts",
+    ".flv", ".mp3", ".flac", ".ogg", ".opus", ".aac", ".m4a", ".wav",
+];
+const STREMIO_EXCLUDED_PATH_PREFIXES: &[&str] = &["/stats", "/settings", "/subtitles", "/thumb"];
+
+/// Returns `true` when `raw_url` points directly to a playable stream, file, manifest, or local
+/// Stremio stream endpoint and should bypass `yt-dlp` subprocess extraction completely.
+pub fn is_direct_stream_url(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if DIRECT_STREAM_SCHEMES.contains(&scheme.as_str()) {
+        return true;
+    }
+
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
+
+    let path_lower = parsed.path().to_ascii_lowercase();
+
+    if let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) {
+        if (host == "127.0.0.1" || host == "localhost") && parsed.port() == Some(11470) {
+            let is_excluded_prefix = STREMIO_EXCLUDED_PATH_PREFIXES
+                .iter()
+                .any(|prefix| path_lower.starts_with(prefix));
+            if !is_excluded_prefix && !path_lower.ends_with(".json") && path_lower.len() > 1 {
+                return true;
+            }
+        }
+    }
+
+    DIRECT_MEDIA_EXTENSIONS
+        .iter()
+        .any(|ext| path_lower.ends_with(ext))
+}
 
 /// Platform-specific `yt-dlp` binary filename (`yt-dlp.exe` on Windows, `yt-dlp` elsewhere).
 pub fn ytdlp_binary_name() -> &'static str {
@@ -205,13 +260,98 @@ impl YtDlpMediaInfo {
     }
 }
 
-/// Manages `yt-dlp` discovery, GitHub updates in `<app_data>/bin`, and single-item extraction.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ExtractCacheKey {
+    url: String,
+    headers: BTreeMap<String, String>,
+}
+
+impl ExtractCacheKey {
+    fn new(url: &str, headers: Option<&BTreeMap<String, String>>) -> Self {
+        Self {
+            url: url.trim().to_string(),
+            headers: headers.cloned().unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedExtractEntry {
+    info: YtDlpMediaInfo,
+    inserted_at: Instant,
+    last_accessed: Instant,
+    ttl: Duration,
+}
+
+#[derive(Debug, Clone)]
+enum SharedExtractError {
+    NotFound(String),
+    ExecutionFailed { code: Option<i32>, stderr: String },
+    ParseError(String),
+    Other(String),
+}
+
+impl SharedExtractError {
+    fn from_rpc(err: &LocalRpcError) -> Self {
+        match err {
+            LocalRpcError::YtDlpNotFound(msg) => Self::NotFound(msg.clone()),
+            LocalRpcError::YtDlpExecutionFailed { code, stderr } => Self::ExecutionFailed {
+                code: *code,
+                stderr: stderr.clone(),
+            },
+            LocalRpcError::YtDlpParseError(msg) => Self::ParseError(msg.clone()),
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    fn into_rpc(self) -> LocalRpcError {
+        match self {
+            Self::NotFound(msg) => LocalRpcError::YtDlpNotFound(msg),
+            Self::ExecutionFailed { code, stderr } => {
+                LocalRpcError::YtDlpExecutionFailed { code, stderr }
+            }
+            Self::ParseError(msg) => LocalRpcError::YtDlpParseError(msg),
+            Self::Other(msg) => LocalRpcError::YtDlpExecutionFailed {
+                code: None,
+                stderr: msg,
+            },
+        }
+    }
+}
+
+type SharedExtractOutcome = Result<YtDlpMediaInfo, SharedExtractError>;
+type InFlightMap = HashMap<ExtractCacheKey, watch::Receiver<Option<SharedExtractOutcome>>>;
+
+struct InFlightGuard {
+    key: ExtractCacheKey,
+    in_flight: Arc<Mutex<InFlightMap>>,
+    armed: bool,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut guard) = self.in_flight.lock() {
+                guard.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Manages `yt-dlp` discovery, GitHub updates in `<app_data>/bin`, and single-item extraction
+/// with cached binary lookup, bounded TTL caching, and singleflight request deduplication.
 #[derive(Debug, Clone)]
 pub struct YtDlpManager {
     app_data_dir: Option<PathBuf>,
     explicit_binary_path: Option<PathBuf>,
     release_api_url: String,
     extract_timeout: Duration,
+    cache_ttl: Duration,
+    live_cache_ttl: Duration,
+    cache_max_entries: usize,
+    cached_binary: Arc<RwLock<Option<PathBuf>>>,
+    extract_cache: Arc<Mutex<HashMap<ExtractCacheKey, CachedExtractEntry>>>,
+    in_flight: Arc<Mutex<InFlightMap>>,
 }
 
 impl Default for YtDlpManager {
@@ -221,6 +361,12 @@ impl Default for YtDlpManager {
             explicit_binary_path: None,
             release_api_url: YTDLP_LATEST_RELEASE_API.to_string(),
             extract_timeout: Duration::from_secs(DEFAULT_EXTRACT_TIMEOUT_SECS),
+            cache_ttl: YTDLP_DEFAULT_CACHE_TTL,
+            live_cache_ttl: YTDLP_LIVE_CACHE_TTL,
+            cache_max_entries: YTDLP_CACHE_MAX_ENTRIES,
+            cached_binary: Arc::new(RwLock::new(None)),
+            extract_cache: Arc::new(Mutex::new(HashMap::new())),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -242,6 +388,7 @@ impl YtDlpManager {
     /// Overrides the `yt-dlp` executable path explicitly.
     pub fn with_binary_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.explicit_binary_path = Some(path.into());
+        self.cached_binary = Arc::new(RwLock::new(None));
         self
     }
 
@@ -257,12 +404,66 @@ impl YtDlpManager {
         self
     }
 
-    /// Resolves the active `yt-dlp` binary path, if present on disk.
+    /// Overrides the in-memory VOD extraction cache TTL (pass `Duration::ZERO` to disable).
+    pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.cache_ttl = ttl;
+        self
+    }
+
+    /// Overrides the short TTL used for live streams (`is_live == true`).
+    pub fn with_live_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.live_cache_ttl = ttl;
+        self
+    }
+
+    /// Overrides the maximum bounded extract cache entry count.
+    pub fn with_cache_max_entries(mut self, max_entries: usize) -> Self {
+        self.cache_max_entries = max_entries;
+        self
+    }
+
+    /// Returns the number of currently stored entries in the extract cache.
+    pub fn cache_len(&self) -> usize {
+        self.extract_cache
+            .lock()
+            .map(|guard| guard.len())
+            .unwrap_or(0)
+    }
+
+    /// Clears both the extract TTL cache and cached binary path.
+    pub fn clear_cache(&self) {
+        if let Ok(mut guard) = self.extract_cache.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.cached_binary.write() {
+            *guard = None;
+        }
+    }
+
+    /// Resolves the active `yt-dlp` binary path using an in-memory cache with re-probe fallback.
     pub fn locate_binary(&self) -> Option<PathBuf> {
-        find_ytdlp_binary(
+        if let Some(explicit) = self.explicit_binary_path.as_deref() {
+            if explicit.is_file() {
+                return Some(explicit.to_path_buf());
+            }
+        }
+
+        if let Ok(guard) = self.cached_binary.read() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.is_file() {
+                    return Some(cached.clone());
+                }
+            }
+        }
+
+        let found = find_ytdlp_binary(
             self.explicit_binary_path.as_deref(),
             self.app_data_dir.as_deref(),
-        )
+        );
+        if let Ok(mut guard) = self.cached_binary.write() {
+            *guard = found.clone();
+        }
+        found
     }
 
     /// Downloads/updates `yt-dlp` from GitHub Releases into `<app_data>/bin/yt-dlp(.exe)`.
@@ -338,6 +539,9 @@ impl YtDlpManager {
         }
 
         tokio::fs::rename(&tmp_path, &dest_path).await?;
+        if let Ok(mut guard) = self.cached_binary.write() {
+            *guard = Some(dest_path.clone());
+        }
 
         Ok(YtDlpUpdateInfo {
             binary_path: dest_path,
@@ -348,8 +552,121 @@ impl YtDlpManager {
         })
     }
 
-    /// Invokes `yt-dlp --dump-single-json --no-playlist` to extract playable stream URLs and metadata.
+    fn get_cached(&self, key: &ExtractCacheKey) -> Option<YtDlpMediaInfo> {
+        let mut guard = self.extract_cache.lock().ok()?;
+        let now = Instant::now();
+        if let Some(entry) = guard.get_mut(key) {
+            if now.saturating_duration_since(entry.inserted_at) < entry.ttl {
+                entry.last_accessed = now;
+                return Some(entry.info.clone());
+            }
+            guard.remove(key);
+        }
+        None
+    }
+
+    fn put_cached(&self, key: ExtractCacheKey, info: &YtDlpMediaInfo) {
+        let ttl = if info.is_live {
+            self.live_cache_ttl
+        } else {
+            self.cache_ttl
+        };
+        if ttl.is_zero() || self.cache_max_entries == 0 {
+            return;
+        }
+
+        if let Ok(mut guard) = self.extract_cache.lock() {
+            let now = Instant::now();
+            guard.retain(|_, entry| now.saturating_duration_since(entry.inserted_at) < entry.ttl);
+
+            while guard.len() >= self.cache_max_entries && !guard.contains_key(&key) {
+                let oldest_key = guard
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_accessed)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest_key {
+                    guard.remove(&k);
+                } else {
+                    break;
+                }
+            }
+
+            guard.insert(
+                key,
+                CachedExtractEntry {
+                    info: info.clone(),
+                    inserted_at: now,
+                    last_accessed: now,
+                    ttl,
+                },
+            );
+        }
+    }
+
+    /// Invokes `yt-dlp --dump-single-json --no-playlist` with bounded TTL caching and
+    /// singleflight coalescing across concurrent identical requests.
     pub async fn extract(
+        &self,
+        url: &str,
+        headers: Option<&BTreeMap<String, String>>,
+    ) -> Result<YtDlpMediaInfo, LocalRpcError> {
+        let key = ExtractCacheKey::new(url, headers);
+        if let Some(cached) = self.get_cached(&key) {
+            return Ok(cached);
+        }
+
+        let (leader_tx, mut follower_rx) = {
+            let mut guard = self
+                .in_flight
+                .lock()
+                .expect("ytdlp in_flight mutex poisoned");
+            if let Some(rx) = guard.get(&key) {
+                (None, Some(rx.clone()))
+            } else {
+                let (tx, rx) = watch::channel(None);
+                guard.insert(key.clone(), rx);
+                (Some(tx), None)
+            }
+        };
+
+        if let Some(mut rx) = follower_rx.take() {
+            let outcome = match rx.wait_for(|v| v.is_some()).await {
+                Ok(guard) => Some(guard.as_ref().expect("wait_for guarantees Some").clone()),
+                Err(_) => None,
+            };
+            return match outcome {
+                Some(res) => res.map_err(SharedExtractError::into_rpc),
+                None => self.extract_uncached(url, headers).await,
+            };
+        }
+
+        let tx = leader_tx.expect("leader branch guarantees Some(tx)");
+        let mut cleanup = InFlightGuard {
+            key: key.clone(),
+            in_flight: Arc::clone(&self.in_flight),
+            armed: true,
+        };
+
+        let result = self.extract_uncached(url, headers).await;
+        if let Ok(ref info) = result {
+            self.put_cached(key.clone(), info);
+        }
+
+        if let Ok(mut guard) = self.in_flight.lock() {
+            guard.remove(&key);
+        }
+        cleanup.armed = false;
+
+        let shared_outcome = match &result {
+            Ok(info) => Ok(info.clone()),
+            Err(err) => Err(SharedExtractError::from_rpc(err)),
+        };
+        let _ = tx.send(Some(shared_outcome));
+
+        result
+    }
+
+    async fn extract_uncached(
         &self,
         url: &str,
         headers: Option<&BTreeMap<String, String>>,
@@ -364,6 +681,11 @@ impl YtDlpManager {
         cmd.arg("--dump-single-json")
             .arg("--no-playlist")
             .arg("--no-warnings")
+            .arg("--ignore-config")
+            .arg("--no-cache-dir")
+            .arg("--skip-download")
+            .arg("--socket-timeout")
+            .arg("10")
             .arg("--format")
             .arg("bv*+ba/b");
 
@@ -1049,5 +1371,255 @@ mod tests {
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    #[test]
+    fn classifies_direct_stream_urls_and_measures_latency() {
+        let direct_cases = [
+            "file:///C:/Movies/sample.mkv",
+            "rtsp://cam.example.com/live",
+            "rtmp://ingest.example.com/app/stream",
+            "rtmps://ingest.example.com/app/stream",
+            "srt://relay.example.com:9000",
+            "udp://@239.0.0.1:1234",
+            "mms://legacy.example.com/feed",
+            "mmsh://legacy.example.com/feed",
+            "http://127.0.0.1:11470/0123456789abcdef/0",
+            "http://localhost:11470/abcdef/1?tr=udp://tracker",
+            "https://cdn.example.com/master.m3u8?token=abc#t=10",
+            "https://cdn.example.com/list.M3U",
+            "https://cdn.example.com/manifest.mpd",
+            "https://cdn.example.com/movie.mp4",
+            "https://cdn.example.com/clip.m4v",
+            "https://cdn.example.com/episode.mkv",
+            "https://cdn.example.com/video.webm",
+            "https://cdn.example.com/trailer.mov",
+            "https://cdn.example.com/archive.avi",
+            "https://cdn.example.com/segment.ts",
+            "https://cdn.example.com/bluray.m2ts",
+            "https://cdn.example.com/legacy.flv",
+            "https://cdn.example.com/track.mp3",
+            "https://cdn.example.com/lossless.flac",
+            "https://cdn.example.com/audio.ogg",
+            "https://cdn.example.com/voice.opus",
+            "https://cdn.example.com/music.aac",
+            "https://cdn.example.com/podcast.m4a",
+            "https://cdn.example.com/sound.wav",
+        ];
+        for url in direct_cases {
+            assert!(is_direct_stream_url(url), "expected direct stream: {url}");
+        }
+
+        let non_direct_cases = [
+            "",
+            "not a url",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ",
+            "https://vimeo.com/123456789",
+            "https://www.twitch.tv/somechannel",
+            "http://127.0.0.1:11470/stats.json",
+            "http://127.0.0.1:11470/stats",
+            "http://localhost:11470/settings",
+            "http://127.0.0.1:11470/subtitles.vtt?from=1",
+            "http://127.0.0.1:11470/thumb/abc",
+            "http://127.0.0.1:11470/info.json",
+            "https://example.com/folder.mp4/",
+        ];
+        for url in non_direct_cases {
+            assert!(
+                !is_direct_stream_url(url),
+                "expected non-direct page/metadata URL: {url}"
+            );
+        }
+
+        let start = Instant::now();
+        let mut hits = 0usize;
+        for _ in 0..1000 {
+            if is_direct_stream_url("https://cdn.example.com/live/master.m3u8?token=xyz") {
+                hits += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(hits, 1000);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "1000x is_direct_stream_url took {elapsed:?}"
+        );
+        eprintln!(
+            "[bench][local-rpc] is_direct_stream_url 1000x total={:.3}ms (avg={:.3}us/url)",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1_000.0,
+        );
+    }
+
+    #[tokio::test]
+    async fn ytdlp_ttl_cache_singleflight_and_binary_cache_work() {
+        let dir =
+            std::env::temp_dir().join(format!("floatplay_ytdlp_opt_{}", Uuid::new_v4().simple()));
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let fixture_path = dir.join("fixture.json");
+        let args_log_path = dir.join("invocations.log");
+        std::fs::write(
+            &fixture_path,
+            r#"{
+                "id": "dQw4w9WgXcQ",
+                "title": "Cached Extraction Video",
+                "extractor_key": "Youtube",
+                "webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "is_live": false,
+                "url": "https://rr1.googlevideo.com/cached.mp4",
+                "chapters": [
+                    { "title": "Intro", "start_time": 0.0, "end_time": 12.0 }
+                ],
+                "subtitles": {
+                    "en": [{ "ext": "vtt", "url": "https://subs.example/en.vtt", "name": "English" }]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        #[cfg(windows)]
+        let script_path = {
+            let p = bin_dir.join("yt-dlp.cmd");
+            let body = format!(
+                "@echo off\r\necho %*>>\"{}\"\r\ntype \"{}\"\r\n",
+                args_log_path.display(),
+                fixture_path.display()
+            );
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let script_path = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = bin_dir.join("yt-dlp");
+            let body = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nsleep 0.03\ncat \"{}\"\n",
+                args_log_path.display(),
+                fixture_path.display()
+            );
+            std::fs::write(&p, body).unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let manager = YtDlpManager::new(&dir);
+        assert_eq!(
+            manager.locate_binary().as_deref(),
+            Some(script_path.as_path())
+        );
+        // Cached binary path remains valid on repeated calls.
+        assert_eq!(
+            manager.locate_binary().as_deref(),
+            Some(script_path.as_path())
+        );
+
+        // 1. Cold extract spawns yt-dlp once with fast CLI flags and preserves chapters/subs.
+        let t_cold = Instant::now();
+        let cold = manager
+            .extract("https://www.youtube.com/watch?v=dQw4w9WgXcQ", None)
+            .await
+            .unwrap();
+        let cold_elapsed = t_cold.elapsed();
+        assert_eq!(cold.video_url, "https://rr1.googlevideo.com/cached.mp4");
+        assert_eq!(cold.chapters.len(), 1);
+        assert_eq!(cold.subtitles.len(), 1);
+        assert_eq!(manager.cache_len(), 1);
+
+        let args_log = std::fs::read_to_string(&args_log_path).unwrap();
+        let first_invocations = args_log.lines().count();
+        assert_eq!(first_invocations, 1);
+        assert!(args_log.contains("--ignore-config"));
+        assert!(args_log.contains("--no-cache-dir"));
+        assert!(args_log.contains("--skip-download"));
+        assert!(args_log.contains("--socket-timeout 10"));
+
+        // 2. Warm TTL cache hit completes in < 5ms (typically < 1ms) with 0 subprocess spawns.
+        let t_warm = Instant::now();
+        let warm = manager
+            .extract("https://www.youtube.com/watch?v=dQw4w9WgXcQ", None)
+            .await
+            .unwrap();
+        let warm_elapsed = t_warm.elapsed();
+        assert_eq!(warm, cold);
+        assert!(
+            warm_elapsed < Duration::from_millis(5),
+            "warm cache hit took {warm_elapsed:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&args_log_path)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        // 3. 4x concurrent identical extractions coalesce via singleflight to 1 subprocess.
+        let sf_url = "https://www.youtube.com/watch?v=singleflight";
+        let (r1, r2, r3, r4) = tokio::join!(
+            manager.extract(sf_url, None),
+            manager.extract(sf_url, None),
+            manager.extract(sf_url, None),
+            manager.extract(sf_url, None),
+        );
+        let r1 = r1.unwrap();
+        assert_eq!(r1, r2.unwrap());
+        assert_eq!(r1, r3.unwrap());
+        assert_eq!(r1, r4.unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&args_log_path)
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+
+        // 4. Live stream short TTL expires promptly.
+        std::fs::write(
+            &fixture_path,
+            r#"{
+                "id": "liveStream1",
+                "title": "Live Feed",
+                "is_live": true,
+                "url": "https://cdn.example/live.m3u8"
+            }"#,
+        )
+        .unwrap();
+        let live_mgr = YtDlpManager::new(&dir).with_live_cache_ttl(Duration::from_millis(20));
+        let _ = live_mgr
+            .extract("https://www.youtube.com/watch?v=liveStream1", None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let _ = live_mgr
+            .extract("https://www.youtube.com/watch?v=liveStream1", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&args_log_path)
+                .unwrap()
+                .lines()
+                .count(),
+            4
+        );
+
+        // 5. Bounded cache eviction respects cache_max_entries.
+        let bounded = YtDlpManager::new(&dir).with_cache_max_entries(2);
+        bounded.put_cached(ExtractCacheKey::new("https://a", None), &cold);
+        bounded.put_cached(ExtractCacheKey::new("https://b", None), &cold);
+        bounded.put_cached(ExtractCacheKey::new("https://c", None), &cold);
+        assert_eq!(bounded.cache_len(), 2);
+
+        eprintln!(
+            "[bench][local-rpc] ytdlp mock extract: cold={:.3}ms, warm_ttl_hit={:.3}ms",
+            cold_elapsed.as_secs_f64() * 1000.0,
+            warm_elapsed.as_secs_f64() * 1000.0,
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

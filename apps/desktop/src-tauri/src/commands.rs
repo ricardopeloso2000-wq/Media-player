@@ -27,6 +27,13 @@ pub async fn get_playback_state(state: State<'_, Arc<AppState>>) -> Result<Playb
 }
 
 #[tauri::command]
+pub async fn mark_ui_ready(state: State<'_, Arc<AppState>>) -> Result<f64, String> {
+    let ms = state.startup_timer.mark("t_ui_interactive_ms");
+    state.startup_timer.emit_summary("ui_ready");
+    Ok(ms)
+}
+
+#[tauri::command]
 pub async fn open_media(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -343,11 +350,14 @@ pub async fn add_bookmark(
         created_at: String::new(),
     };
 
-    {
+    let (save_path, save_bytes) = {
         let mut store = state.profile_store.lock().await;
         store.add_bookmark(bookmark.clone());
-        store.save_async().await.map_err(|e| e.to_string())?;
-    }
+        store.prepare_save_bytes().map_err(|e| e.to_string())?
+    };
+    media_intel::write_snapshot_bytes_async(save_path, save_bytes)
+        .await
+        .map_err(|e| e.to_string())?;
 
     emit_bookmarks_changed(Some(&app), &state).await;
     Ok(bookmark)
@@ -359,11 +369,14 @@ pub async fn remove_bookmark(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<(), String> {
-    {
+    let (save_path, save_bytes) = {
         let mut store = state.profile_store.lock().await;
         store.remove_bookmark(&id);
-        store.save_async().await.map_err(|e| e.to_string())?;
-    }
+        store.prepare_save_bytes().map_err(|e| e.to_string())?
+    };
+    media_intel::write_snapshot_bytes_async(save_path, save_bytes)
+        .await
+        .map_err(|e| e.to_string())?;
     emit_bookmarks_changed(Some(&app), &state).await;
     Ok(())
 }

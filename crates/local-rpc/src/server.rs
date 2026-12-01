@@ -28,7 +28,7 @@ use crate::auth::{
 };
 use crate::error::LocalRpcError;
 use crate::uri::{validate_open_media_payload, FLOATPLAY_RPC_HOST, FLOATPLAY_RPC_PORT};
-use crate::ytdlp::{YtDlpManager, YtDlpMediaInfo};
+use crate::ytdlp::{is_direct_stream_url, YtDlpManager, YtDlpMediaInfo};
 
 const RPC_BROADCAST_CAPACITY: usize = 256;
 
@@ -1442,7 +1442,7 @@ async fn dispatch_open_media(
 ) -> Result<(), LocalRpcError> {
     validate_open_media_payload(&payload, false)?;
 
-    if resolve_with_ytdlp {
+    if resolve_with_ytdlp && !is_direct_stream_url(&payload.url) {
         let resolved = state
             .ytdlp
             .extract(&payload.url, payload.headers.as_ref())
@@ -2317,5 +2317,105 @@ mod tests {
             }
             other => panic!("expected Wrapped, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn direct_stream_urls_bypass_ytdlp_in_http_and_ws_with_fast_dispatch() {
+        let missing_bin = std::env::temp_dir().join(format!(
+            "floatplay_nonexistent_ytdlp_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let engine = Arc::new(MockMpvEngine::new());
+        let bridge: Arc<dyn PlayerControlBridge> =
+            Arc::new(EngineBridgeAdapter::new(engine.clone()));
+        let auth_store = OriginAuthStore::in_memory(
+            AuthConfig::default().with_paired_extension_token("fast-tok"),
+        );
+        // Point YtDlpManager at a nonexistent binary so any yt-dlp invocation would fail.
+        let ytdlp = Arc::new(YtDlpManager::system_only().with_binary_path(&missing_bin));
+
+        let handle = spawn_rpc_server(RpcServerConfig::for_testing(), bridge, auth_store, ytdlp)
+            .await
+            .unwrap();
+
+        let client = reqwest::Client::new();
+        let t_http = std::time::Instant::now();
+        let http_resp = client
+            .post(format!("{}/v1/open", handle.http_url()))
+            .header("x-floatplay-token", "fast-tok")
+            .json(&serde_json::json!({
+                "url": "https://cdn.example.com/live/master.m3u8?token=abc",
+                "title": "HLS Direct Stream",
+                "resolveWithYtdlp": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        let http_elapsed = t_http.elapsed();
+        assert_eq!(http_resp.status(), StatusCode::OK);
+        assert_eq!(
+            engine.state().await.media.as_ref().unwrap().url,
+            "https://cdn.example.com/live/master.m3u8?token=abc"
+        );
+        assert!(
+            http_elapsed < Duration::from_millis(500),
+            "HTTP direct stream dispatch took {http_elapsed:?}"
+        );
+
+        let mut ws = WsTestClient::connect(handle.addr(), None, Some("fast-tok"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            ws.recv_event().await,
+            RpcEvent::Ready {
+                authenticated: true,
+                ..
+            }
+        ));
+
+        let t_ws = std::time::Instant::now();
+        ws.send_request(&RpcRequest::OpenMedia {
+            request_id: Some("stremio-direct".to_string()),
+            payload: OpenMediaPayload {
+                url: "http://127.0.0.1:11470/0123456789abcdef0123456789abcdef01234567/0"
+                    .to_string(),
+                title: Some("Stremio Stream".to_string()),
+                ..Default::default()
+            },
+            resolve_with_ytdlp: Some(true),
+        })
+        .await;
+
+        let mut acked = false;
+        for _ in 0..8 {
+            if let RpcEvent::Ack {
+                request_id,
+                ok: true,
+            } = ws.recv_event().await
+            {
+                if request_id == "stremio-direct" {
+                    acked = true;
+                    break;
+                }
+            }
+        }
+        let ws_elapsed = t_ws.elapsed();
+        assert!(acked);
+        assert_eq!(
+            engine.state().await.media.as_ref().unwrap().url,
+            "http://127.0.0.1:11470/0123456789abcdef0123456789abcdef01234567/0"
+        );
+        assert!(
+            ws_elapsed < Duration::from_millis(500),
+            "WS direct stream dispatch took {ws_elapsed:?}"
+        );
+
+        eprintln!(
+            "[bench][local-rpc] direct-stream bypass dispatch: http={:.3}ms, ws={:.3}ms",
+            http_elapsed.as_secs_f64() * 1000.0,
+            ws_elapsed.as_secs_f64() * 1000.0,
+        );
+
+        handle.stop().await;
     }
 }

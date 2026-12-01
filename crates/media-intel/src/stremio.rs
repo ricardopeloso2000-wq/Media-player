@@ -886,10 +886,15 @@ impl CinemetaClient {
             .timeout(Duration::from_secs(15))
             .user_agent(format!("FloatPlay/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
-        Ok(Self {
+        Ok(Self::with_client(http))
+    }
+
+    /// Creates a Cinemeta client reusing a shared `reqwest::Client`.
+    pub fn with_client(client: reqwest::Client) -> Self {
+        Self {
             base_url: CINEMETA_BASE_URL.to_string(),
-            http,
-        })
+            http: client,
+        }
     }
 
     /// Creates a Cinemeta client with a custom base URL (for tests or mirrors).
@@ -897,6 +902,14 @@ impl CinemetaClient {
         let mut client = Self::new()?;
         client.base_url = base_url.into().trim_end_matches('/').to_string();
         Ok(client)
+    }
+
+    /// Creates a Cinemeta client with a custom base URL and shared `reqwest::Client`.
+    pub fn with_base_url_and_client(base_url: impl Into<String>, client: reqwest::Client) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            http: client,
+        }
     }
 
     /// Searches Cinemeta catalog (`/catalog/{type}/top/search={query}.json`).

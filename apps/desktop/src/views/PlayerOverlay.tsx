@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Command,
   Film,
@@ -26,9 +26,14 @@ import {
   type SkipSegment,
   type WindowMode,
 } from '@floatplay/protocol';
-import { CommandPalette } from '../components/CommandPalette.tsx';
 import { EdgeGestureZone } from '../components/EdgeGestureZone.tsx';
 import { TimelineScrubber } from '../components/TimelineScrubber.tsx';
+
+const CommandPalette = lazy(() =>
+  import('../components/CommandPalette.tsx').then((m) => ({
+    default: m.CommandPalette,
+  })),
+);
 import { buildDefaultCommandList } from '../lib/commands.ts';
 import type { WheelGestureAction } from '../lib/gestures.ts';
 import { IDLE_HIDE_TIMEOUT_MS, shouldKeepHudVisible } from '../lib/hudState.ts';
@@ -62,11 +67,23 @@ export function PlayerOverlay({
   const inTauri = isTauriRuntime();
 
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteMounted, setPaletteMounted] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [hoveringControls, setHoveringControls] = useState(false);
   const [pointerActive, setPointerActive] = useState(true);
   const [openUrlDraft, setOpenUrlDraft] = useState('');
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const openCommandPalette = useCallback(
+    (open: boolean) => {
+      if (open) {
+        setPaletteMounted(true);
+        void bridge.ensureGameProcessesLoaded();
+      }
+      setPaletteOpen(open);
+    },
+    [bridge],
+  );
 
   const registerActivity = useCallback(() => {
     setPointerActive(true);
@@ -152,7 +169,7 @@ export function PlayerOverlay({
         event.preventDefault();
         registerActivity();
         setContextMenu(null);
-        setPaletteOpen((prev) => !prev);
+        openCommandPalette(!paletteOpen);
         return;
       }
 
@@ -239,6 +256,7 @@ export function PlayerOverlay({
     contextMenu,
     mods.audio.volume,
     mods.speed,
+    openCommandPalette,
     paletteOpen,
     registerActivity,
     state.windowMode,
@@ -767,7 +785,7 @@ export function PlayerOverlay({
               type="button"
               title="Command Palette (Ctrl+K)"
               aria-label="Open Command Palette"
-              onClick={() => setPaletteOpen(true)}
+              onClick={() => openCommandPalette(true)}
               className="shrink-0 rounded-full border border-white/10 bg-white/5 p-1.5 text-zinc-300 hover:bg-white/12 hover:text-white"
             >
               <Command className="h-3.5 w-3.5" />
@@ -840,7 +858,7 @@ export function PlayerOverlay({
             type="button"
             onClick={() => {
               setContextMenu(null);
-              setPaletteOpen(true);
+              openCommandPalette(true);
             }}
             className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-zinc-200 hover:bg-white/10"
           >
@@ -872,15 +890,19 @@ export function PlayerOverlay({
         </div>
       )}
 
-      {/* Ctrl+K Fuzzy Command Palette */}
-      <CommandPalette
-        open={paletteOpen}
-        commands={commands}
-        onClose={() => setPaletteOpen(false)}
-        onSubmitOpenUrl={(url) =>
-          bridge.openMedia({ url, sourceOrigin: 'command-palette' }, true)
-        }
-      />
+      {/* Ctrl+K Fuzzy Command Palette (lazy chunk, stays mounted after first open) */}
+      {paletteMounted && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={paletteOpen}
+            commands={commands}
+            onClose={() => openCommandPalette(false)}
+            onSubmitOpenUrl={(url) =>
+              bridge.openMedia({ url, sourceOrigin: 'command-palette' }, true)
+            }
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

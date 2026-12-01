@@ -26,20 +26,6 @@
         "alwaysOnTop": true,
         "shadow": false,
         "visible": true
-      },
-      {
-        "label": "inspector",
-        "title": "FloatPlay Inspector",
-        "url": "index.html?window=inspector",
-        "width": 340,
-        "height": 440,
-        "resizable": false,
-        "decorations": false,
-        "transparent": true,
-        "alwaysOnTop": true,
-        "skipTaskbar": true,
-        "shadow": false,
-        "visible": false
       }
     ],
     "security": {

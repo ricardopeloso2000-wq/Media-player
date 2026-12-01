@@ -59,10 +59,15 @@ impl SponsorBlockClient {
             .timeout(Duration::from_secs(12))
             .user_agent(format!("FloatPlay/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
-        Ok(Self {
+        Ok(Self::with_client(http))
+    }
+
+    /// Creates a SponsorBlock client reusing a shared `reqwest::Client`.
+    pub fn with_client(client: reqwest::Client) -> Self {
+        Self {
             base_url: SPONSORBLOCK_BASE_URL.to_string(),
-            http,
-        })
+            http: client,
+        }
     }
 
     /// Creates a SponsorBlock client with a custom base URL (for tests or mirrors).
@@ -70,6 +75,14 @@ impl SponsorBlockClient {
         let mut client = Self::new()?;
         client.base_url = base_url.into().trim_end_matches('/').to_string();
         Ok(client)
+    }
+
+    /// Creates a SponsorBlock client with a custom base URL and shared `reqwest::Client`.
+    pub fn with_base_url_and_client(base_url: impl Into<String>, client: reqwest::Client) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            http: client,
+        }
     }
 
     /// Queries skip segments for a YouTube `video_id`. Returns empty `Vec` on HTTP `404`.
@@ -201,10 +214,15 @@ impl AniSkipClient {
             .timeout(Duration::from_secs(12))
             .user_agent(format!("FloatPlay/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
-        Ok(Self {
+        Ok(Self::with_client(http))
+    }
+
+    /// Creates an AniSkip client reusing a shared `reqwest::Client`.
+    pub fn with_client(client: reqwest::Client) -> Self {
+        Self {
             base_url: ANISKIP_BASE_URL.to_string(),
-            http,
-        })
+            http: client,
+        }
     }
 
     /// Creates an AniSkip client with a custom base URL (for tests or mirrors).
@@ -212,6 +230,14 @@ impl AniSkipClient {
         let mut client = Self::new()?;
         client.base_url = base_url.into().trim_end_matches('/').to_string();
         Ok(client)
+    }
+
+    /// Creates an AniSkip client with a custom base URL and shared `reqwest::Client`.
+    pub fn with_base_url_and_client(base_url: impl Into<String>, client: reqwest::Client) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            http: client,
+        }
     }
 
     /// Queries AniSkip timestamps for a MyAnimeList ID (`mal_id`) and `episode_number`.

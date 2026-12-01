@@ -236,10 +236,10 @@ pub fn platform_library_filenames() -> &'static [&'static str] {
     }
 }
 
-/// Builds deduplicated candidate paths across caller search dirs, executable dir,
-/// `<app_data>/bin`, and `PATH`.
+/// Builds prioritized candidate paths across caller `search_dirs`, executable dir,
+/// `<exe_dir>/resources`, and `<app_data>/bin` without scanning `PATH`.
 #[must_use]
-pub fn build_discovery_candidates(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
+pub fn build_priority_candidates(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let filenames = platform_library_filenames();
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut direct_files: Vec<PathBuf> = Vec::new();
@@ -263,18 +263,26 @@ pub fn build_discovery_candidates(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
         push_unique(&mut dirs, app_bin);
     }
 
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for path_entry in std::env::split_paths(&path_var) {
-            if !path_entry.as_os_str().is_empty() {
-                push_unique(&mut dirs, path_entry);
-            }
-        }
-    }
-
     let mut candidates = direct_files;
     for dir in dirs {
         for name in filenames {
             push_unique(&mut candidates, dir.join(name));
+        }
+    }
+    candidates
+}
+
+fn build_path_fallback_candidates() -> Vec<PathBuf> {
+    let filenames = platform_library_filenames();
+    let mut candidates = Vec::new();
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for path_entry in std::env::split_paths(&path_var) {
+            if !path_entry.as_os_str().is_empty() {
+                for name in filenames {
+                    push_unique(&mut candidates, path_entry.join(name));
+                }
+            }
         }
     }
 
@@ -283,6 +291,17 @@ pub fn build_discovery_candidates(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
         push_unique(&mut candidates, PathBuf::from(name));
     }
 
+    candidates
+}
+
+/// Builds deduplicated candidate paths across caller search dirs, executable dir,
+/// `<app_data>/bin`, and `PATH`.
+#[must_use]
+pub fn build_discovery_candidates(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut candidates = build_priority_candidates(search_dirs);
+    for candidate in build_path_fallback_candidates() {
+        push_unique(&mut candidates, candidate);
+    }
     candidates
 }
 
@@ -416,27 +435,47 @@ impl MpvLibrary {
         }))
     }
 
-    /// Searches `search_dirs`, executable directory, `<app_data>/bin`, and `PATH`
-    /// for `libmpv` without panicking when absent.
+    /// Searches `search_dirs`, executable directory, and `<app_data>/bin` first,
+    /// falling back to `PATH` only if no priority candidate succeeds.
     pub fn discover_and_load(search_dirs: &[PathBuf]) -> Result<Arc<Self>, EngineError> {
-        let candidates = build_discovery_candidates(search_dirs);
-        let mut searched = Vec::new();
+        let priority = build_priority_candidates(search_dirs);
+        let mut searched = Vec::with_capacity(priority.len());
 
+        if let Some(lib) = Self::try_candidates(&priority, &mut searched) {
+            return Ok(lib);
+        }
+
+        let path_candidates = build_path_fallback_candidates();
+        let mut fallback = Vec::new();
+        for candidate in path_candidates {
+            if !searched.iter().any(|seen| seen == &candidate) {
+                fallback.push(candidate);
+            }
+        }
+
+        if let Some(lib) = Self::try_candidates(&fallback, &mut searched) {
+            return Ok(lib);
+        }
+
+        Err(EngineError::LibraryNotFound { searched })
+    }
+
+    fn try_candidates(candidates: &[PathBuf], searched: &mut Vec<PathBuf>) -> Option<Arc<Self>> {
         for candidate in candidates {
             let is_bare_name = match candidate.parent() {
                 None => true,
                 Some(parent) => parent.as_os_str().is_empty(),
             };
             if !is_bare_name && !candidate.is_file() {
-                searched.push(candidate);
+                searched.push(candidate.clone());
                 continue;
             }
 
             searched.push(candidate.clone());
-            match Self::load_from_path(&candidate) {
+            match Self::load_from_path(candidate) {
                 Ok(lib) => {
                     debug!(path = %candidate.display(), "loaded libmpv shared library");
-                    return Ok(lib);
+                    return Some(lib);
                 }
                 Err(err) => {
                     warn!(
@@ -447,8 +486,7 @@ impl MpvLibrary {
                 }
             }
         }
-
-        Err(EngineError::LibraryNotFound { searched })
+        None
     }
 
     /// Returns the path or library name from which `libmpv` was loaded.
