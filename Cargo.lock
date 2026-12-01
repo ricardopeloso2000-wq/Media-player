@@ -1127,6 +1127,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "windows 0.58.0",
 ]
 
 [[package]]

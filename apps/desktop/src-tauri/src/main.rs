@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    floatplay_desktop_lib::run();
+    let timer = floatplay_desktop_lib::state::StartupTimer::new();
+    floatplay_desktop_lib::run_with_timer(timer);
 }

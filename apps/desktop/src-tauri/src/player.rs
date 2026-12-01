@@ -6,22 +6,26 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::Utc;
 use local_rpc::{
-    classify_cli_args, extract_youtube_id_from_url, path_to_file_url, validate_open_media_payload,
-    CliTarget, LocalRpcError, ParsedFloatPlayUri, PlayerControlBridge, RpcEvent, YtDlpMediaInfo,
+    classify_cli_args, extract_youtube_id_from_url, is_direct_stream_url, path_to_file_url,
+    validate_open_media_payload, CliTarget, LocalRpcError, ParsedFloatPlayUri, PlayerControlBridge,
+    RpcEvent, YtDlpMediaInfo,
 };
 use media_intel::{
     chapters_to_skip_segments, compute_media_key, compute_opensubtitles_hash_file,
     compute_opensubtitles_hash_http, extract_domain_from_url, merge_and_sort_segments,
     parse_release_info, parse_stremio_m3u_payloads, rank_subtitles, select_best_subtitle,
-    ResumeEntry, StremioSubtitleQuery,
+    write_snapshot_bytes_async, ResumeEntry, StremioSubtitleQuery,
 };
 use mpv_bridge::{
-    ChapterInfo, EngineEvent, FrameStepDirection, LibMpvConfig, LibMpvEngine, MediaEngine,
-    MockMpvEngine, MpvLibrary, OpenMediaPayload, PartialVideoModifiers, PlaybackState,
-    SubtitleInput, TrackType, VideoModifiers, WindowMode, OPACITY_MAX, OPACITY_MIN,
+    ChapterInfo, EngineEvent, FrameStepDirection, LazyMpvEngine, LibMpvConfig, OpenMediaPayload,
+    PartialVideoModifiers, PlaybackState, SubtitleInput, TrackType, VideoModifiers, WindowMode,
+    OPACITY_MAX, OPACITY_MIN,
 };
 use overlay_win32::{compute_inspector_bounds, enumerate_monitors, Rect, SnapConfig};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl,
+    WebviewWindowBuilder,
+};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
@@ -58,14 +62,15 @@ pub fn resolve_shader_dir(resource_dir: Option<&Path>, app_data_dir: &Path) -> P
         .unwrap_or_else(|| PathBuf::from("shaders"))
 }
 
-/// Discovers and initializes `LibMpvEngine`, falling back to `MockMpvEngine` with an error message
-/// surfaced in `PlaybackState.error` if `libmpv` is missing or fails to initialize.
-pub fn build_media_engine(
+/// Spawns non-blocking background discovery and initialization of `LibMpvEngine` via [`LazyMpvEngine`],
+/// returning immediately while warming up on a blocking worker thread (and falling back to
+/// `MockMpvEngine` with `PlaybackState.error` + `EngineEvent::StateChanged` if `libmpv` is missing).
+pub fn spawn_lazy_media_engine(
     wid: Option<i64>,
     resource_dir: Option<&Path>,
     app_data_dir: &Path,
     shader_dir: &Path,
-) -> (Arc<dyn MediaEngine>, Option<String>) {
+) -> Arc<LazyMpvEngine> {
     let mut search_dirs = Vec::new();
     if let Some(res) = resource_dir {
         search_dirs.push(res.to_path_buf());
@@ -79,40 +84,13 @@ pub fn build_media_engine(
     }
     search_dirs.push(app_data_dir.join("bin"));
 
-    match MpvLibrary::discover_and_load(&search_dirs) {
-        Ok(lib) => {
-            let cfg = LibMpvConfig {
-                wid,
-                shader_dir: shader_dir.to_path_buf(),
-                search_dirs,
-                log_level: "v".to_string(),
-            };
-            match LibMpvEngine::from_library(lib, cfg) {
-                Ok(engine) => {
-                    info!("Initialized LibMpvEngine (wid={:?})", wid);
-                    (Arc::new(engine), None)
-                }
-                Err(err) => {
-                    let msg = format!("libmpv init failed ({err}); running in fallback mode");
-                    warn!("{msg}");
-                    (
-                        Arc::new(MockMpvEngine::new().with_shader_dir(shader_dir)),
-                        Some(msg),
-                    )
-                }
-            }
-        }
-        Err(err) => {
-            let msg = format!(
-                "libmpv not found ({err}); running in fallback mode — run scripts/setup-mpv-windows.ps1 or bundle libmpv-2.dll"
-            );
-            warn!("{msg}");
-            (
-                Arc::new(MockMpvEngine::new().with_shader_dir(shader_dir)),
-                Some(msg),
-            )
-        }
-    }
+    let cfg = LibMpvConfig {
+        wid,
+        shader_dir: shader_dir.to_path_buf(),
+        search_dirs,
+        ..LibMpvConfig::default()
+    };
+    LazyMpvEngine::spawn_warmup(cfg, shader_dir.to_path_buf())
 }
 
 /// Emits the composed `PlaybackState` to all Tauri windows (`floatplay://state`)
@@ -150,7 +128,7 @@ pub async fn open_media_unified(
     let mut yt_id = youtube_id_hint.or_else(|| extract_youtube_id_from_url(&payload.url));
     let mut chapters = preloaded_chapters;
 
-    if resolve_with_ytdlp {
+    if resolve_with_ytdlp && !is_direct_stream_url(&payload.url) {
         match state
             .ytdlp
             .extract(&payload.url, payload.headers.as_ref())
@@ -294,21 +272,95 @@ async fn enrich_loaded_media(
     payload: &OpenMediaPayload,
     youtube_id: Option<String>,
 ) {
-    let mut discovered_segments = Vec::new();
     let sponsor_enabled = state
         .skip_prefs
         .read()
         .map(|p| p.sponsor_block_enabled)
         .unwrap_or(true);
 
-    if sponsor_enabled {
-        if let Some(vid) = youtube_id.as_deref() {
-            match state.sponsorblock.fetch_segments(vid, None).await {
-                Ok(segs) => discovered_segments.extend(segs),
-                Err(err) => debug!(video_id = vid, error = %err, "SponsorBlock lookup failed"),
+    let sponsor_fut = async {
+        if !sponsor_enabled {
+            return Vec::new();
+        }
+        let Some(vid) = youtube_id.as_deref() else {
+            return Vec::new();
+        };
+        match state.sponsorblock.fetch_segments(vid, None).await {
+            Ok(segs) => segs,
+            Err(err) => {
+                debug!(video_id = vid, error = %err, "SponsorBlock lookup failed");
+                Vec::new()
             }
         }
-    }
+    };
+
+    let subs_and_meta_fut = async {
+        let mut resolved_imdb = payload.imdb_id.clone();
+        let mut season = payload.season;
+        let mut episode = payload.episode;
+        let release_hint = payload
+            .title
+            .clone()
+            .or_else(|| payload.url.rsplit(['/', '\\']).next().map(str::to_string));
+
+        if let Some(ref hint) = release_hint {
+            let rel = parse_release_info(hint);
+            if season.is_none() {
+                season = rel.season;
+            }
+            if episode.is_none() {
+                episode = rel.episode;
+            }
+            if resolved_imdb.is_none() {
+                resolved_imdb = rel.imdb_id.clone();
+            }
+            if resolved_imdb.is_none() && !rel.title.trim().is_empty() {
+                if let Ok(Some(meta)) = state.cinemeta.resolve_imdb_id(&rel).await {
+                    resolved_imdb = Some(meta.id);
+                }
+            }
+        }
+
+        let has_supplied_subs = payload
+            .subtitles
+            .as_ref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+
+        if !has_supplied_subs {
+            if let Some(imdb_id) = resolved_imdb {
+                let (video_hash, video_size) = compute_hash_for_url(
+                    &state.http_client,
+                    &payload.url,
+                    payload.headers.as_ref(),
+                )
+                .await;
+                let query = StremioSubtitleQuery {
+                    imdb_id,
+                    season,
+                    episode,
+                    video_hash,
+                    video_size,
+                    filename: release_hint,
+                };
+                if let Ok(mut candidates) = state.stremio_subs.fetch_subtitles(&query).await {
+                    let prefs = vec!["en".to_string()];
+                    rank_subtitles(&mut candidates, &prefs, query.filename.as_deref());
+                    if let Some(best) =
+                        select_best_subtitle(&candidates, &prefs, query.filename.as_deref())
+                    {
+                        if let Some(sub_input) = best.to_subtitle_input(Some(true)) {
+                            if let Err(err) = state.engine.add_subtitle(sub_input).await {
+                                debug!(error = %err, "failed to attach auto-discovered subtitle");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let (discovered_segments, ()) = tokio::join!(sponsor_fut, subs_and_meta_fut);
 
     if !discovered_segments.is_empty() {
         let merged = {
@@ -327,71 +379,10 @@ async fn enrich_loaded_media(
             emit_state_and_rpc(app, state).await;
         }
     }
-
-    // Auto-resolve IMDb via Cinemeta if missing and title looks like a release.
-    let mut resolved_imdb = payload.imdb_id.clone();
-    let mut season = payload.season;
-    let mut episode = payload.episode;
-    let release_hint = payload
-        .title
-        .clone()
-        .or_else(|| payload.url.rsplit(['/', '\\']).next().map(str::to_string));
-
-    if let Some(ref hint) = release_hint {
-        let rel = parse_release_info(hint);
-        if season.is_none() {
-            season = rel.season;
-        }
-        if episode.is_none() {
-            episode = rel.episode;
-        }
-        if resolved_imdb.is_none() {
-            resolved_imdb = rel.imdb_id.clone();
-        }
-        if resolved_imdb.is_none() && !rel.title.trim().is_empty() {
-            if let Ok(Some(meta)) = state.cinemeta.resolve_imdb_id(&rel).await {
-                resolved_imdb = Some(meta.id);
-            }
-        }
-    }
-
-    // Auto-fetch external subtitle via Stremio OpenSubtitles v3 when none were provided.
-    let has_supplied_subs = payload
-        .subtitles
-        .as_ref()
-        .map(|s| !s.is_empty())
-        .unwrap_or(false);
-
-    if !has_supplied_subs {
-        if let Some(imdb_id) = resolved_imdb {
-            let (video_hash, video_size) =
-                compute_hash_for_url(&payload.url, payload.headers.as_ref()).await;
-            let query = StremioSubtitleQuery {
-                imdb_id,
-                season,
-                episode,
-                video_hash,
-                video_size,
-                filename: release_hint,
-            };
-            if let Ok(mut candidates) = state.stremio_subs.fetch_subtitles(&query).await {
-                let prefs = vec!["en".to_string()];
-                rank_subtitles(&mut candidates, &prefs, query.filename.as_deref());
-                if let Some(best) =
-                    select_best_subtitle(&candidates, &prefs, query.filename.as_deref())
-                {
-                    if let Some(sub_input) = best.to_subtitle_input(Some(true)) {
-                        if let Err(err) = state.engine.add_subtitle(sub_input).await {
-                            debug!(error = %err, "failed to attach auto-discovered subtitle");
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 async fn compute_hash_for_url(
+    client: &reqwest::Client,
     url_str: &str,
     headers: Option<&std::collections::BTreeMap<String, String>>,
 ) -> (Option<String>, Option<u64>) {
@@ -407,17 +398,12 @@ async fn compute_hash_for_url(
         if parsed.scheme().eq_ignore_ascii_case("http")
             || parsed.scheme().eq_ignore_ascii_case("https")
         {
-            if let Ok(client) = reqwest::Client::builder()
-                .timeout(Duration::from_secs(8))
-                .build()
+            let custom: Option<HashMap<String, String>> =
+                headers.map(|h| h.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+            if let Ok((h, sz)) =
+                compute_opensubtitles_hash_http(client, url_str, custom.as_ref()).await
             {
-                let custom: Option<HashMap<String, String>> =
-                    headers.map(|h| h.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
-                if let Ok((h, sz)) =
-                    compute_opensubtitles_hash_http(&client, url_str, custom.as_ref()).await
-                {
-                    return (Some(h), Some(sz));
-                }
+                return (Some(h), Some(sz));
             }
         }
     }
@@ -512,7 +498,8 @@ pub async fn apply_always_on_top(
     Ok(())
 }
 
-/// Positions and shows/hides the side-anchored `inspector` popover window next to `main`.
+/// Positions and shows/hides the side-anchored `inspector` popover window next to `main`,
+/// lazily constructing the WebView2 window only on first `open == true`.
 pub fn sync_inspector_window(
     app: &AppHandle,
     state: &Arc<AppState>,
@@ -526,36 +513,61 @@ pub fn sync_inspector_window(
         }
     }
 
-    if let Some(inspector) = app.get_webview_window("inspector") {
-        if open {
-            if let Some(main_win) = app.get_webview_window("main") {
-                if let (Ok(pos), Ok(size)) = (main_win.outer_position(), main_win.outer_size()) {
-                    let overlay_rect = Rect::new(
-                        pos.x,
-                        pos.y,
-                        i32::try_from(size.width).unwrap_or(480),
-                        i32::try_from(size.height).unwrap_or(270),
-                    );
-                    let monitors = enumerate_monitors().unwrap_or_default();
-                    let placement =
-                        compute_inspector_bounds(overlay_rect, &monitors, &SnapConfig::default());
-                    let _ = inspector.set_position(Position::Physical(PhysicalPosition::new(
-                        placement.bounds.x,
-                        placement.bounds.y,
-                    )));
-                    let _ = inspector.set_size(Size::Physical(PhysicalSize::new(
-                        u32::try_from(placement.bounds.width.max(200)).unwrap_or(340),
-                        u32::try_from(placement.bounds.height.max(200)).unwrap_or(440),
-                    )));
-                }
-            }
-            let _ = inspector.show();
-            let _ = inspector.set_always_on_top(true);
-            let _ = inspector.set_focus();
-        } else {
+    if !open {
+        if let Some(inspector) = app.get_webview_window("inspector") {
             let _ = inspector.hide();
         }
+        let _ = app.emit(
+            "floatplay://inspector-changed",
+            InspectorChangedPayload { open, tab },
+        );
+        return Ok(());
     }
+
+    let inspector = match app.get_webview_window("inspector") {
+        Some(existing) => existing,
+        None => WebviewWindowBuilder::new(
+            app,
+            "inspector",
+            WebviewUrl::App("index.html?window=inspector".into()),
+        )
+        .title("FloatPlay Inspector")
+        .inner_size(340.0, 440.0)
+        .resizable(false)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(false)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("failed to build inspector window: {e}"))?,
+    };
+
+    if let Some(main_win) = app.get_webview_window("main") {
+        if let (Ok(pos), Ok(size)) = (main_win.outer_position(), main_win.outer_size()) {
+            let overlay_rect = Rect::new(
+                pos.x,
+                pos.y,
+                i32::try_from(size.width).unwrap_or(480),
+                i32::try_from(size.height).unwrap_or(270),
+            );
+            let monitors = enumerate_monitors().unwrap_or_default();
+            let placement =
+                compute_inspector_bounds(overlay_rect, &monitors, &SnapConfig::default());
+            let _ = inspector.set_position(Position::Physical(PhysicalPosition::new(
+                placement.bounds.x,
+                placement.bounds.y,
+            )));
+            let _ = inspector.set_size(Size::Physical(PhysicalSize::new(
+                u32::try_from(placement.bounds.width.max(200)).unwrap_or(340),
+                u32::try_from(placement.bounds.height.max(200)).unwrap_or(440),
+            )));
+        }
+    }
+    let _ = inspector.show();
+    let _ = inspector.set_always_on_top(true);
+    let _ = inspector.set_focus();
 
     let _ = app.emit(
         "floatplay://inspector-changed",
@@ -991,19 +1003,24 @@ async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: Engi
                         media.episode,
                         &media.url,
                     );
-                    let mut store = state.profile_store.lock().await;
-                    store.upsert_resume(ResumeEntry {
-                        media_key,
-                        url: media.url,
-                        title: media.title,
-                        imdb_id: media.imdb_id,
-                        season: media.season,
-                        episode: media.episode,
-                        time_pos_sec,
-                        duration_sec: duration_sec.unwrap_or(snap.duration_sec),
-                        updated_at: String::new(),
-                    });
-                    let _ = store.save_async().await;
+                    let prepared = {
+                        let mut store = state.profile_store.lock().await;
+                        store.upsert_resume(ResumeEntry {
+                            media_key,
+                            url: media.url,
+                            title: media.title,
+                            imdb_id: media.imdb_id,
+                            season: media.season,
+                            episode: media.episode,
+                            time_pos_sec,
+                            duration_sec: duration_sec.unwrap_or(snap.duration_sec),
+                            updated_at: String::new(),
+                        });
+                        store.prepare_save_bytes()
+                    };
+                    if let Ok((save_path, save_bytes)) = prepared {
+                        let _ = write_snapshot_bytes_async(save_path, save_bytes).await;
+                    }
                 }
             }
         }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useState } from 'react';
 import type { InspectorTabId } from './lib/inspector.ts';
 import {
   detectInitialWindowLabel,
@@ -8,8 +8,13 @@ import {
   type DesktopBridgeSnapshot,
   type WindowLabel,
 } from './lib/ipc.ts';
-import { InspectorPopover } from './views/InspectorPopover.tsx';
 import { PlayerOverlay } from './views/PlayerOverlay.tsx';
+
+const InspectorPopover = lazy(() =>
+  import('./views/InspectorPopover.tsx').then((m) => ({
+    default: m.InspectorPopover,
+  })),
+);
 
 export function App() {
   const [windowLabel, setWindowLabel] = useState<WindowLabel>(() =>
@@ -32,11 +37,13 @@ export function App() {
   if (windowLabel === 'inspector') {
     return (
       <div className="h-screen w-screen bg-transparent p-0.5">
-        <InspectorPopover
-          bridge={floatplayBridge}
-          snapshot={snapshot}
-          standaloneWindow
-        />
+        <Suspense fallback={null}>
+          <InspectorPopover
+            bridge={floatplayBridge}
+            snapshot={snapshot}
+            standaloneWindow
+          />
+        </Suspense>
       </div>
     );
   }
@@ -56,12 +63,14 @@ export function App() {
       {/* In standalone Vite browser mode, dock Inspector cleanly beside the overlay */}
       {showBrowserInspectorDrawer && (
         <div className="z-40 flex shrink-0 items-center bg-transparent p-2">
-          <InspectorPopover
-            bridge={floatplayBridge}
-            snapshot={snapshot}
-            initialTab={previewTab}
-            onClose={() => void floatplayBridge.toggleInspector(false)}
-          />
+          <Suspense fallback={null}>
+            <InspectorPopover
+              bridge={floatplayBridge}
+              snapshot={snapshot}
+              initialTab={previewTab}
+              onClose={() => void floatplayBridge.toggleInspector(false)}
+            />
+          </Suspense>
         </div>
       )}
     </div>

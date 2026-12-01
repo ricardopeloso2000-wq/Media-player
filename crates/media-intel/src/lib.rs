@@ -12,8 +12,9 @@ use thiserror::Error;
 
 pub use profiles::{
     compute_media_key, extract_domain_from_url, generate_id, normalize_profile_key, now_rfc3339,
-    store_path_in_app_data, Bookmark, ContextProfile, ContextProfileKeyType, ProfileStore,
-    QueueItem, ResumeEntry, StoreSnapshot, STORE_FILE_NAME, STORE_SCHEMA_VERSION,
+    store_path_in_app_data, write_snapshot_bytes_async, Bookmark, ContextProfile,
+    ContextProfileKeyType, ProfileStore, QueueItem, ResumeEntry, StoreSnapshot, STORE_FILE_NAME,
+    STORE_SCHEMA_VERSION,
 };
 pub use segments::{
     chapters_to_skip_segments, merge_and_sort_segments, AniSkipClient, SegmentSkipTracker,
@@ -270,5 +271,100 @@ mod tests {
             .unwrap();
         engine.seek(rewind, false).await.unwrap();
         assert_eq!(engine.state().await.time_pos_sec, 16.0);
+    }
+
+    #[tokio::test]
+    async fn shared_reqwest_client_constructs_and_queries_all_clients() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let shared_http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent("FloatPlay-Test/1.0")
+            .build()
+            .unwrap();
+
+        let _sb_default = SponsorBlockClient::with_client(shared_http.clone());
+        let _ani_default = AniSkipClient::with_client(shared_http.clone());
+        let _cinemeta_default = CinemetaClient::with_client(shared_http.clone());
+        let _stremio_default = StremioOpenSubtitlesClient::with_client(shared_http.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for idx in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await.unwrap();
+                let body = match idx {
+                    0 => {
+                        r#"[{"segment":[5.0,15.0],"UUID":"shared1","category":"intro","actionType":"skip"}]"#
+                    }
+                    1 => {
+                        r#"{"found":true,"results":[{"interval":{"startTime":10.0,"endTime":90.0},"skipType":"op","skipId":"shared_ani"}]}"#
+                    }
+                    2 => {
+                        r#"{"metas":[{"id":"tt0903747","type":"series","name":"Breaking Bad","releaseInfo":"2008-2013"}]}"#
+                    }
+                    _ => {
+                        r#"{"subtitles":[{"id":"shared_sub","url":"https://subs.strem.io/en.srt","lang":"eng"}]}"#
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let sb = SponsorBlockClient::with_base_url_and_client(&base, shared_http.clone());
+        let ani = AniSkipClient::with_base_url_and_client(&base, shared_http.clone());
+        let cinemeta = CinemetaClient::with_base_url_and_client(&base, shared_http.clone());
+        let stremio =
+            StremioOpenSubtitlesClient::with_base_url_and_client(&base, shared_http.clone());
+
+        let os_rest = OpenSubtitlesRestClient::with_client(
+            shared_http.clone(),
+            OpenSubtitlesRestConfig::default().with_base_url(&base),
+        );
+        let trakt = TraktClient::with_client(
+            shared_http,
+            TraktConfig::new("cid", "csec").with_base_url(&base),
+        );
+        assert_eq!(trakt.config().client_id, "cid");
+        let _ = os_rest;
+
+        assert_eq!(sb.fetch_segments("abc123", None).await.unwrap().len(), 1);
+        assert_eq!(
+            ani.fetch_skip_times(1, 1, Some(1400.0))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            cinemeta
+                .search_catalog(CinemetaMediaType::Series, "Breaking Bad")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            stremio
+                .fetch_subtitles(&StremioSubtitleQuery {
+                    imdb_id: "tt0903747".to_string(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

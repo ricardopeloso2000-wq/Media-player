@@ -18,6 +18,7 @@ import {
   type WebSocketLike,
   type WebSocketMessageEventLike,
 } from '../src/index.ts';
+import { computeWakeRetryDelayMs } from '../src/client.ts';
 
 class MockWebSocket implements WebSocketLike {
   readyState = 0; // CONNECTING
@@ -525,6 +526,255 @@ describe('@floatplay/web-sdk FloatPlayClient', () => {
     assert.equal(cached.windowMode, 'fullscreen');
     assert.equal(cached.idle, true);
 
+    client.disconnect();
+  });
+
+  it('uses fast 50ms stepped wake-retry backoff vs legacy 250ms polling', async () => {
+    assert.equal(computeWakeRetryDelayMs(0), 50);
+    assert.equal(computeWakeRetryDelayMs(999), 50);
+    assert.equal(computeWakeRetryDelayMs(1000), 100);
+    assert.equal(computeWakeRetryDelayMs(2999), 100);
+    assert.equal(computeWakeRetryDelayMs(3000), 200);
+    assert.equal(computeWakeRetryDelayMs(10_000), 200);
+
+    const runWakeScenario = async (overrideIntervalMs?: number): Promise<number> => {
+      let attempts = 0;
+      const client = new FloatPlayClient({
+        fetch: null,
+        wakeTimeoutMs: 2500,
+        ...(overrideIntervalMs !== undefined ? { wakeRetryIntervalMs: overrideIntervalMs } : {}),
+        launchUri: () => {},
+        createWebSocket: (url) => {
+          attempts += 1;
+          const ws = new MockWebSocket(url);
+          const originalSend = ws.send.bind(ws);
+          ws.send = (data: string) => {
+            originalSend(data);
+            const req = JSON.parse(data) as RpcRequest;
+            if (req.type === 'openMedia' && req.requestId) {
+              queueMicrotask(() => {
+                ws.simulateServerEvent({ type: 'ack', requestId: req.requestId!, ok: true });
+              });
+            }
+          };
+
+          // Fail initial connect + 3 wake retries (succeed on attempt 4).
+          if (attempts <= 3) {
+            queueMicrotask(() => ws.simulateFail('ECONNREFUSED'));
+          } else {
+            queueMicrotask(() => {
+              ws.simulateOpen();
+              queueMicrotask(() => {
+                ws.simulateServerEvent({
+                  type: 'ready',
+                  version: '0.1.0',
+                  rpcPort: FLOATPLAY_RPC_PORT,
+                  authenticated: true,
+                });
+              });
+            });
+          }
+          return ws;
+        },
+      });
+
+      const started = performance.now();
+      await client.open({ url: 'https://cdn.example.com/video.mp4' });
+      const elapsedMs = performance.now() - started;
+      assert.equal(attempts, 4);
+      client.disconnect();
+      return elapsedMs;
+    };
+
+    const fastMs = await runWakeScenario();
+    const legacyMs = await runWakeScenario(250);
+
+    assert.ok(
+      fastMs < legacyMs / 2,
+      `expected 50ms stepped backoff (${fastMs.toFixed(1)}ms) to be >2x faster than 250ms (${legacyMs.toFixed(1)}ms)`,
+    );
+  });
+
+  it('probes isAvailable(150) before WS connect in open() and falls back cleanly without fetch', async () => {
+    const launched: string[] = [];
+    let attempt = 0;
+
+    // Simulate a Windows loopback TCP SYN stall where fetch hangs past 150ms AND initial
+    // unprobed WS connect would otherwise wait 2,000ms before timing out.
+    const fastProbeClient = new FloatPlayClient({
+      connectTimeoutMs: 2000,
+      wakeTimeoutMs: 1500,
+      fetch: async () => new Promise<Response>(() => {
+        // Intentionally never resolves on first probe; resolve on retry once launched.
+      }),
+      launchUri: (uri) => {
+        launched.push(uri);
+      },
+      createWebSocket: (url) => {
+        attempt += 1;
+        const ws = new MockWebSocket(url);
+        if (attempt === 1 && launched.length === 0) {
+          // If open() ignored the 150ms probe and tried WS anyway, stall it!
+          return ws;
+        }
+        return ws;
+      },
+    });
+
+    // Replace fetch dynamically once launchUri triggers so connectWithRetry proceeds immediately.
+    let probeCount = 0;
+    const dynamicClient = new FloatPlayClient({
+      connectTimeoutMs: 2000,
+      wakeTimeoutMs: 1500,
+      fetch: async (_url, init) => {
+        probeCount += 1;
+        if (launched.length === 0) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new Error('Aborted')));
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+      launchUri: (uri) => {
+        launched.push(uri);
+      },
+      createWebSocket: (url) => {
+        attempt += 1;
+        const ws = new MockWebSocket(url);
+        const originalSend = ws.send.bind(ws);
+        ws.send = (data: string) => {
+          originalSend(data);
+          const req = JSON.parse(data) as RpcRequest;
+          if (req.type === 'openMedia' && req.requestId) {
+            queueMicrotask(() => {
+              ws.simulateServerEvent({ type: 'ack', requestId: req.requestId!, ok: true });
+            });
+          }
+        };
+        queueMicrotask(() => {
+          ws.simulateOpen();
+          queueMicrotask(() => {
+            ws.simulateServerEvent({
+              type: 'ready',
+              version: '0.1.0',
+              rpcPort: FLOATPLAY_RPC_PORT,
+              authenticated: true,
+            });
+          });
+        });
+        return ws;
+      },
+    });
+
+    const t0 = performance.now();
+    await dynamicClient.open({ url: 'https://cdn.example.com/fast-wake.m3u8' });
+    const elapsedMs = performance.now() - t0;
+
+    assert.equal(launched.length, 1);
+    assert.ok(probeCount >= 2);
+    assert.equal(attempt, 1, 'should not attempt WS connect while initial 150ms health probe timed out');
+    assert.ok(elapsedMs < 600, `expected fast probe + wake under 600ms, got ${elapsedMs.toFixed(1)}ms`);
+    dynamicClient.disconnect();
+    fastProbeClient.disconnect();
+
+    // Verify fetch: null falls back cleanly to direct WS connect() + wake fallback.
+    let noFetchAttempts = 0;
+    let noFetchLaunched = 0;
+    const noFetchClient = new FloatPlayClient({
+      fetch: null,
+      wakeTimeoutMs: 1000,
+      launchUri: () => {
+        noFetchLaunched += 1;
+      },
+      createWebSocket: (url) => {
+        noFetchAttempts += 1;
+        const ws = new MockWebSocket(url);
+        const originalSend = ws.send.bind(ws);
+        ws.send = (data: string) => {
+          originalSend(data);
+          const req = JSON.parse(data) as RpcRequest;
+          if (req.type === 'openMedia' && req.requestId) {
+            queueMicrotask(() => {
+              ws.simulateServerEvent({ type: 'ack', requestId: req.requestId!, ok: true });
+            });
+          }
+        };
+        if (noFetchAttempts === 1) {
+          queueMicrotask(() => ws.simulateFail('ECONNREFUSED'));
+        } else {
+          queueMicrotask(() => {
+            ws.simulateOpen();
+            queueMicrotask(() => {
+              ws.simulateServerEvent({
+                type: 'ready',
+                version: '0.1.0',
+                rpcPort: FLOATPLAY_RPC_PORT,
+                authenticated: true,
+              });
+            });
+          });
+        }
+        return ws;
+      },
+    });
+
+    await noFetchClient.open({ url: 'https://cdn.example.com/no-fetch.mp4' });
+    assert.equal(noFetchLaunched, 1);
+    assert.equal(noFetchAttempts, 2);
+    noFetchClient.disconnect();
+  });
+
+  it('sends openMedia with 0 extra handshakes or health probes when already preconnected', async () => {
+    let fetchCalls = 0;
+    let wsCreated = 0;
+    let socket!: MockWebSocket;
+
+    const client = new FloatPlayClient({
+      fetch: async () => {
+        fetchCalls += 1;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+      createWebSocket: (url) => {
+        wsCreated += 1;
+        const ws = new MockWebSocket(url);
+        socket = ws;
+        const originalSend = ws.send.bind(ws);
+        ws.send = (data: string) => {
+          originalSend(data);
+          const req = JSON.parse(data) as RpcRequest;
+          if (req.type === 'openMedia' && req.requestId) {
+            queueMicrotask(() => {
+              ws.simulateServerEvent({ type: 'ack', requestId: req.requestId!, ok: true });
+            });
+          }
+        };
+        queueMicrotask(() => {
+          ws.simulateOpen();
+          queueMicrotask(() => {
+            ws.simulateServerEvent({
+              type: 'ready',
+              version: '0.1.0',
+              rpcPort: FLOATPLAY_RPC_PORT,
+              authenticated: true,
+            });
+          });
+        });
+        return ws;
+      },
+    });
+
+    await client.connect();
+    const t0 = performance.now();
+    await client.open({ url: 'https://cdn.example.com/instant.m3u8' });
+    const openMs = performance.now() - t0;
+
+    assert.equal(fetchCalls, 0);
+    assert.equal(wsCreated, 1);
+    assert.deepEqual(
+      socket.sent.map((r) => r.type),
+      ['hello', 'openMedia'],
+    );
+    assert.ok(openMs < 100, `expected preconnected open() < 100ms, got ${openMs.toFixed(1)}ms`);
     client.disconnect();
   });
 });

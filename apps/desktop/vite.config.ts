@@ -23,5 +23,26 @@ export default defineConfig({
   build: {
     target: 'es2022',
     sourcemap: Boolean(process.env.TAURI_ENV_DEBUG),
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const normalized = id.replace(/\\/g, '/');
+          if (
+            normalized.includes('/node_modules/react/') ||
+            normalized.includes('/node_modules/react-dom/') ||
+            normalized.includes('/node_modules/scheduler/')
+          ) {
+            return 'react-vendor';
+          }
+          if (normalized.includes('/node_modules/@tauri-apps/api/')) {
+            return 'tauri-api';
+          }
+          if (normalized.includes('/packages/protocol/')) {
+            return 'protocol';
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

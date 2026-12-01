@@ -33,6 +33,12 @@ pub struct TranslatedHeaders {
 }
 
 impl TranslatedHeaders {
+    /// Returns `true` when no `referrer`, `user-agent`, or custom HTTP headers are present.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.referrer.is_none() && self.user_agent.is_none() && self.http_header_fields.is_empty()
+    }
+
     /// Formats `http_header_fields` into an `mpv` `OPT_STRINGLIST`-safe string.
     #[must_use]
     pub fn format_http_header_fields(&self) -> String {
@@ -76,10 +82,13 @@ pub fn build_init_options_for_platform(
     wid: Option<i64>,
     is_windows: bool,
 ) -> Vec<(&'static str, String)> {
-    let mut opts = Vec::with_capacity(11);
+    let mut opts = Vec::with_capacity(20);
     if let Some(hwnd) = wid {
         opts.push(("wid", hwnd.to_string()));
     }
+    opts.push(("config", "no".to_string()));
+    opts.push(("load-scripts", "no".to_string()));
+    opts.push(("ytdl", "no".to_string()));
     opts.push(("vo", "gpu-next".to_string()));
     if is_windows {
         opts.push(("gpu-api", "d3d11".to_string()));
@@ -92,6 +101,15 @@ pub fn build_init_options_for_platform(
     opts.push(("osc", "no".to_string()));
     opts.push(("input-default-bindings", "no".to_string()));
     opts.push(("input-vo-keyboard", "no".to_string()));
+    opts.push(("cache", "yes".to_string()));
+    opts.push(("demuxer-max-bytes", "67108864".to_string()));
+    opts.push(("demuxer-max-back-bytes", "16777216".to_string()));
+    opts.push(("demuxer-readahead-secs", "5".to_string()));
+    opts.push(("network-timeout", "10".to_string()));
+    opts.push((
+        "stream-lavf-o",
+        "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2".to_string(),
+    ));
     opts
 }
 

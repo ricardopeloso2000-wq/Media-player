@@ -1,6 +1,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { registerHooks } from 'node:module';
 
+import {
+  createInitialPlaybackState,
+  type OpenMediaPayload,
+  type PlaybackState,
+} from '@floatplay/protocol';
 import {
   TabStreamRingBuffer,
   classifyStreamUrl,
@@ -14,6 +21,25 @@ import {
 } from '../src/lib/stremio.ts';
 import { resolvePopOutPayload } from '../src/lib/popoutResolver.ts';
 import { isEligibleVideoSize } from '../src/lib/videoUtils.ts';
+import type {
+  BackgroundRpcClient,
+  ChromeApiSubset,
+} from '../src/background.ts';
+
+const sdkDistUrl = new URL('../../../packages/web-sdk/dist/index.js', import.meta.url);
+if (!fs.existsSync(sdkDistUrl)) {
+  const sdkSrcHref = new URL('../../../packages/web-sdk/src/index.ts', import.meta.url).href;
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === '@floatplay/web-sdk') {
+        return { url: sdkSrcHref, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+}
+
+const { createBackgroundController } = await import('../src/background.ts');
 
 describe('@floatplay/browser-extension stream sniffer & header extraction', () => {
   it('classifies HLS, DASH, MKV, MP4, WebM, and Stremio local streams while ignoring chunks', () => {
@@ -265,5 +291,260 @@ describe('@floatplay/browser-extension pop-out resolver & video threshold', () =
     assert.equal(ytPopout!.resolveWithYtdlp, true);
     assert.equal(ytPopout!.payload.url, 'https://www.youtube.com/watch?v=abc123');
     assert.equal(ytPopout!.payload.startTimeSec, 120);
+  });
+});
+
+function createMockChromeApi(options?: {
+  tabUrl?: string;
+  tabTitle?: string;
+  videoStateDelayMs?: number;
+  stremioDelayMs?: number;
+  queryDelayMs?: number;
+}) {
+  const sentToTab: Array<{ tabId: number; message: unknown }> = [];
+  const activeTab = {
+    id: 42,
+    url: options?.tabUrl ?? 'https://stream.example.com/watch/1',
+    title: options?.tabTitle ?? 'Stream Page',
+  } as chrome.tabs.Tab;
+
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const noopEvent = () => ({
+    addListener: () => {},
+  });
+
+  const chromeApi: ChromeApiSubset = {
+    runtime: {
+      onMessage: noopEvent() as unknown as ChromeApiSubset['runtime']['onMessage'],
+      onStartup: noopEvent() as unknown as ChromeApiSubset['runtime']['onStartup'],
+      onInstalled: noopEvent() as unknown as ChromeApiSubset['runtime']['onInstalled'],
+      getURL: (path: string) => `chrome-extension://test-id/${path}`,
+    },
+    tabs: {
+      query: (async () => {
+        if (options?.queryDelayMs) await sleep(options.queryDelayMs);
+        return [activeTab];
+      }) as unknown as ChromeApiSubset['tabs']['query'],
+      get: (async () => activeTab) as unknown as ChromeApiSubset['tabs']['get'],
+      sendMessage: (async (tabId: number, message: unknown) => {
+        sentToTab.push({ tabId, message });
+        const typed = message as { type?: string };
+        if (typed.type === 'floatplay:getVideoState') {
+          if (options?.videoStateDelayMs) await sleep(options.videoStateDelayMs);
+          return {
+            hasVideo: true,
+            currentTime: 88.5,
+            duration: 600,
+            paused: false,
+            src: 'https://cdn.example.com/video.mp4',
+            title: 'Stream Page',
+            subtitles: [],
+          };
+        }
+        if (typed.type === 'floatplay:collectStremioMedia') {
+          if (options?.stremioDelayMs) await sleep(options.stremioDelayMs);
+          return null;
+        }
+        return { ok: true };
+      }) as unknown as ChromeApiSubset['tabs']['sendMessage'],
+      create: (async () => ({ id: 99 })) as unknown as ChromeApiSubset['tabs']['create'],
+      remove: (async () => {}) as unknown as ChromeApiSubset['tabs']['remove'],
+      onRemoved: noopEvent() as unknown as ChromeApiSubset['tabs']['onRemoved'],
+      onUpdated: noopEvent() as unknown as ChromeApiSubset['tabs']['onUpdated'],
+    },
+    webRequest: {
+      onBeforeSendHeaders: noopEvent() as unknown as ChromeApiSubset['webRequest']['onBeforeSendHeaders'],
+      onHeadersReceived: noopEvent() as unknown as ChromeApiSubset['webRequest']['onHeadersReceived'],
+      onCompleted: noopEvent() as unknown as ChromeApiSubset['webRequest']['onCompleted'],
+      onErrorOccurred: noopEvent() as unknown as ChromeApiSubset['webRequest']['onErrorOccurred'],
+    },
+  };
+
+  return { chromeApi, sentToTab };
+}
+
+function createMockBackgroundRpc(options?: {
+  available?: boolean;
+  probeDelayMs?: number;
+  stateDelayMs?: number;
+}) {
+  let connected = false;
+  let probeCalls = 0;
+  let connectCalls = 0;
+  let available = options?.available ?? true;
+  const opened: Array<{ payload: OpenMediaPayload; resolveWithYtdlp?: boolean }> = [];
+  const listeners = new Map<string, Set<(ev: never) => void>>();
+  const pbState: PlaybackState = {
+    ...createInitialPlaybackState(),
+    idle: false,
+    timePosSec: 15,
+  };
+
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const rpcClient: BackgroundRpcClient = {
+    isConnected: () => connected,
+    isAvailable: async () => {
+      probeCalls += 1;
+      if (options?.probeDelayMs) await sleep(options.probeDelayMs);
+      return available;
+    },
+    connect: async () => {
+      connectCalls += 1;
+      connected = true;
+    },
+    open: async (payload, openOpts) => {
+      opened.push({ payload, resolveWithYtdlp: openOpts?.resolveWithYtdlp });
+    },
+    getState: async () => {
+      if (options?.stateDelayMs) await sleep(options.stateDelayMs);
+      return pbState;
+    },
+    getCachedState: () => (connected ? pbState : null),
+    setModifiers: async () => {},
+    resetModifiers: async () => {},
+    setWindowMode: async () => {},
+    setOpacity: async () => {},
+    togglePause: async () => {},
+    seek: async () => {},
+    close: async () => {},
+    on: (event, cb) => {
+      let set = listeners.get(event);
+      if (!set) {
+        set = new Set();
+        listeners.set(event, set);
+      }
+      set.add(cb as (ev: never) => void);
+      return () => set?.delete(cb as (ev: never) => void);
+    },
+  };
+
+  return {
+    rpcClient,
+    opened,
+    setAvailable: (next: boolean) => {
+      available = next;
+    },
+    getCounts: () => ({ probeCalls, connectCalls, connected }),
+    emitClosed: (lastTimePosSec: number, url?: string) => {
+      const set = listeners.get('closed');
+      if (!set) return;
+      for (const cb of set) {
+        (cb as (ev: { type: 'closed'; lastTimePosSec: number; url?: string }) => void)({
+          type: 'closed',
+          lastTimePosSec,
+          url,
+        });
+      }
+    },
+  };
+}
+
+describe('@floatplay/browser-extension background warming & parallel RPC', () => {
+  it('throttles warmRpcConnection() on unavailable desktop and preconnects cleanly once available', async () => {
+    let clock = 10_000;
+    const { chromeApi } = createMockChromeApi();
+    const rpc = createMockBackgroundRpc({ available: false });
+
+    const controller = createBackgroundController({
+      chromeApi,
+      rpcClient: rpc.rpcClient,
+      warmCooldownMs: 4000,
+      now: () => clock,
+    });
+
+    // Repeated warm calls within cooldown window only probe once.
+    const results = await Promise.all([
+      controller.warmRpcConnection(),
+      controller.warmRpcConnection(),
+      controller.warmRpcConnection(),
+    ]);
+    assert.deepEqual(results, [false, false, false]);
+    assert.equal(rpc.getCounts().probeCalls, 1);
+    assert.equal(rpc.getCounts().connectCalls, 0);
+
+    clock += 1000;
+    assert.equal(await controller.warmRpcConnection(), false);
+    assert.equal(rpc.getCounts().probeCalls, 1, 'should respect 4000ms cooldown');
+
+    // Once desktop starts and cooldown expires, warmRpcConnection pre-connects.
+    rpc.setAvailable(true);
+    clock += 4000;
+    assert.equal(await controller.warmRpcConnection(), true);
+    assert.equal(rpc.getCounts().connected, true);
+    assert.equal(rpc.getCounts().connectCalls, 1);
+
+    // Subsequent warm calls and pop-out incur 0 extra probes/handshakes.
+    assert.equal(await controller.warmRpcConnection(), true);
+    assert.equal(rpc.getCounts().probeCalls, 2);
+
+    const popOutRes = await controller.handlePopOut(
+      {
+        type: 'floatplay:popOut',
+        pageUrl: 'https://stream.example.com/watch/1',
+        videoSrc: 'https://cdn.example.com/movie.m3u8',
+        startTimeSec: 12,
+      },
+      { id: 42, url: 'https://stream.example.com/watch/1', title: 'Movie' } as chrome.tabs.Tab,
+    );
+    assert.equal(popOutRes.ok, true);
+    assert.equal(rpc.opened.length, 1);
+    assert.equal(rpc.getCounts().connectCalls, 1);
+  });
+
+  it('parallelizes handleGetTabInfo() and handlePopOut() and syncs closed timestamp back to tab', async () => {
+    const { chromeApi, sentToTab } = createMockChromeApi({
+      queryDelayMs: 45,
+      videoStateDelayMs: 45,
+      stremioDelayMs: 45,
+    });
+    const rpc = createMockBackgroundRpc({
+      available: true,
+      probeDelayMs: 45,
+      stateDelayMs: 45,
+    });
+
+    const controller = createBackgroundController({
+      chromeApi,
+      rpcClient: rpc.rpcClient,
+    });
+
+    const tInfoStart = performance.now();
+    const info = await controller.handleGetTabInfo();
+    const infoElapsedMs = performance.now() - tInfoStart;
+
+    assert.equal(info.ok, true);
+    assert.equal(info.available, true);
+    assert.equal(info.connected, true);
+    assert.equal(info.videoState?.currentTime, 88.5);
+    // Sequential would be 45+45 + 45+45 = 180ms; parallel should finish ~90-120ms.
+    assert.ok(infoElapsedMs < 155, `expected parallel handleGetTabInfo < 155ms, got ${infoElapsedMs.toFixed(1)}ms`);
+
+    const tPopStart = performance.now();
+    const popRes = await controller.handlePopOut({
+      type: 'floatplay:popOut',
+    });
+    const popElapsedMs = performance.now() - tPopStart;
+
+    assert.equal(popRes.ok, true);
+    assert.equal(rpc.opened[0]?.payload.url, 'https://cdn.example.com/video.mp4');
+    assert.equal(rpc.opened[0]?.payload.startTimeSec, 88.5);
+    assert.ok(
+      sentToTab.some(
+        (call) =>
+          call.tabId === 42 &&
+          (call.message as { type?: string }).type === 'floatplay:pauseVideo',
+      ),
+    );
+    // Sequential queryTab + videoState + stremioMedia would be ~135ms+; parallel runs in ~90ms.
+    assert.ok(popElapsedMs < 130, `expected parallel handlePopOut < 130ms, got ${popElapsedMs.toFixed(1)}ms`);
+
+    rpc.emitClosed(241.75, 'https://cdn.example.com/video.mp4');
+    const syncCall = sentToTab.find(
+      (call) => (call.message as { type?: string }).type === 'floatplay:syncTime',
+    );
+    assert.ok(syncCall);
+    assert.equal((syncCall.message as { timePosSec: number }).timePosSec, 241.75);
   });
 });

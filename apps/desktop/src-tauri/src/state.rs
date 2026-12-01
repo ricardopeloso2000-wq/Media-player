@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 use local_rpc::{OriginAuthStore, RpcEvent, RpcServerHandle, YtDlpManager};
 use media_intel::{
@@ -150,11 +151,89 @@ impl Default for OverlayRuntimeState {
     }
 }
 
+/// Lightweight startup phase timer emitting structured `tracing::info!` spans
+/// and optional `FLOATPLAY_BENCH_STARTUP=1` JSON timing lines to stderr.
+#[derive(Debug, Clone)]
+pub struct StartupTimer {
+    start: Instant,
+    phases: Arc<Mutex<Vec<(&'static str, f64)>>>,
+}
+
+impl Default for StartupTimer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StartupTimer {
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            phases: Arc::new(Mutex::new(Vec::with_capacity(12))),
+        }
+    }
+
+    pub fn elapsed_ms(&self) -> f64 {
+        self.start.elapsed().as_secs_f64() * 1000.0
+    }
+
+    pub fn mark(&self, phase: &'static str) -> f64 {
+        let ms = self.elapsed_ms();
+        if let Ok(mut guard) = self.phases.lock() {
+            if let Some(existing) = guard.iter_mut().find(|(k, _)| *k == phase) {
+                existing.1 = ms;
+            } else {
+                guard.push((phase, ms));
+            }
+        }
+        ms
+    }
+
+    pub fn snapshot(&self) -> Vec<(&'static str, f64)> {
+        self.phases.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn emit_summary(&self, stage: &str) {
+        let snapshot = self.snapshot();
+        let total_ms = self.elapsed_ms();
+        tracing::info!(
+            stage,
+            total_ms = format_args!("{total_ms:.2}"),
+            ?snapshot,
+            "FloatPlay startup timing"
+        );
+        if std::env::var("FLOATPLAY_BENCH_STARTUP").as_deref() == Ok("1") {
+            let mut map = serde_json::Map::new();
+            map.insert(
+                "event".to_string(),
+                serde_json::Value::String("floatplay_startup".to_string()),
+            );
+            map.insert(
+                "stage".to_string(),
+                serde_json::Value::String(stage.to_string()),
+            );
+            map.insert(
+                "totalMs".to_string(),
+                serde_json::Value::from((total_ms * 100.0).round() / 100.0),
+            );
+            for (k, v) in snapshot {
+                map.insert(
+                    k.to_string(),
+                    serde_json::Value::from((v * 100.0).round() / 100.0),
+                );
+            }
+            eprintln!("{}", serde_json::Value::Object(map));
+        }
+    }
+}
+
 /// Shared Tauri v2 desktop application state.
 pub struct AppState {
     pub engine: Arc<dyn MediaEngine>,
     pub app_data_dir: PathBuf,
     pub shader_dir: PathBuf,
+    pub http_client: reqwest::Client,
+    pub startup_timer: StartupTimer,
     pub overlay_host: Mutex<Box<dyn OverlayHost>>,
     pub game_hook: Mutex<Box<dyn GameHookBackend>>,
     pub game_hook_config: GameHookConfig,
@@ -191,15 +270,19 @@ impl AppState {
         ytdlp: Arc<YtDlpManager>,
         fallback_error: Option<String>,
     ) -> anyhow::Result<Self> {
+        let http_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(12))
+            .user_agent(format!("FloatPlay/{}", env!("CARGO_PKG_VERSION")))
+            .build()?;
         let (rpc_events_tx, _) = broadcast::channel(256);
 
         let trakt_client = match (
             std::env::var("FLOATPLAY_TRAKT_CLIENT_ID").ok(),
             std::env::var("FLOATPLAY_TRAKT_CLIENT_SECRET").ok(),
         ) {
-            (Some(cid), Some(csec)) if !cid.trim().is_empty() && !csec.trim().is_empty() => {
-                TraktClient::new(TraktConfig::new(cid, csec)).ok()
-            }
+            (Some(cid), Some(csec)) if !cid.trim().is_empty() && !csec.trim().is_empty() => Some(
+                TraktClient::with_client(http_client.clone(), TraktConfig::new(cid, csec)),
+            ),
             _ => None,
         };
 
@@ -209,11 +292,11 @@ impl AppState {
                 os_rest_cfg = os_rest_cfg.with_api_key(api_key);
             }
         }
-        let opensubs_rest = OpenSubtitlesRestClient::new(os_rest_cfg)?;
-        let stremio_subs = StremioOpenSubtitlesClient::new()?;
-        let sponsorblock = SponsorBlockClient::new()?;
-        let aniskip = AniSkipClient::new()?;
-        let cinemeta = CinemetaClient::new()?;
+        let opensubs_rest = OpenSubtitlesRestClient::with_client(http_client.clone(), os_rest_cfg);
+        let stremio_subs = StremioOpenSubtitlesClient::with_client(http_client.clone());
+        let sponsorblock = SponsorBlockClient::with_client(http_client.clone());
+        let aniskip = AniSkipClient::with_client(http_client.clone());
+        let cinemeta = CinemetaClient::with_client(http_client.clone());
 
         let skip_prefs = SkipPreferences::default();
         let mut tracker = SegmentSkipTracker::default();
@@ -236,6 +319,8 @@ impl AppState {
             engine,
             app_data_dir,
             shader_dir,
+            http_client,
+            startup_timer: StartupTimer::new(),
             overlay_host: Mutex::new(overlay_host),
             game_hook: Mutex::new(game_hook),
             game_hook_config: GameHookConfig {
@@ -261,6 +346,11 @@ impl AppState {
             rpc_server: AsyncMutex::new(None),
             last_resume_saved_sec: Mutex::new(0.0),
         })
+    }
+
+    pub fn with_startup_timer(mut self, timer: StartupTimer) -> Self {
+        self.startup_timer = timer;
+        self
     }
 
     /// Combines engine [`PlaybackState`] with host-managed window mode, opacity,

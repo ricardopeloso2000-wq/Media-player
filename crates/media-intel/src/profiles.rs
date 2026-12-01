@@ -221,48 +221,22 @@ impl ProfileStore {
         Ok(())
     }
 
+    /// Serializes the current snapshot into pretty JSON bytes along with the target store path,
+    /// allowing callers to drop any mutex guard before performing async disk I/O via
+    /// [`write_snapshot_bytes_async`].
+    pub fn prepare_save_bytes(&self) -> Result<(PathBuf, Vec<u8>)> {
+        let payload = serde_json::to_vec_pretty(&self.data)?;
+        Ok((self.path.clone(), payload))
+    }
+
     /// Asynchronous variant of [`Self::save`] performing atomic write-and-rename via `tokio::fs`.
     pub async fn save_async(&self) -> Result<()> {
-        use tokio::io::AsyncWriteExt;
-
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        if !parent.as_os_str().is_empty() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-
-        let payload = serde_json::to_vec_pretty(&self.data)?;
-        let tmp_path = self.sibling_temp_path(parent);
-
-        let write_result = async {
-            let mut file = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .await?;
-            file.write_all(&payload).await?;
-            file.sync_all().await?;
-            drop(file);
-            tokio::fs::rename(&tmp_path, &self.path).await?;
-            Ok::<(), std::io::Error>(())
-        }
-        .await;
-
-        if let Err(err) = write_result {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(MediaIntelError::Io(err));
-        }
-
-        Ok(())
+        let (path, bytes) = self.prepare_save_bytes()?;
+        write_snapshot_bytes_async(path, bytes).await
     }
 
     fn sibling_temp_path(&self, parent: &Path) -> PathBuf {
-        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let base_name = self
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(STORE_FILE_NAME);
-        parent.join(format!("{base_name}.tmp.{}.{seq}", std::process::id()))
+        sibling_temp_path_for(&self.path, parent)
     }
 
     pub fn path(&self) -> &Path {
@@ -473,6 +447,49 @@ impl ProfileStore {
         entries.truncate(limit);
         entries
     }
+}
+
+fn sibling_temp_path_for(target: &Path, parent: &Path) -> PathBuf {
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let base_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(STORE_FILE_NAME);
+    parent.join(format!("{base_name}.tmp.{}.{seq}", std::process::id()))
+}
+
+/// Atomically writes pre-serialized snapshot bytes to `path` using a sibling temp file,
+/// `sync_all`, and atomic rename so callers can perform disk I/O without holding locks.
+pub async fn write_snapshot_bytes_async(path: PathBuf, bytes: Vec<u8>) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    let tmp_path = sibling_temp_path_for(&path, parent);
+
+    let write_result = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .await?;
+        file.write_all(&bytes).await?;
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(&tmp_path, &path).await?;
+        Ok::<(), std::io::Error>(())
+    }
+    .await;
+
+    if let Err(err) = write_result {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(MediaIntelError::Io(err));
+    }
+
+    Ok(())
 }
 
 /// Normalizes a profile key for lookup (`domain` strips `www.` and lowercases; `imdb` lowercases).
@@ -721,5 +738,43 @@ mod tests {
         let loaded = ProfileStore::load_or_init_async(&store_path).await.unwrap();
         assert_eq!(loaded.recent_resumes(5).len(), 1);
         assert_eq!(loaded.recent_resumes(5)[0].time_pos_sec, 42.0);
+    }
+
+    #[tokio::test]
+    async fn lock_free_prepare_save_bytes_and_write_snapshot_bytes_async_round_trip() {
+        let temp = TempDirGuard::new("lockfree");
+        let store_path = store_path_in_app_data(&temp.path);
+
+        let mut store = ProfileStore::load_or_init_async(&store_path).await.unwrap();
+        store.upsert_resume(ResumeEntry {
+            media_key: "imdb:tt15239678".to_string(),
+            url: "https://cdn.example.com/dune2.mkv".to_string(),
+            title: Some("Dune: Part Two".to_string()),
+            imdb_id: Some("tt15239678".to_string()),
+            season: None,
+            episode: None,
+            time_pos_sec: 1234.5,
+            duration_sec: 9900.0,
+            updated_at: "2026-12-01T08:00:00Z".to_string(),
+        });
+
+        let (prepared_path, bytes) = store.prepare_save_bytes().unwrap();
+        drop(store);
+
+        write_snapshot_bytes_async(prepared_path.clone(), bytes)
+            .await
+            .unwrap();
+
+        let reloaded = ProfileStore::load_or_init_async(&prepared_path)
+            .await
+            .unwrap();
+        let entry = reloaded.get_resume("imdb:tt15239678").unwrap();
+        assert!((entry.time_pos_sec - 1234.5).abs() < 1e-6);
+
+        let entries: Vec<_> = std::fs::read_dir(&temp.path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 1);
     }
 }
