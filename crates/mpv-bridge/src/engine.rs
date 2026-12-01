@@ -133,6 +133,7 @@ pub struct LibMpvEngine {
     config: LibMpvConfig,
     state: Arc<RwLock<PlaybackState>>,
     pending_subtitles: Arc<std::sync::Mutex<Vec<SubtitleInput>>>,
+    pending_audio: Arc<std::sync::Mutex<Option<String>>>,
     events_tx: broadcast::Sender<EngineEvent>,
     op_lock: Mutex<()>,
     had_custom_headers: AtomicBool,
@@ -206,11 +207,13 @@ impl LibMpvEngine {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let state = Arc::new(RwLock::new(initial_state));
         let pending_subtitles = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pending_audio = Arc::new(std::sync::Mutex::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let thread_ctx = Arc::clone(&ctx);
         let thread_state = Arc::clone(&state);
         let thread_subs = Arc::clone(&pending_subtitles);
+        let thread_audio = Arc::clone(&pending_audio);
         let thread_tx = events_tx.clone();
         let thread_shutdown = Arc::clone(&shutdown);
 
@@ -221,6 +224,7 @@ impl LibMpvEngine {
                     &thread_ctx,
                     &thread_state,
                     &thread_subs,
+                    &thread_audio,
                     &thread_tx,
                     &thread_shutdown,
                 );
@@ -234,6 +238,7 @@ impl LibMpvEngine {
             config,
             state,
             pending_subtitles,
+            pending_audio,
             events_tx,
             op_lock: Mutex::new(()),
             had_custom_headers: AtomicBool::new(false),
@@ -361,6 +366,20 @@ impl MediaEngine for LibMpvEngine {
         let title_str = payload.title.clone().unwrap_or_default();
         self.ctx
             .set_property_string("force-media-title", &title_str)?;
+
+        let ext_audio = payload
+            .audio_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        {
+            let mut pending = self
+                .pending_audio
+                .lock()
+                .map_err(|_| EngineError::Other("audio queue lock poisoned".to_string()))?;
+            *pending = ext_audio;
+        }
 
         match payload.start_time_sec {
             Some(sec) if sec.is_finite() && sec > 0.0 => {
@@ -785,6 +804,9 @@ impl MediaEngine for LibMpvEngine {
         if let Ok(mut pending) = self.pending_subtitles.lock() {
             pending.clear();
         }
+        if let Ok(mut pending_audio) = self.pending_audio.lock() {
+            *pending_audio = None;
+        }
         self.ctx.command(&["stop"])?;
 
         let (last_pos, last_url, updated_state) = {
@@ -873,6 +895,7 @@ fn run_mpv_event_loop(
     ctx: &MpvContext,
     state: &Arc<RwLock<PlaybackState>>,
     pending_subtitles: &Arc<std::sync::Mutex<Vec<SubtitleInput>>>,
+    pending_audio: &Arc<std::sync::Mutex<Option<String>>>,
     events_tx: &broadcast::Sender<EngineEvent>,
     shutdown: &Arc<AtomicBool>,
 ) {
@@ -882,6 +905,12 @@ fn run_mpv_event_loop(
             RawMpvEvent::None => {}
             RawMpvEvent::Shutdown => break,
             RawMpvEvent::FileLoaded => {
+                let audio_to_load = pending_audio.lock().ok().and_then(|mut q| q.take());
+                if let Some(audio_url) = audio_to_load {
+                    if let Err(err) = ctx.command(&["audio-add", &audio_url, "select"]) {
+                        warn!(url = %audio_url, error = %err, "failed to attach queued external audio track");
+                    }
+                }
                 let subs_to_load = pending_subtitles
                     .lock()
                     .map(|mut q| std::mem::take(&mut *q))
@@ -1452,11 +1481,24 @@ impl MediaEngine for MockMpvEngine {
             } else {
                 Vec::new()
             };
+            let ext_audio = payload
+                .audio_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             ops.push(MpvOp::Command(vec![
                 "loadfile".to_string(),
                 payload.url.clone(),
                 "replace".to_string(),
             ]));
+            if let Some(audio) = ext_audio {
+                ops.push(MpvOp::Command(vec![
+                    "audio-add".to_string(),
+                    audio,
+                    "select".to_string(),
+                ]));
+            }
             inner.mpv_ops.extend(ops);
 
             let mut tracks = vec![

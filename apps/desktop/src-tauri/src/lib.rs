@@ -341,7 +341,10 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             startup_timer.mark("t_stores_ms");
 
             let saved_keybinds = profile_store.keybinds().clone();
-            let ytdlp = Arc::new(YtDlpManager::new(&app_data_dir));
+            let ytdlp_resource_dirs = resource_dir.iter().cloned().collect();
+            let ytdlp = Arc::new(
+                YtDlpManager::new(&app_data_dir).with_resource_dirs(ytdlp_resource_dirs),
+            );
 
             let app_state = Arc::new(
                 AppState::new(
@@ -1206,5 +1209,121 @@ mod tests {
         assert!(ctx.episodes[1].is_current);
         assert_eq!(ctx.episodes[2].local_file_index, None);
         assert!(ctx.addon_streams_available);
+    }
+
+    #[tokio::test]
+    async fn ytdlp_failure_on_youtube_page_returns_error_without_loading_html() {
+        let state = test_app_state(Vec::new(), Vec::new(), None);
+        let result = open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://www.youtube.com/watch?v=jNQXAC9IVRw".to_string(),
+                title: Some("Me at the zoo".to_string()),
+                ..Default::default()
+            },
+            true,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await;
+
+        assert!(result.is_err(), "expected yt-dlp failure to return Err");
+        let snapshot = state.compose_playback_state().await;
+        assert!(snapshot.idle, "HTML webpage must not be loaded into mpv");
+        assert!(
+            snapshot.error.as_deref().is_some_and(|e| !e.is_empty()),
+            "expected overlay error to be populated, got {:?}",
+            snapshot.error
+        );
+    }
+
+    #[ignore = "requires dist/FloatPlay/{libmpv-2.dll,yt-dlp.exe} and network"]
+    #[tokio::test]
+    async fn live_youtube_extract_and_libmpv_load_smoke_test() {
+        let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..");
+        let dist_dir = workspace_root.join("dist").join("FloatPlay");
+        let ytdlp_bin = dist_dir.join(if cfg!(windows) {
+            "yt-dlp.exe"
+        } else {
+            "yt-dlp"
+        });
+        assert!(
+            ytdlp_bin.exists(),
+            "expected yt-dlp binary at {}",
+            ytdlp_bin.display()
+        );
+
+        let manager = YtDlpManager::system_only().with_binary_path(&ytdlp_bin);
+        let extracted = manager
+            .extract("https://www.youtube.com/watch?v=jNQXAC9IVRw", None)
+            .await
+            .expect("yt-dlp extract");
+        eprintln!(
+            "[smoke] extracted title={:?}, video_url={}, audio_url={:?}",
+            extracted.title, extracted.video_url, extracted.audio_url
+        );
+        let payload = extracted.to_open_media_payload(None, Some(0.0), None);
+
+        let lib = mpv_bridge::MpvLibrary::discover_and_load(std::slice::from_ref(&dist_dir))
+            .expect("discover libmpv");
+        let engine = mpv_bridge::LibMpvEngine::from_library(
+            lib,
+            mpv_bridge::LibMpvConfig {
+                search_dirs: vec![dist_dir],
+                ..Default::default()
+            },
+        )
+        .expect("start LibMpvEngine");
+
+        let mut events = engine.subscribe_events();
+        engine.load_media(payload).await.expect("load_media");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut saw_video = false;
+        let mut saw_audio = false;
+        let mut saw_error: Option<String> = None;
+
+        while tokio::time::Instant::now() < deadline {
+            let snap = engine.state().await;
+            saw_video = snap
+                .tracks
+                .iter()
+                .any(|t| t.track_type == mpv_bridge::TrackType::Video);
+            saw_audio = snap
+                .tracks
+                .iter()
+                .any(|t| t.track_type == mpv_bridge::TrackType::Audio);
+            if snap.duration_sec > 0.0 && saw_video && saw_audio {
+                eprintln!(
+                    "[smoke] loaded tracks={}, duration={:.2}, title={:?}",
+                    snap.tracks.len(),
+                    snap.duration_sec,
+                    snap.media.as_ref().and_then(|m| m.title.as_deref())
+                );
+                break;
+            }
+            if let Ok(Ok(mpv_bridge::EngineEvent::Eof {
+                reason_error: Some(err),
+            })) =
+                tokio::time::timeout(std::time::Duration::from_millis(250), events.recv()).await
+            {
+                saw_error = Some(err);
+                break;
+            }
+        }
+
+        let final_state = engine.state().await;
+        let _ = engine.close_media().await;
+        assert!(saw_error.is_none(), "unexpected mpv error: {saw_error:?}");
+        assert!(
+            saw_video && saw_audio,
+            "expected both video & audio tracks loaded, got {:?}",
+            final_state.tracks
+        );
     }
 }

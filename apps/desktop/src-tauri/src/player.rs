@@ -213,7 +213,13 @@ pub async fn open_media_unified(
                 payload.episode = orig_episode;
             }
             Err(err) => {
-                warn!(url = %payload.url, error = %err, "yt-dlp extraction failed; attempting direct open");
+                let msg = format!("yt-dlp extraction failed for {}: {err}", payload.url);
+                warn!(url = %payload.url, error = %err, "yt-dlp extraction failed");
+                if let Ok(mut ov) = state.overlay.write() {
+                    ov.last_error = Some(msg.clone());
+                }
+                emit_state_and_rpc(app, state).await;
+                return Err(msg);
             }
         }
     }

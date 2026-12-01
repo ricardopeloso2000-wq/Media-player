@@ -427,6 +427,24 @@ describe('@floatplay/protocol runtime validators', () => {
       false,
     );
   });
+
+  it('validates optional audioUrl on OpenMediaPayload', () => {
+    const valid = validateOpenMediaPayload({
+      url: 'https://video.example.com/video.mp4',
+      audioUrl: 'https://audio.example.com/audio.webm',
+      title: 'Split DASH Stream',
+    });
+    assert.equal(valid.ok, true);
+    if (valid.ok) {
+      assert.equal(valid.value.audioUrl, 'https://audio.example.com/audio.webm');
+    }
+
+    const invalid = validateOpenMediaPayload({
+      url: 'https://video.example.com/video.mp4',
+      audioUrl: 'javascript:alert(1)',
+    });
+    assert.equal(invalid.ok, false);
+  });
 });
 
 type VideoModifiersEq = [

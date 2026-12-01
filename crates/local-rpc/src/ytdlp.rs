@@ -118,10 +118,20 @@ pub fn preferred_release_asset_names() -> &'static [&'static str] {
     }
 }
 
-/// Locates `yt-dlp` across an explicit override path, `<app_data>/bin`, executable dir, and `PATH`.
+/// Locates `yt-dlp` across an explicit override path, `<app_data>/bin`, executable dir
+/// (`<exe_dir>`, `<exe_dir>/bin`, `<exe_dir>/resources`, `<exe_dir>/../Resources`), and `PATH`.
 pub fn find_ytdlp_binary(
     explicit_path: Option<&Path>,
     app_data_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    find_ytdlp_binary_with_dirs(explicit_path, app_data_dir, &[])
+}
+
+/// Locates `yt-dlp` with additional caller-provided resource directories.
+pub fn find_ytdlp_binary_with_dirs(
+    explicit_path: Option<&Path>,
+    app_data_dir: Option<&Path>,
+    extra_dirs: &[PathBuf],
 ) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(explicit) = explicit_path {
@@ -132,10 +142,19 @@ pub fn find_ytdlp_binary(
     if let Some(app_data) = app_data_dir {
         candidates.push(app_data.join("bin"));
     }
+    for dir in extra_dirs {
+        candidates.push(dir.clone());
+        candidates.push(dir.join("bin"));
+        candidates.push(dir.join("resources"));
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             candidates.push(parent.to_path_buf());
             candidates.push(parent.join("bin"));
+            candidates.push(parent.join("resources"));
+            if let Some(contents_dir) = parent.parent() {
+                candidates.push(contents_dir.join("Resources"));
+            }
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -240,6 +259,7 @@ impl YtDlpMediaInfo {
 
         OpenMediaPayload {
             url: self.video_url.clone(),
+            audio_url: self.audio_url.clone(),
             title: self.title.clone(),
             headers: if merged_headers.is_empty() {
                 None
@@ -345,6 +365,7 @@ impl Drop for InFlightGuard {
 pub struct YtDlpManager {
     app_data_dir: Option<PathBuf>,
     explicit_binary_path: Option<PathBuf>,
+    extra_dirs: Vec<PathBuf>,
     release_api_url: String,
     extract_timeout: Duration,
     cache_ttl: Duration,
@@ -353,6 +374,7 @@ pub struct YtDlpManager {
     cached_binary: Arc<RwLock<Option<PathBuf>>>,
     extract_cache: Arc<Mutex<HashMap<ExtractCacheKey, CachedExtractEntry>>>,
     in_flight: Arc<Mutex<InFlightMap>>,
+    ensure_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Default for YtDlpManager {
@@ -360,6 +382,7 @@ impl Default for YtDlpManager {
         Self {
             app_data_dir: None,
             explicit_binary_path: None,
+            extra_dirs: Vec::new(),
             release_api_url: YTDLP_LATEST_RELEASE_API.to_string(),
             extract_timeout: Duration::from_secs(DEFAULT_EXTRACT_TIMEOUT_SECS),
             cache_ttl: YTDLP_DEFAULT_CACHE_TTL,
@@ -368,6 +391,7 @@ impl Default for YtDlpManager {
             cached_binary: Arc::new(RwLock::new(None)),
             extract_cache: Arc::new(Mutex::new(HashMap::new())),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            ensure_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -389,6 +413,13 @@ impl YtDlpManager {
     /// Overrides the `yt-dlp` executable path explicitly.
     pub fn with_binary_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.explicit_binary_path = Some(path.into());
+        self.cached_binary = Arc::new(RwLock::new(None));
+        self
+    }
+
+    /// Adds extra bundle/resource directories to search for `yt-dlp(.exe)`.
+    pub fn with_resource_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.extra_dirs = dirs;
         self.cached_binary = Arc::new(RwLock::new(None));
         self
     }
@@ -457,14 +488,43 @@ impl YtDlpManager {
             }
         }
 
-        let found = find_ytdlp_binary(
+        let found = find_ytdlp_binary_with_dirs(
             self.explicit_binary_path.as_deref(),
             self.app_data_dir.as_deref(),
+            &self.extra_dirs,
         );
         if let Ok(mut guard) = self.cached_binary.write() {
             *guard = found.clone();
         }
         found
+    }
+
+    /// Returns a ready `yt-dlp` binary path, auto-downloading it into `<app_data>/bin`
+    /// once if missing and `app_data_dir` is configured without an explicit override.
+    pub async fn ensure_binary(&self) -> Result<PathBuf, LocalRpcError> {
+        if let Some(found) = self.locate_binary() {
+            return Ok(found);
+        }
+
+        let _guard = self.ensure_lock.lock().await;
+        if let Some(found) = self.locate_binary() {
+            return Ok(found);
+        }
+
+        if self.app_data_dir.is_some() && self.explicit_binary_path.is_none() {
+            match self.update_binary().await {
+                Ok(info) => return Ok(info.binary_path),
+                Err(err) => {
+                    return Err(LocalRpcError::YtDlpNotFound(format!(
+                        "yt-dlp not found and automatic download failed: {err}"
+                    )));
+                }
+            }
+        }
+
+        Err(LocalRpcError::YtDlpNotFound(
+            "install or update yt-dlp into <app_data>/bin or add it to PATH".to_string(),
+        ))
     }
 
     /// Downloads/updates `yt-dlp` from GitHub Releases into `<app_data>/bin/yt-dlp(.exe)`.
@@ -672,11 +732,7 @@ impl YtDlpManager {
         url: &str,
         headers: Option<&BTreeMap<String, String>>,
     ) -> Result<YtDlpMediaInfo, LocalRpcError> {
-        let bin_path = self.locate_binary().ok_or_else(|| {
-            LocalRpcError::YtDlpNotFound(
-                "install or update yt-dlp into <app_data>/bin or add it to PATH".to_string(),
-            )
-        })?;
+        let bin_path = self.ensure_binary().await?;
 
         let mut cmd = Command::new(&bin_path);
         cmd.arg("--dump-single-json")
@@ -1297,6 +1353,34 @@ mod tests {
             fallback.audio_url.as_deref(),
             Some("https://cdn.example/audio.m4a")
         );
+
+        let payload = fallback.to_open_media_payload(None, Some(12.0), None);
+        assert_eq!(payload.url, "https://cdn.example/1080p.mp4");
+        assert_eq!(
+            payload.audio_url.as_deref(),
+            Some("https://cdn.example/audio.m4a")
+        );
+        assert_eq!(payload.start_time_sec, Some(12.0));
+    }
+
+    #[test]
+    fn finds_ytdlp_binary_inside_extra_resource_dir() {
+        let dir = std::env::temp_dir().join(format!("floatplay_ytdlp_res_{}", std::process::id()));
+        let resources_dir = dir.join("resources");
+        std::fs::create_dir_all(&resources_dir).expect("create temp resources dir");
+
+        let binary_name = if cfg!(windows) {
+            "yt-dlp.exe"
+        } else {
+            "yt-dlp"
+        };
+        let fake_bin = resources_dir.join(binary_name);
+        std::fs::write(&fake_bin, b"dummy").expect("write dummy binary");
+
+        let found = find_ytdlp_binary_with_dirs(None, None, std::slice::from_ref(&resources_dir));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(found.as_deref(), Some(fake_bin.as_path()));
     }
 
     #[test]

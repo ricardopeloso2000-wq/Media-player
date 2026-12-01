@@ -693,6 +693,15 @@ export function PlayerOverlay({
           onPointerLeave={() => setHoveringControls(false)}
           className="pointer-events-none absolute inset-x-3 bottom-20 z-30 flex flex-col items-end gap-2"
         >
+          {state.error && (
+            <div className="pointer-events-auto flex max-w-sm items-start gap-2 rounded-2xl border border-rose-400/35 bg-zinc-950/92 px-3 py-2 text-xs text-rose-100 shadow-2xl backdrop-blur-xl">
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+              <div className="min-w-0 flex-1 break-words text-[11px] leading-snug">
+                {state.error}
+              </div>
+            </div>
+          )}
+
           {authPrompt && (
             <div className="pointer-events-auto flex max-w-xs items-center gap-2.5 rounded-2xl border border-amber-400/30 bg-zinc-950/92 px-3 py-2 text-xs shadow-2xl backdrop-blur-xl">
               <ShieldAlert className="h-4 w-4 shrink-0 text-amber-300" />

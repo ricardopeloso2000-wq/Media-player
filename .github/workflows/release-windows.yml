@@ -51,15 +51,19 @@ jobs:
           pnpm -r typecheck
           pnpm -r test
 
-      - name: Download libmpv-2.dll (${{ matrix.arch }}) and verify GLSL shaders
+      - name: Download libmpv-2.dll and yt-dlp.exe (${{ matrix.arch }}) and verify GLSL shaders
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/setup-mpv-windows.ps1 -Arch ${{ matrix.arch }} -OutDir apps/desktop/src-tauri/resources -Force
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/setup-mpv-windows.ps1 -Arch ${{ matrix.arch }} -OutDir apps/desktop/src-tauri/resources -IncludeYtDlp -Force
           $dllPath = "apps\desktop\src-tauri\resources\libmpv-2.dll"
           if (-not (Test-Path -LiteralPath $dllPath)) {
             throw "libmpv-2.dll missing at $dllPath"
+          }
+          $ytdlpPath = "apps\desktop\src-tauri\resources\yt-dlp.exe"
+          if (-not (Test-Path -LiteralPath $ytdlpPath)) {
+            throw "yt-dlp.exe missing at $ytdlpPath"
           }
           $shadersDir = "apps\desktop\src-tauri\shaders"
           if (Test-Path -LiteralPath $shadersDir) {

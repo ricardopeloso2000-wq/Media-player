@@ -675,4 +675,51 @@ mod tests {
         assert!(!engine.command_history().is_empty());
         assert!(!engine.mpv_ops_history().is_empty());
     }
+
+    #[tokio::test]
+    async fn mock_engine_attaches_external_audio_via_audio_add() {
+        let engine = MockMpvEngine::new();
+        engine
+            .load_media(OpenMediaPayload {
+                url: "https://video.example.com/video.mp4".to_string(),
+                audio_url: Some("https://audio.example.com/audio.webm".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("load_media with external audio");
+
+        let ops = engine.mpv_ops_history();
+        assert!(
+            ops.iter().any(|op| {
+                matches!(
+                    op,
+                    MpvOp::Command(args)
+                        if args == &[
+                            "audio-add".to_string(),
+                            "https://audio.example.com/audio.webm".to_string(),
+                            "select".to_string()
+                        ]
+                )
+            }),
+            "expected audio-add command for external audio URL, got {ops:?}"
+        );
+
+        engine
+            .load_media(OpenMediaPayload {
+                url: "https://video.example.com/muxed.mp4".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("load_media without external audio");
+
+        let ops_after = engine.mpv_ops_history();
+        let audio_add_count = ops_after
+            .iter()
+            .filter(|op| matches!(op, MpvOp::Command(args) if args.first().map(String::as_str) == Some("audio-add")))
+            .count();
+        assert_eq!(
+            audio_add_count, 1,
+            "subsequent muxed load must not emit audio-add"
+        );
+    }
 }

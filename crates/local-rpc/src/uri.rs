@@ -76,6 +76,9 @@ pub fn validate_open_media_payload(
     allow_file_url: bool,
 ) -> Result<(), LocalRpcError> {
     validate_media_url(&payload.url, "url", allow_file_url)?;
+    if let Some(audio_url) = &payload.audio_url {
+        validate_media_url(audio_url, "audioUrl", allow_file_url)?;
+    }
 
     if let Some(headers) = &payload.headers {
         for key in headers.keys() {
@@ -331,6 +334,7 @@ pub fn parse_floatplay_uri(
 
             let payload = OpenMediaPayload {
                 url: url_param,
+                audio_url: params.remove("audioUrl").filter(|u| !u.trim().is_empty()),
                 title: params.remove("title"),
                 headers,
                 subtitles,
@@ -497,6 +501,7 @@ mod tests {
 
         let payload = OpenMediaPayload {
             url: "http://127.0.0.1:11470/hash/0".to_string(),
+            audio_url: None,
             title: Some("Example Show S01E02".to_string()),
             headers: Some(headers.clone()),
             subtitles: Some(vec![SubtitleInput {

@@ -19,6 +19,20 @@ declare global {
 }
 
 function getBestPageTitle(): string {
+  const host = window.location.hostname.toLowerCase();
+  if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
+    const ytTitle = document
+      .querySelector('h1.ytd-watch-metadata yt-formatted-string, ytd-watch-metadata h1')
+      ?.textContent
+      ?.trim();
+    if (ytTitle) {
+      return ytTitle;
+    }
+    const docTitle = document.title?.replace(/\s*-\s*YouTube$/i, '').trim();
+    if (docTitle && docTitle.toLowerCase() !== 'youtube') {
+      return docTitle;
+    }
+  }
   const ogTitle = document
     .querySelector('meta[property="og:title"]')
     ?.getAttribute('content')

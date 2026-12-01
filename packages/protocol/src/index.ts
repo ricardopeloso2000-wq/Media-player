@@ -142,6 +142,7 @@ export interface SubtitleInput {
 /** Payload required to open a local file, Stremio stream, or authenticated web stream. */
 export interface OpenMediaPayload {
   url: string;
+  audioUrl?: string;
   title?: string;
   headers?: Record<string, string>; // Cookie, Referer, User-Agent, Authorization
   subtitles?: SubtitleInput[];
@@ -1225,6 +1226,13 @@ export function validateOpenMediaPayload(
   const urlErr = validateMediaUrl(value.url, 'url', options);
   if (urlErr !== null) {
     errors.push(urlErr);
+  }
+
+  if (value.audioUrl !== undefined) {
+    const audioErr = validateMediaUrl(value.audioUrl, 'audioUrl', options);
+    if (audioErr !== null) {
+      errors.push(audioErr);
+    }
   }
 
   if (value.title !== undefined && typeof value.title !== 'string') {
