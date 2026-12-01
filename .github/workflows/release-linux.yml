@@ -73,11 +73,11 @@ jobs:
           releaseBody: "Linux packages (.deb, .rpm, .AppImage) for FloatPlay."
           releaseDraft: false
           prerelease: false
-          args: --config apps/desktop/src-tauri/tauri.linux.conf.json
+          args: --config src-tauri/tauri.linux.conf.json
 
       - name: Build Linux packages (manual workflow dispatch)
         if: "!startsWith(github.ref, 'refs/tags/v')"
-        run: pnpm --filter @floatplay/desktop exec tauri build --config apps/desktop/src-tauri/tauri.linux.conf.json
+        run: pnpm --filter @floatplay/desktop exec tauri build --config src-tauri/tauri.linux.conf.json
 
       - name: Stage release bundle outputs
         run: |
