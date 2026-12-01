@@ -71,7 +71,12 @@ jobs:
             libssl-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
-            patchelf
+            patchelf \
+            libmpv-dev
+
+      - name: Install macOS mpv dependency
+        if: runner.os == 'macOS'
+        run: brew install mpv
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable

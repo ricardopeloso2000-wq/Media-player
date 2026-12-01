@@ -2,13 +2,16 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  DISPLAY_SERVERS,
   DEFAULT_VIDEO_MODIFIERS,
   FLOATPLAY_RPC_HTTP_URL,
   FLOATPLAY_RPC_PORT,
   FLOATPLAY_RPC_WS_URL,
   FLOATPLAY_URI_WAKE,
+  PLATFORM_OS_VALUES,
   PLAYBACK_BACKENDS,
   STREMIO_STREAM_PORT,
+  WEBVIEW_DRM_SUPPORTS,
   buildPlayUri,
   buildWakeUri,
   clampVideoModifiers,
@@ -17,13 +20,17 @@ import {
   isBookmark,
   isChapterInfo,
   isContextProfile,
+  isDisplayServer,
   isGameProcessInfo,
+  isPlatformCapabilities,
+  isPlatformOs,
   isPlaybackBackend,
   isPlaybackState,
   isRpcEvent,
   isRpcRequest,
   isSkipSegment,
   isTrackInfo,
+  isWebviewDrmSupport,
   isWindowMode,
   mergeVideoModifiers,
   parseFloatPlayUri,
@@ -378,6 +385,44 @@ describe('@floatplay/protocol runtime validators', () => {
       isPlaybackState({
         ...state,
         excludeFromCapture: 'yes',
+      }),
+      false,
+    );
+  });
+
+  it('validates PlatformOs, DisplayServer, WebviewDrmSupport, and PlatformCapabilities', () => {
+    assert.deepEqual(PLATFORM_OS_VALUES, ['windows', 'macos', 'linux']);
+    assert.deepEqual(DISPLAY_SERVERS, ['win32', 'cocoa', 'x11', 'wayland', 'unknown']);
+    assert.deepEqual(WEBVIEW_DRM_SUPPORTS, ['full', 'fairplay', 'none']);
+
+    assert.equal(isPlatformOs('macos'), true);
+    assert.equal(isPlatformOs('freebsd'), false);
+    assert.equal(isDisplayServer('cocoa'), true);
+    assert.equal(isDisplayServer('mir'), false);
+    assert.equal(isWebviewDrmSupport('fairplay'), true);
+    assert.equal(isWebviewDrmSupport('widevine'), false);
+
+    assert.equal(
+      isPlatformCapabilities({
+        os: 'macos',
+        displayServer: 'cocoa',
+        supportsExcludeFromCapture: true,
+        supportsScreenShareMode: false,
+        supportsGameHook: false,
+        webviewDrmSupport: 'fairplay',
+        primaryModifierLabel: 'Cmd',
+      }),
+      true,
+    );
+    assert.equal(
+      isPlatformCapabilities({
+        os: 'linux',
+        displayServer: 'x11',
+        supportsExcludeFromCapture: false,
+        supportsScreenShareMode: false,
+        supportsGameHook: false,
+        webviewDrmSupport: 'none',
+        primaryModifierLabel: 'Win',
       }),
       false,
     );

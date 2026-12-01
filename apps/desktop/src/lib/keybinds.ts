@@ -79,25 +79,51 @@ export interface KeyEventLike {
   altKey?: boolean;
 }
 
-/** Converts a KeyboardEvent into a canonical combo string (e.g. `Ctrl+Shift+Space`), or `null` for bare modifiers. */
+/** Converts a KeyboardEvent into a canonical combo string (e.g. `Ctrl+Shift+Space` or `Cmd+K`), or `null` for bare modifiers. */
 export function formatKeyCombo(event: KeyEventLike): string | null {
   if (MODIFIER_KEYS.has(event.key)) {
     return null;
   }
   const parts: string[] = [];
-  if (event.ctrlKey || event.metaKey) parts.push('Ctrl');
+  if (event.ctrlKey) parts.push('Ctrl');
+  if (event.metaKey) parts.push('Cmd');
   if (event.altKey) parts.push('Alt');
   if (event.shiftKey) parts.push('Shift');
   parts.push(normalizeKeyName(event.key));
   return parts.join('+');
 }
 
+/** Formats a combo string for display on the active OS (e.g. `Ctrl+K` -> `Cmd+K` on macOS). */
+export function formatComboForPlatform(
+  combo: string,
+  primaryModifierLabel: 'Ctrl' | 'Cmd' = 'Ctrl',
+): string {
+  if (primaryModifierLabel === 'Cmd') {
+    return combo.replace(/\bCtrl\+/gi, 'Cmd+');
+  }
+  return combo;
+}
+
 /** Returns `true` if `event` matches the configured combo string (case-insensitive). */
-export function matchesKeyCombo(event: KeyEventLike, combo: string | undefined): boolean {
+export function matchesKeyCombo(
+  event: KeyEventLike,
+  combo: string | undefined,
+  primaryModifierLabel: 'Ctrl' | 'Cmd' = 'Ctrl',
+): boolean {
   if (!combo) return false;
   const formatted = formatKeyCombo(event);
   if (!formatted) return false;
-  return formatted.toLowerCase() === combo.trim().toLowerCase();
+  const target = combo.trim().toLowerCase().replace(/\bmeta\+/g, 'cmd+');
+  if (formatted.toLowerCase() === target) {
+    return true;
+  }
+  if (primaryModifierLabel === 'Cmd') {
+    const macTarget = target.replace(/\bctrl\+/g, 'cmd+');
+    if (formatted.toLowerCase() === macTarget) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Merges persisted keybind overrides onto `DEFAULT_KEYBINDS`, ignoring empty/unknown keys. */

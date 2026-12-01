@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use mpv_bridge::PlaybackBackend;
+#[cfg(target_os = "windows")]
 use overlay_win32::apply_hwnd_display_affinity;
+#[cfg(target_os = "macos")]
+use overlay_win32::apply_nswindow_sharing_type;
 use tauri::{
     AppHandle, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl,
     WebviewWindowBuilder,
@@ -154,7 +157,7 @@ pub fn is_drm_streaming_url(raw_url: &str) -> bool {
     false
 }
 
-/// Applies `WDA_EXCLUDEFROMCAPTURE` / `WDA_NONE` to a specific Tauri window label if it exists.
+/// Applies capture-exclusion affinity to a specific Tauri window label if it exists.
 pub fn apply_window_affinity_by_label(app: &AppHandle, label: &str, excluded: bool) {
     #[cfg(target_os = "windows")]
     {
@@ -166,7 +169,17 @@ pub fn apply_window_affinity_by_label(app: &AppHandle, label: &str, excluded: bo
             }
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(win) = app.get_webview_window(label) {
+            if let Ok(ns_win) = win.ns_window() {
+                if let Err(err) = apply_nswindow_sharing_type(ns_win as isize, excluded) {
+                    debug!(label, error = %err, "failed to apply NSWindow sharing type");
+                }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (app, label, excluded);
     }
@@ -193,6 +206,14 @@ pub fn open_web_player(
         return Err(format!(
             "embedded web player only supports http/https URLs (got `{scheme}`)"
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    if is_drm_streaming_url(raw_url) {
+        return Err(
+            "Embedded web player on Linux uses WebKitGTK, which does not include Google Widevine CDM for DRM-protected streams. Open this URL in your system browser instead."
+                .to_string(),
+        );
     }
 
     let (always_on_top, excluded) = state

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   DEFAULT_KEYBINDS,
+  formatComboForPlatform,
   formatKeyCombo,
   matchesKeyCombo,
   mergeKeybinds,
@@ -11,10 +12,15 @@ import {
 describe('keybinds configuration helpers', () => {
   it('formats modifier + key combinations canonically and ignores bare modifiers', () => {
     assert.equal(formatKeyCombo({ key: 'Control', ctrlKey: true }), null);
+    assert.equal(formatKeyCombo({ key: 'Meta', metaKey: true }), null);
     assert.equal(formatKeyCombo({ key: 'Shift', shiftKey: true }), null);
     assert.equal(formatKeyCombo({ key: 'k', ctrlKey: true }), 'Ctrl+K');
+    assert.equal(formatKeyCombo({ key: 'k', metaKey: true }), 'Cmd+K');
     assert.equal(formatKeyCombo({ key: ' ', ctrlKey: true, shiftKey: true }), 'Ctrl+Shift+Space');
+    assert.equal(formatKeyCombo({ key: ' ', metaKey: true, shiftKey: true }), 'Cmd+Shift+Space');
     assert.equal(formatKeyCombo({ key: 'ArrowLeft', shiftKey: true }), 'Shift+ArrowLeft');
+    assert.equal(formatComboForPlatform('Ctrl+K', 'Cmd'), 'Cmd+K');
+    assert.equal(formatComboForPlatform('Ctrl+Shift+Space', 'Ctrl'), 'Ctrl+Shift+Space');
   });
 
   it('matches events against configured combos case-insensitively', () => {
@@ -22,6 +28,9 @@ describe('keybinds configuration helpers', () => {
     assert.equal(matchesKeyCombo({ key: 'M' }, 'm'), true);
     assert.equal(matchesKeyCombo({ key: ' ', ctrlKey: false }, 'Space'), true);
     assert.equal(matchesKeyCombo({ key: 'k', ctrlKey: true }, 'Ctrl+K'), true);
+    assert.equal(matchesKeyCombo({ key: 'k', metaKey: true }, 'Cmd+K'), true);
+    assert.equal(matchesKeyCombo({ key: 'k', metaKey: true }, 'Ctrl+K', 'Cmd'), true);
+    assert.equal(matchesKeyCombo({ key: 'k', metaKey: true }, 'Ctrl+K', 'Ctrl'), false);
     assert.equal(matchesKeyCombo({ key: 'k', ctrlKey: false }, 'Ctrl+K'), false);
   });
 

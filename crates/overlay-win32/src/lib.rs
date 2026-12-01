@@ -5,6 +5,9 @@
 pub mod anticheat;
 pub mod compositor;
 pub mod game_hook;
+pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod snap;
 
 use thiserror::Error;
@@ -28,6 +31,13 @@ pub use game_hook::{
     InGameInputMode, MockGameHookBackend, MockProcessEntry, SharedSurfaceHandle,
     GAME_CURSOR_HOTKEY_ID, HOTKEY_TOGGLE_GAME_CURSOR,
 };
+#[cfg(target_os = "linux")]
+pub use linux::LinuxX11OverlayHost;
+pub use linux::{
+    detect_linux_display_server, detect_linux_display_server_from_env, LinuxDisplayServer,
+};
+#[cfg(target_os = "macos")]
+pub use macos::{apply_nswindow_sharing_type, MacOsOverlayHost};
 pub use snap::{
     compute_inspector_bounds, enumerate_monitors, monitor_for_hwnd, scale_px_for_dpi,
     select_target_monitor, snap_window_to_monitors, InspectorPlacement, InspectorSide,

@@ -70,19 +70,46 @@ impl TranslatedHeaders {
     }
 }
 
-/// Builds pre-initialization `libmpv` options for hardware decoding and HWND embedding.
+/// Target operating system for `libmpv` initialization option selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MpvTargetOs {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+impl MpvTargetOs {
+    /// Returns the compile-time target OS.
+    #[must_use]
+    pub const fn current() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            Self::Linux
+        }
+    }
+}
+
+/// Builds pre-initialization `libmpv` options for hardware decoding and window embedding.
 #[must_use]
 pub fn build_init_options(wid: Option<i64>) -> Vec<(&'static str, String)> {
-    build_init_options_for_platform(wid, cfg!(target_os = "windows"))
+    build_init_options_for_platform(wid, MpvTargetOs::current())
 }
 
 /// Platform-parameterized variant of [`build_init_options`] for deterministic tests.
 #[must_use]
 pub fn build_init_options_for_platform(
     wid: Option<i64>,
-    is_windows: bool,
+    target_os: MpvTargetOs,
 ) -> Vec<(&'static str, String)> {
-    let mut opts = Vec::with_capacity(20);
+    let mut opts = Vec::with_capacity(22);
     if let Some(hwnd) = wid {
         opts.push(("wid", hwnd.to_string()));
     }
@@ -90,8 +117,18 @@ pub fn build_init_options_for_platform(
     opts.push(("load-scripts", "no".to_string()));
     opts.push(("ytdl", "no".to_string()));
     opts.push(("vo", "gpu-next".to_string()));
-    if is_windows {
-        opts.push(("gpu-api", "d3d11".to_string()));
+    match target_os {
+        MpvTargetOs::Windows => {
+            opts.push(("gpu-api", "d3d11".to_string()));
+        }
+        MpvTargetOs::MacOs => {
+            opts.push(("gpu-api", "auto".to_string()));
+            opts.push(("macos-fs-animation-duration", "0".to_string()));
+        }
+        MpvTargetOs::Linux => {
+            let gpu_context = if wid.is_some() { "x11egl" } else { "auto" };
+            opts.push(("gpu-context", gpu_context.to_string()));
+        }
     }
     opts.push(("hwdec", "auto-safe".to_string()));
     opts.push(("keep-open", "yes".to_string()));
@@ -741,4 +778,37 @@ pub fn build_modifier_ops(
     }
 
     ops
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_init_options_for_all_platforms() {
+        let win = build_init_options_for_platform(Some(0x1234), MpvTargetOs::Windows);
+        assert!(win.contains(&("wid", "4660".to_string())));
+        assert!(win.contains(&("vo", "gpu-next".to_string())));
+        assert!(win.contains(&("gpu-api", "d3d11".to_string())));
+        assert!(win.contains(&("hwdec", "auto-safe".to_string())));
+        assert!(!win.iter().any(|(k, _)| *k == "gpu-context"));
+
+        let mac = build_init_options_for_platform(Some(99), MpvTargetOs::MacOs);
+        assert!(mac.contains(&("wid", "99".to_string())));
+        assert!(mac.contains(&("vo", "gpu-next".to_string())));
+        assert!(mac.contains(&("gpu-api", "auto".to_string())));
+        assert!(mac.contains(&("hwdec", "auto-safe".to_string())));
+        assert!(mac.contains(&("macos-fs-animation-duration", "0".to_string())));
+
+        let linux_xid = build_init_options_for_platform(Some(42), MpvTargetOs::Linux);
+        assert!(linux_xid.contains(&("wid", "42".to_string())));
+        assert!(linux_xid.contains(&("vo", "gpu-next".to_string())));
+        assert!(linux_xid.contains(&("gpu-context", "x11egl".to_string())));
+        assert!(linux_xid.contains(&("hwdec", "auto-safe".to_string())));
+        assert!(!linux_xid.iter().any(|(k, _)| *k == "gpu-api"));
+
+        let linux_headless = build_init_options_for_platform(None, MpvTargetOs::Linux);
+        assert!(!linux_headless.iter().any(|(k, _)| *k == "wid"));
+        assert!(linux_headless.contains(&("gpu-context", "auto".to_string())));
+    }
 }

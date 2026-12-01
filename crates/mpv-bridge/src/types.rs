@@ -128,6 +128,84 @@ pub enum PlaybackBackend {
     Webview,
 }
 
+/// Host operating system identifier reported in [`PlatformCapabilities`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlatformOs {
+    Windows,
+    Macos,
+    Linux,
+}
+
+/// Active display server / windowing backend reported in [`PlatformCapabilities`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DisplayServer {
+    Win32,
+    Cocoa,
+    X11,
+    Wayland,
+    Unknown,
+}
+
+/// Level of DRM playback support provided by the embedded web player on this OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebviewDrmSupport {
+    Full,
+    Fairplay,
+    None,
+}
+
+/// Runtime platform capability flags exposed to the UI and browser extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformCapabilities {
+    pub os: PlatformOs,
+    pub display_server: DisplayServer,
+    pub supports_exclude_from_capture: bool,
+    pub supports_screen_share_mode: bool,
+    pub supports_game_hook: bool,
+    pub webview_drm_support: WebviewDrmSupport,
+    pub primary_modifier_label: String,
+}
+
+impl PlatformCapabilities {
+    /// Returns the canonical capability matrix for the given OS and display server.
+    #[must_use]
+    pub fn for_platform(os: PlatformOs, display_server: DisplayServer) -> Self {
+        match os {
+            PlatformOs::Windows => Self {
+                os,
+                display_server,
+                supports_exclude_from_capture: true,
+                supports_screen_share_mode: true,
+                supports_game_hook: true,
+                webview_drm_support: WebviewDrmSupport::Full,
+                primary_modifier_label: "Ctrl".to_string(),
+            },
+            PlatformOs::Macos => Self {
+                os,
+                display_server,
+                supports_exclude_from_capture: true,
+                supports_screen_share_mode: false,
+                supports_game_hook: false,
+                webview_drm_support: WebviewDrmSupport::Fairplay,
+                primary_modifier_label: "Cmd".to_string(),
+            },
+            PlatformOs::Linux => Self {
+                os,
+                display_server,
+                supports_exclude_from_capture: false,
+                supports_screen_share_mode: false,
+                supports_game_hook: false,
+                webview_drm_support: WebviewDrmSupport::None,
+                primary_modifier_label: "Ctrl".to_string(),
+            },
+        }
+    }
+}
+
 /// Payload required to load a local file, Stremio stream, or authenticated web stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]

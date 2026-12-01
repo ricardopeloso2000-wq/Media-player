@@ -13,6 +13,7 @@ use std::sync::Arc;
 use libloading::Library;
 use tracing::{debug, warn};
 
+use crate::filters::MpvTargetOs;
 use crate::types::EngineError;
 
 /// Opaque `mpv_handle` structure from `mpv/client.h`.
@@ -219,28 +220,41 @@ impl std::fmt::Debug for MpvLibrary {
     }
 }
 
-/// Returns the ordered shared-library filenames to probe on the current OS.
+/// Returns the ordered shared-library filenames to probe for the specified OS.
 #[must_use]
-pub fn platform_library_filenames() -> &'static [&'static str] {
-    #[cfg(target_os = "windows")]
-    {
-        &["libmpv-2.dll", "mpv-2.dll"]
-    }
-    #[cfg(target_os = "macos")]
-    {
-        &["libmpv.2.dylib", "libmpv.dylib"]
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        &["libmpv.so.2", "libmpv.so"]
+pub fn platform_library_filenames_for(target_os: MpvTargetOs) -> &'static [&'static str] {
+    match target_os {
+        MpvTargetOs::Windows => &["libmpv-2.dll", "mpv-2.dll"],
+        MpvTargetOs::MacOs => &["libmpv.2.dylib", "libmpv.dylib"],
+        MpvTargetOs::Linux => &["libmpv.so.2", "libmpv.so"],
     }
 }
 
+/// Returns the ordered shared-library filenames to probe on the current OS.
+#[must_use]
+pub fn platform_library_filenames() -> &'static [&'static str] {
+    platform_library_filenames_for(MpvTargetOs::current())
+}
+
 /// Builds prioritized candidate paths across caller `search_dirs`, executable dir,
-/// `<exe_dir>/resources`, and `<app_data>/bin` without scanning `PATH`.
+/// platform bundle/system library dirs, and `<app_data>/bin` without scanning `PATH`.
 #[must_use]
 pub fn build_priority_candidates(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let filenames = platform_library_filenames();
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path.as_deref().and_then(Path::parent);
+    let app_bins = platform_app_data_bin_dirs();
+    build_priority_candidates_for_platform(search_dirs, MpvTargetOs::current(), exe_dir, &app_bins)
+}
+
+/// Platform-parameterized variant of [`build_priority_candidates`] for deterministic tests.
+#[must_use]
+pub fn build_priority_candidates_for_platform(
+    search_dirs: &[PathBuf],
+    target_os: MpvTargetOs,
+    exe_dir: Option<&Path>,
+    app_bin_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let filenames = platform_library_filenames_for(target_os);
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut direct_files: Vec<PathBuf> = Vec::new();
 
@@ -252,15 +266,44 @@ pub fn build_priority_candidates(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
 
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            push_unique(&mut dirs, exe_dir.to_path_buf());
-            push_unique(&mut dirs, exe_dir.join("resources"));
+    if let Some(exe_dir) = exe_dir {
+        push_unique(&mut dirs, exe_dir.to_path_buf());
+        match target_os {
+            MpvTargetOs::Windows => {
+                push_unique(&mut dirs, exe_dir.join("resources"));
+            }
+            MpvTargetOs::MacOs => {
+                if let Some(contents_dir) = exe_dir.parent() {
+                    push_unique(&mut dirs, contents_dir.join("Frameworks"));
+                    push_unique(&mut dirs, contents_dir.join("Resources"));
+                }
+                push_unique(&mut dirs, exe_dir.join("resources"));
+            }
+            MpvTargetOs::Linux => {
+                if let Some(prefix_dir) = exe_dir.parent() {
+                    push_unique(&mut dirs, prefix_dir.join("lib"));
+                }
+                push_unique(&mut dirs, exe_dir.join("resources"));
+            }
         }
     }
 
-    for app_bin in platform_app_data_bin_dirs() {
-        push_unique(&mut dirs, app_bin);
+    for app_bin in app_bin_dirs {
+        push_unique(&mut dirs, app_bin.clone());
+    }
+
+    match target_os {
+        MpvTargetOs::Windows => {}
+        MpvTargetOs::MacOs => {
+            push_unique(&mut dirs, PathBuf::from("/opt/homebrew/lib"));
+            push_unique(&mut dirs, PathBuf::from("/usr/local/lib"));
+        }
+        MpvTargetOs::Linux => {
+            push_unique(&mut dirs, PathBuf::from("/usr/lib/x86_64-linux-gnu"));
+            push_unique(&mut dirs, PathBuf::from("/usr/lib/aarch64-linux-gnu"));
+            push_unique(&mut dirs, PathBuf::from("/usr/lib64"));
+            push_unique(&mut dirs, PathBuf::from("/usr/lib"));
+        }
     }
 
     let mut candidates = direct_files;
@@ -909,5 +952,77 @@ unsafe fn decode_property_value(format: MpvFormat, data: *mut c_void) -> MpvProp
             MpvPropertyValue::Double(val)
         }
         _ => MpvPropertyValue::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_priority_candidates_include_bundle_homebrew_and_app_support() {
+        let exe_dir = PathBuf::from("/Applications/FloatPlay.app/Contents/MacOS");
+        let app_bins = vec![PathBuf::from(
+            "/Users/test/Library/Application Support/FloatPlay/bin",
+        )];
+        let candidates = build_priority_candidates_for_platform(
+            &[],
+            MpvTargetOs::MacOs,
+            Some(&exe_dir),
+            &app_bins,
+        );
+
+        let frameworks_lib =
+            PathBuf::from("/Applications/FloatPlay.app/Contents/Frameworks/libmpv.2.dylib");
+        let resources_lib =
+            PathBuf::from("/Applications/FloatPlay.app/Contents/Resources/libmpv.2.dylib");
+        let app_support_lib =
+            PathBuf::from("/Users/test/Library/Application Support/FloatPlay/bin/libmpv.2.dylib");
+        let homebrew_arm = PathBuf::from("/opt/homebrew/lib/libmpv.2.dylib");
+        let homebrew_intel = PathBuf::from("/usr/local/lib/libmpv.2.dylib");
+
+        let idx = |target: &PathBuf| {
+            candidates
+                .iter()
+                .position(|p| p == target)
+                .unwrap_or_else(|| panic!("missing candidate {}", target.display()))
+        };
+
+        assert!(idx(&frameworks_lib) < idx(&resources_lib));
+        assert!(idx(&resources_lib) < idx(&app_support_lib));
+        assert!(idx(&app_support_lib) < idx(&homebrew_arm));
+        assert!(idx(&homebrew_arm) < idx(&homebrew_intel));
+    }
+
+    #[test]
+    fn linux_priority_candidates_include_appimage_multiarch_and_xdg() {
+        let exe_dir = PathBuf::from("/tmp/FloatPlay.AppDir/usr/bin");
+        let app_bins = vec![PathBuf::from("/home/test/.local/share/floatplay/bin")];
+        let candidates = build_priority_candidates_for_platform(
+            &[],
+            MpvTargetOs::Linux,
+            Some(&exe_dir),
+            &app_bins,
+        );
+
+        let appimage_lib = PathBuf::from("/tmp/FloatPlay.AppDir/usr/lib/libmpv.so.2");
+        let xdg_lib = PathBuf::from("/home/test/.local/share/floatplay/bin/libmpv.so.2");
+        let x86_64_lib = PathBuf::from("/usr/lib/x86_64-linux-gnu/libmpv.so.2");
+        let aarch64_lib = PathBuf::from("/usr/lib/aarch64-linux-gnu/libmpv.so.2");
+        let lib64 = PathBuf::from("/usr/lib64/libmpv.so.2");
+        let usr_lib = PathBuf::from("/usr/lib/libmpv.so.2");
+
+        let idx = |target: &PathBuf| {
+            candidates
+                .iter()
+                .position(|p| p == target)
+                .unwrap_or_else(|| panic!("missing candidate {}", target.display()))
+        };
+
+        assert!(idx(&appimage_lib) < idx(&xdg_lib));
+        assert!(idx(&xdg_lib) < idx(&x86_64_lib));
+        assert!(idx(&x86_64_lib) < idx(&aarch64_lib));
+        assert!(idx(&aarch64_lib) < idx(&lib64));
+        assert!(idx(&lib64) < idx(&usr_lib));
     }
 }

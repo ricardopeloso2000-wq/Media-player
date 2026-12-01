@@ -21,7 +21,7 @@ use mpv_bridge::{
     PartialVideoModifiers, PlaybackBackend, PlaybackState, SubtitleInput, TrackType,
     VideoModifiers, WindowMode, OPACITY_MAX, OPACITY_MIN,
 };
-use overlay_win32::{compute_inspector_bounds, enumerate_monitors, Rect, SnapConfig};
+use overlay_win32::{compute_inspector_bounds, MonitorWorkArea, Rect, SnapConfig};
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl,
     WebviewWindowBuilder,
@@ -548,6 +548,89 @@ pub async fn apply_always_on_top(
     Ok(())
 }
 
+/// Converts raw Tauri monitor geometry into a cross-platform [`MonitorWorkArea`].
+pub fn monitor_work_area_from_parts(
+    id: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    scale_factor: f64,
+    is_primary: bool,
+) -> MonitorWorkArea {
+    let safe_scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let dpi = (safe_scale * 96.0).round().clamp(1.0, 960.0) as u32;
+    let rect = Rect::new(
+        x,
+        y,
+        i32::try_from(width).unwrap_or(1920),
+        i32::try_from(height).unwrap_or(1080),
+    );
+    MonitorWorkArea {
+        id,
+        work_area: rect,
+        monitor_area: rect,
+        dpi,
+        scale_factor: safe_scale,
+        is_primary,
+    }
+}
+
+/// Enumerates monitors cross-platform using Win32 taskbar-aware work areas on Windows
+/// and Tauri's `available_monitors()` on macOS/Linux.
+pub fn enumerate_tauri_monitors(app: &AppHandle) -> Vec<MonitorWorkArea> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(monitors) = overlay_win32::enumerate_monitors() {
+            if !monitors.is_empty() {
+                return monitors;
+            }
+        }
+    }
+
+    let Some(main_win) = app.get_webview_window("main") else {
+        return Vec::new();
+    };
+    let primary_name = main_win
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .and_then(|m| m.name().cloned());
+    let Ok(monitors) = main_win.available_monitors() else {
+        return Vec::new();
+    };
+
+    monitors
+        .into_iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let pos = m.position();
+            let size = m.size();
+            let name = m
+                .name()
+                .cloned()
+                .unwrap_or_else(|| format!("monitor-{idx}"));
+            let is_primary = primary_name
+                .as_deref()
+                .map(|p| p == name)
+                .unwrap_or(idx == 0);
+            monitor_work_area_from_parts(
+                name,
+                pos.x,
+                pos.y,
+                size.width,
+                size.height,
+                m.scale_factor(),
+                is_primary,
+            )
+        })
+        .collect()
+}
+
 /// Positions and shows/hides the side-anchored `inspector` popover window next to `main`,
 /// lazily constructing the WebView2 window only on first `open == true`.
 pub fn sync_inspector_window(
@@ -602,7 +685,7 @@ pub fn sync_inspector_window(
                 i32::try_from(size.width).unwrap_or(480),
                 i32::try_from(size.height).unwrap_or(270),
             );
-            let monitors = enumerate_monitors().unwrap_or_default();
+            let monitors = enumerate_tauri_monitors(app);
             let placement =
                 compute_inspector_bounds(overlay_rect, &monitors, &SnapConfig::default());
             let _ = inspector.set_position(Position::Physical(PhysicalPosition::new(
@@ -656,7 +739,7 @@ pub fn reposition_inspector_if_open(app: &AppHandle, state: &Arc<AppState>) {
             i32::try_from(size.width).unwrap_or(480),
             i32::try_from(size.height).unwrap_or(270),
         );
-        let monitors = enumerate_monitors().unwrap_or_default();
+        let monitors = enumerate_tauri_monitors(app);
         let placement = compute_inspector_bounds(overlay_rect, &monitors, &SnapConfig::default());
         let _ = inspector.set_position(Position::Physical(PhysicalPosition::new(
             placement.bounds.x,

@@ -5,6 +5,7 @@ import {
   isPlaybackState,
   type Bookmark,
   type GameProcessInfo,
+  type PlatformCapabilities,
   type PlaybackState,
 } from '@floatplay/protocol';
 import { shouldKeepHudVisible } from '../src/lib/hudState.ts';
@@ -215,9 +216,14 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     // Yield a microtask tick so all parallel calls inside initTauri() have started
     await Promise.resolve();
 
-    // All 7 listeners + get_playback_state + get_bookmarks + get_keybinds must be dispatched in parallel before any resolve
+    // All 7 listeners + get_playback_state + get_bookmarks + get_keybinds + get_platform_capabilities must be dispatched in parallel before any resolve
     assert.equal(listenedEvents.length, 7);
-    assert.deepEqual(invokedCommands, ['get_playback_state', 'get_bookmarks', 'get_keybinds']);
+    assert.deepEqual(invokedCommands, [
+      'get_playback_state',
+      'get_bookmarks',
+      'get_keybinds',
+      'get_platform_capabilities',
+    ]);
     assert.equal(invokedCommands.includes('list_game_processes'), false);
 
     // Resolve all pending startup promises
@@ -239,6 +245,7 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       'get_playback_state',
       'get_bookmarks',
       'get_keybinds',
+      'get_platform_capabilities',
       'list_game_processes',
     ]);
     while (deferredResolvers.length > 0) {
@@ -377,5 +384,54 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
 
     bridge.dispose();
     demoBridge.dispose();
+  });
+
+  it('returns default Windows capabilities in demo mode and hydrates OS capabilities in Tauri mode', async () => {
+    const demoBridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+    });
+    const defaultCaps = await demoBridge.getPlatformCapabilities();
+    assert.deepEqual(defaultCaps, {
+      os: 'windows',
+      displayServer: 'win32',
+      supportsExcludeFromCapture: true,
+      supportsScreenShareMode: true,
+      supportsGameHook: true,
+      webviewDrmSupport: 'full',
+      primaryModifierLabel: 'Ctrl',
+    });
+    demoBridge.dispose();
+
+    const macCaps: PlatformCapabilities = {
+      os: 'macos',
+      displayServer: 'cocoa',
+      supportsExcludeFromCapture: true,
+      supportsScreenShareMode: false,
+      supportsGameHook: false,
+      webviewDrmSupport: 'fairplay',
+      primaryModifierLabel: 'Cmd',
+    };
+    const mockTauriApi: TauriApiAdapter = {
+      invoke: async <T>(command: string): Promise<T> => {
+        if (command === 'get_platform_capabilities') {
+          return macCaps as unknown as T;
+        }
+        return undefined as unknown as T;
+      },
+      listen: async () => () => undefined,
+    };
+
+    const tauriBridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: mockTauriApi,
+    });
+    const fetched = await tauriBridge.getPlatformCapabilities();
+    assert.deepEqual(fetched, macCaps);
+    assert.deepEqual(tauriBridge.getSnapshot().platformCapabilities, macCaps);
+    tauriBridge.dispose();
   });
 });

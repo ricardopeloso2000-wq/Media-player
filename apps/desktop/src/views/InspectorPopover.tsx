@@ -34,6 +34,7 @@ import {
 import {
   DEFAULT_KEYBINDS,
   KEYBIND_DEFINITIONS,
+  formatComboForPlatform,
   formatKeyCombo,
   type KeybindActionId,
 } from '../lib/keybinds.ts';
@@ -65,8 +66,16 @@ export function InspectorPopover({
   initialTab,
   onClose,
 }: InspectorPopoverProps) {
-  const { state, games, skipPrefs, trakt, openSubtitlesResults, openSubtitlesLoading, keybinds } =
-    snapshot;
+  const {
+    state,
+    games,
+    skipPrefs,
+    trakt,
+    openSubtitlesResults,
+    openSubtitlesLoading,
+    keybinds,
+    platformCapabilities,
+  } = snapshot;
   const mods = state.modifiers;
 
   const [activeTab, setActiveTab] = useState<InspectorTabId>(
@@ -930,7 +939,9 @@ export function InspectorPopover({
                     Hide from Screen Capture
                   </div>
                   <div className="text-[10px] text-zinc-400">
-                    Invisible to Discord, OBS &amp; monitor shares
+                    {platformCapabilities.supportsExcludeFromCapture
+                      ? 'Invisible to Discord, OBS & monitor shares'
+                      : 'Not supported by Linux display servers'}
                   </div>
                 </div>
                 <button
@@ -938,10 +949,16 @@ export function InspectorPopover({
                   role="switch"
                   aria-label="Hide from Screen Capture"
                   aria-checked={Boolean(state.excludeFromCapture)}
+                  disabled={!platformCapabilities.supportsExcludeFromCapture}
+                  title={
+                    !platformCapabilities.supportsExcludeFromCapture
+                      ? 'Not supported by Linux display servers'
+                      : undefined
+                  }
                   onClick={() =>
                     void bridge.setExcludeFromCapture(!state.excludeFromCapture)
                   }
-                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold disabled:cursor-not-allowed disabled:opacity-45 ${
                     state.excludeFromCapture
                       ? 'border border-cyan-400/40 bg-cyan-400/20 text-cyan-200'
                       : 'border border-white/10 bg-white/5 text-zinc-400'
@@ -951,32 +968,43 @@ export function InspectorPopover({
                 </button>
               </div>
 
-              <div className="flex items-center justify-between gap-2 border-t border-white/10 pt-2">
-                <div className="min-w-0">
+              {platformCapabilities.supportsScreenShareMode ? (
+                <div className="flex items-center justify-between gap-2 border-t border-white/10 pt-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-medium text-zinc-200">
+                      Discord / OBS Single-Window Share Mode
+                    </div>
+                    <div className="text-[10px] text-zinc-400">
+                      Select <span className="text-zinc-200">FloatPlay Video (Screen Share)</span> in Discord or OBS Window Capture
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-label="Discord / OBS Single-Window Share Mode"
+                    aria-checked={Boolean(state.screenShareMode)}
+                    onClick={() =>
+                      void bridge.setScreenShareMode(!state.screenShareMode)
+                    }
+                    className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                      state.screenShareMode
+                        ? 'border border-emerald-400/40 bg-emerald-500/20 text-emerald-200'
+                        : 'border border-white/10 bg-white/5 text-zinc-400'
+                    }`}
+                  >
+                    {state.screenShareMode ? 'On' : 'Off'}
+                  </button>
+                </div>
+              ) : (
+                <div className="border-t border-white/10 pt-2">
                   <div className="text-[11px] font-medium text-zinc-200">
-                    Discord / OBS Single-Window Share Mode
+                    Window Capture
                   </div>
                   <div className="text-[10px] text-zinc-400">
-                    Select <span className="text-zinc-200">FloatPlay Video (Screen Share)</span> in Discord or OBS Window Capture
+                    Standard Window Capture in Discord or OBS already captures FloatPlay directly on this platform.
                   </div>
                 </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-label="Discord / OBS Single-Window Share Mode"
-                  aria-checked={Boolean(state.screenShareMode)}
-                  onClick={() =>
-                    void bridge.setScreenShareMode(!state.screenShareMode)
-                  }
-                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
-                    state.screenShareMode
-                      ? 'border border-emerald-400/40 bg-emerald-500/20 text-emerald-200'
-                      : 'border border-white/10 bg-white/5 text-zinc-400'
-                  }`}
-                >
-                  {state.screenShareMode ? 'On' : 'Off'}
-                </button>
-              </div>
+              )}
             </section>
 
             {/* Opt-In Fullscreen Game Process Picker */}
@@ -988,92 +1016,112 @@ export function InspectorPopover({
                     Fullscreen Game Overlay
                   </span>
                 </div>
-                <button
-                  type="button"
-                  title="Refresh game processes"
-                  onClick={() => {
-                    setGameAttachError(null);
-                    void bridge.refreshGameProcesses();
-                  }}
-                  className="rounded-md p-1 text-zinc-400 hover:bg-white/10 hover:text-white"
-                >
-                  <RefreshCw className="h-3 w-3" />
-                </button>
-              </div>
-
-              <div className="mt-1.5 flex items-center gap-1.5 rounded-lg border border-cyan-400/20 bg-cyan-500/10 px-2 py-1 text-[10px] text-cyan-200">
-                <Keyboard className="h-3 w-3 shrink-0" />
-                <span>
-                  Opt-in hook · Press <kbd className="font-mono font-bold">Ctrl+Shift+Space</kbd>{' '}
-                  in-game to toggle cursor/HUD
-                </span>
-              </div>
-
-              {gameAttachError && (
-                <div className="mt-1.5 rounded-lg border border-rose-400/30 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-200">
-                  {gameAttachError}
-                </div>
-              )}
-
-              <div className="mt-2 space-y-1.5">
-                {games.map((game) => (
-                  <div
-                    key={game.pid}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/35 px-2 py-1.5"
+                {platformCapabilities.supportsGameHook ? (
+                  <button
+                    type="button"
+                    title="Refresh game processes"
+                    onClick={() => {
+                      setGameAttachError(null);
+                      void bridge.refreshGameProcesses();
+                    }}
+                    className="rounded-md p-1 text-zinc-400 hover:bg-white/10 hover:text-white"
                   >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate text-[11px] font-semibold text-zinc-100">
-                          {game.exeName}
-                        </span>
-                        {game.graphicsApi && (
-                          <span className="rounded bg-white/10 px-1 py-0.5 font-mono text-[9px] uppercase text-zinc-300">
-                            {game.graphicsApi}
+                    <RefreshCw className="h-3 w-3" />
+                  </button>
+                ) : (
+                  <span className="rounded bg-white/10 px-1.5 py-0.5 text-[9px] font-medium text-zinc-400">
+                    Windows only
+                  </span>
+                )}
+              </div>
+
+              {!platformCapabilities.supportsGameHook ? (
+                <p className="mt-1.5 text-[10px] text-zinc-400">
+                  Windows only (DirectX/Vulkan). Use Always-on-Top overlay mode on this platform.
+                </p>
+              ) : (
+                <>
+                  <div className="mt-1.5 flex items-center gap-1.5 rounded-lg border border-cyan-400/20 bg-cyan-500/10 px-2 py-1 text-[10px] text-cyan-200">
+                    <Keyboard className="h-3 w-3 shrink-0" />
+                    <span>
+                      Opt-in hook · Press{' '}
+                      <kbd className="font-mono font-bold">
+                        {formatComboForPlatform(
+                          'Ctrl+Shift+Space',
+                          platformCapabilities.primaryModifierLabel,
+                        )}
+                      </kbd>{' '}
+                      in-game to toggle cursor/HUD
+                    </span>
+                  </div>
+
+                  {gameAttachError && (
+                    <div className="mt-1.5 rounded-lg border border-rose-400/30 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-200">
+                      {gameAttachError}
+                    </div>
+                  )}
+
+                  <div className="mt-2 space-y-1.5">
+                    {games.map((game) => (
+                      <div
+                        key={game.pid}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/35 px-2 py-1.5"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-[11px] font-semibold text-zinc-100">
+                              {game.exeName}
+                            </span>
+                            {game.graphicsApi && (
+                              <span className="rounded bg-white/10 px-1 py-0.5 font-mono text-[9px] uppercase text-zinc-300">
+                                {game.graphicsApi}
+                              </span>
+                            )}
+                          </div>
+                          <div className="truncate text-[10px] text-zinc-400">
+                            {game.blockedByAntiCheat
+                              ? game.antiCheatReason ?? 'Anti-cheat protected'
+                              : game.windowTitle}
+                          </div>
+                        </div>
+
+                        {game.blockedByAntiCheat ? (
+                          <span
+                            title={game.antiCheatReason ?? 'Blocked by Anti-Cheat Guard'}
+                            className="flex shrink-0 items-center gap-1 rounded-md border border-rose-400/40 bg-rose-500/15 px-2 py-1 text-[10px] font-semibold text-rose-200"
+                          >
+                            <ShieldAlert className="h-3 w-3" />
+                            Locked
                           </span>
+                        ) : game.attached ? (
+                          <button
+                            type="button"
+                            onClick={() => void bridge.detachFromGame()}
+                            className="flex shrink-0 items-center gap-1 rounded-md border border-emerald-400/50 bg-emerald-500/20 px-2 py-1 text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
+                          >
+                            <ShieldCheck className="h-3 w-3" />
+                            Detach
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setGameAttachError(null);
+                              const res = await bridge.attachToGame(game.pid);
+                              if (!res.ok && res.error) {
+                                setGameAttachError(res.error);
+                              }
+                            }}
+                            className="shrink-0 rounded-md border border-cyan-400/40 bg-cyan-400/20 px-2 py-1 text-[10px] font-semibold text-cyan-200 hover:bg-cyan-400/30"
+                          >
+                            Attach
+                          </button>
                         )}
                       </div>
-                      <div className="truncate text-[10px] text-zinc-400">
-                        {game.blockedByAntiCheat
-                          ? game.antiCheatReason ?? 'Anti-cheat protected'
-                          : game.windowTitle}
-                      </div>
-                    </div>
-
-                    {game.blockedByAntiCheat ? (
-                      <span
-                        title={game.antiCheatReason ?? 'Blocked by Anti-Cheat Guard'}
-                        className="flex shrink-0 items-center gap-1 rounded-md border border-rose-400/40 bg-rose-500/15 px-2 py-1 text-[10px] font-semibold text-rose-200"
-                      >
-                        <ShieldAlert className="h-3 w-3" />
-                        Locked
-                      </span>
-                    ) : game.attached ? (
-                      <button
-                        type="button"
-                        onClick={() => void bridge.detachFromGame()}
-                        className="flex shrink-0 items-center gap-1 rounded-md border border-emerald-400/50 bg-emerald-500/20 px-2 py-1 text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
-                      >
-                        <ShieldCheck className="h-3 w-3" />
-                        Detach
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          setGameAttachError(null);
-                          const res = await bridge.attachToGame(game.pid);
-                          if (!res.ok && res.error) {
-                            setGameAttachError(res.error);
-                          }
-                        }}
-                        className="shrink-0 rounded-md border border-cyan-400/40 bg-cyan-400/20 px-2 py-1 text-[10px] font-semibold text-cyan-200 hover:bg-cyan-400/30"
-                      >
-                        Attach
-                      </button>
-                    )}
+                    ))}
                   </div>
-                ))}
-              </div>
+                </>
+              )}
             </section>
           </div>
         )}
@@ -1135,12 +1183,20 @@ export function InspectorPopover({
                                 : 'border-white/15 bg-black/40 text-white/90 hover:border-white/30'
                             }`}
                           >
-                            {isRecording ? 'Press keys…' : currentCombo}
+                            {isRecording
+                              ? 'Press keys…'
+                              : formatComboForPlatform(
+                                  currentCombo,
+                                  platformCapabilities.primaryModifierLabel,
+                                )}
                           </button>
                           {isModified && (
                             <button
                               type="button"
-                              title={`Reset to ${def.defaultCombo}`}
+                              title={`Reset to ${formatComboForPlatform(
+                                def.defaultCombo,
+                                platformCapabilities.primaryModifierLabel,
+                              )}`}
                               onClick={() => {
                                 setKeybindStatus(null);
                                 void bridge.setKeybinds({ [def.id]: def.defaultCombo });

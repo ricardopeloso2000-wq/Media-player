@@ -18,6 +18,7 @@ import type {
   GameProcessInfo,
   OpenMediaPayload,
   PartialVideoModifiers,
+  PlatformCapabilities,
   PlaybackState,
   RpcEvent,
   RpcRequest,
@@ -104,6 +105,19 @@ export interface DesktopBridgeSnapshot {
   trakt: TraktAuthState;
   contextProfiles: ContextProfile[];
   keybinds: Record<KeybindActionId, string>;
+  platformCapabilities: PlatformCapabilities;
+}
+
+export function createDefaultPlatformCapabilities(): PlatformCapabilities {
+  return {
+    os: 'windows',
+    displayServer: 'win32',
+    supportsExcludeFromCapture: true,
+    supportsScreenShareMode: true,
+    supportsGameHook: true,
+    webviewDrmSupport: 'full',
+    primaryModifierLabel: 'Ctrl',
+  };
 }
 
 export interface TauriApiAdapter {
@@ -381,6 +395,7 @@ export class FloatPlayDesktopBridge {
       trakt: { connected: false, pendingCode: null },
       contextProfiles: [],
       keybinds: { ...DEFAULT_KEYBINDS },
+      platformCapabilities: createDefaultPlatformCapabilities(),
     };
   }
 
@@ -520,7 +535,7 @@ export class FloatPlayDesktopBridge {
         ? this.options.tauriApi.listen
         : (await import('@tauri-apps/api/event')).listen;
 
-      const [unlisteners, initial, bookmarks, savedKeybinds] = await Promise.all([
+      const [unlisteners, initial, bookmarks, savedKeybinds, platformCaps] = await Promise.all([
         Promise.all([
           listen<PlaybackState>('floatplay://state', (ev) => {
             this.updateSnapshot((prev) => ({
@@ -583,6 +598,7 @@ export class FloatPlayDesktopBridge {
         this.invokeTauri<PlaybackState>('get_playback_state'),
         this.invokeTauri<Bookmark[]>('get_bookmarks'),
         this.invokeTauri<Record<string, string>>('get_keybinds'),
+        this.invokeTauri<PlatformCapabilities>('get_platform_capabilities'),
       ]);
 
       if (this.disposed) {
@@ -598,7 +614,7 @@ export class FloatPlayDesktopBridge {
 
       this.unlistenTauri.push(...unlisteners);
 
-      if (initial || bookmarks || savedKeybinds) {
+      if (initial || bookmarks || savedKeybinds || platformCaps) {
         this.updateSnapshot(
           (prev) => ({
             ...prev,
@@ -606,6 +622,7 @@ export class FloatPlayDesktopBridge {
             state: initial ?? prev.state,
             bookmarks: bookmarks ?? prev.bookmarks,
             keybinds: savedKeybinds ? mergeKeybinds(savedKeybinds) : prev.keybinds,
+            platformCapabilities: platformCaps ?? prev.platformCapabilities,
           }),
           false,
         );
@@ -1670,6 +1687,17 @@ export class FloatPlayDesktopBridge {
         excludeFromCapture: enabled ? false : prev.state.excludeFromCapture,
       },
     }));
+  }
+
+  async getPlatformCapabilities(): Promise<PlatformCapabilities> {
+    if (this.isTauriActive()) {
+      const caps = await this.invokeTauri<PlatformCapabilities>('get_platform_capabilities');
+      if (caps) {
+        this.updateSnapshot((prev) => ({ ...prev, platformCapabilities: caps }), false);
+        return caps;
+      }
+    }
+    return this.snapshot.platformCapabilities;
   }
 
   async closeWebPlayer(): Promise<void> {

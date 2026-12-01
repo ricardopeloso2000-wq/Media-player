@@ -8,7 +8,8 @@ use media_intel::{
 };
 use mpv_bridge::{
     AbLoopState, FrameStepDirection, GameProcessInfo, OpenMediaPayload, PartialVideoModifiers,
-    PlaybackBackend, PlaybackState, SubtitleInput, TrackType, VideoModifiers, WindowMode,
+    PlatformCapabilities, PlaybackBackend, PlaybackState, SubtitleInput, TrackType, VideoModifiers,
+    WindowMode,
 };
 use overlay_win32::WindowMode as OverlayWindowMode;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -1011,4 +1012,38 @@ pub async fn close_web_player(
         state: composed.clone(),
     });
     Ok(composed)
+}
+
+#[tauri::command]
+pub fn get_platform_capabilities() -> PlatformCapabilities {
+    #[cfg(target_os = "windows")]
+    {
+        PlatformCapabilities::for_platform(
+            mpv_bridge::PlatformOs::Windows,
+            mpv_bridge::DisplayServer::Win32,
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PlatformCapabilities::for_platform(
+            mpv_bridge::PlatformOs::Macos,
+            mpv_bridge::DisplayServer::Cocoa,
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let ds = match overlay_win32::detect_linux_display_server() {
+            overlay_win32::LinuxDisplayServer::X11 => mpv_bridge::DisplayServer::X11,
+            overlay_win32::LinuxDisplayServer::Wayland => mpv_bridge::DisplayServer::Wayland,
+            overlay_win32::LinuxDisplayServer::Unknown => mpv_bridge::DisplayServer::Unknown,
+        };
+        PlatformCapabilities::for_platform(mpv_bridge::PlatformOs::Linux, ds)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        PlatformCapabilities::for_platform(
+            mpv_bridge::PlatformOs::Linux,
+            mpv_bridge::DisplayServer::Unknown,
+        )
+    }
 }

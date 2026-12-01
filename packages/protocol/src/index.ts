@@ -106,6 +106,26 @@ export type GraphicsApi = (typeof GRAPHICS_APIS)[number];
 export const PLAYBACK_BACKENDS = ['mpv', 'webview'] as const;
 export type PlaybackBackend = (typeof PLAYBACK_BACKENDS)[number];
 
+export const PLATFORM_OS_VALUES = ['windows', 'macos', 'linux'] as const;
+export type PlatformOs = (typeof PLATFORM_OS_VALUES)[number];
+
+export const DISPLAY_SERVERS = ['win32', 'cocoa', 'x11', 'wayland', 'unknown'] as const;
+export type DisplayServer = (typeof DISPLAY_SERVERS)[number];
+
+export const WEBVIEW_DRM_SUPPORTS = ['full', 'fairplay', 'none'] as const;
+export type WebviewDrmSupport = (typeof WEBVIEW_DRM_SUPPORTS)[number];
+
+/** Runtime platform capability flags exposed by the desktop host. */
+export interface PlatformCapabilities {
+  os: PlatformOs;
+  displayServer: DisplayServer;
+  supportsExcludeFromCapture: boolean;
+  supportsScreenShareMode: boolean;
+  supportsGameHook: boolean;
+  webviewDrmSupport: WebviewDrmSupport;
+  primaryModifierLabel: 'Ctrl' | 'Cmd';
+}
+
 // ---------------------------------------------------------------------------
 // Shared Media, Modifier, Intelligence, & State Interfaces
 // ---------------------------------------------------------------------------
@@ -1151,6 +1171,31 @@ export function isTrackType(value: unknown): value is TrackType {
 
 export function isPlaybackBackend(value: unknown): value is PlaybackBackend {
   return isStringEnum(PLAYBACK_BACKENDS, value);
+}
+
+export function isPlatformOs(value: unknown): value is PlatformOs {
+  return isStringEnum(PLATFORM_OS_VALUES, value);
+}
+
+export function isDisplayServer(value: unknown): value is DisplayServer {
+  return isStringEnum(DISPLAY_SERVERS, value);
+}
+
+export function isWebviewDrmSupport(value: unknown): value is WebviewDrmSupport {
+  return isStringEnum(WEBVIEW_DRM_SUPPORTS, value);
+}
+
+export function isPlatformCapabilities(value: unknown): value is PlatformCapabilities {
+  if (!isRecord(value)) return false;
+  return (
+    isPlatformOs(value.os) &&
+    isDisplayServer(value.displayServer) &&
+    typeof value.supportsExcludeFromCapture === 'boolean' &&
+    typeof value.supportsScreenShareMode === 'boolean' &&
+    typeof value.supportsGameHook === 'boolean' &&
+    isWebviewDrmSupport(value.webviewDrmSupport) &&
+    (value.primaryModifierLabel === 'Ctrl' || value.primaryModifierLabel === 'Cmd')
+  );
 }
 
 export function isSubtitleInput(

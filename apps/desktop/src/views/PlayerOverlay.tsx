@@ -62,8 +62,17 @@ export function PlayerOverlay({
   snapshot,
   onOpenInspectorTab,
 }: PlayerOverlayProps) {
-  const { state, games, alwaysOnTop, inspectorOpen, authPrompt, undoSkipToast, keybinds } =
-    snapshot;
+  const {
+    state,
+    games,
+    alwaysOnTop,
+    inspectorOpen,
+    authPrompt,
+    undoSkipToast,
+    keybinds,
+    platformCapabilities,
+  } = snapshot;
+  const primaryMod = platformCapabilities.primaryModifierLabel;
   const mods = state.modifiers;
   const inTauri = isTauriRuntime();
 
@@ -166,7 +175,7 @@ export function PlayerOverlay({
   // Global hotkeys inside Overlay
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (matchesKeyCombo(event, keybinds.commandPalette)) {
+      if (matchesKeyCombo(event, keybinds.commandPalette, primaryMod)) {
         event.preventDefault();
         registerActivity();
         setContextMenu(null);
@@ -193,67 +202,67 @@ export function PlayerOverlay({
         return;
       }
 
-      if (matchesKeyCombo(event, keybinds.playPause)) {
+      if (matchesKeyCombo(event, keybinds.playPause, primaryMod)) {
         event.preventDefault();
         registerActivity();
         void bridge.togglePause();
-      } else if (matchesKeyCombo(event, keybinds.seekBackLarge)) {
+      } else if (matchesKeyCombo(event, keybinds.seekBackLarge, primaryMod)) {
         event.preventDefault();
         registerActivity();
         void bridge.seek(-30, true);
-      } else if (matchesKeyCombo(event, keybinds.seekForwardLarge)) {
+      } else if (matchesKeyCombo(event, keybinds.seekForwardLarge, primaryMod)) {
         event.preventDefault();
         registerActivity();
         void bridge.seek(30, true);
-      } else if (matchesKeyCombo(event, keybinds.seekBack)) {
+      } else if (matchesKeyCombo(event, keybinds.seekBack, primaryMod)) {
         event.preventDefault();
         registerActivity();
         void bridge.seek(-5, true);
-      } else if (matchesKeyCombo(event, keybinds.seekForward)) {
+      } else if (matchesKeyCombo(event, keybinds.seekForward, primaryMod)) {
         event.preventDefault();
         registerActivity();
         void bridge.seek(5, true);
-      } else if (matchesKeyCombo(event, keybinds.volumeUp)) {
+      } else if (matchesKeyCombo(event, keybinds.volumeUp, primaryMod)) {
         event.preventDefault();
         registerActivity();
         void bridge.setModifiers({
           audio: { volume: Math.min(300, mods.audio.volume + 5) },
         });
-      } else if (matchesKeyCombo(event, keybinds.volumeDown)) {
+      } else if (matchesKeyCombo(event, keybinds.volumeDown, primaryMod)) {
         event.preventDefault();
         registerActivity();
         void bridge.setModifiers({
           audio: { volume: Math.max(0, mods.audio.volume - 5) },
         });
-      } else if (matchesKeyCombo(event, keybinds.frameBack)) {
+      } else if (matchesKeyCombo(event, keybinds.frameBack, primaryMod)) {
         event.preventDefault();
         registerActivity();
         void bridge.frameStep('backward');
-      } else if (matchesKeyCombo(event, keybinds.frameForward)) {
+      } else if (matchesKeyCombo(event, keybinds.frameForward, primaryMod)) {
         event.preventDefault();
         registerActivity();
         void bridge.frameStep('forward');
-      } else if (matchesKeyCombo(event, keybinds.speedDown)) {
+      } else if (matchesKeyCombo(event, keybinds.speedDown, primaryMod)) {
         event.preventDefault();
         registerActivity();
         void bridge.setModifiers({
           speed: Math.max(0.1, Number((mods.speed - 0.1).toFixed(2))),
         });
-      } else if (matchesKeyCombo(event, keybinds.speedUp)) {
+      } else if (matchesKeyCombo(event, keybinds.speedUp, primaryMod)) {
         event.preventDefault();
         registerActivity();
         void bridge.setModifiers({
           speed: Math.min(8.0, Number((mods.speed + 0.1).toFixed(2))),
         });
-      } else if (matchesKeyCombo(event, keybinds.mute)) {
+      } else if (matchesKeyCombo(event, keybinds.mute, primaryMod)) {
         event.preventDefault();
         registerActivity();
         void bridge.toggleMute();
-      } else if (matchesKeyCombo(event, keybinds.inspector)) {
+      } else if (matchesKeyCombo(event, keybinds.inspector, primaryMod)) {
         event.preventDefault();
         registerActivity();
         void bridge.toggleInspector();
-      } else if (matchesKeyCombo(event, keybinds.fullscreen)) {
+      } else if (matchesKeyCombo(event, keybinds.fullscreen, primaryMod)) {
         event.preventDefault();
         registerActivity();
         void bridge.setWindowMode(
@@ -272,6 +281,7 @@ export function PlayerOverlay({
     mods.speed,
     openCommandPalette,
     paletteOpen,
+    primaryMod,
     registerActivity,
     state.windowMode,
   ]);
@@ -322,7 +332,7 @@ export function PlayerOverlay({
   if (state.playbackBackend === 'webview') {
     return (
       <div className="relative flex h-full w-full flex-col overflow-hidden bg-transparent">
-        {/* Slim 28px top bar above embedded WebView2 DRM player */}
+        {/* Slim 28px top bar above embedded web player */}
         <div
           data-tauri-drag-region
           className="flex h-7 shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-zinc-950/92 px-2.5 backdrop-blur-xl"
@@ -408,7 +418,7 @@ export function PlayerOverlay({
 
         {!inTauri && (
           <div className="flex flex-1 items-center justify-center bg-zinc-950/85 text-xs text-zinc-400">
-            Embedded WebView2 DRM Player Viewport ({state.media?.url})
+            Embedded Web Player Viewport ({state.media?.url})
           </div>
         )}
       </div>
@@ -517,7 +527,7 @@ export function PlayerOverlay({
                     <p className="text-[10px] text-zinc-400">
                       {snapshot.wsConnected
                         ? 'Connected to localhost RPC (21470)'
-                        : 'Open stream URL, Stremio .m3u, or press Ctrl+K'}
+                        : `Open stream URL, Stremio .m3u, or press ${primaryMod}+K`}
                     </p>
                   </div>
                 </div>
@@ -890,10 +900,10 @@ export function PlayerOverlay({
               />
             </div>
 
-            {/* Ctrl+K Command Palette Button */}
+            {/* Command Palette Button */}
             <button
               type="button"
-              title="Command Palette (Ctrl+K)"
+              title={`Command Palette (${primaryMod}+K)`}
               aria-label="Open Command Palette"
               onClick={() => openCommandPalette(true)}
               className="shrink-0 rounded-full border border-white/10 bg-white/5 p-1.5 text-zinc-300 hover:bg-white/12 hover:text-white"
@@ -973,7 +983,7 @@ export function PlayerOverlay({
             className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-zinc-200 hover:bg-white/10"
           >
             <span>Command Palette…</span>
-            <kbd className="text-[10px] text-zinc-500">Ctrl+K</kbd>
+            <kbd className="text-[10px] text-zinc-500">{primaryMod}+K</kbd>
           </button>
           <button
             type="button"

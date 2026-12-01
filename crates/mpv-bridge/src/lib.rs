@@ -20,16 +20,17 @@ pub use filters::{
     build_night_mode_filter_command, build_pitch_filter_command, build_shader_command,
     build_sharpen_filter_command, build_silence_filter_command, compute_cursor_focal_zoom_pan,
     escape_mpv_list_item, parse_cropdetect_metadata_json, resolve_shader_paths,
-    translate_http_headers, translate_payload_headers, MpvOp, TranslatedHeaders,
+    translate_http_headers, translate_payload_headers, MpvOp, MpvTargetOs, TranslatedHeaders,
 };
 pub use types::{
-    AbLoopState, AudioSettings, ChapterInfo, ColorSettings, CropRect, CropSetting, EngineError,
-    EngineEvent, EqBandsDb, FrameStepDirection, GameProcessInfo, GraphicsApi, OpenMediaPayload,
-    PartialAudioSettings, PartialColorSettings, PartialSilenceSkipConfig, PartialVideoModifiers,
-    PitchCorrectionMode, PlaybackBackend, PlaybackState, ShaderPreset, SilenceSkipConfig,
-    SkipSegment, SkipSegmentActionType, SkipSegmentCategory, SkipSegmentSource, SubtitleInput,
-    SubtitleSource, TrackInfo, TrackType, VideoModifiers, WindowMode, EQ_BAND_FREQUENCIES_HZ,
-    OPACITY_MAX, OPACITY_MIN, SPEED_MAX, SPEED_MIN, VOLUME_MAX, VOLUME_MIN,
+    AbLoopState, AudioSettings, ChapterInfo, ColorSettings, CropRect, CropSetting, DisplayServer,
+    EngineError, EngineEvent, EqBandsDb, FrameStepDirection, GameProcessInfo, GraphicsApi,
+    OpenMediaPayload, PartialAudioSettings, PartialColorSettings, PartialSilenceSkipConfig,
+    PartialVideoModifiers, PitchCorrectionMode, PlatformCapabilities, PlatformOs, PlaybackBackend,
+    PlaybackState, ShaderPreset, SilenceSkipConfig, SkipSegment, SkipSegmentActionType,
+    SkipSegmentCategory, SkipSegmentSource, SubtitleInput, SubtitleSource, TrackInfo, TrackType,
+    VideoModifiers, WebviewDrmSupport, WindowMode, EQ_BAND_FREQUENCIES_HZ, OPACITY_MAX,
+    OPACITY_MIN, SPEED_MAX, SPEED_MIN, VOLUME_MAX, VOLUME_MIN,
 };
 
 /// Returns the crate identifier for workspace wiring checks.
@@ -228,7 +229,7 @@ mod tests {
 
     #[test]
     fn init_options_include_windows_d3d11_and_embedding() {
-        let win_opts = build_init_options_for_platform(Some(0x1234), true);
+        let win_opts = build_init_options_for_platform(Some(0x1234), MpvTargetOs::Windows);
         assert!(win_opts.contains(&("wid", "4660".to_string())));
         assert!(win_opts.contains(&("config", "no".to_string())));
         assert!(win_opts.contains(&("load-scripts", "no".to_string())));
@@ -249,9 +250,10 @@ mod tests {
             "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2".to_string()
         )));
 
-        let linux_opts = build_init_options_for_platform(None, false);
+        let linux_opts = build_init_options_for_platform(None, MpvTargetOs::Linux);
         assert!(!linux_opts.iter().any(|(k, _)| *k == "wid"));
         assert!(!linux_opts.iter().any(|(k, _)| *k == "gpu-api"));
+        assert!(linux_opts.contains(&("gpu-context", "auto".to_string())));
     }
 
     #[test]

@@ -114,7 +114,56 @@ fn create_platform_overlay_host(app: &tauri::App) -> Box<dyn OverlayHost> {
         }
         Box::new(NoopOverlayHost::default())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(main_win) = app.get_webview_window("main") {
+            match main_win.ns_window() {
+                Ok(ns_win) => {
+                    match overlay_win32::MacOsOverlayHost::attach_to_nswindow(ns_win as isize) {
+                        Ok(host) => return Box::new(host),
+                        Err(err) => {
+                            warn!(error = %err, "failed to attach MacOsOverlayHost; falling back to NoopOverlayHost");
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to query main NSWindow; falling back to NoopOverlayHost");
+                }
+            }
+        }
+        Box::new(NoopOverlayHost::default())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        if let Some(main_win) = app.get_webview_window("main") {
+            match main_win.window_handle() {
+                Ok(handle) => {
+                    let xid = match handle.as_raw() {
+                        RawWindowHandle::Xlib(h) => Some(h.window as isize),
+                        RawWindowHandle::Xcb(h) => Some(h.window.get() as isize),
+                        _ => None,
+                    };
+                    if let Some(parent_xid) = xid {
+                        match overlay_win32::LinuxX11OverlayHost::attach_to_xid(parent_xid) {
+                            Ok(host) => return Box::new(host),
+                            Err(err) => {
+                                warn!(error = %err, "failed to attach LinuxX11OverlayHost; falling back to NoopOverlayHost");
+                            }
+                        }
+                    } else {
+                        warn!("Linux window handle is not X11/XWayland; falling back to NoopOverlayHost");
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to query Linux window handle; falling back to NoopOverlayHost");
+                }
+            }
+        }
+        Box::new(NoopOverlayHost::default())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = app;
         Box::new(NoopOverlayHost::default())
@@ -194,9 +243,13 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
     init_tracing();
     startup_timer.mark("t_tracing_ms");
 
-    let default_game_cursor =
-        Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
-    let default_show_hide = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyH);
+    #[cfg(target_os = "macos")]
+    let primary_mods = Modifiers::SUPER | Modifiers::SHIFT;
+    #[cfg(not(target_os = "macos"))]
+    let primary_mods = Modifiers::CONTROL | Modifiers::SHIFT;
+
+    let default_game_cursor = Shortcut::new(Some(primary_mods), Code::Space);
+    let default_show_hide = Shortcut::new(Some(primary_mods), Code::KeyH);
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
@@ -530,6 +583,7 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             commands::set_exclude_from_capture,
             commands::set_screen_share_mode,
             commands::close_web_player,
+            commands::get_platform_capabilities,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FloatPlay desktop application");
@@ -905,5 +959,50 @@ mod tests {
         .await
         .expect("non-DRM URL should restore Mpv");
         assert_eq!(mpv_res.playback_backend, mpv_bridge::PlaybackBackend::Mpv);
+    }
+
+    #[test]
+    fn monitor_work_area_from_parts_maps_dpi_and_bounds() {
+        let m = crate::player::monitor_work_area_from_parts(
+            "display-1".to_string(),
+            1920,
+            0,
+            2560,
+            1440,
+            1.5,
+            false,
+        );
+        assert_eq!(m.id, "display-1");
+        assert_eq!(m.work_area, overlay_win32::Rect::new(1920, 0, 2560, 1440));
+        assert_eq!(
+            m.monitor_area,
+            overlay_win32::Rect::new(1920, 0, 2560, 1440)
+        );
+        assert_eq!(m.dpi, 144);
+        assert_eq!(m.scale_factor, 1.5);
+        assert!(!m.is_primary);
+    }
+
+    #[test]
+    fn get_platform_capabilities_serializes_expected_fields() {
+        let caps = crate::commands::get_platform_capabilities();
+        let json = serde_json::to_value(&caps).expect("serialize PlatformCapabilities");
+        assert!(json.get("os").is_some());
+        assert!(json.get("displayServer").is_some());
+        assert!(json.get("supportsExcludeFromCapture").is_some());
+        assert!(json.get("supportsScreenShareMode").is_some());
+        assert!(json.get("supportsGameHook").is_some());
+        assert!(json.get("webviewDrmSupport").is_some());
+        assert!(json.get("primaryModifierLabel").is_some());
+
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(caps.os, mpv_bridge::PlatformOs::Windows);
+            assert_eq!(caps.display_server, mpv_bridge::DisplayServer::Win32);
+            assert!(caps.supports_exclude_from_capture);
+            assert!(caps.supports_screen_share_mode);
+            assert!(caps.supports_game_hook);
+            assert_eq!(caps.primary_modifier_label, "Ctrl");
+        }
     }
 }

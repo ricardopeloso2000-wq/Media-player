@@ -1,0 +1,96 @@
+name: Release Linux
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-linux:
+    name: Build Linux Packages (.deb, .rpm, .AppImage)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri & libmpv system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libmpv-dev \
+            rpm
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install workspace dependencies
+        run: pnpm install
+
+      - name: Typecheck and test TypeScript workspace
+        run: |
+          pnpm -r typecheck
+          pnpm -r test
+
+      - name: Verify system libmpv installation
+        run: bash scripts/setup-mpv-linux.sh
+
+      - name: Build and release Linux packages (.deb, .rpm, .AppImage)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ github.ref_name }}
+          releaseName: "FloatPlay ${{ github.ref_name }}"
+          releaseBody: "Linux packages (.deb, .rpm, .AppImage) for FloatPlay."
+          releaseDraft: false
+          prerelease: false
+          args: --config apps/desktop/src-tauri/tauri.linux.conf.json
+
+      - name: Build Linux packages (manual workflow dispatch)
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        run: pnpm --filter @floatplay/desktop exec tauri build --config apps/desktop/src-tauri/tauri.linux.conf.json
+
+      - name: Stage release bundle outputs
+        run: |
+          mkdir -p release-assets
+          for root in "target/release/bundle" "apps/desktop/src-tauri/target/release/bundle"; do
+            if [ -d "$root" ]; then
+              find "$root" -type f \( -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" \) -exec cp -f {} release-assets/ \;
+            fi
+          done
+          ls -la release-assets
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: floatplay-linux-release-assets
+          path: release-assets/
