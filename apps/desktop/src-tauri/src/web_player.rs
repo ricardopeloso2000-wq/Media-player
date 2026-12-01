@@ -9,7 +9,6 @@ use tauri::{
     AppHandle, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl,
     WebviewWindowBuilder,
 };
-#[cfg(any(target_os = "windows", target_os = "macos"))]
 use tracing::debug;
 
 use crate::state::AppState;

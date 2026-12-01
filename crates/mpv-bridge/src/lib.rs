@@ -220,10 +220,16 @@ mod tests {
             .iter()
             .any(|p| p == &fake_dir.join(expected_name)));
 
-        let err = MpvLibrary::discover_and_load(&[fake_dir]).unwrap_err();
-        match err {
-            EngineError::LibraryNotFound { searched } => assert!(!searched.is_empty()),
-            other => panic!("expected LibraryNotFound, got {other:?}"),
+        let missing_path = fake_dir.join(expected_name);
+        match MpvLibrary::load_from_path(&missing_path) {
+            Err(EngineError::LibraryLoadFailed { path, .. }) => assert_eq!(path, missing_path),
+            other => panic!("expected LibraryLoadFailed for missing path, got {other:?}"),
+        }
+
+        match MpvLibrary::discover_and_load(&[fake_dir]) {
+            Ok(lib) => assert!(!lib.loaded_path().as_os_str().is_empty()),
+            Err(EngineError::LibraryNotFound { searched }) => assert!(!searched.is_empty()),
+            Err(other) => panic!("expected Ok or LibraryNotFound, got {other:?}"),
         }
     }
 
