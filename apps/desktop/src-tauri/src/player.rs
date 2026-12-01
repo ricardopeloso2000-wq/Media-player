@@ -18,8 +18,8 @@ use media_intel::{
 };
 use mpv_bridge::{
     ChapterInfo, EngineEvent, FrameStepDirection, LazyMpvEngine, LibMpvConfig, OpenMediaPayload,
-    PartialVideoModifiers, PlaybackState, SubtitleInput, TrackType, VideoModifiers, WindowMode,
-    OPACITY_MAX, OPACITY_MIN,
+    PartialVideoModifiers, PlaybackBackend, PlaybackState, SubtitleInput, TrackType,
+    VideoModifiers, WindowMode, OPACITY_MAX, OPACITY_MIN,
 };
 use overlay_win32::{compute_inspector_bounds, enumerate_monitors, Rect, SnapConfig};
 use tauri::{
@@ -124,6 +124,53 @@ pub async fn open_media_unified(
     preloaded_chapters: Vec<ChapterInfo>,
 ) -> Result<PlaybackState, String> {
     validate_open_media_payload(&payload, allow_file_url).map_err(|e| e.to_string())?;
+
+    if payload.playback_backend == PlaybackBackend::Webview
+        || crate::web_player::is_drm_streaming_url(&payload.url)
+    {
+        payload.playback_backend = PlaybackBackend::Webview;
+        let _ = state.engine.close_media().await;
+        if let Ok(mut host) = state.overlay_host.lock() {
+            let _ = host.set_visible(false);
+        }
+        if let Ok(mut ov) = state.overlay.write() {
+            ov.playback_backend = PlaybackBackend::Webview;
+            ov.web_player_url = Some(payload.url.clone());
+            ov.web_player_payload = Some(payload.clone());
+            ov.ab_loop = Default::default();
+            ov.last_error = None;
+            ov.active_youtube_id = None;
+        }
+        if let Ok(mut tracker) = state.segment_tracker.lock() {
+            tracker.reset(Vec::new());
+        }
+        if let Some(app_handle) = app {
+            if let Some(win) = app_handle.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+            crate::web_player::open_web_player(
+                app_handle,
+                state,
+                &payload.url,
+                payload.start_time_sec,
+            )?;
+        }
+        let composed = state.compose_playback_state().await;
+        if let Some(app_handle) = app {
+            let _ = app_handle.emit("floatplay://state", &composed);
+        }
+        state.broadcast_rpc(RpcEvent::State {
+            state: composed.clone(),
+        });
+        return Ok(composed);
+    }
+
+    crate::web_player::close_web_player(app, state);
+    if let Ok(mut host) = state.overlay_host.lock() {
+        let _ = host.set_visible(true);
+    }
 
     let mut yt_id = youtube_id_hint.or_else(|| extract_youtube_id_from_url(&payload.url));
     let mut chapters = preloaded_chapters;
@@ -494,6 +541,9 @@ pub async fn apply_always_on_top(
         if let Some(win) = app_handle.get_webview_window("main") {
             let _ = win.set_always_on_top(always_on_top);
         }
+        if let Some(web_win) = app_handle.get_webview_window("web-player") {
+            let _ = web_win.set_always_on_top(always_on_top);
+        }
     }
     Ok(())
 }
@@ -565,6 +615,12 @@ pub fn sync_inspector_window(
             )));
         }
     }
+    let excluded = state
+        .overlay
+        .read()
+        .map(|ov| ov.exclude_from_capture)
+        .unwrap_or(false);
+    crate::web_player::apply_window_affinity_by_label(app, "inspector", excluded);
     let _ = inspector.show();
     let _ = inspector.set_always_on_top(true);
     let _ = inspector.set_focus();
@@ -623,11 +679,27 @@ pub fn toggle_main_visibility(app: &AppHandle) {
             if let Some(inspector) = app.get_webview_window("inspector") {
                 let _ = inspector.hide();
             }
+            if let Some(web_win) = app.get_webview_window("web-player") {
+                let _ = web_win.hide();
+            }
         } else {
             let _ = win.show();
             let _ = win.unminimize();
             let _ = win.set_focus();
-            if let Some(state) = app.try_state::<Arc<AppState>>() {
+            let is_webview = app
+                .try_state::<Arc<AppState>>()
+                .and_then(|s| {
+                    s.overlay
+                        .read()
+                        .ok()
+                        .map(|ov| ov.playback_backend == PlaybackBackend::Webview)
+                })
+                .unwrap_or(false);
+            if is_webview {
+                if let Some(web_win) = app.get_webview_window("web-player") {
+                    let _ = web_win.show();
+                }
+            } else if let Some(state) = app.try_state::<Arc<AppState>>() {
                 if let Ok(mut host) = state.overlay_host.lock() {
                     let _ = host.set_visible(true);
                 }

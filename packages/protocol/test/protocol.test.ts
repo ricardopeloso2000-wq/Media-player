@@ -7,6 +7,7 @@ import {
   FLOATPLAY_RPC_PORT,
   FLOATPLAY_RPC_WS_URL,
   FLOATPLAY_URI_WAKE,
+  PLAYBACK_BACKENDS,
   STREMIO_STREAM_PORT,
   buildPlayUri,
   buildWakeUri,
@@ -17,6 +18,7 @@ import {
   isChapterInfo,
   isContextProfile,
   isGameProcessInfo,
+  isPlaybackBackend,
   isPlaybackState,
   isRpcEvent,
   isRpcRequest,
@@ -321,6 +323,62 @@ describe('@floatplay/protocol runtime validators', () => {
     );
     assert.equal(
       validateRpcEvent({ type: 'timePos', timePosSec: -1 }).ok,
+      false,
+    );
+  });
+
+  it('validates PlaybackBackend, screen-share flags, and webview URI round-trip', () => {
+    assert.deepEqual(PLAYBACK_BACKENDS, ['mpv', 'webview']);
+    assert.equal(isPlaybackBackend('mpv'), true);
+    assert.equal(isPlaybackBackend('webview'), true);
+    assert.equal(isPlaybackBackend('vlc'), false);
+
+    assert.equal(
+      validateOpenMediaPayload({
+        url: 'https://www.netflix.com/watch/80057281',
+        playbackBackend: 'webview',
+      }).ok,
+      true,
+    );
+    assert.equal(
+      validateOpenMediaPayload({
+        url: 'https://www.netflix.com/watch/80057281',
+        playbackBackend: 'invalid',
+      }).ok,
+      false,
+    );
+
+    const uri = buildPlayUri({
+      url: 'https://www.netflix.com/watch/80057281',
+      title: 'Netflix Stream',
+      startTimeSec: 120,
+      playbackBackend: 'webview',
+    });
+    const parsed = parseFloatPlayUri(uri);
+    assert.equal(parsed.ok, true);
+    if (parsed.ok && parsed.value.action === 'play') {
+      assert.equal(parsed.value.payload.playbackBackend, 'webview');
+    }
+
+    const state = createInitialPlaybackState();
+    assert.equal(state.playbackBackend, 'mpv');
+    assert.equal(state.excludeFromCapture, false);
+    assert.equal(state.screenShareMode, false);
+    assert.equal(isPlaybackState(state), true);
+    assert.equal(
+      isPlaybackState({
+        ...state,
+        playbackBackend: 'webview',
+        excludeFromCapture: true,
+        screenShareMode: false,
+      }),
+      true,
+    );
+    assert.equal(
+      isPlaybackState({
+        ...state,
+        excludeFromCapture: 'yes',
+      }),
       false,
     );
   });

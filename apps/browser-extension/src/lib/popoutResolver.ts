@@ -1,5 +1,6 @@
 import type { OpenMediaPayload, SubtitleInput } from '@floatplay/protocol';
 import {
+  isDrmStreamingSite,
   isYtdlpPreferredSite,
   type SniffedStream,
   type TabStreamRingBuffer,
@@ -162,7 +163,24 @@ export function resolvePopOutPayload(input: PopOutResolveInput): ResolvedPopOutM
     }
   }
 
-  // 3. Sites better extracted via yt-dlp page URL (YouTube, Twitch, Vimeo, etc.).
+  // 3. DRM streaming services (Netflix, Disney+, Prime Video, Max, etc.) route to WebView2.
+  if (pageUrl && /^https?:\/\//i.test(pageUrl) && isDrmStreamingSite(pageUrl)) {
+    const sourceOrigin = explicitPayload?.sourceOrigin ?? deriveSourceOrigin(pageUrl);
+    return {
+      payload: {
+        url: pageUrl,
+        ...(explicitPayload?.title ?? pageTitle
+          ? { title: explicitPayload?.title ?? pageTitle }
+          : {}),
+        ...(startTimeSec !== undefined && startTimeSec >= 0 ? { startTimeSec } : {}),
+        ...(sourceOrigin ? { sourceOrigin } : {}),
+        playbackBackend: 'webview',
+      },
+      resolveWithYtdlp: false,
+    };
+  }
+
+  // 4. Sites better extracted via yt-dlp page URL (YouTube, Twitch, Vimeo, etc.).
   if (pageUrl && /^https?:\/\//i.test(pageUrl) && isYtdlpPreferredSite(pageUrl)) {
     const mergedSubs = mergeSubtitles(explicitPayload?.subtitles, subtitles);
     const sourceOrigin = explicitPayload?.sourceOrigin ?? deriveSourceOrigin(pageUrl);

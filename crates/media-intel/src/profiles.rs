@@ -129,6 +129,8 @@ pub struct StoreSnapshot {
     pub resumes: Vec<ResumeEntry>,
     #[serde(default)]
     pub keybinds: HashMap<String, String>,
+    #[serde(default)]
+    pub exclude_from_capture: bool,
 }
 
 impl Default for StoreSnapshot {
@@ -140,6 +142,7 @@ impl Default for StoreSnapshot {
             queue: Vec::new(),
             resumes: Vec::new(),
             keybinds: HashMap::new(),
+            exclude_from_capture: false,
         }
     }
 }
@@ -458,6 +461,14 @@ impl ProfileStore {
 
     pub fn set_keybinds(&mut self, keybinds: HashMap<String, String>) {
         self.data.keybinds = keybinds;
+    }
+
+    pub fn exclude_from_capture(&self) -> bool {
+        self.data.exclude_from_capture
+    }
+
+    pub fn set_exclude_from_capture(&mut self, excluded: bool) {
+        self.data.exclude_from_capture = excluded;
     }
 }
 
@@ -788,5 +799,28 @@ mod tests {
             .filter_map(|e| e.ok())
             .collect();
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn exclude_from_capture_persists_across_round_trip() {
+        let temp = TempDirGuard::new("exclude_capture");
+        let store_path = store_path_in_app_data(&temp.path);
+
+        // Legacy JSON missing `excludeFromCapture` must default to false.
+        std::fs::write(&store_path, r#"{"version":1,"profiles":[]}"#).unwrap();
+        let mut store = ProfileStore::load_or_init(&store_path).unwrap();
+        assert!(!store.exclude_from_capture());
+
+        store.set_exclude_from_capture(true);
+        assert!(store.exclude_from_capture());
+        store.save().unwrap();
+
+        let mut reloaded = ProfileStore::load_or_init(&store_path).unwrap();
+        assert!(reloaded.exclude_from_capture());
+
+        reloaded.set_exclude_from_capture(false);
+        reloaded.save().unwrap();
+        let reloaded_off = ProfileStore::load_or_init(&store_path).unwrap();
+        assert!(!reloaded_off.exclude_from_capture());
     }
 }

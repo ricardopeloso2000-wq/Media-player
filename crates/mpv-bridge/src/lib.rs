@@ -26,10 +26,10 @@ pub use types::{
     AbLoopState, AudioSettings, ChapterInfo, ColorSettings, CropRect, CropSetting, EngineError,
     EngineEvent, EqBandsDb, FrameStepDirection, GameProcessInfo, GraphicsApi, OpenMediaPayload,
     PartialAudioSettings, PartialColorSettings, PartialSilenceSkipConfig, PartialVideoModifiers,
-    PitchCorrectionMode, PlaybackState, ShaderPreset, SilenceSkipConfig, SkipSegment,
-    SkipSegmentActionType, SkipSegmentCategory, SkipSegmentSource, SubtitleInput, SubtitleSource,
-    TrackInfo, TrackType, VideoModifiers, WindowMode, EQ_BAND_FREQUENCIES_HZ, OPACITY_MAX,
-    OPACITY_MIN, SPEED_MAX, SPEED_MIN, VOLUME_MAX, VOLUME_MIN,
+    PitchCorrectionMode, PlaybackBackend, PlaybackState, ShaderPreset, SilenceSkipConfig,
+    SkipSegment, SkipSegmentActionType, SkipSegmentCategory, SkipSegmentSource, SubtitleInput,
+    SubtitleSource, TrackInfo, TrackType, VideoModifiers, WindowMode, EQ_BAND_FREQUENCIES_HZ,
+    OPACITY_MAX, OPACITY_MIN, SPEED_MAX, SPEED_MIN, VOLUME_MAX, VOLUME_MIN,
 };
 
 /// Returns the crate identifier for workspace wiring checks.
@@ -89,6 +89,14 @@ mod tests {
             serde_json::to_string(&SkipSegmentSource::Sponsorblock).unwrap(),
             "\"sponsorblock\""
         );
+        assert_eq!(
+            serde_json::to_string(&PlaybackBackend::Mpv).unwrap(),
+            "\"mpv\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PlaybackBackend::Webview).unwrap(),
+            "\"webview\""
+        );
     }
 
     #[test]
@@ -119,6 +127,9 @@ mod tests {
         assert!(val["attachedGame"].is_null());
         assert!(val["error"].is_null());
         assert_eq!(val["windowMode"], "overlay");
+        assert_eq!(val["playbackBackend"], "mpv");
+        assert_eq!(val["excludeFromCapture"], false);
+        assert_eq!(val["screenShareMode"], false);
         assert_eq!(val["abLoop"]["enabled"], false);
         assert!(val["abLoop"]["aSec"].is_null());
         assert_eq!(val["modifiers"]["aspectOverride"], "auto");
@@ -126,6 +137,16 @@ mod tests {
 
         let roundtrip: PlaybackState = serde_json::from_value(val).unwrap();
         assert_eq!(roundtrip, state);
+
+        let webview_payload: OpenMediaPayload = serde_json::from_str(
+            r#"{"url":"https://www.netflix.com/watch/123","playbackBackend":"webview"}"#,
+        )
+        .unwrap();
+        assert_eq!(webview_payload.playback_backend, PlaybackBackend::Webview);
+
+        let default_payload: OpenMediaPayload =
+            serde_json::from_str(r#"{"url":"https://example.com/v.mp4"}"#).unwrap();
+        assert_eq!(default_payload.playback_backend, PlaybackBackend::Mpv);
     }
 
     #[test]

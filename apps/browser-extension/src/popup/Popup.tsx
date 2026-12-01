@@ -204,6 +204,7 @@ export function Popup() {
         </div>
 
         <div className="meta-chips">
+          {info?.drmStreamingSite && <span className="chip stremio">DRM Web Overlay</span>}
           {info?.ytdlpPreferred && <span className="chip accent">yt-dlp extractor</span>}
           {info?.stremio?.isStremioWeb && (
             <span className="chip stremio">

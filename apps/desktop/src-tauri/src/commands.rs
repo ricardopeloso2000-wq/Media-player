@@ -8,7 +8,7 @@ use media_intel::{
 };
 use mpv_bridge::{
     AbLoopState, FrameStepDirection, GameProcessInfo, OpenMediaPayload, PartialVideoModifiers,
-    PlaybackState, SubtitleInput, TrackType, VideoModifiers, WindowMode,
+    PlaybackBackend, PlaybackState, SubtitleInput, TrackType, VideoModifiers, WindowMode,
 };
 use overlay_win32::WindowMode as OverlayWindowMode;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -22,6 +22,18 @@ use crate::state::{
     candidate_to_game_info, AppState, OpenSubtitlesCandidateDto, SkipPreferences,
     TraktAuthStateDto, TraktDeviceCodeInfoDto,
 };
+use crate::web_player::{
+    apply_capture_affinity_to_tauri_windows, close_web_player as close_web_player_window,
+    dispatch_web_player_command, WebPlayerCommand,
+};
+
+fn is_webview_backend(state: &AppState) -> bool {
+    state
+        .overlay
+        .read()
+        .map(|ov| ov.playback_backend == PlaybackBackend::Webview)
+        .unwrap_or(false)
+}
 
 #[tauri::command]
 pub async fn get_playback_state(state: State<'_, Arc<AppState>>) -> Result<PlaybackState, String> {
@@ -56,6 +68,12 @@ pub async fn open_media(
 
 #[tauri::command]
 pub async fn close_media(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    if is_webview_backend(&state) {
+        close_web_player_window(Some(&app), &state);
+        if let Ok(mut host) = state.overlay_host.lock() {
+            let _ = host.set_visible(true);
+        }
+    }
     state
         .engine
         .close_media()
@@ -79,6 +97,11 @@ pub async fn set_paused(
     state: State<'_, Arc<AppState>>,
     paused: bool,
 ) -> Result<(), String> {
+    if is_webview_backend(&state) {
+        dispatch_web_player_command(&app, WebPlayerCommand::SetPaused(paused));
+        emit_state_and_rpc(Some(&app), &state).await;
+        return Ok(());
+    }
     state
         .engine
         .set_paused(paused)
@@ -90,6 +113,11 @@ pub async fn set_paused(
 
 #[tauri::command]
 pub async fn toggle_pause(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    if is_webview_backend(&state) {
+        dispatch_web_player_command(&app, WebPlayerCommand::TogglePause);
+        emit_state_and_rpc(Some(&app), &state).await;
+        return Ok(false);
+    }
     let next = state
         .engine
         .toggle_pause()
@@ -101,10 +129,15 @@ pub async fn toggle_pause(app: AppHandle, state: State<'_, Arc<AppState>>) -> Re
 
 #[tauri::command]
 pub async fn seek_media(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     time_sec: f64,
     relative: bool,
 ) -> Result<(), String> {
+    if is_webview_backend(&state) {
+        dispatch_web_player_command(&app, WebPlayerCommand::Seek { time_sec, relative });
+        return Ok(());
+    }
     state
         .engine
         .seek(time_sec, relative)
@@ -133,11 +166,22 @@ pub async fn set_modifiers(
     state: State<'_, Arc<AppState>>,
     modifiers: PartialVideoModifiers,
 ) -> Result<VideoModifiers, String> {
+    let web_vol = modifiers.audio.as_ref().and_then(|a| a.volume);
+    let web_speed = modifiers.speed;
     let updated = state
         .engine
         .apply_modifiers(modifiers)
         .await
         .map_err(|e| e.to_string())?;
+
+    if is_webview_backend(&state) {
+        if let Some(vol) = web_vol {
+            dispatch_web_player_command(&app, WebPlayerCommand::SetVolume(vol));
+        }
+        if let Some(spd) = web_speed {
+            dispatch_web_player_command(&app, WebPlayerCommand::SetSpeed(spd));
+        }
+    }
 
     let speed_transition = {
         let Ok(mut skipper) = state.silence_skipper.lock() else {
@@ -846,14 +890,18 @@ pub async fn set_keybinds(
             let _ = gs.unregister(prev_game);
             if let Err(err) = gs.register(next_game) {
                 let _ = gs.register(prev_game);
-                return Err(format!("Failed to register global game-cursor shortcut: {err}"));
+                return Err(format!(
+                    "Failed to register global game-cursor shortcut: {err}"
+                ));
             }
         }
         if next_hide != prev_hide {
             let _ = gs.unregister(prev_hide);
             if let Err(err) = gs.register(next_hide) {
                 let _ = gs.register(prev_hide);
-                return Err(format!("Failed to register global show/hide shortcut: {err}"));
+                return Err(format!(
+                    "Failed to register global show/hide shortcut: {err}"
+                ));
             }
         }
 
@@ -864,4 +912,103 @@ pub async fn set_keybinds(
 
     let _ = app.emit("floatplay://keybinds-changed", &keybinds);
     Ok(keybinds)
+}
+
+#[tauri::command]
+pub async fn set_exclude_from_capture(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    excluded: bool,
+) -> Result<PlaybackState, String> {
+    {
+        let mut host = state
+            .overlay_host
+            .lock()
+            .map_err(|_| "overlay host lock poisoned".to_string())?;
+        host.set_exclude_from_capture(excluded)
+            .map_err(|e| e.to_string())?;
+    }
+    apply_capture_affinity_to_tauri_windows(&app, excluded);
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.exclude_from_capture = excluded;
+        if excluded {
+            ov.screen_share_mode = false;
+        }
+    }
+
+    let (save_path, save_bytes) = {
+        let mut store = state.profile_store.lock().await;
+        store.set_exclude_from_capture(excluded);
+        store.prepare_save_bytes().map_err(|e| e.to_string())?
+    };
+    media_intel::write_snapshot_bytes_async(save_path, save_bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let composed = state.compose_playback_state().await;
+    let _ = app.emit("floatplay://state", &composed);
+    state.broadcast_rpc(RpcEvent::State {
+        state: composed.clone(),
+    });
+    Ok(composed)
+}
+
+#[tauri::command]
+pub async fn set_screen_share_mode(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<PlaybackState, String> {
+    {
+        let mut host = state
+            .overlay_host
+            .lock()
+            .map_err(|_| "overlay host lock poisoned".to_string())?;
+        host.set_screen_share_mode(enabled)
+            .map_err(|e| e.to_string())?;
+    }
+    if enabled {
+        apply_capture_affinity_to_tauri_windows(&app, false);
+    }
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.screen_share_mode = enabled;
+        if enabled {
+            ov.exclude_from_capture = false;
+        }
+    }
+
+    if enabled {
+        let (save_path, save_bytes) = {
+            let mut store = state.profile_store.lock().await;
+            store.set_exclude_from_capture(false);
+            store.prepare_save_bytes().map_err(|e| e.to_string())?
+        };
+        media_intel::write_snapshot_bytes_async(save_path, save_bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    let composed = state.compose_playback_state().await;
+    let _ = app.emit("floatplay://state", &composed);
+    state.broadcast_rpc(RpcEvent::State {
+        state: composed.clone(),
+    });
+    Ok(composed)
+}
+
+#[tauri::command]
+pub async fn close_web_player(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<PlaybackState, String> {
+    close_web_player_window(Some(&app), &state);
+    if let Ok(mut host) = state.overlay_host.lock() {
+        let _ = host.set_visible(true);
+    }
+    let composed = state.compose_playback_state().await;
+    let _ = app.emit("floatplay://state", &composed);
+    state.broadcast_rpc(RpcEvent::State {
+        state: composed.clone(),
+    });
+    Ok(composed)
 }

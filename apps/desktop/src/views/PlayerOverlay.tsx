@@ -319,6 +319,102 @@ export function PlayerOverlay({
       }
     : undefined;
 
+  if (state.playbackBackend === 'webview') {
+    return (
+      <div className="relative flex h-full w-full flex-col overflow-hidden bg-transparent">
+        {/* Slim 28px top bar above embedded WebView2 DRM player */}
+        <div
+          data-tauri-drag-region
+          className="flex h-7 shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-zinc-950/92 px-2.5 backdrop-blur-xl"
+        >
+          <div className="pointer-events-none flex min-w-0 flex-1 items-center gap-2">
+            <span className="shrink-0 rounded bg-cyan-500/20 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-cyan-200">
+              DRM Web
+            </span>
+            <span className="truncate text-[11px] font-medium text-zinc-200">
+              {state.media?.title ?? state.media?.sourceOrigin ?? state.media?.url ?? 'Web Player'}
+            </span>
+          </div>
+
+          <div data-hud-control="true" className="flex shrink-0 items-center gap-1.5">
+            <div
+              title={`Overlay Opacity: ${Math.round(state.opacity * 100)}%`}
+              className="hidden items-center gap-1 sm:flex"
+            >
+              <span className="text-[10px] text-zinc-400">α</span>
+              <input
+                type="range"
+                aria-label="Web Player Opacity"
+                min={OPACITY_MIN}
+                max={OPACITY_MAX}
+                step={0.01}
+                value={state.opacity}
+                onChange={(e) => void bridge.setOpacity(Number(e.target.value))}
+                className="fp-slider w-12"
+              />
+            </div>
+
+            <button
+              type="button"
+              title={alwaysOnTop ? 'Unpin Always-on-Top' : 'Pin Always-on-Top'}
+              aria-label={alwaysOnTop ? 'Unpin Always-on-Top' : 'Pin Always-on-Top'}
+              onClick={() => void bridge.setAlwaysOnTop(!alwaysOnTop)}
+              className={`rounded p-1 transition-colors ${
+                alwaysOnTop
+                  ? 'bg-amber-400/15 text-amber-300'
+                  : 'text-zinc-400 hover:bg-white/10 hover:text-zinc-100'
+              }`}
+            >
+              {alwaysOnTop ? (
+                <Pin className="h-3 w-3" />
+              ) : (
+                <PinOff className="h-3 w-3" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              title="Toggle Inspector Popover"
+              aria-label="Toggle Inspector Popover"
+              onClick={() => void bridge.toggleInspector()}
+              className={`rounded p-1 transition-colors ${
+                inspectorOpen
+                  ? 'bg-cyan-400/20 text-cyan-200'
+                  : 'text-zinc-400 hover:bg-white/10 hover:text-zinc-100'
+              }`}
+            >
+              <Sliders className="h-3 w-3" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void bridge.closeWebPlayer()}
+              className="rounded-md border border-cyan-400/40 bg-cyan-500/20 px-2 py-0.5 text-[10px] font-semibold text-cyan-200 hover:bg-cyan-500/30"
+            >
+              Return to Native Player
+            </button>
+
+            <button
+              type="button"
+              title="Close Overlay"
+              aria-label="Close Overlay"
+              onClick={() => void bridge.closeOverlayWindow()}
+              className="rounded p-1 text-zinc-400 hover:bg-rose-500/20 hover:text-rose-300"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+
+        {!inTauri && (
+          <div className="flex flex-1 items-center justify-center bg-zinc-950/85 text-xs text-zinc-400">
+            Embedded WebView2 DRM Player Viewport ({state.media?.url})
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div
       className={`relative h-full w-full overflow-hidden bg-transparent ${

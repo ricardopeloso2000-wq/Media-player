@@ -9,8 +9,9 @@ use media_intel::{
     StremioOpenSubtitlesClient, TraktClient, TraktConfig, TraktToken,
 };
 use mpv_bridge::{
-    AbLoopState, GameProcessInfo, GraphicsApi as MpvGraphicsApi, MediaEngine, PlaybackState,
-    SilenceSkipConfig, SkipSegment, SkipSegmentCategory, WindowMode,
+    AbLoopState, GameProcessInfo, GraphicsApi as MpvGraphicsApi, MediaEngine, OpenMediaPayload,
+    PlaybackBackend, PlaybackState, SilenceSkipConfig, SkipSegment, SkipSegmentCategory,
+    WindowMode,
 };
 use overlay_win32::{
     GameCandidate, GameHookBackend, GameHookConfig, GraphicsApi as OverlayGraphicsApi,
@@ -131,6 +132,11 @@ pub struct OverlayRuntimeState {
     pub last_error: Option<String>,
     pub active_youtube_id: Option<String>,
     pub hud_visible: bool,
+    pub playback_backend: PlaybackBackend,
+    pub exclude_from_capture: bool,
+    pub screen_share_mode: bool,
+    pub web_player_url: Option<String>,
+    pub web_player_payload: Option<OpenMediaPayload>,
 }
 
 impl Default for OverlayRuntimeState {
@@ -147,6 +153,11 @@ impl Default for OverlayRuntimeState {
             last_error: None,
             active_youtube_id: None,
             hud_visible: true,
+            playback_backend: PlaybackBackend::Mpv,
+            exclude_from_capture: false,
+            screen_share_mode: false,
+            web_player_url: None,
+            web_player_payload: None,
         }
     }
 }
@@ -312,6 +323,7 @@ impl AppState {
 
         let overlay = OverlayRuntimeState {
             fallback_error,
+            exclude_from_capture: profile_store.exclude_from_capture(),
             ..OverlayRuntimeState::default()
         };
 
@@ -367,6 +379,15 @@ impl AppState {
             state.opacity = ov.opacity;
             state.ab_loop = ov.ab_loop;
             state.attached_game = ov.attached_game.clone();
+            state.playback_backend = ov.playback_backend;
+            state.exclude_from_capture = ov.exclude_from_capture;
+            state.screen_share_mode = ov.screen_share_mode;
+            if ov.playback_backend == PlaybackBackend::Webview {
+                state.idle = false;
+                if let Some(ref web_payload) = ov.web_player_payload {
+                    state.media = Some(web_payload.clone());
+                }
+            }
             if state.error.is_none() {
                 state.error = ov.last_error.clone().or_else(|| ov.fallback_error.clone());
             }

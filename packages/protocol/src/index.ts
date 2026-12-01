@@ -103,6 +103,9 @@ export type TrackType = (typeof TRACK_TYPES)[number];
 export const GRAPHICS_APIS = ['dx9', 'dx11', 'dx12', 'opengl', 'vulkan', 'unknown'] as const;
 export type GraphicsApi = (typeof GRAPHICS_APIS)[number];
 
+export const PLAYBACK_BACKENDS = ['mpv', 'webview'] as const;
+export type PlaybackBackend = (typeof PLAYBACK_BACKENDS)[number];
+
 // ---------------------------------------------------------------------------
 // Shared Media, Modifier, Intelligence, & State Interfaces
 // ---------------------------------------------------------------------------
@@ -127,6 +130,7 @@ export interface OpenMediaPayload {
   episode?: number;
   startTimeSec?: number;
   sourceOrigin?: string; // e.g. 'stremio-m3u' | 'stremio-web' | 'youtube.com'
+  playbackBackend?: PlaybackBackend;
 }
 
 /** Smart Silence Skipper state-machine parameters (`lavfi` `silencedetect`). */
@@ -310,6 +314,9 @@ export interface PlaybackState {
   skipSegments: SkipSegment[];
   abLoop: AbLoopState;
   attachedGame: GameProcessInfo | null;
+  playbackBackend?: PlaybackBackend;
+  excludeFromCapture?: boolean;
+  screenShareMode?: boolean;
   error?: string | null;
 }
 
@@ -552,6 +559,9 @@ export function createInitialPlaybackState(): PlaybackState {
     skipSegments: [],
     abLoop: { aSec: null, bSec: null, enabled: false },
     attachedGame: null,
+    playbackBackend: 'mpv',
+    excludeFromCapture: false,
+    screenShareMode: false,
     error: null,
   };
 }
@@ -675,6 +685,9 @@ export function buildPlayUri(payload: OpenMediaPayload): string {
   if (payload.sourceOrigin !== undefined) {
     params.set('sourceOrigin', payload.sourceOrigin);
   }
+  if (payload.playbackBackend !== undefined) {
+    params.set('playbackBackend', payload.playbackBackend);
+  }
   if (payload.headers && Object.keys(payload.headers).length > 0) {
     params.set('headers', JSON.stringify(payload.headers));
   }
@@ -737,6 +750,9 @@ export function parseFloatPlayUri(
 
   const sourceOrigin = parsed.searchParams.get('sourceOrigin');
   if (sourceOrigin !== null) candidate.sourceOrigin = sourceOrigin;
+
+  const playbackBackend = parsed.searchParams.get('playbackBackend');
+  if (playbackBackend !== null) candidate.playbackBackend = playbackBackend;
 
   const startTimeRaw = parsed.searchParams.get('startTimeSec') ?? parsed.searchParams.get('t');
   if (startTimeRaw !== null) {
@@ -1133,6 +1149,10 @@ export function isTrackType(value: unknown): value is TrackType {
   return isStringEnum(TRACK_TYPES, value);
 }
 
+export function isPlaybackBackend(value: unknown): value is PlaybackBackend {
+  return isStringEnum(PLAYBACK_BACKENDS, value);
+}
+
 export function isSubtitleInput(
   value: unknown,
   options?: { allowFileUrl?: boolean },
@@ -1211,6 +1231,10 @@ export function validateOpenMediaPayload(
 
   if (value.sourceOrigin !== undefined && typeof value.sourceOrigin !== 'string') {
     errors.push('sourceOrigin must be a string');
+  }
+
+  if (value.playbackBackend !== undefined && !isPlaybackBackend(value.playbackBackend)) {
+    errors.push('playbackBackend must be "mpv" or "webview"');
   }
 
   return errors.length > 0 ? fail(errors) : { ok: true, value: value as unknown as OpenMediaPayload };
@@ -1362,6 +1386,15 @@ export function isPlaybackState(value: unknown): value is PlaybackState {
   if (value.abLoop.aSec !== null && !isFiniteNumber(value.abLoop.aSec)) return false;
   if (value.abLoop.bSec !== null && !isFiniteNumber(value.abLoop.bSec)) return false;
   if (value.attachedGame !== null && !isGameProcessInfo(value.attachedGame)) return false;
+  if (value.playbackBackend !== undefined && !isPlaybackBackend(value.playbackBackend)) {
+    return false;
+  }
+  if (value.excludeFromCapture !== undefined && typeof value.excludeFromCapture !== 'boolean') {
+    return false;
+  }
+  if (value.screenShareMode !== undefined && typeof value.screenShareMode !== 'boolean') {
+    return false;
+  }
   if (value.error !== undefined && value.error !== null && typeof value.error !== 'string') {
     return false;
   }

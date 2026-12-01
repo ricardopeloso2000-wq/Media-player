@@ -75,6 +75,40 @@ pub trait OverlayHost: Send + Sync {
     fn set_visible(&mut self, _visible: bool) -> Result<(), OverlayError> {
         Ok(())
     }
+
+    /// Excludes or includes the overlay windows from OS screen capture (`WDA_EXCLUDEFROMCAPTURE`).
+    fn set_exclude_from_capture(&mut self, _excluded: bool) -> Result<(), OverlayError> {
+        Ok(())
+    }
+
+    /// Whether the overlay windows are currently excluded from screen capture.
+    fn is_excluded_from_capture(&self) -> bool {
+        false
+    }
+
+    /// Toggles Discord / OBS single-window screen-share mode on the backing video surface.
+    fn set_screen_share_mode(&mut self, _enabled: bool) -> Result<(), OverlayError> {
+        Ok(())
+    }
+
+    /// Whether single-window screen-share mode is currently active.
+    fn is_screen_share_mode(&self) -> bool {
+        false
+    }
+}
+
+/// Applies `SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE` when `excluded` is
+/// `true`, `WDA_NONE` otherwise) to an arbitrary raw `HWND`. No-op on non-Windows.
+pub fn apply_hwnd_display_affinity(hwnd_raw: isize, excluded: bool) -> Result<(), OverlayError> {
+    #[cfg(target_os = "windows")]
+    {
+        win32_impl::apply_hwnd_display_affinity(hwnd_raw, excluded)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, excluded);
+        Ok(())
+    }
 }
 
 /// Cross-platform deterministic stub implementing [`OverlayHost`] for Linux,
@@ -87,6 +121,8 @@ pub struct NoopOverlayHost {
     topmost: bool,
     opacity_alpha: u8,
     sync_count: u64,
+    exclude_from_capture: bool,
+    screen_share_mode: bool,
 }
 
 impl Default for NoopOverlayHost {
@@ -105,6 +141,8 @@ impl NoopOverlayHost {
             topmost: true,
             opacity_alpha: 255,
             sync_count: 0,
+            exclude_from_capture: false,
+            screen_share_mode: false,
         }
     }
 
@@ -162,6 +200,30 @@ impl OverlayHost for NoopOverlayHost {
     fn is_topmost(&self) -> bool {
         self.topmost
     }
+
+    fn set_exclude_from_capture(&mut self, excluded: bool) -> Result<(), OverlayError> {
+        if excluded {
+            self.screen_share_mode = false;
+        }
+        self.exclude_from_capture = excluded;
+        Ok(())
+    }
+
+    fn is_excluded_from_capture(&self) -> bool {
+        self.exclude_from_capture
+    }
+
+    fn set_screen_share_mode(&mut self, enabled: bool) -> Result<(), OverlayError> {
+        if enabled {
+            self.exclude_from_capture = false;
+        }
+        self.screen_share_mode = enabled;
+        Ok(())
+    }
+
+    fn is_screen_share_mode(&self) -> bool {
+        self.screen_share_mode
+    }
 }
 
 /// Native Win32/DWM compositor host managing a `WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS`
@@ -174,6 +236,8 @@ pub struct Win32OverlayHost {
     opacity_alpha: u8,
     window_mode: WindowMode,
     topmost: bool,
+    exclude_from_capture: bool,
+    screen_share_mode: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -192,11 +256,13 @@ mod win32_impl {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, RegisterClassExW,
-        SetLayeredWindowAttributes, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST,
-        LWA_ALPHA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-        SW_SHOWNOACTIVATE, WNDCLASSEXW, WNDCLASS_STYLES, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongW, GetWindowRect,
+        RegisterClassExW, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongW,
+        SetWindowPos, SetWindowTextW, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST,
+        LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WNDCLASSEXW,
+        WNDCLASS_STYLES, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_POPUP, WS_VISIBLE,
     };
 
     use super::{opacity_to_alpha_u8, OverlayHost, Win32OverlayHost, WindowMode};
@@ -231,6 +297,24 @@ mod win32_impl {
         fn into_win32_result(self) -> windows::core::Result<()> {
             self.ok()
         }
+    }
+
+    pub(super) fn apply_hwnd_display_affinity(
+        hwnd_raw: isize,
+        excluded: bool,
+    ) -> Result<(), OverlayError> {
+        if hwnd_raw == 0 {
+            return Err(OverlayError::InvalidHandle("HWND cannot be null"));
+        }
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        let affinity = if excluded {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        };
+        unsafe { SetWindowDisplayAffinity(hwnd, affinity) }
+            .into_win32_result()
+            .map_err(|e| OverlayError::win32("SetWindowDisplayAffinity", e))
     }
 
     unsafe extern "system" fn child_wnd_proc(
@@ -342,6 +426,8 @@ mod win32_impl {
                 opacity_alpha: 255,
                 window_mode: WindowMode::Overlay,
                 topmost: true,
+                exclude_from_capture: false,
+                screen_share_mode: false,
             };
             host.apply_corner_preference(WindowMode::Overlay);
             host.set_always_on_top(true)?;
@@ -364,6 +450,8 @@ mod win32_impl {
                 opacity_alpha: 255,
                 window_mode: WindowMode::Overlay,
                 topmost: false,
+                exclude_from_capture: false,
+                screen_share_mode: false,
             })
         }
 
@@ -511,11 +599,13 @@ mod win32_impl {
 
         fn set_opacity(&mut self, opacity: f32) -> Result<(), OverlayError> {
             let alpha = opacity_to_alpha_u8(opacity);
-            let video_hwnd = self.child_hwnd_win32();
+            if !self.screen_share_mode {
+                let video_hwnd = self.child_hwnd_win32();
 
-            unsafe { SetLayeredWindowAttributes(video_hwnd, COLORREF(0), alpha, LWA_ALPHA) }
-                .into_win32_result()
-                .map_err(|e| OverlayError::win32("SetLayeredWindowAttributes", e))?;
+                unsafe { SetLayeredWindowAttributes(video_hwnd, COLORREF(0), alpha, LWA_ALPHA) }
+                    .into_win32_result()
+                    .map_err(|e| OverlayError::win32("SetLayeredWindowAttributes", e))?;
+            }
 
             self.opacity_alpha = alpha;
             Ok(())
@@ -542,6 +632,73 @@ mod win32_impl {
                 let _ = self.sync_bounds(1, 1);
             }
             Ok(())
+        }
+
+        fn set_exclude_from_capture(&mut self, excluded: bool) -> Result<(), OverlayError> {
+            if excluded && self.screen_share_mode {
+                self.set_screen_share_mode(false)?;
+            }
+            apply_hwnd_display_affinity(self.parent_hwnd_raw, excluded)?;
+            apply_hwnd_display_affinity(self.mpv_child_hwnd_raw, excluded)?;
+            self.exclude_from_capture = excluded;
+            Ok(())
+        }
+
+        fn is_excluded_from_capture(&self) -> bool {
+            self.exclude_from_capture
+        }
+
+        fn set_screen_share_mode(&mut self, enabled: bool) -> Result<(), OverlayError> {
+            if enabled && self.exclude_from_capture {
+                self.set_exclude_from_capture(false)?;
+            }
+
+            let child_hwnd = self.child_hwnd_win32();
+            let ex_style = unsafe { GetWindowLongW(child_hwnd, GWL_EXSTYLE) } as u32;
+            let (new_style, title, target_alpha) = if enabled {
+                (
+                    (ex_style & !(WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) | WS_EX_APPWINDOW.0,
+                    w!("FloatPlay Video (Screen Share)"),
+                    255u8,
+                )
+            } else {
+                (
+                    (ex_style & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0,
+                    w!("FloatPlayMpvSurface"),
+                    self.opacity_alpha,
+                )
+            };
+
+            unsafe { SetWindowLongW(child_hwnd, GWL_EXSTYLE, new_style as i32) };
+
+            unsafe { SetWindowTextW(child_hwnd, title) }
+                .into_win32_result()
+                .map_err(|e| OverlayError::win32("SetWindowTextW", e))?;
+
+            unsafe { SetLayeredWindowAttributes(child_hwnd, COLORREF(0), target_alpha, LWA_ALPHA) }
+                .into_win32_result()
+                .map_err(|e| OverlayError::win32("SetLayeredWindowAttributes", e))?;
+
+            unsafe {
+                SetWindowPos(
+                    child_hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            }
+            .into_win32_result()
+            .map_err(|e| OverlayError::win32("SetWindowPos(screen_share_mode)", e))?;
+
+            self.screen_share_mode = enabled;
+            Ok(())
+        }
+
+        fn is_screen_share_mode(&self) -> bool {
+            self.screen_share_mode
         }
     }
 }
@@ -584,5 +741,57 @@ mod tests {
         assert_eq!(host.bounds().width, 1280);
         assert_eq!(host.bounds().height, 720);
         assert_eq!(host.sync_count(), 1);
+    }
+
+    #[test]
+    fn noop_overlay_host_capture_privacy_and_screen_share_are_mutually_exclusive() {
+        let mut host = NoopOverlayHost::new(Some(0x1234));
+        assert!(!host.is_excluded_from_capture());
+        assert!(!host.is_screen_share_mode());
+
+        // Enable exclude_from_capture.
+        host.set_exclude_from_capture(true).unwrap();
+        assert!(host.is_excluded_from_capture());
+        assert!(!host.is_screen_share_mode());
+
+        // Enabling screen_share_mode automatically turns off exclude_from_capture.
+        host.set_screen_share_mode(true).unwrap();
+        assert!(host.is_screen_share_mode());
+        assert!(!host.is_excluded_from_capture());
+
+        // Enabling exclude_from_capture automatically turns off screen_share_mode.
+        host.set_exclude_from_capture(true).unwrap();
+        assert!(host.is_excluded_from_capture());
+        assert!(!host.is_screen_share_mode());
+
+        // Disabling exclude_from_capture leaves both off.
+        host.set_exclude_from_capture(false).unwrap();
+        assert!(!host.is_excluded_from_capture());
+        assert!(!host.is_screen_share_mode());
+
+        // Disabling screen_share_mode when already off is idempotent.
+        host.set_screen_share_mode(false).unwrap();
+        assert!(!host.is_excluded_from_capture());
+        assert!(!host.is_screen_share_mode());
+    }
+
+    #[test]
+    fn apply_hwnd_display_affinity_rejects_null_on_windows() {
+        #[cfg(target_os = "windows")]
+        {
+            assert!(matches!(
+                apply_hwnd_display_affinity(0, true),
+                Err(OverlayError::InvalidHandle(_))
+            ));
+            assert!(matches!(
+                apply_hwnd_display_affinity(0, false),
+                Err(OverlayError::InvalidHandle(_))
+            ));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(apply_hwnd_display_affinity(0, true).is_ok());
+            assert!(apply_hwnd_display_affinity(0x1234, false).is_ok());
+        }
     }
 }

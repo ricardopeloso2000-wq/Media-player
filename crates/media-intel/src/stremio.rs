@@ -172,6 +172,7 @@ pub fn parse_stremio_m3u(content: &str) -> Result<Vec<StremioPlaylistItem>> {
             episode: release_info.as_ref().and_then(|r| r.episode),
             start_time_sec: None,
             source_origin: Some("stremio-m3u".to_string()),
+            ..Default::default()
         };
 
         items.push(StremioPlaylistItem {

@@ -17,8 +17,8 @@ pub use anticheat::{
 #[cfg(target_os = "windows")]
 pub use compositor::Win32OverlayHost;
 pub use compositor::{
-    clamp_opacity, opacity_to_alpha_u8, NoopOverlayHost, OverlayHost, WindowMode, OPACITY_MAX,
-    OPACITY_MIN,
+    apply_hwnd_display_affinity, clamp_opacity, opacity_to_alpha_u8, NoopOverlayHost, OverlayHost,
+    WindowMode, OPACITY_MAX, OPACITY_MIN,
 };
 #[cfg(target_os = "windows")]
 pub use game_hook::Win32GameHookBackend;

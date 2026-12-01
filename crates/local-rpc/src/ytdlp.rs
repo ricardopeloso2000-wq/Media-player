@@ -256,6 +256,7 @@ impl YtDlpMediaInfo {
             episode: None,
             start_time_sec,
             source_origin,
+            playback_backend: Default::default(),
         }
     }
 }

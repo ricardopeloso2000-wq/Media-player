@@ -45,6 +45,24 @@ const YTDLP_PREFERRED_HOSTS = new Set([
   'nicovideo.jp',
 ]);
 
+export const DRM_STREAMING_HOSTS = new Set([
+  'netflix.com',
+  'disneyplus.com',
+  'primevideo.com',
+  'max.com',
+  'hbomax.com',
+  'tv.apple.com',
+  'hulu.com',
+  'paramountplus.com',
+  'peacocktv.com',
+  'crunchyroll.com',
+  'globoplay.globo.com',
+  'starplus.com',
+  'skyshowtime.com',
+  'discoveryplus.com',
+  'dazn.com',
+]);
+
 const SEGMENT_FILENAME_RE =
   /(?:^|[/_-])(?:init|seg|segment|chunk|frag|fragment|part|media)[_-]?\d*\.(?:mp4|m4s|m4a|cmfv|cmfa|ts)$/i;
 
@@ -143,6 +161,42 @@ export function isYtdlpPreferredSite(rawUrl: string): boolean {
       return true;
     }
   }
+  return false;
+}
+
+/**
+ * Returns `true` when the URL belongs to a Widevine/PlayReady DRM streaming service that
+ * should open inside FloatPlay's embedded WebView2 DRM player instead of `yt-dlp` / `libmpv`.
+ */
+export function isDrmStreamingSite(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    return false;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  for (const target of DRM_STREAMING_HOSTS) {
+    if (host === target || host.endsWith(`.${target}`)) {
+      return true;
+    }
+  }
+
+  // Amazon Prime Video is also served under regional `amazon.*` storefront domains.
+  if (
+    /(?:^|\.)amazon\.[a-z.]{2,}$/i.test(host) &&
+    (/(?:^|\/)gp\/video(?:\/|$)/i.test(parsed.pathname) ||
+      /(?:^|\/)dp\/[A-Z0-9]+/i.test(parsed.pathname))
+  ) {
+    return true;
+  }
+
   return false;
 }
 

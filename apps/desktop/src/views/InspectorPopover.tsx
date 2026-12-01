@@ -918,6 +918,67 @@ export function InspectorPopover({
               )}
             </section>
 
+            {/* Screen Sharing & Privacy */}
+            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5 space-y-2">
+              <div className="font-medium text-zinc-200">
+                Screen Sharing &amp; Privacy
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-zinc-200">
+                    Hide from Screen Capture
+                  </div>
+                  <div className="text-[10px] text-zinc-400">
+                    Invisible to Discord, OBS &amp; monitor shares
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Hide from Screen Capture"
+                  aria-checked={Boolean(state.excludeFromCapture)}
+                  onClick={() =>
+                    void bridge.setExcludeFromCapture(!state.excludeFromCapture)
+                  }
+                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                    state.excludeFromCapture
+                      ? 'border border-cyan-400/40 bg-cyan-400/20 text-cyan-200'
+                      : 'border border-white/10 bg-white/5 text-zinc-400'
+                  }`}
+                >
+                  {state.excludeFromCapture ? 'On' : 'Off'}
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 border-t border-white/10 pt-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-zinc-200">
+                    Discord / OBS Single-Window Share Mode
+                  </div>
+                  <div className="text-[10px] text-zinc-400">
+                    Select <span className="text-zinc-200">FloatPlay Video (Screen Share)</span> in Discord or OBS Window Capture
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Discord / OBS Single-Window Share Mode"
+                  aria-checked={Boolean(state.screenShareMode)}
+                  onClick={() =>
+                    void bridge.setScreenShareMode(!state.screenShareMode)
+                  }
+                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                    state.screenShareMode
+                      ? 'border border-emerald-400/40 bg-emerald-500/20 text-emerald-200'
+                      : 'border border-white/10 bg-white/5 text-zinc-400'
+                  }`}
+                >
+                  {state.screenShareMode ? 'On' : 'Off'}
+                </button>
+              </div>
+            </section>
+
             {/* Opt-In Fullscreen Game Process Picker */}
             <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
               <div className="flex items-center justify-between">

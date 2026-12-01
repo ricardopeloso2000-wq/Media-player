@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod player;
 pub mod state;
+pub mod web_player;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -307,6 +308,18 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
 
             app.manage(Arc::clone(&app_state));
 
+            let initial_excluded = app_state
+                .overlay
+                .read()
+                .map(|ov| ov.exclude_from_capture)
+                .unwrap_or(false);
+            if initial_excluded {
+                if let Ok(mut host) = app_state.overlay_host.lock() {
+                    let _ = host.set_exclude_from_capture(true);
+                }
+                web_player::apply_capture_affinity_to_tauri_windows(app.handle(), true);
+            }
+
             // Spawn localhost RPC server on 127.0.0.1:21470.
             let rpc_state = Arc::clone(&app_state);
             let rpc_app_handle = app.handle().clone();
@@ -425,6 +438,7 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
                                 );
                             }
                             reposition_inspector_if_open(window.app_handle(), state.inner());
+                            web_player::sync_web_player_bounds(window.app_handle(), state.inner());
                         }
                     }
                     WindowEvent::Moved(_) | WindowEvent::Focused(true) => {
@@ -442,12 +456,17 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
                                 let _ = host.sync_bounds(w, h);
                             }
                             reposition_inspector_if_open(window.app_handle(), state.inner());
+                            web_player::sync_web_player_bounds(window.app_handle(), state.inner());
                         }
                     }
                     WindowEvent::CloseRequested { .. } => {
                         if let Some(inspector) = window.app_handle().get_webview_window("inspector")
                         {
                             let _ = inspector.destroy();
+                        }
+                        if let Some(web_win) = window.app_handle().get_webview_window("web-player")
+                        {
+                            let _ = web_win.destroy();
                         }
                         window.app_handle().exit(0);
                     }
@@ -508,6 +527,9 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             commands::detach_game_overlay,
             commands::get_keybinds,
             commands::set_keybinds,
+            commands::set_exclude_from_capture,
+            commands::set_screen_share_mode,
+            commands::close_web_player,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FloatPlay desktop application");
@@ -808,5 +830,80 @@ mod tests {
             elapsed_ms < 50.0,
             "open_media_unified should not wait on network enrichment ({elapsed_ms:.2} ms)"
         );
+    }
+
+    #[test]
+    fn drm_streaming_url_classification_matches_supported_services() {
+        assert!(crate::web_player::is_drm_streaming_url(
+            "https://www.netflix.com/watch/80057281"
+        ));
+        assert!(crate::web_player::is_drm_streaming_url(
+            "https://www.disneyplus.com/video/12345"
+        ));
+        assert!(crate::web_player::is_drm_streaming_url(
+            "https://www.primevideo.com/detail/0ABC"
+        ));
+        assert!(crate::web_player::is_drm_streaming_url(
+            "https://play.max.com/video/watch/123"
+        ));
+        assert!(crate::web_player::is_drm_streaming_url(
+            "https://tv.apple.com/us/episode/123"
+        ));
+        assert!(crate::web_player::is_drm_streaming_url(
+            "https://www.amazon.com/gp/video/detail/B09"
+        ));
+        assert!(!crate::web_player::is_drm_streaming_url(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        ));
+        assert!(!crate::web_player::is_drm_streaming_url(
+            "https://cdn.example.com/movie.mp4"
+        ));
+        assert!(!crate::web_player::is_drm_streaming_url(
+            "http://127.0.0.1:11470/0123456789abcdef/0"
+        ));
+    }
+
+    #[tokio::test]
+    async fn open_media_unified_routes_drm_sites_to_webview_backend() {
+        let state = test_app_state(Vec::new(), Vec::new(), None);
+        let res = open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://www.netflix.com/watch/80057281".to_string(),
+                title: Some("Netflix Show".to_string()),
+                ..Default::default()
+            },
+            true,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("DRM URL should route to webview without yt-dlp");
+
+        assert!(!res.idle);
+        assert_eq!(res.playback_backend, mpv_bridge::PlaybackBackend::Webview);
+        assert_eq!(
+            res.media.as_ref().map(|m| m.url.as_str()),
+            Some("https://www.netflix.com/watch/80057281")
+        );
+
+        // Switching back to non-DRM stream restores Mpv backend.
+        let mpv_res = open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://cdn.example.com/clip.mp4".to_string(),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("non-DRM URL should restore Mpv");
+        assert_eq!(mpv_res.playback_backend, mpv_bridge::PlaybackBackend::Mpv);
     }
 }

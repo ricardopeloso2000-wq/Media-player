@@ -28,6 +28,7 @@ export interface TabInspectionResponse {
   tabUrl: string | null;
   tabTitle: string | null;
   ytdlpPreferred: boolean;
+  drmStreamingSite: boolean;
   streams: SniffedStream[];
   bestStream: SniffedStream | null;
   stremio: (StremioParsedState & { payload?: OpenMediaPayload | null }) | null;

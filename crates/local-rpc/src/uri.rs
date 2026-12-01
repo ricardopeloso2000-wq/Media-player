@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use mpv_bridge::types::{OpenMediaPayload, SubtitleInput};
+use mpv_bridge::types::{OpenMediaPayload, PlaybackBackend, SubtitleInput};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -189,6 +189,9 @@ fn build_media_action_uri(
     if let Some(source_origin) = &payload.source_origin {
         serializer.append_pair("sourceOrigin", source_origin);
     }
+    if payload.playback_backend == PlaybackBackend::Webview {
+        serializer.append_pair("playbackBackend", "webview");
+    }
     if let Some(headers) = &payload.headers {
         if !headers.is_empty() {
             serializer.append_pair("headers", &serde_json::to_string(headers)?);
@@ -315,6 +318,17 @@ pub fn parse_floatplay_uri(
                 None
             };
 
+            let playback_backend = match params.remove("playbackBackend").as_deref() {
+                None | Some("mpv") => PlaybackBackend::Mpv,
+                Some("webview") => PlaybackBackend::Webview,
+                Some(other) => {
+                    return Err(LocalRpcError::InvalidQueryParam {
+                        name: "playbackBackend",
+                        reason: format!("expected \"mpv\" or \"webview\", got `{other}`"),
+                    });
+                }
+            };
+
             let payload = OpenMediaPayload {
                 url: url_param,
                 title: params.remove("title"),
@@ -325,6 +339,7 @@ pub fn parse_floatplay_uri(
                 episode,
                 start_time_sec,
                 source_origin: params.remove("sourceOrigin"),
+                playback_backend,
             };
 
             validate_open_media_payload(&payload, allow_file_url)?;
@@ -496,11 +511,19 @@ mod tests {
             episode: Some(2),
             start_time_sec: Some(142.5),
             source_origin: Some("stremio-web".to_string()),
+            playback_backend: PlaybackBackend::Webview,
         };
 
         let uri = build_play_uri(&payload).unwrap();
+        assert!(uri.contains("playbackBackend=webview"));
         let parsed = parse_floatplay_uri(&uri, false).unwrap();
         assert_eq!(parsed, ParsedFloatPlayUri::Play { payload });
+
+        assert!(parse_floatplay_uri(
+            "floatplay://play?url=https%3A%2F%2Fexample.com%2Fv.mp4&playbackBackend=invalid",
+            false
+        )
+        .is_err());
     }
 
     #[test]

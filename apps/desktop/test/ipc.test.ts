@@ -315,4 +315,67 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
 
     bridge.dispose();
   });
+
+  it('toggles setExcludeFromCapture and setScreenShareMode with mutual exclusion and supports closeWebPlayer', async () => {
+    const calls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+    const mockTauriApi: TauriApiAdapter = {
+      invoke: async <T>(
+        command: string,
+        args?: Record<string, unknown>,
+      ): Promise<T> => {
+        calls.push({ command, args });
+        return undefined as unknown as T;
+      },
+      listen: async () => () => undefined,
+    };
+
+    const bridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: true,
+      tauriApi: mockTauriApi,
+    });
+
+    await bridge.setExcludeFromCapture(true);
+    assert.equal(bridge.getSnapshot().state.excludeFromCapture, true);
+    assert.equal(bridge.getSnapshot().state.screenShareMode, false);
+
+    // Enabling single-window share mode clears excludeFromCapture
+    await bridge.setScreenShareMode(true);
+    assert.equal(bridge.getSnapshot().state.screenShareMode, true);
+    assert.equal(bridge.getSnapshot().state.excludeFromCapture, false);
+
+    // Re-enabling excludeFromCapture clears screenShareMode
+    await bridge.setExcludeFromCapture(true);
+    assert.equal(bridge.getSnapshot().state.excludeFromCapture, true);
+    assert.equal(bridge.getSnapshot().state.screenShareMode, false);
+
+    await bridge.closeWebPlayer();
+    assert.equal(bridge.getSnapshot().state.playbackBackend, 'mpv');
+
+    assert.deepEqual(calls, [
+      { command: 'set_exclude_from_capture', args: { excluded: true } },
+      { command: 'set_screen_share_mode', args: { enabled: true } },
+      { command: 'set_exclude_from_capture', args: { excluded: true } },
+      { command: 'close_web_player', args: undefined },
+    ]);
+
+    // Demo mode openMedia with playbackBackend: 'webview' + closeWebPlayer
+    const demoBridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+    });
+    await demoBridge.openMedia({
+      url: 'https://www.netflix.com/watch/80057281',
+      title: 'Netflix Stream',
+      playbackBackend: 'webview',
+    });
+    assert.equal(demoBridge.getSnapshot().state.playbackBackend, 'webview');
+    await demoBridge.closeWebPlayer();
+    assert.equal(demoBridge.getSnapshot().state.playbackBackend, 'mpv');
+
+    bridge.dispose();
+    demoBridge.dispose();
+  });
 });

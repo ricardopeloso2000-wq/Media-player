@@ -119,6 +119,15 @@ pub struct SubtitleInput {
     pub source: Option<SubtitleSource>,
 }
 
+/// Active playback backend selected for a stream or session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PlaybackBackend {
+    #[default]
+    Mpv,
+    Webview,
+}
+
 /// Payload required to load a local file, Stremio stream, or authenticated web stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -140,6 +149,8 @@ pub struct OpenMediaPayload {
     pub start_time_sec: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_origin: Option<String>,
+    #[serde(default)]
+    pub playback_backend: PlaybackBackend,
 }
 
 /// Smart Silence Skipper parameters (`lavfi` `silencedetect`).
@@ -698,6 +709,12 @@ pub struct PlaybackState {
     pub ab_loop: AbLoopState,
     pub attached_game: Option<GameProcessInfo>,
     #[serde(default)]
+    pub playback_backend: PlaybackBackend,
+    #[serde(default)]
+    pub exclude_from_capture: bool,
+    #[serde(default)]
+    pub screen_share_mode: bool,
+    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -722,6 +739,9 @@ impl Default for PlaybackState {
             skip_segments: Vec::new(),
             ab_loop: AbLoopState::default(),
             attached_game: None,
+            playback_backend: PlaybackBackend::Mpv,
+            exclude_from_capture: false,
+            screen_share_mode: false,
             error: None,
         }
     }

@@ -12,6 +12,7 @@ import {
   TabStreamRingBuffer,
   classifyStreamUrl,
   extractPlaybackHeaders,
+  isDrmStreamingSite,
   isYtdlpPreferredSite,
 } from '../src/lib/sniffer.ts';
 import {
@@ -296,6 +297,92 @@ describe('@floatplay/browser-extension pop-out resolver & video threshold', () =
     assert.equal(ytPopout!.payload.url, 'https://www.youtube.com/watch?v=abc123');
     assert.equal(ytPopout!.payload.startTimeSec, 120);
   });
+
+  it('detects DRM streaming sites and routes them to playbackBackend: "webview" without yt-dlp', () => {
+    const drmUrls = [
+      'https://www.netflix.com/watch/80192098',
+      'https://www.disneyplus.com/video/abc',
+      'https://app.primevideo.com/detail/xyz',
+      'https://play.max.com/video/watch/123',
+      'https://play.hbomax.com/episode/1',
+      'https://tv.apple.com/us/episode/1',
+      'https://www.hulu.com/watch/999',
+      'https://www.paramountplus.com/shows/1',
+      'https://www.peacocktv.com/watch/playback/1',
+      'https://www.crunchyroll.com/watch/G6497Z123',
+      'https://globoplay.globo.com/v/123456/',
+      'https://www.starplus.com/video/1',
+      'https://www.skyshowtime.com/watch/1',
+      'https://www.discoveryplus.com/video/1',
+      'https://www.dazn.com/en-US/home/1',
+      'https://www.amazon.com/gp/video/detail/B08XYZ',
+      'https://www.amazon.co.uk/dp/B09VIDEO12',
+    ];
+    for (const url of drmUrls) {
+      assert.equal(isDrmStreamingSite(url), true, `expected DRM match for ${url}`);
+    }
+
+    const nonDrmUrls = [
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      'https://web.stremio.com/#/detail/movie/tt0133093',
+      'https://www.amazon.com/gp/cart/view.html',
+      'https://cdn.example.com/movie.mp4',
+      'javascript:alert(1)',
+    ];
+    for (const url of nonDrmUrls) {
+      assert.equal(isDrmStreamingSite(url), false, `expected non-DRM for ${url}`);
+    }
+
+    const ringBuffer = new TabStreamRingBuffer(10);
+    // Even if a preview/trailer MP4 was sniffed on Netflix, auto pop-out routes to WebView2 DRM player.
+    ringBuffer.record(
+      11,
+      classifyStreamUrl('https://occ-0.nflxvideo.net/preview.mp4')!,
+      { Referer: 'https://www.netflix.com/' },
+      1000,
+    );
+
+    const netflixPopout = resolvePopOutPayload({
+      tabId: 11,
+      pageUrl: 'https://www.netflix.com/watch/80192098',
+      pageTitle: 'Netflix — Episode 1',
+      startTimeSec: 215.5,
+      ringBuffer,
+    });
+    assert.ok(netflixPopout);
+    assert.equal(netflixPopout!.resolveWithYtdlp, false);
+    assert.equal(netflixPopout!.payload.url, 'https://www.netflix.com/watch/80192098');
+    assert.equal(netflixPopout!.payload.title, 'Netflix — Episode 1');
+    assert.equal(netflixPopout!.payload.startTimeSec, 215.5);
+    assert.equal(netflixPopout!.payload.sourceOrigin, 'netflix.com');
+    assert.equal(netflixPopout!.payload.playbackBackend, 'webview');
+
+    for (const [pageUrl, expectedOrigin] of [
+      ['https://www.disneyplus.com/video/abc', 'disneyplus.com'],
+      ['https://app.primevideo.com/detail/xyz', 'app.primevideo.com'],
+      ['https://www.amazon.com/gp/video/detail/B08XYZ', 'amazon.com'],
+    ] as const) {
+      const popout = resolvePopOutPayload({
+        tabId: 11,
+        pageUrl,
+        ringBuffer,
+      });
+      assert.ok(popout, `expected popout for ${pageUrl}`);
+      assert.equal(popout!.resolveWithYtdlp, false);
+      assert.equal(popout!.payload.playbackBackend, 'webview');
+      assert.equal(popout!.payload.sourceOrigin, expectedOrigin);
+    }
+
+    // Explicit manual stream override still takes precedence over DRM host routing.
+    const manualOverride = resolvePopOutPayload({
+      tabId: 11,
+      pageUrl: 'https://www.netflix.com/watch/80192098',
+      preferredStreamUrl: 'https://occ-0.nflxvideo.net/preview.mp4',
+      ringBuffer,
+    });
+    assert.equal(manualOverride?.payload.url, 'https://occ-0.nflxvideo.net/preview.mp4');
+    assert.equal(manualOverride?.payload.playbackBackend, undefined);
+  });
 });
 
 function createMockChromeApi(options?: {
@@ -521,6 +608,7 @@ describe('@floatplay/browser-extension background warming & parallel RPC', () =>
     assert.equal(info.ok, true);
     assert.equal(info.available, true);
     assert.equal(info.connected, true);
+    assert.equal(info.drmStreamingSite, false);
     assert.equal(info.videoState?.currentTime, 88.5);
     // Sequential would be 45+45 + 45+45 = 180ms; parallel should finish ~90-120ms.
     assert.ok(infoElapsedMs < 155, `expected parallel handleGetTabInfo < 155ms, got ${infoElapsedMs.toFixed(1)}ms`);
@@ -571,5 +659,21 @@ describe('@floatplay/browser-extension background warming & parallel RPC', () =>
     restoreNativePictureInPicture(video);
     assert.equal(video.disablePictureInPicture, false);
     assert.equal(attrs.has('disablepictureinpicture'), false);
+  });
+
+  it('exposes drmStreamingSite: true in handleGetTabInfo() for DRM streaming tabs', async () => {
+    const { chromeApi } = createMockChromeApi({
+      tabUrl: 'https://www.disneyplus.com/video/12345',
+      tabTitle: 'Disney+ Movie',
+    });
+    const rpc = createMockBackgroundRpc({ available: true });
+    const controller = createBackgroundController({
+      chromeApi,
+      rpcClient: rpc.rpcClient,
+    });
+
+    const info = await controller.handleGetTabInfo();
+    assert.equal(info.drmStreamingSite, true);
+    assert.equal(info.ytdlpPreferred, false);
   });
 });

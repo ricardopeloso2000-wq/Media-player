@@ -855,6 +855,7 @@ export class FloatPlayDesktopBridge {
         ...prev.state,
         idle: false,
         media: payload,
+        playbackBackend: payload.playbackBackend ?? 'mpv',
         timePosSec: payload.startTimeSec ?? 0,
         durationSec: prev.state.durationSec > 0 ? prev.state.durationSec : 1200,
         paused: false,
@@ -1639,6 +1640,47 @@ export class FloatPlayDesktopBridge {
         windowMode:
           prev.state.windowMode === 'game_hook' ? 'overlay' : prev.state.windowMode,
         attachedGame: null,
+      },
+    }));
+  }
+
+  async setExcludeFromCapture(excluded: boolean): Promise<void> {
+    if (this.isTauriActive()) {
+      await this.invokeTauri('set_exclude_from_capture', { excluded });
+    }
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      state: {
+        ...prev.state,
+        excludeFromCapture: excluded,
+        screenShareMode: excluded ? false : prev.state.screenShareMode,
+      },
+    }));
+  }
+
+  async setScreenShareMode(enabled: boolean): Promise<void> {
+    if (this.isTauriActive()) {
+      await this.invokeTauri('set_screen_share_mode', { enabled });
+    }
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      state: {
+        ...prev.state,
+        screenShareMode: enabled,
+        excludeFromCapture: enabled ? false : prev.state.excludeFromCapture,
+      },
+    }));
+  }
+
+  async closeWebPlayer(): Promise<void> {
+    if (this.isTauriActive()) {
+      await this.invokeTauri('close_web_player');
+    }
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      state: {
+        ...prev.state,
+        playbackBackend: 'mpv',
       },
     }));
   }

@@ -25,6 +25,7 @@ import {
   TabStreamRingBuffer,
   classifyStreamUrl,
   extractPlaybackHeaders,
+  isDrmStreamingSite,
   isYtdlpPreferredSite,
 } from './lib/sniffer.ts';
 
@@ -330,6 +331,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       tabUrl,
       tabTitle,
       ytdlpPreferred: tabUrl ? isYtdlpPreferredSite(tabUrl) : false,
+      drmStreamingSite: tabUrl ? isDrmStreamingSite(tabUrl) : false,
       streams,
       bestStream,
       stremio: stremio ? { ...stremio.stremio, payload: stremio.payload } : null,
@@ -578,7 +580,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
           stremioCache.delete(tabId);
         }
         tabLastOrigin.set(tabId, nextOrigin);
-        if (isYtdlpPreferredSite(changeInfo.url)) {
+        if (isYtdlpPreferredSite(changeInfo.url) || isDrmStreamingSite(changeInfo.url)) {
           void warmRpcConnection();
         }
       } catch {
