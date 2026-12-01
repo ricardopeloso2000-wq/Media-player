@@ -87,6 +87,48 @@ export interface TraktAuthState {
   statusMessage?: string;
 }
 
+export interface StremioAuthState {
+  connected: boolean;
+  email?: string | null;
+  syncProgressEnabled: boolean;
+  statusMessage?: string | null;
+}
+
+export interface StremioEpisodeItem {
+  id: string;
+  season: number;
+  episode: number;
+  title: string;
+  thumbnail?: string | null;
+  released?: string | null;
+  localFileIndex?: number | null;
+  isCurrent: boolean;
+  watched: boolean;
+}
+
+export interface StremioSeriesContext {
+  imdbId: string;
+  seriesTitle: string;
+  activeInfoHash?: string | null;
+  activeFileIndex?: number | null;
+  activeSeason?: number | null;
+  activeEpisode?: number | null;
+  seasons: number[];
+  episodes: StremioEpisodeItem[];
+  addonStreamsAvailable: boolean;
+}
+
+export interface StremioAddonStream {
+  addonName: string;
+  name?: string | null;
+  title?: string | null;
+  description?: string | null;
+  url?: string | null;
+  infoHash?: string | null;
+  fileIdx?: number | null;
+  bingeGroup?: string | null;
+}
+
 export interface DesktopBridgeSnapshot {
   mode: BridgeMode;
   wsConnected: boolean;
@@ -103,6 +145,8 @@ export interface DesktopBridgeSnapshot {
   openSubtitlesResults: OpenSubtitlesCandidate[];
   openSubtitlesLoading: boolean;
   trakt: TraktAuthState;
+  stremioAuth: StremioAuthState;
+  stremioContext: StremioSeriesContext | null;
   contextProfiles: ContextProfile[];
   keybinds: Record<KeybindActionId, string>;
   platformCapabilities: PlatformCapabilities;
@@ -330,6 +374,65 @@ export function createDemoBookmarks(): Bookmark[] {
   ];
 }
 
+export function createDemoStremioContext(): StremioSeriesContext {
+  return {
+    imdbId: 'tt12590266',
+    seriesTitle: 'Cyberpunk: Edgerunners',
+    activeInfoHash: 'demo-info-hash-edgerunners',
+    activeFileIndex: 0,
+    activeSeason: 1,
+    activeEpisode: 1,
+    seasons: [1],
+    addonStreamsAvailable: true,
+    episodes: [
+      {
+        id: 'tt12590266:1:1',
+        season: 1,
+        episode: 1,
+        title: 'Let You Down',
+        thumbnail: null,
+        released: '2022-09-13',
+        localFileIndex: 0,
+        isCurrent: true,
+        watched: false,
+      },
+      {
+        id: 'tt12590266:1:2',
+        season: 1,
+        episode: 2,
+        title: 'Like A Boy',
+        thumbnail: null,
+        released: '2022-09-13',
+        localFileIndex: 1,
+        isCurrent: false,
+        watched: false,
+      },
+      {
+        id: 'tt12590266:1:3',
+        season: 1,
+        episode: 3,
+        title: 'Smooth Criminal',
+        thumbnail: null,
+        released: '2022-09-13',
+        localFileIndex: 2,
+        isCurrent: false,
+        watched: false,
+      },
+      {
+        id: 'tt12590266:1:4',
+        season: 1,
+        episode: 4,
+        title: 'Lucky You',
+        thumbnail: null,
+        released: '2022-09-13',
+        localFileIndex: null,
+        isCurrent: false,
+        watched: false,
+      },
+    ],
+  };
+}
+
 export function computeEffectiveSpeed(state: PlaybackState, holdMultiplier: number): number {
   if (state.holdBoostActive) {
     return clamp(roundTo(state.modifiers.speed * holdMultiplier, 2), SPEED_MIN, SPEED_MAX);
@@ -393,6 +496,15 @@ export class FloatPlayDesktopBridge {
       openSubtitlesResults: [],
       openSubtitlesLoading: false,
       trakt: { connected: false, pendingCode: null },
+      stremioAuth: {
+        connected: false,
+        email: null,
+        syncProgressEnabled: true,
+        statusMessage: null,
+      },
+      stremioContext: this.options.seedDemoMedia && !tauriActive
+        ? createDemoStremioContext()
+        : null,
       contextProfiles: [],
       keybinds: { ...DEFAULT_KEYBINDS },
       platformCapabilities: createDefaultPlatformCapabilities(),
@@ -438,6 +550,8 @@ export class FloatPlayDesktopBridge {
               holdBoostMultiplier: msg.snapshot.holdBoostMultiplier,
               skipPrefs: msg.snapshot.skipPrefs,
               trakt: msg.snapshot.trakt,
+              stremioAuth: msg.snapshot.stremioAuth,
+              stremioContext: msg.snapshot.stremioContext,
             };
             this.emit(false);
           }
@@ -529,13 +643,29 @@ export class FloatPlayDesktopBridge {
     }
   }
 
+  private async invokeTauriStrict<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+    if (this.options.tauriApi) {
+      return await this.options.tauriApi.invoke<T>(command, args);
+    }
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<T>(command, args);
+  }
+
   private async initTauri(): Promise<void> {
     try {
       const listen = this.options.tauriApi
         ? this.options.tauriApi.listen
         : (await import('@tauri-apps/api/event')).listen;
 
-      const [unlisteners, initial, bookmarks, savedKeybinds, platformCaps] = await Promise.all([
+      const [
+        unlisteners,
+        initial,
+        bookmarks,
+        savedKeybinds,
+        platformCaps,
+        stremioAuth,
+        stremioContext,
+      ] = await Promise.all([
         Promise.all([
           listen<PlaybackState>('floatplay://state', (ev) => {
             this.updateSnapshot((prev) => ({
@@ -594,11 +724,19 @@ export class FloatPlayDesktopBridge {
               keybinds: mergeKeybinds(ev.payload),
             }), false);
           }),
+          listen<StremioSeriesContext | null>('floatplay://stremio-context', (ev) => {
+            this.updateSnapshot((prev) => ({
+              ...prev,
+              stremioContext: ev.payload,
+            }), false);
+          }),
         ]),
         this.invokeTauri<PlaybackState>('get_playback_state'),
         this.invokeTauri<Bookmark[]>('get_bookmarks'),
         this.invokeTauri<Record<string, string>>('get_keybinds'),
         this.invokeTauri<PlatformCapabilities>('get_platform_capabilities'),
+        this.invokeTauri<StremioAuthState>('get_stremio_auth_state'),
+        this.invokeTauri<StremioSeriesContext | null>('get_stremio_series_context'),
       ]);
 
       if (this.disposed) {
@@ -614,7 +752,14 @@ export class FloatPlayDesktopBridge {
 
       this.unlistenTauri.push(...unlisteners);
 
-      if (initial || bookmarks || savedKeybinds || platformCaps) {
+      if (
+        initial ||
+        bookmarks ||
+        savedKeybinds ||
+        platformCaps ||
+        stremioAuth ||
+        stremioContext !== null
+      ) {
         this.updateSnapshot(
           (prev) => ({
             ...prev,
@@ -623,6 +768,8 @@ export class FloatPlayDesktopBridge {
             bookmarks: bookmarks ?? prev.bookmarks,
             keybinds: savedKeybinds ? mergeKeybinds(savedKeybinds) : prev.keybinds,
             platformCapabilities: platformCaps ?? prev.platformCapabilities,
+            stremioAuth: stremioAuth ?? prev.stremioAuth,
+            stremioContext: stremioContext !== null ? stremioContext : prev.stremioContext,
           }),
           false,
         );
@@ -1564,6 +1711,297 @@ export class FloatPlayDesktopBridge {
       ...prev,
       trakt: { connected: false, pendingCode: null },
     }));
+  }
+
+  async getStremioAuthState(): Promise<StremioAuthState> {
+    if (this.isTauriActive()) {
+      const auth = await this.invokeTauri<StremioAuthState>('get_stremio_auth_state');
+      if (auth) {
+        this.updateSnapshot((prev) => ({ ...prev, stremioAuth: auth }));
+        return auth;
+      }
+    }
+    return this.snapshot.stremioAuth;
+  }
+
+  async loginStremio(email: string, password: string): Promise<StremioAuthState> {
+    if (this.isTauriActive()) {
+      const auth = await this.invokeTauriStrict<StremioAuthState>('login_stremio', {
+        email,
+        password,
+      });
+      this.updateSnapshot((prev) => ({ ...prev, stremioAuth: auth }));
+      return auth;
+    }
+
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail || !password.trim()) {
+      throw new Error('Email and password are required');
+    }
+    const nextAuth: StremioAuthState = {
+      connected: true,
+      email: trimmedEmail,
+      syncProgressEnabled: true,
+      statusMessage: 'Connected to Stremio Cloud',
+    };
+    this.updateSnapshot((prev) => ({ ...prev, stremioAuth: nextAuth }));
+    return nextAuth;
+  }
+
+  async connectStremioAuthKey(authKey: string): Promise<StremioAuthState> {
+    if (this.isTauriActive()) {
+      const auth = await this.invokeTauriStrict<StremioAuthState>('connect_stremio_auth_key', {
+        authKey,
+      });
+      this.updateSnapshot((prev) => ({ ...prev, stremioAuth: auth }));
+      return auth;
+    }
+
+    const trimmed = authKey.trim();
+    if (!trimmed) {
+      throw new Error('Auth key is required');
+    }
+    const nextAuth: StremioAuthState = {
+      connected: true,
+      email: 'stremio-user@example.com',
+      syncProgressEnabled: true,
+      statusMessage: 'Connected via Auth Key',
+    };
+    this.updateSnapshot((prev) => ({ ...prev, stremioAuth: nextAuth }));
+    return nextAuth;
+  }
+
+  async setStremioSyncEnabled(enabled: boolean): Promise<StremioAuthState> {
+    if (this.isTauriActive()) {
+      const auth = await this.invokeTauriStrict<StremioAuthState>('set_stremio_sync_enabled', {
+        enabled,
+      });
+      this.updateSnapshot((prev) => ({ ...prev, stremioAuth: auth }));
+      return auth;
+    }
+
+    const nextAuth: StremioAuthState = {
+      ...this.snapshot.stremioAuth,
+      syncProgressEnabled: enabled,
+    };
+    this.updateSnapshot((prev) => ({ ...prev, stremioAuth: nextAuth }));
+    return nextAuth;
+  }
+
+  async disconnectStremio(): Promise<StremioAuthState> {
+    if (this.isTauriActive()) {
+      const auth = await this.invokeTauri<StremioAuthState>('disconnect_stremio');
+      if (auth) {
+        this.updateSnapshot((prev) => ({ ...prev, stremioAuth: auth }));
+        return auth;
+      }
+    }
+
+    const nextAuth: StremioAuthState = {
+      connected: false,
+      email: null,
+      syncProgressEnabled: true,
+      statusMessage: null,
+    };
+    this.updateSnapshot((prev) => ({ ...prev, stremioAuth: nextAuth }));
+    return nextAuth;
+  }
+
+  async getStremioSeriesContext(): Promise<StremioSeriesContext | null> {
+    if (this.isTauriActive()) {
+      const ctx = await this.invokeTauri<StremioSeriesContext | null>(
+        'get_stremio_series_context',
+      );
+      if (ctx !== null) {
+        this.updateSnapshot((prev) => ({ ...prev, stremioContext: ctx }));
+        return ctx;
+      }
+    }
+    return this.snapshot.stremioContext;
+  }
+
+  async playStremioLocalEpisode(
+    infoHash: string,
+    fileIndex: number,
+    title: string,
+    imdbId: string,
+    season: number,
+    episode: number,
+  ): Promise<PlaybackState> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<PlaybackState>('play_stremio_local_episode', {
+        infoHash,
+        fileIndex,
+        title,
+        imdbId,
+        season,
+        episode,
+      });
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        state: next,
+        stremioContext: prev.stremioContext
+          ? {
+              ...prev.stremioContext,
+              activeInfoHash: infoHash,
+              activeFileIndex: fileIndex,
+              activeSeason: season,
+              activeEpisode: episode,
+              episodes: prev.stremioContext.episodes.map((ep) => ({
+                ...ep,
+                isCurrent: ep.season === season && ep.episode === episode,
+              })),
+            }
+          : null,
+      }));
+      return next;
+    }
+
+    const url = `http://127.0.0.1:11470/${infoHash}/${fileIndex}`;
+    const nextState: PlaybackState = {
+      ...this.snapshot.state,
+      idle: false,
+      paused: false,
+      eofReached: false,
+      timePosSec: 0,
+      error: null,
+      media: {
+        ...(this.snapshot.state.media ?? { url }),
+        url,
+        title,
+        imdbId,
+        season,
+        episode,
+        sourceOrigin: 'stremio-m3u',
+      },
+    };
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      state: nextState,
+      stremioContext: prev.stremioContext
+        ? {
+            ...prev.stremioContext,
+            activeInfoHash: infoHash,
+            activeFileIndex: fileIndex,
+            activeSeason: season,
+            activeEpisode: episode,
+            episodes: prev.stremioContext.episodes.map((ep) => ({
+              ...ep,
+              isCurrent: ep.season === season && ep.episode === episode,
+            })),
+          }
+        : null,
+    }));
+    return nextState;
+  }
+
+  async fetchStremioEpisodeStreams(
+    imdbId: string,
+    season: number,
+    episode: number,
+  ): Promise<StremioAddonStream[]> {
+    if (this.isTauriActive()) {
+      return await this.invokeTauriStrict<StremioAddonStream[]>(
+        'fetch_stremio_episode_streams',
+        { imdbId, season, episode },
+      );
+    }
+
+    const sPad = String(season).padStart(2, '0');
+    const ePad = String(episode).padStart(2, '0');
+    return [
+      {
+        addonName: 'Torrentio',
+        name: 'Torrentio 1080p',
+        title: `${imdbId} S${sPad}E${ePad} 1080p WEB-DL x265 · 👤 142 · 840 MB`,
+        infoHash: 'demo-addon-hash-1080p',
+        fileIdx: 0,
+        bingeGroup: `torrentio-${imdbId}-1080p`,
+      },
+      {
+        addonName: 'MediaFusion',
+        name: 'MediaFusion Direct',
+        title: `Direct HTTP Stream · S${sPad}E${ePad} 1080p`,
+        url: `https://streams.example.org/stremio/${imdbId}/${season}/${episode}.mp4`,
+      },
+    ];
+  }
+
+  async playStremioAddonStream(
+    stream: StremioAddonStream,
+    imdbId: string,
+    season: number,
+    episode: number,
+    title: string,
+  ): Promise<PlaybackState> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<PlaybackState>('play_stremio_addon_stream', {
+        stream,
+        imdbId,
+        season,
+        episode,
+        title,
+      });
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        state: next,
+        stremioContext: prev.stremioContext
+          ? {
+              ...prev.stremioContext,
+              activeInfoHash: stream.infoHash ?? null,
+              activeFileIndex: stream.fileIdx ?? null,
+              activeSeason: season,
+              activeEpisode: episode,
+              episodes: prev.stremioContext.episodes.map((ep) => ({
+                ...ep,
+                isCurrent: ep.season === season && ep.episode === episode,
+              })),
+            }
+          : null,
+      }));
+      return next;
+    }
+
+    const url = stream.url
+      ? stream.url
+      : stream.infoHash
+        ? `http://127.0.0.1:11470/${stream.infoHash}/${stream.fileIdx ?? 0}`
+        : `http://127.0.0.1:11470/demo-stream/${episode}`;
+    const nextState: PlaybackState = {
+      ...this.snapshot.state,
+      idle: false,
+      paused: false,
+      eofReached: false,
+      timePosSec: 0,
+      error: null,
+      media: {
+        ...(this.snapshot.state.media ?? { url }),
+        url,
+        title,
+        imdbId,
+        season,
+        episode,
+        sourceOrigin: 'stremio-m3u',
+      },
+    };
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      state: nextState,
+      stremioContext: prev.stremioContext
+        ? {
+            ...prev.stremioContext,
+            activeInfoHash: stream.infoHash ?? null,
+            activeFileIndex: stream.fileIdx ?? null,
+            activeSeason: season,
+            activeEpisode: episode,
+            episodes: prev.stremioContext.episodes.map((ep) => ({
+              ...ep,
+              isCurrent: ep.season === season && ep.episode === episode,
+            })),
+          }
+        : null,
+    }));
+    return nextState;
   }
 
   async ensureGameProcessesLoaded(): Promise<GameProcessInfo[]> {

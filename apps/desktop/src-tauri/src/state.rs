@@ -6,7 +6,8 @@ use local_rpc::{OriginAuthStore, RpcEvent, RpcServerHandle, YtDlpManager};
 use media_intel::{
     compute_media_key, AniSkipClient, Bookmark, CinemetaClient, OpenSubtitlesRestClient,
     OpenSubtitlesRestConfig, ProfileStore, SegmentSkipTracker, SilenceSkipper, SponsorBlockClient,
-    StremioOpenSubtitlesClient, TraktClient, TraktConfig, TraktToken,
+    StremioAddonStream, StremioApiClient, StremioLocalServerClient, StremioOpenSubtitlesClient,
+    TraktClient, TraktConfig, TraktToken,
 };
 use mpv_bridge::{
     AbLoopState, GameProcessInfo, GraphicsApi as MpvGraphicsApi, MediaEngine, OpenMediaPayload,
@@ -118,6 +119,58 @@ pub struct TraktAuthStateDto {
     pub status_message: Option<String>,
 }
 
+/// Stremio account auth state DTO matching `StremioAuthState` in `apps/desktop/src/lib/ipc.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StremioAuthStateDto {
+    pub connected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    pub sync_progress_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
+}
+
+/// Stremio episode item DTO matching `StremioEpisodeItem` in `apps/desktop/src/lib/ipc.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StremioEpisodeItemDto {
+    pub id: String,
+    pub season: u32,
+    pub episode: u32,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub released: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_file_index: Option<u32>,
+    pub is_current: bool,
+    pub watched: bool,
+}
+
+/// Stremio series context DTO matching `StremioSeriesContext` in `apps/desktop/src/lib/ipc.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StremioSeriesContextDto {
+    pub imdb_id: String,
+    pub series_title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_info_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_file_index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_season: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_episode: Option<u32>,
+    pub seasons: Vec<u32>,
+    pub episodes: Vec<StremioEpisodeItemDto>,
+    pub addon_streams_available: bool,
+}
+
+/// Stremio addon stream DTO matching `StremioAddonStream` in `apps/desktop/src/lib/ipc.ts`.
+pub type StremioAddonStreamDto = StremioAddonStream;
+
 /// Host-side window, overlay, loop, and status state layered over `MediaEngine::state()`.
 #[derive(Debug, Clone)]
 pub struct OverlayRuntimeState {
@@ -137,6 +190,7 @@ pub struct OverlayRuntimeState {
     pub screen_share_mode: bool,
     pub web_player_url: Option<String>,
     pub web_player_payload: Option<OpenMediaPayload>,
+    pub stremio_context: Option<StremioSeriesContextDto>,
 }
 
 impl Default for OverlayRuntimeState {
@@ -158,6 +212,7 @@ impl Default for OverlayRuntimeState {
             screen_share_mode: false,
             web_player_url: None,
             web_player_payload: None,
+            stremio_context: None,
         }
     }
 }
@@ -258,6 +313,8 @@ pub struct AppState {
     pub trakt_token: RwLock<Option<TraktToken>>,
     pub trakt_username: RwLock<Option<String>>,
     pub stremio_subs: StremioOpenSubtitlesClient,
+    pub stremio_api: StremioApiClient,
+    pub stremio_local: StremioLocalServerClient,
     pub opensubs_rest: OpenSubtitlesRestClient,
     pub sponsorblock: SponsorBlockClient,
     pub aniskip: AniSkipClient,
@@ -266,6 +323,7 @@ pub struct AppState {
     pub rpc_events_tx: broadcast::Sender<RpcEvent>,
     pub rpc_server: AsyncMutex<Option<RpcServerHandle>>,
     pub last_resume_saved_sec: Mutex<f64>,
+    pub last_stremio_sync_at: Mutex<Option<Instant>>,
 }
 
 impl AppState {
@@ -305,6 +363,8 @@ impl AppState {
         }
         let opensubs_rest = OpenSubtitlesRestClient::with_client(http_client.clone(), os_rest_cfg);
         let stremio_subs = StremioOpenSubtitlesClient::with_client(http_client.clone());
+        let stremio_api = StremioApiClient::with_client(http_client.clone());
+        let stremio_local = StremioLocalServerClient::with_client(http_client.clone());
         let sponsorblock = SponsorBlockClient::with_client(http_client.clone());
         let aniskip = AniSkipClient::with_client(http_client.clone());
         let cinemeta = CinemetaClient::with_client(http_client.clone());
@@ -349,6 +409,8 @@ impl AppState {
             trakt_token: RwLock::new(None),
             trakt_username: RwLock::new(None),
             stremio_subs,
+            stremio_api,
+            stremio_local,
             opensubs_rest,
             sponsorblock,
             aniskip,
@@ -357,6 +419,7 @@ impl AppState {
             rpc_events_tx,
             rpc_server: AsyncMutex::new(None),
             last_resume_saved_sec: Mutex::new(0.0),
+            last_stremio_sync_at: Mutex::new(None),
         })
     }
 

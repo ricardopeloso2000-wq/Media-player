@@ -584,6 +584,15 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             commands::set_screen_share_mode,
             commands::close_web_player,
             commands::get_platform_capabilities,
+            commands::get_stremio_auth_state,
+            commands::login_stremio,
+            commands::connect_stremio_auth_key,
+            commands::set_stremio_sync_enabled,
+            commands::disconnect_stremio,
+            commands::get_stremio_series_context,
+            commands::play_stremio_local_episode,
+            commands::fetch_stremio_episode_streams,
+            commands::play_stremio_addon_stream,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FloatPlay desktop application");
@@ -1004,5 +1013,198 @@ mod tests {
             assert!(caps.supports_game_hook);
             assert_eq!(caps.primary_modifier_label, "Ctrl");
         }
+    }
+
+    #[test]
+    fn stremio_timestamp_sync_respects_precedence_and_bounds() {
+        use media_intel::{StremioLibraryItem, StremioLibraryItemState};
+
+        let item = StremioLibraryItem {
+            id: "tt0944947".to_string(),
+            state: StremioLibraryItemState {
+                time_offset: 125_000,
+                duration: 3_000_000,
+                video_id: Some("tt0944947:1:2".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 1. Explicit startTimeSec always wins.
+        assert_eq!(
+            crate::player::resolve_stremio_resume_sec(
+                Some(42.0),
+                Some(&item),
+                "tt0944947",
+                Some(1),
+                Some(2),
+                0.0,
+            ),
+            None
+        );
+
+        // 2. Current position >= 8s skips auto-seek.
+        assert_eq!(
+            crate::player::resolve_stremio_resume_sec(
+                None,
+                Some(&item),
+                "tt0944947",
+                Some(1),
+                Some(2),
+                8.5,
+            ),
+            None
+        );
+
+        // 3. Mismatched episode video_id returns None.
+        assert_eq!(
+            crate::player::resolve_stremio_resume_sec(
+                None,
+                Some(&item),
+                "tt0944947",
+                Some(1),
+                Some(3),
+                1.0,
+            ),
+            None
+        );
+
+        // 4. Valid matching episode returns exact seconds.
+        assert_eq!(
+            crate::player::resolve_stremio_resume_sec(
+                None,
+                Some(&item),
+                "tt0944947",
+                Some(1),
+                Some(2),
+                1.0,
+            ),
+            Some(125.0)
+        );
+
+        // 5. >= 95% watched or <= 5s returns None.
+        let near_end = StremioLibraryItem {
+            state: StremioLibraryItemState {
+                time_offset: 2_900_000,
+                duration: 3_000_000,
+                video_id: Some("tt0944947:1:2".to_string()),
+                ..Default::default()
+            },
+            ..item.clone()
+        };
+        assert_eq!(
+            crate::player::resolve_stremio_resume_sec(
+                None,
+                Some(&near_end),
+                "tt0944947",
+                Some(1),
+                Some(2),
+                0.0,
+            ),
+            None
+        );
+
+        let too_early = StremioLibraryItem {
+            state: StremioLibraryItemState {
+                time_offset: 4_500,
+                duration: 3_000_000,
+                video_id: Some("tt0944947:1:2".to_string()),
+                ..Default::default()
+            },
+            ..item
+        };
+        assert_eq!(
+            crate::player::resolve_stremio_resume_sec(
+                None,
+                Some(&too_early),
+                "tt0944947",
+                Some(1),
+                Some(2),
+                0.0,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn stremio_series_context_merges_cinemeta_and_local_torrent_files() {
+        use media_intel::{CinemetaEpisode, CinemetaSeriesMeta, StremioTorrentFile};
+
+        let meta = CinemetaSeriesMeta {
+            id: "tt0944947".to_string(),
+            name: "Game of Thrones".to_string(),
+            poster: None,
+            videos: vec![
+                CinemetaEpisode {
+                    id: "tt0944947:2:1".to_string(),
+                    season: 2,
+                    episode: 1,
+                    title: Some("The North Remembers".to_string()),
+                    overview: None,
+                    thumbnail: None,
+                    released: None,
+                },
+                CinemetaEpisode {
+                    id: "tt0944947:1:1".to_string(),
+                    season: 1,
+                    episode: 1,
+                    title: Some("Winter Is Coming".to_string()),
+                    overview: None,
+                    thumbnail: Some("https://img.example/1.jpg".to_string()),
+                    released: None,
+                },
+                CinemetaEpisode {
+                    id: "tt0944947:1:2".to_string(),
+                    season: 1,
+                    episode: 2,
+                    title: Some("The Kingsroad".to_string()),
+                    overview: None,
+                    thumbnail: None,
+                    released: None,
+                },
+            ],
+        };
+
+        let files = vec![
+            StremioTorrentFile {
+                index: 3,
+                name: "Game.of.Thrones.S01E01.1080p.mkv".to_string(),
+                length: 1000,
+                season: Some(1),
+                episode: Some(1),
+            },
+            StremioTorrentFile {
+                index: 7,
+                name: "Game.of.Thrones.S01E02.1080p.mkv".to_string(),
+                length: 1000,
+                season: Some(1),
+                episode: Some(2),
+            },
+        ];
+
+        let ctx = crate::player::build_stremio_series_context(
+            "tt0944947",
+            Some(&meta),
+            &files,
+            Some("deadbeef"),
+            Some(7),
+            Some(1),
+            Some(2),
+            Some("tt0944947:1:1"),
+            true,
+        )
+        .expect("series context");
+
+        assert_eq!(ctx.imdb_id, "tt0944947");
+        assert_eq!(ctx.series_title, "Game of Thrones");
+        assert_eq!(ctx.seasons, vec![1, 2]);
+        assert_eq!(ctx.episodes.len(), 3);
+        assert_eq!(ctx.episodes[0].local_file_index, Some(3));
+        assert!(ctx.episodes[0].watched);
+        assert!(!ctx.episodes[0].is_current);
+        assert_eq!(ctx.episodes[1].local_file_index, Some(7));
+        assert!(ctx.episodes[1].is_current);
+        assert_eq!(ctx.episodes[2].local_file_index, None);
+        assert!(ctx.addon_streams_available);
     }
 }

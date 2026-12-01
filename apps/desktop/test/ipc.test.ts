@@ -19,6 +19,9 @@ import {
   FloatPlayDesktopBridge,
   createDemoGames,
   createDemoPlaybackState,
+  type StremioAddonStream,
+  type StremioAuthState,
+  type StremioSeriesContext,
   type TauriApiAdapter,
 } from '../src/lib/ipc.ts';
 
@@ -216,13 +219,15 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     // Yield a microtask tick so all parallel calls inside initTauri() have started
     await Promise.resolve();
 
-    // All 7 listeners + get_playback_state + get_bookmarks + get_keybinds + get_platform_capabilities must be dispatched in parallel before any resolve
-    assert.equal(listenedEvents.length, 7);
+    // All 8 listeners + initial state/settings/stremio fetches must be dispatched in parallel before any resolve
+    assert.equal(listenedEvents.length, 8);
     assert.deepEqual(invokedCommands, [
       'get_playback_state',
       'get_bookmarks',
       'get_keybinds',
       'get_platform_capabilities',
+      'get_stremio_auth_state',
+      'get_stremio_series_context',
     ]);
     assert.equal(invokedCommands.includes('list_game_processes'), false);
 
@@ -246,6 +251,8 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       'get_bookmarks',
       'get_keybinds',
       'get_platform_capabilities',
+      'get_stremio_auth_state',
+      'get_stremio_series_context',
       'list_game_processes',
     ]);
     while (deferredResolvers.length > 0) {
@@ -432,6 +439,191 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     const fetched = await tauriBridge.getPlatformCapabilities();
     assert.deepEqual(fetched, macCaps);
     assert.deepEqual(tauriBridge.getSnapshot().platformCapabilities, macCaps);
+    tauriBridge.dispose();
+  });
+
+  it('manages Stremio auth, local episode switch, and addon stream fetch/play in demo and Tauri modes', async () => {
+    const demoBridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: true,
+    });
+
+    // Stremio auth transitions in demo mode
+    assert.equal(demoBridge.getSnapshot().stremioAuth.connected, false);
+    const loggedIn = await demoBridge.loginStremio('user@stremio.example', 'secret123');
+    assert.equal(loggedIn.connected, true);
+    assert.equal(loggedIn.email, 'user@stremio.example');
+    assert.equal(loggedIn.syncProgressEnabled, true);
+
+    const toggledOff = await demoBridge.setStremioSyncEnabled(false);
+    assert.equal(toggledOff.syncProgressEnabled, false);
+
+    const disconnected = await demoBridge.disconnectStremio();
+    assert.equal(disconnected.connected, false);
+    assert.equal(disconnected.email, null);
+
+    const keyConnected = await demoBridge.connectStremioAuthKey('demo-auth-key-xyz');
+    assert.equal(keyConnected.connected, true);
+
+    // Local Tier 1 episode switch
+    const ctx = demoBridge.getSnapshot().stremioContext;
+    assert.ok(ctx !== null);
+    assert.equal(ctx.activeEpisode, 1);
+
+    const localState = await demoBridge.playStremioLocalEpisode(
+      ctx.activeInfoHash!,
+      1,
+      'Cyberpunk: Edgerunners · S01E02 — Like A Boy',
+      ctx.imdbId,
+      1,
+      2,
+    );
+    assert.equal(localState.media?.episode, 2);
+    assert.equal(localState.media?.url, `http://127.0.0.1:11470/${ctx.activeInfoHash}/1`);
+    assert.equal(demoBridge.getSnapshot().stremioContext?.activeEpisode, 2);
+    assert.equal(
+      demoBridge
+        .getSnapshot()
+        .stremioContext?.episodes.find((e) => e.episode === 2)?.isCurrent,
+      true,
+    );
+
+    // Tier 2 addon stream fetch & play
+    const streams = await demoBridge.fetchStremioEpisodeStreams(ctx.imdbId, 1, 4);
+    assert.ok(streams.length >= 2);
+    const httpStream = streams.find((s) => Boolean(s.url))!;
+    const addonState = await demoBridge.playStremioAddonStream(
+      httpStream,
+      ctx.imdbId,
+      1,
+      4,
+      'Cyberpunk: Edgerunners · S01E04 — Lucky You',
+    );
+    assert.equal(addonState.media?.url, httpStream.url);
+    assert.equal(addonState.media?.episode, 4);
+    assert.equal(demoBridge.getSnapshot().stremioContext?.activeEpisode, 4);
+
+    demoBridge.dispose();
+
+    // Tauri mode IPC wiring + floatplay://stremio-context event
+    const eventHandlers = new Map<string, (ev: { payload: unknown }) => void>();
+    const tauriCalls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+    const mockAuth: StremioAuthState = {
+      connected: true,
+      email: 'tauri@stremio.example',
+      syncProgressEnabled: true,
+      statusMessage: 'Connected',
+    };
+    const mockContext: StremioSeriesContext = {
+      imdbId: 'tt0944947',
+      seriesTitle: 'Game of Thrones',
+      activeInfoHash: 'hash123',
+      activeFileIndex: 0,
+      activeSeason: 1,
+      activeEpisode: 1,
+      seasons: [1],
+      addonStreamsAvailable: true,
+      episodes: [
+        {
+          id: 'tt0944947:1:1',
+          season: 1,
+          episode: 1,
+          title: 'Winter Is Coming',
+          localFileIndex: 0,
+          isCurrent: true,
+          watched: false,
+        },
+        {
+          id: 'tt0944947:1:2',
+          season: 1,
+          episode: 2,
+          title: 'The Kingsroad',
+          localFileIndex: 1,
+          isCurrent: false,
+          watched: false,
+        },
+      ],
+    };
+    const mockAddonStreams: StremioAddonStream[] = [
+      {
+        addonName: 'Torrentio',
+        name: '1080p',
+        title: 'Game.of.Thrones.S01E02.1080p',
+        infoHash: 'addonhash',
+        fileIdx: 0,
+      },
+    ];
+
+    const mockTauriApi: TauriApiAdapter = {
+      invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+        tauriCalls.push({ command, args });
+        if (command === 'get_playback_state') {
+          return createInitialPlaybackState() as unknown as T;
+        }
+        if (command === 'get_stremio_auth_state') {
+          return { connected: false, syncProgressEnabled: true } as unknown as T;
+        }
+        if (command === 'get_stremio_series_context') {
+          return null as unknown as T;
+        }
+        if (command === 'login_stremio') {
+          return mockAuth as unknown as T;
+        }
+        if (command === 'fetch_stremio_episode_streams') {
+          return mockAddonStreams as unknown as T;
+        }
+        if (command === 'play_stremio_addon_stream' || command === 'play_stremio_local_episode') {
+          return {
+            ...createInitialPlaybackState(),
+            idle: false,
+            media: {
+              url: 'http://127.0.0.1:11470/hash123/1',
+              title: String(args?.title ?? 'Episode'),
+              imdbId: String(args?.imdbId ?? 'tt0944947'),
+              season: Number(args?.season ?? 1),
+              episode: Number(args?.episode ?? 2),
+            },
+          } as unknown as T;
+        }
+        return undefined as unknown as T;
+      },
+      listen: async <T>(event: string, handler: (ev: { payload: T }) => void) => {
+        eventHandlers.set(event, handler as (ev: { payload: unknown }) => void);
+        return () => undefined;
+      },
+    };
+
+    const tauriBridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: mockTauriApi,
+    });
+    await tauriBridge.start();
+
+    eventHandlers.get('floatplay://stremio-context')?.({ payload: mockContext });
+    assert.equal(tauriBridge.getSnapshot().stremioContext?.imdbId, 'tt0944947');
+
+    const tauriLogin = await tauriBridge.loginStremio('tauri@stremio.example', 'pw');
+    assert.equal(tauriLogin.connected, true);
+
+    const fetchedStreams = await tauriBridge.fetchStremioEpisodeStreams('tt0944947', 1, 2);
+    assert.equal(fetchedStreams.length, 1);
+    assert.equal(fetchedStreams[0]?.addonName, 'Torrentio');
+
+    await tauriBridge.playStremioAddonStream(
+      fetchedStreams[0]!,
+      'tt0944947',
+      1,
+      2,
+      'Game of Thrones · S01E02 — The Kingsroad',
+    );
+    assert.equal(tauriBridge.getSnapshot().state.media?.episode, 2);
+    assert.ok(tauriCalls.some((c) => c.command === 'login_stremio'));
+    assert.ok(tauriCalls.some((c) => c.command === 'fetch_stremio_episode_streams'));
+    assert.ok(tauriCalls.some((c) => c.command === 'play_stremio_addon_stream'));
+
     tauriBridge.dispose();
   });
 });

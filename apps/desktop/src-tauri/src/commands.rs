@@ -17,11 +17,13 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 use crate::player::{
     apply_always_on_top, apply_opacity, apply_window_mode, emit_bookmarks_changed,
-    emit_state_and_rpc, open_media_unified, sync_inspector_window,
+    emit_state_and_rpc, emit_stremio_context, open_media_unified, spawn_stremio_progress_sync,
+    sync_inspector_window,
 };
 use crate::state::{
     candidate_to_game_info, AppState, OpenSubtitlesCandidateDto, SkipPreferences,
-    TraktAuthStateDto, TraktDeviceCodeInfoDto,
+    StremioAddonStreamDto, StremioAuthStateDto, StremioSeriesContextDto, TraktAuthStateDto,
+    TraktDeviceCodeInfoDto,
 };
 use crate::web_player::{
     apply_capture_affinity_to_tauri_windows, close_web_player as close_web_player_window,
@@ -74,6 +76,11 @@ pub async fn close_media(app: AppHandle, state: State<'_, Arc<AppState>>) -> Res
         if let Ok(mut host) = state.overlay_host.lock() {
             let _ = host.set_visible(true);
         }
+    } else {
+        let snap = state.engine.state().await;
+        if snap.media.is_some() && snap.time_pos_sec > 5.0 {
+            spawn_stremio_progress_sync(&state, snap.time_pos_sec, snap.duration_sec).await;
+        }
     }
     state
         .engine
@@ -84,10 +91,12 @@ pub async fn close_media(app: AppHandle, state: State<'_, Arc<AppState>>) -> Res
         ov.ab_loop = AbLoopState::default();
         ov.active_youtube_id = None;
         ov.last_error = None;
+        ov.stremio_context = None;
     }
     if let Ok(mut tracker) = state.segment_tracker.lock() {
         tracker.reset(Vec::new());
     }
+    emit_stremio_context(Some(&app), None);
     emit_state_and_rpc(Some(&app), &state).await;
     Ok(())
 }
@@ -1046,4 +1055,219 @@ pub fn get_platform_capabilities() -> PlatformCapabilities {
             mpv_bridge::DisplayServer::Unknown,
         )
     }
+}
+
+fn session_to_auth_dto(
+    session: Option<&media_intel::StremioSession>,
+    status_message: Option<String>,
+) -> StremioAuthStateDto {
+    match session {
+        Some(s) => StremioAuthStateDto {
+            connected: true,
+            email: Some(s.email.clone()),
+            sync_progress_enabled: s.sync_progress_enabled,
+            status_message,
+        },
+        None => StremioAuthStateDto {
+            connected: false,
+            email: None,
+            sync_progress_enabled: true,
+            status_message,
+        },
+    }
+}
+
+#[tauri::command]
+pub async fn get_stremio_auth_state(
+    state: State<'_, Arc<AppState>>,
+) -> Result<StremioAuthStateDto, String> {
+    let store = state.profile_store.lock().await;
+    Ok(session_to_auth_dto(store.stremio_session(), None))
+}
+
+#[tauri::command]
+pub async fn login_stremio(
+    state: State<'_, Arc<AppState>>,
+    email: String,
+    password: String,
+) -> Result<StremioAuthStateDto, String> {
+    let session = state
+        .stremio_api
+        .login(&email, &password)
+        .await
+        .map_err(|e| e.to_string())?;
+    let dto = session_to_auth_dto(Some(&session), Some("Connected to Stremio".to_string()));
+    let (save_path, save_bytes) = {
+        let mut store = state.profile_store.lock().await;
+        store.set_stremio_session(session);
+        store.prepare_save_bytes().map_err(|e| e.to_string())?
+    };
+    media_intel::write_snapshot_bytes_async(save_path, save_bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn connect_stremio_auth_key(
+    state: State<'_, Arc<AppState>>,
+    auth_key: String,
+) -> Result<StremioAuthStateDto, String> {
+    let session = state
+        .stremio_api
+        .validate_auth_key(&auth_key)
+        .await
+        .map_err(|e| e.to_string())?;
+    let dto = session_to_auth_dto(Some(&session), Some("Connected to Stremio".to_string()));
+    let (save_path, save_bytes) = {
+        let mut store = state.profile_store.lock().await;
+        store.set_stremio_session(session);
+        store.prepare_save_bytes().map_err(|e| e.to_string())?
+    };
+    media_intel::write_snapshot_bytes_async(save_path, save_bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn set_stremio_sync_enabled(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<StremioAuthStateDto, String> {
+    let (dto, save_path, save_bytes) = {
+        let mut store = state.profile_store.lock().await;
+        let Some(mut session) = store.stremio_session().cloned() else {
+            return Err("Not connected to a Stremio account".to_string());
+        };
+        session.sync_progress_enabled = enabled;
+        let dto = session_to_auth_dto(Some(&session), None);
+        store.set_stremio_session(session);
+        let (path, bytes) = store.prepare_save_bytes().map_err(|e| e.to_string())?;
+        (dto, path, bytes)
+    };
+    media_intel::write_snapshot_bytes_async(save_path, save_bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn disconnect_stremio(
+    state: State<'_, Arc<AppState>>,
+) -> Result<StremioAuthStateDto, String> {
+    let (save_path, save_bytes) = {
+        let mut store = state.profile_store.lock().await;
+        store.clear_stremio_session();
+        store.prepare_save_bytes().map_err(|e| e.to_string())?
+    };
+    media_intel::write_snapshot_bytes_async(save_path, save_bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(session_to_auth_dto(
+        None,
+        Some("Disconnected from Stremio".to_string()),
+    ))
+}
+
+#[tauri::command]
+pub fn get_stremio_series_context(
+    state: State<'_, Arc<AppState>>,
+) -> Option<StremioSeriesContextDto> {
+    state
+        .overlay
+        .read()
+        .ok()
+        .and_then(|ov| ov.stremio_context.clone())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn play_stremio_local_episode(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    info_hash: String,
+    file_index: u32,
+    title: String,
+    imdb_id: String,
+    season: u32,
+    episode: u32,
+) -> Result<PlaybackState, String> {
+    let hash = info_hash.trim();
+    if hash.is_empty() {
+        return Err("infoHash must not be empty".to_string());
+    }
+    let url = format!("{}/{hash}/{file_index}", state.stremio_local.base_url());
+    let payload = OpenMediaPayload {
+        url,
+        title: Some(title),
+        imdb_id: Some(imdb_id),
+        season: Some(season),
+        episode: Some(episode),
+        source_origin: Some("stremio-local".to_string()),
+        ..Default::default()
+    };
+    open_media_unified(Some(&app), &state, payload, false, false, None, Vec::new()).await
+}
+
+#[tauri::command]
+pub async fn fetch_stremio_episode_streams(
+    state: State<'_, Arc<AppState>>,
+    imdb_id: String,
+    season: u32,
+    episode: u32,
+) -> Result<Vec<StremioAddonStreamDto>, String> {
+    let auth_key = {
+        let store = state.profile_store.lock().await;
+        store
+            .stremio_session()
+            .map(|s| s.auth_key.clone())
+            .ok_or_else(|| {
+                "Sign in to your Stremio account in Sync to fetch addon streams".to_string()
+            })?
+    };
+    let addons = state
+        .stremio_api
+        .get_addon_collection(&auth_key)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(state
+        .stremio_api
+        .fetch_episode_streams(&addons, &imdb_id, season, episode)
+        .await)
+}
+
+#[tauri::command]
+pub async fn play_stremio_addon_stream(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    stream: StremioAddonStreamDto,
+    imdb_id: String,
+    season: u32,
+    episode: u32,
+    title: String,
+) -> Result<PlaybackState, String> {
+    let url = if let Some(direct_url) = stream.url.filter(|u| !u.trim().is_empty()) {
+        direct_url
+    } else if let Some(hash) = stream.info_hash.filter(|h| !h.trim().is_empty()) {
+        let file_idx = stream.file_idx.unwrap_or(0);
+        state
+            .stremio_local
+            .ensure_torrent_stream(&hash, file_idx)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        return Err("Selected stream has neither a URL nor an infoHash".to_string());
+    };
+
+    let payload = OpenMediaPayload {
+        url,
+        title: Some(title),
+        imdb_id: Some(imdb_id),
+        season: Some(season),
+        episode: Some(episode),
+        source_origin: Some("stremio-addon".to_string()),
+        ..Default::default()
+    };
+    open_media_unified(Some(&app), &state, payload, false, false, None, Vec::new()).await
 }

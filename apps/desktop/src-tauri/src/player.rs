@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,8 +13,9 @@ use local_rpc::{
 use media_intel::{
     chapters_to_skip_segments, compute_media_key, compute_opensubtitles_hash_file,
     compute_opensubtitles_hash_http, extract_domain_from_url, merge_and_sort_segments,
-    parse_release_info, parse_stremio_m3u_payloads, rank_subtitles, select_best_subtitle,
-    write_snapshot_bytes_async, ResumeEntry, StremioSubtitleQuery,
+    parse_release_info, parse_stremio_local_url, parse_stremio_m3u_payloads, rank_subtitles,
+    select_best_subtitle, write_snapshot_bytes_async, CinemetaSeriesMeta, ResumeEntry,
+    StremioLibraryItem, StremioLibraryItemState, StremioSubtitleQuery, StremioTorrentFile,
 };
 use mpv_bridge::{
     ChapterInfo, EngineEvent, FrameStepDirection, LazyMpvEngine, LibMpvConfig, OpenMediaPayload,
@@ -31,7 +32,7 @@ use tracing::{debug, info, warn};
 
 use crate::state::{
     to_overlay_window_mode, AppState, InspectorChangedPayload, RpcAuthPromptPayload,
-    SkipUndoToastPayload, TimePosEventPayload,
+    SkipUndoToastPayload, StremioEpisodeItemDto, StremioSeriesContextDto, TimePosEventPayload,
 };
 
 /// Resolves the GLSL shader directory across installed bundle resources, exe dir, app data, and dev paths.
@@ -217,6 +218,14 @@ pub async fn open_media_unified(
         }
     }
 
+    let explicit_start_time_provided = payload.start_time_sec.is_some();
+
+    // Sync previous Stremio playback progress before switching media.
+    let prev_state = state.engine.state().await;
+    if prev_state.media.is_some() && prev_state.time_pos_sec > 5.0 {
+        spawn_stremio_progress_sync(state, prev_state.time_pos_sec, prev_state.duration_sec).await;
+    }
+
     // Apply Smart Context Profile & local resume position if available.
     let domain = extract_domain_from_url(&payload.url);
     let media_key = compute_media_key(
@@ -254,11 +263,16 @@ pub async fn open_media_unified(
             ov.ab_loop = Default::default();
             ov.last_error = None;
             ov.active_youtube_id = yt_id.clone();
+            ov.stremio_context = None;
         }
         if let Ok(mut saved) = state.last_resume_saved_sec.lock() {
             *saved = payload.start_time_sec.unwrap_or(0.0);
         }
+        if let Ok(mut last_sync) = state.last_stremio_sync_at.lock() {
+            *last_sync = None;
+        }
     }
+    emit_stremio_context(app, None);
 
     let initial_segments = if !chapters.is_empty() {
         chapters_to_skip_segments(&chapters, None)
@@ -294,12 +308,19 @@ pub async fn open_media_unified(
         }
     }
 
-    // Spawn background enrichment for SponsorBlock + Cinemeta/OpenSubtitles.
+    // Spawn background enrichment for SponsorBlock + Cinemeta/OpenSubtitles + Stremio sync/context.
     let state_bg = Arc::clone(state);
     let app_bg = app.cloned();
     let payload_bg = payload.clone();
     tauri::async_runtime::spawn(async move {
-        enrich_loaded_media(app_bg.as_ref(), &state_bg, &payload_bg, yt_id).await;
+        enrich_loaded_media(
+            app_bg.as_ref(),
+            &state_bg,
+            &payload_bg,
+            yt_id,
+            explicit_start_time_provided,
+        )
+        .await;
     });
 
     emit_bookmarks_changed(app, state).await;
@@ -318,6 +339,7 @@ async fn enrich_loaded_media(
     state: &Arc<AppState>,
     payload: &OpenMediaPayload,
     youtube_id: Option<String>,
+    explicit_start_time_provided: bool,
 ) {
     let sponsor_enabled = state
         .skip_prefs
@@ -341,7 +363,7 @@ async fn enrich_loaded_media(
         }
     };
 
-    let subs_and_meta_fut = async {
+    let subs_and_stremio_fut = async {
         let mut resolved_imdb = payload.imdb_id.clone();
         let mut season = payload.season;
         let mut episode = payload.episode;
@@ -368,46 +390,149 @@ async fn enrich_loaded_media(
             }
         }
 
+        let (is_stremio_local, info_hash, active_file_index) =
+            parse_stremio_local_url(&payload.url);
+        let stremio_session = {
+            let store = state.profile_store.lock().await;
+            store.stremio_session().cloned()
+        };
+
         let has_supplied_subs = payload
             .subtitles
             .as_ref()
             .map(|s| !s.is_empty())
             .unwrap_or(false);
 
-        if !has_supplied_subs {
-            if let Some(imdb_id) = resolved_imdb {
-                let (video_hash, video_size) = compute_hash_for_url(
-                    &state.http_client,
-                    &payload.url,
-                    payload.headers.as_ref(),
-                )
-                .await;
-                let query = StremioSubtitleQuery {
-                    imdb_id,
-                    season,
-                    episode,
-                    video_hash,
-                    video_size,
-                    filename: release_hint,
-                };
-                if let Ok(mut candidates) = state.stremio_subs.fetch_subtitles(&query).await {
-                    let prefs = vec!["en".to_string()];
-                    rank_subtitles(&mut candidates, &prefs, query.filename.as_deref());
-                    if let Some(best) =
-                        select_best_subtitle(&candidates, &prefs, query.filename.as_deref())
-                    {
-                        if let Some(sub_input) = best.to_subtitle_input(Some(true)) {
-                            if let Err(err) = state.engine.add_subtitle(sub_input).await {
-                                debug!(error = %err, "failed to attach auto-discovered subtitle");
-                            }
+        let torrent_files_fut = async {
+            let Some(ref hash) = info_hash else {
+                return Vec::new();
+            };
+            match state.stremio_local.fetch_torrent_files(hash).await {
+                Ok(files) => files,
+                Err(err) => {
+                    debug!(info_hash = %hash, error = %err, "Stremio local stats.json lookup failed");
+                    Vec::new()
+                }
+            }
+        };
+
+        let series_meta_fut = async {
+            let imdb_id = resolved_imdb.as_ref()?;
+            if season.is_none() && episode.is_none() && !is_stremio_local {
+                return None;
+            }
+            match state.cinemeta.fetch_series_meta(imdb_id).await {
+                Ok(meta) => meta,
+                Err(err) => {
+                    debug!(imdb_id = %imdb_id, error = %err, "Cinemeta series meta lookup failed");
+                    None
+                }
+            }
+        };
+
+        let library_item_fut = async {
+            let (Some(ref imdb_id), Some(ref session)) = (&resolved_imdb, &stremio_session) else {
+                return None;
+            };
+            match state
+                .stremio_api
+                .get_library_item(&session.auth_key, imdb_id)
+                .await
+            {
+                Ok(item) => item,
+                Err(err) => {
+                    debug!(imdb_id = %imdb_id, error = %err, "Stremio library item lookup failed");
+                    None
+                }
+            }
+        };
+
+        let subs_fut = async {
+            if has_supplied_subs {
+                return;
+            }
+            let Some(imdb_id) = resolved_imdb.clone() else {
+                return;
+            };
+            let (video_hash, video_size) =
+                compute_hash_for_url(&state.http_client, &payload.url, payload.headers.as_ref())
+                    .await;
+            let query = StremioSubtitleQuery {
+                imdb_id,
+                season,
+                episode,
+                video_hash,
+                video_size,
+                filename: release_hint,
+            };
+            if let Ok(mut candidates) = state.stremio_subs.fetch_subtitles(&query).await {
+                let prefs = vec!["en".to_string()];
+                rank_subtitles(&mut candidates, &prefs, query.filename.as_deref());
+                if let Some(best) =
+                    select_best_subtitle(&candidates, &prefs, query.filename.as_deref())
+                {
+                    if let Some(sub_input) = best.to_subtitle_input(Some(true)) {
+                        if let Err(err) = state.engine.add_subtitle(sub_input).await {
+                            debug!(error = %err, "failed to attach auto-discovered subtitle");
                         }
                     }
                 }
             }
+        };
+
+        let (torrent_files, series_meta, library_item, ()) = tokio::join!(
+            torrent_files_fut,
+            series_meta_fut,
+            library_item_fut,
+            subs_fut
+        );
+
+        if let (Some(ref imdb_id), Some(ref item)) = (&resolved_imdb, &library_item) {
+            let current_pos_sec = state.engine.state().await.time_pos_sec;
+            if let Some(seek_sec) = resolve_stremio_resume_sec(
+                if explicit_start_time_provided {
+                    Some(payload.start_time_sec.unwrap_or(0.0))
+                } else {
+                    None
+                },
+                Some(item),
+                imdb_id,
+                season,
+                episode,
+                current_pos_sec,
+            ) {
+                if let Err(err) = state.engine.seek(seek_sec, false).await {
+                    debug!(error = %err, seek_sec, "failed to auto-seek to Stremio timeOffset");
+                }
+            }
+        }
+
+        let watched_video_id = library_item
+            .as_ref()
+            .and_then(|item| item.state.video_id.as_deref());
+        let addon_streams_available = stremio_session.is_some();
+
+        if let Some(ref imdb_id) = resolved_imdb {
+            if let Some(ctx) = build_stremio_series_context(
+                imdb_id,
+                series_meta.as_ref(),
+                &torrent_files,
+                info_hash.as_deref(),
+                active_file_index,
+                season,
+                episode,
+                watched_video_id,
+                addon_streams_available,
+            ) {
+                if let Ok(mut ov) = state.overlay.write() {
+                    ov.stremio_context = Some(ctx.clone());
+                }
+                emit_stremio_context(app, Some(&ctx));
+            }
         }
     };
 
-    let (discovered_segments, ()) = tokio::join!(sponsor_fut, subs_and_meta_fut);
+    let (discovered_segments, ()) = tokio::join!(sponsor_fut, subs_and_stremio_fut);
 
     if !discovered_segments.is_empty() {
         let merged = {
@@ -1178,8 +1303,34 @@ async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: Engi
                     }
                 }
             }
+
+            // Periodically sync Stremio cloud playback progress (~30s throttle).
+            let should_sync_stremio = state
+                .last_stremio_sync_at
+                .lock()
+                .map(|mut last| {
+                    let due = last
+                        .map(|inst| inst.elapsed() >= Duration::from_secs(30))
+                        .unwrap_or(true);
+                    if due && time_pos_sec > 5.0 {
+                        *last = Some(Instant::now());
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if should_sync_stremio {
+                spawn_stremio_progress_sync(state, time_pos_sec, duration_sec.unwrap_or(0.0)).await;
+            }
         }
         EngineEvent::Paused { paused } => {
+            if paused {
+                let snap = state.engine.state().await;
+                if snap.time_pos_sec > 5.0 {
+                    spawn_stremio_progress_sync(state, snap.time_pos_sec, snap.duration_sec).await;
+                }
+            }
             state.broadcast_rpc(RpcEvent::Paused { paused });
             emit_state_and_rpc(Some(app), state).await;
         }
@@ -1260,6 +1411,32 @@ async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: Engi
             last_time_pos_sec,
             url,
         } => {
+            if last_time_pos_sec > 5.0 {
+                let ctx_info = state.overlay.read().ok().and_then(|ov| {
+                    ov.stremio_context.as_ref().map(|c| {
+                        (
+                            c.imdb_id.clone(),
+                            c.active_season,
+                            c.active_episode,
+                            Some(c.series_title.clone()),
+                        )
+                    })
+                });
+                if let Some((imdb_id, season, episode, title)) = ctx_info {
+                    spawn_stremio_progress_sync_for_media(
+                        state,
+                        Some(imdb_id),
+                        season,
+                        episode,
+                        title,
+                        last_time_pos_sec,
+                        0.0,
+                    )
+                    .await;
+                } else {
+                    spawn_stremio_progress_sync(state, last_time_pos_sec, 0.0).await;
+                }
+            }
             state.broadcast_rpc(RpcEvent::Closed {
                 last_time_pos_sec,
                 url,
@@ -1407,4 +1584,252 @@ pub async fn handle_cli_args(
             }
         }
     }
+}
+
+/// Computes Stremio's `video_id` (`<imdb>:<season>:<episode>` for series, `<imdb>` for movies).
+pub fn stremio_video_id(imdb_id: &str, season: Option<u32>, episode: Option<u32>) -> String {
+    match (season, episode) {
+        (Some(s), Some(e)) => format!("{imdb_id}:{s}:{e}"),
+        _ => imdb_id.to_string(),
+    }
+}
+
+/// Resolves whether FloatPlay should auto-seek to Stremio's cloud `timeOffset`.
+///
+/// Precedence:
+/// 1. Explicit `start_time_sec` passed in the open request always wins (returns `None`).
+/// 2. If `current_pos_sec >= 8.0`, the user has already scrubbed/started playing (returns `None`).
+/// 3. Matches `library_item.state.video_id` against `stremio_video_id(imdb_id, season, episode)`.
+/// 4. Auto-seeks only when `time_offset > 5_000` ms and `< 95%` of `duration` (when `duration > 0`).
+pub fn resolve_stremio_resume_sec(
+    explicit_start_sec: Option<f64>,
+    library_item: Option<&StremioLibraryItem>,
+    imdb_id: &str,
+    season: Option<u32>,
+    episode: Option<u32>,
+    current_pos_sec: f64,
+) -> Option<f64> {
+    if explicit_start_sec.is_some() || current_pos_sec >= 8.0 {
+        return None;
+    }
+    let item = library_item?;
+    let expected_vid = stremio_video_id(imdb_id, season, episode);
+    let vid_matches = match item.state.video_id.as_deref() {
+        Some(vid) => vid == expected_vid,
+        None => season.is_none() && episode.is_none() && item.id == imdb_id,
+    };
+    if !vid_matches {
+        return None;
+    }
+
+    let offset_ms = item.state.time_offset;
+    if offset_ms <= 5_000 {
+        return None;
+    }
+    let duration_ms = item.state.duration;
+    if duration_ms > 0 && (offset_ms as f64) >= (duration_ms as f64) * 0.95 {
+        return None;
+    }
+
+    Some(offset_ms as f64 / 1000.0)
+}
+
+/// Merges Cinemeta series metadata and Stremio local torrent files into [`StremioSeriesContextDto`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_stremio_series_context(
+    imdb_id: &str,
+    meta: Option<&CinemetaSeriesMeta>,
+    torrent_files: &[StremioTorrentFile],
+    info_hash: Option<&str>,
+    active_file_index: Option<u32>,
+    active_season: Option<u32>,
+    active_episode: Option<u32>,
+    watched_video_id: Option<&str>,
+    addon_streams_available: bool,
+) -> Option<StremioSeriesContextDto> {
+    let mut episodes = Vec::new();
+    let mut seasons_set = BTreeSet::new();
+
+    if let Some(series_meta) = meta {
+        for ep in &series_meta.videos {
+            if ep.episode == 0 && ep.season == 0 {
+                continue;
+            }
+            let local_file_index = torrent_files
+                .iter()
+                .find(|f| f.season == Some(ep.season) && f.episode == Some(ep.episode))
+                .map(|f| f.index);
+            let is_current = (active_season == Some(ep.season)
+                && active_episode == Some(ep.episode))
+                || (active_file_index.is_some() && local_file_index == active_file_index);
+            let watched = watched_video_id == Some(ep.id.as_str());
+            let title = ep
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Episode {}", ep.episode));
+
+            seasons_set.insert(ep.season);
+            episodes.push(StremioEpisodeItemDto {
+                id: ep.id.clone(),
+                season: ep.season,
+                episode: ep.episode,
+                title,
+                thumbnail: ep.thumbnail.clone(),
+                released: ep.released.clone(),
+                local_file_index,
+                is_current,
+                watched,
+            });
+        }
+    } else if !torrent_files.is_empty() {
+        for f in torrent_files {
+            if let (Some(s), Some(e)) = (f.season, f.episode) {
+                let id = format!("{imdb_id}:{s}:{e}");
+                let is_current = (active_season == Some(s) && active_episode == Some(e))
+                    || active_file_index == Some(f.index);
+                let watched = watched_video_id == Some(id.as_str());
+                seasons_set.insert(s);
+                episodes.push(StremioEpisodeItemDto {
+                    id,
+                    season: s,
+                    episode: e,
+                    title: format!("Episode {e}"),
+                    thumbnail: None,
+                    released: None,
+                    local_file_index: Some(f.index),
+                    is_current,
+                    watched,
+                });
+            }
+        }
+    }
+
+    if episodes.is_empty() {
+        return None;
+    }
+
+    episodes.sort_by_key(|ep| (ep.season, ep.episode));
+    let series_title = meta
+        .map(|m| m.name.clone())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| imdb_id.to_string());
+
+    Some(StremioSeriesContextDto {
+        imdb_id: imdb_id.to_string(),
+        series_title,
+        active_info_hash: info_hash.map(str::to_string),
+        active_file_index,
+        active_season,
+        active_episode,
+        seasons: seasons_set.into_iter().collect(),
+        episodes,
+        addon_streams_available,
+    })
+}
+
+pub fn emit_stremio_context(app: Option<&AppHandle>, ctx: Option<&StremioSeriesContextDto>) {
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit("floatplay://stremio-context", ctx);
+    }
+}
+
+/// Spawns a non-blocking write-back of playback progress to Stremio (`datastorePut`)
+/// using the currently loaded engine media (or `ov.stremio_context` fallback).
+pub async fn spawn_stremio_progress_sync(
+    state: &Arc<AppState>,
+    time_pos_sec: f64,
+    duration_sec: f64,
+) {
+    let snap = state.engine.state().await;
+    let (mut imdb_id, mut season, mut episode, mut title) = match snap.media {
+        Some(m) => (m.imdb_id, m.season, m.episode, m.title),
+        None => (None, None, None, None),
+    };
+    if imdb_id.is_none() {
+        if let Ok(ov) = state.overlay.read() {
+            if let Some(ref ctx) = ov.stremio_context {
+                imdb_id = Some(ctx.imdb_id.clone());
+                if season.is_none() {
+                    season = ctx.active_season;
+                }
+                if episode.is_none() {
+                    episode = ctx.active_episode;
+                }
+                if title.is_none() {
+                    title = Some(ctx.series_title.clone());
+                }
+            }
+        }
+    }
+    let dur = if duration_sec > 0.0 {
+        duration_sec
+    } else {
+        snap.duration_sec
+    };
+    spawn_stremio_progress_sync_for_media(
+        state,
+        imdb_id,
+        season,
+        episode,
+        title,
+        time_pos_sec,
+        dur,
+    )
+    .await;
+}
+
+pub async fn spawn_stremio_progress_sync_for_media(
+    state: &Arc<AppState>,
+    imdb_id: Option<String>,
+    season: Option<u32>,
+    episode: Option<u32>,
+    title: Option<String>,
+    time_pos_sec: f64,
+    duration_sec: f64,
+) {
+    let Some(imdb_id) = imdb_id.filter(|id| !id.trim().is_empty()) else {
+        return;
+    };
+    let session = {
+        let store = state.profile_store.lock().await;
+        store.stremio_session().cloned()
+    };
+    let Some(session) = session.filter(|s| s.sync_progress_enabled) else {
+        return;
+    };
+
+    let video_id = stremio_video_id(&imdb_id, season, episode);
+    let media_type = if season.is_some() && episode.is_some() {
+        "series"
+    } else {
+        "movie"
+    };
+    let offset_ms = (time_pos_sec.max(0.0) * 1000.0) as u64;
+    let duration_ms = (duration_sec.max(0.0) * 1000.0) as u64;
+    let now_iso = Utc::now().to_rfc3339();
+    let item = StremioLibraryItem {
+        id: imdb_id,
+        name: title,
+        media_type: Some(media_type.to_string()),
+        mtime: Some(now_iso.clone()),
+        state: StremioLibraryItemState {
+            last_watched: Some(now_iso),
+            time_watched: offset_ms,
+            time_offset: offset_ms,
+            duration: duration_ms,
+            video_id: Some(video_id),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let client = state.stremio_api.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = client.put_library_progress(&session.auth_key, &item).await {
+            debug!(error = %err, "failed to sync playback progress to Stremio");
+        }
+    });
 }

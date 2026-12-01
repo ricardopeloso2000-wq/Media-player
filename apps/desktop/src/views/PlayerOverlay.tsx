@@ -4,6 +4,7 @@ import {
   Film,
   Gamepad2,
   Layers,
+  ListVideo,
   Maximize2,
   Minimize2,
   Pause,
@@ -69,6 +70,7 @@ export function PlayerOverlay({
     inspectorOpen,
     authPrompt,
     undoSkipToast,
+    stremioContext,
     keybinds,
     platformCapabilities,
   } = snapshot;
@@ -899,6 +901,23 @@ export function PlayerOverlay({
                 className="fp-slider w-14"
               />
             </div>
+
+            {/* Stremio Episodes Shortcut */}
+            {stremioContext && (
+              <button
+                type="button"
+                title={`Episodes (${stremioContext.seriesTitle})`}
+                aria-label="Open Episodes"
+                onClick={() => {
+                  onOpenInspectorTab?.('episodes');
+                  void bridge.toggleInspector(true, 'episodes');
+                }}
+                className="flex shrink-0 items-center gap-1 rounded-full border border-cyan-400/30 bg-cyan-500/15 px-2 py-1 text-[10px] font-semibold text-cyan-200 transition-colors hover:bg-cyan-500/25"
+              >
+                <ListVideo className="h-3 w-3" />
+                <span className="hidden sm:inline">Episodes</span>
+              </button>
+            )}
 
             {/* Command Palette Button */}
             <button
