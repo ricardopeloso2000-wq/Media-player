@@ -1,7 +1,19 @@
 {
   "manifest_version": 3,
   "name": "FloatPlay Companion",
-  "version": "0.1.0",
+  "version": "0.3.2",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "floatplay@floatplay.app",
+      "strict_min_version": "142.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    },
+    "gecko_android": {
+      "strict_min_version": "142.0"
+    }
+  },
   "description": "Pop out web videos, HLS/DASH streams, and Stremio Web directly into FloatPlay's floating overlay player with timestamp sync.",
   "permissions": [
     "webRequest",
