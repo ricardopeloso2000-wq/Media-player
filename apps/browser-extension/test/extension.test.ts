@@ -20,7 +20,11 @@ import {
   parseStremioWebHash,
 } from '../src/lib/stremio.ts';
 import { resolvePopOutPayload } from '../src/lib/popoutResolver.ts';
-import { disableNativePictureInPicture, isEligibleVideoSize } from '../src/lib/videoUtils.ts';
+import {
+  disableNativePictureInPicture,
+  isEligibleVideoSize,
+  restoreNativePictureInPicture,
+} from '../src/lib/videoUtils.ts';
 import type {
   BackgroundRpcClient,
   ChromeApiSubset,
@@ -548,7 +552,7 @@ describe('@floatplay/browser-extension background warming & parallel RPC', () =>
     assert.equal((syncCall.message as { timePosSec: number }).timePosSec, 241.75);
   });
 
-  it('disables native browser Picture-in-Picture on video elements', () => {
+  it('disables and restores native browser Picture-in-Picture on video elements', () => {
     const attrs = new Map<string, string>();
     const video = {
       disablePictureInPicture: false,
@@ -556,9 +560,16 @@ describe('@floatplay/browser-extension background warming & parallel RPC', () =>
       setAttribute: (name: string, value: string) => {
         attrs.set(name, value);
       },
+      removeAttribute: (name: string) => {
+        attrs.delete(name);
+      },
     };
     disableNativePictureInPicture(video);
     assert.equal(video.disablePictureInPicture, true);
     assert.equal(attrs.get('disablepictureinpicture'), '');
+
+    restoreNativePictureInPicture(video);
+    assert.equal(video.disablePictureInPicture, false);
+    assert.equal(attrs.has('disablepictureinpicture'), false);
   });
 });

@@ -89,6 +89,10 @@ export type TabInboundMessage =
   | {
       type: 'floatplay:collectStremioMedia';
       startTimeSec?: number;
+    }
+  | {
+      type: 'floatplay:setDisableNativePip';
+      disabled: boolean;
     };
 
 export interface PopOutResult {

@@ -32,6 +32,43 @@ export function Popup() {
   const [busy, setBusy] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [disableNativePip, setDisableNativePip] = useState(true);
+
+  useEffect(() => {
+    chrome.storage?.local?.get('disableNativePip', (result) => {
+      if (typeof result?.disableNativePip === 'boolean') {
+        setDisableNativePip(result.disableNativePip);
+      }
+    });
+  }, []);
+
+  const handleToggleNativePip = async () => {
+    const next = !disableNativePip;
+    setDisableNativePip(next);
+    try {
+      await chrome.storage?.local?.set({ disableNativePip: next });
+      const tabs = await chrome.tabs?.query({});
+      if (tabs) {
+        await Promise.allSettled(
+          tabs
+            .filter((t): t is chrome.tabs.Tab & { id: number } => typeof t.id === 'number')
+            .map((t) =>
+              chrome.tabs.sendMessage(t.id, {
+                type: 'floatplay:setDisableNativePip',
+                disabled: next,
+              }),
+            ),
+        );
+      }
+      setStatusNote(
+        next
+          ? 'Browser PiP disabled — videos open in FloatPlay Overlay'
+          : 'Browser PiP enabled — native PiP option restored',
+      );
+    } catch {
+      setErrorMsg('Failed to update Picture-in-Picture mode');
+    }
+  };
 
   const refresh = useCallback(async () => {
     try {
@@ -192,6 +229,17 @@ export function Popup() {
           onClick={() => void handlePopOut()}
         >
           {busy ? 'Opening FloatPlay...' : 'Pop out Current Tab'}
+        </button>
+
+        <button
+          type="button"
+          className="mini-btn"
+          style={{ width: '100%', marginTop: 8, padding: '7px 10px' }}
+          onClick={() => void handleToggleNativePip()}
+        >
+          {disableNativePip
+            ? 'PiP: FloatPlay Overlay (Click to enable Browser PiP)'
+            : 'PiP: Browser PiP Enabled (Click for FloatPlay Overlay)'}
         </button>
       </section>
 

@@ -9,6 +9,7 @@ import {
   extractDirectVideoSrc,
   extractVideoTrackSubtitles,
   isEligibleVideoSize,
+  restoreNativePictureInPicture,
 } from '../lib/videoUtils.ts';
 
 declare global {
@@ -244,11 +245,50 @@ function initVideoDetector(): void {
     return best;
   };
 
+  let nativePipDisabled = true;
+
+  const syncPipOnVideo = (video: HTMLVideoElement): void => {
+    if (nativePipDisabled) {
+      disableNativePictureInPicture(video);
+    } else {
+      restoreNativePictureInPicture(video);
+    }
+  };
+
+  const applyNativePipModeToAll = (disabled: boolean): void => {
+    nativePipDisabled = disabled;
+    for (const video of document.querySelectorAll('video')) {
+      trackedVideos.add(video);
+      syncPipOnVideo(video);
+    }
+    for (const tracked of trackedVideos) {
+      if (tracked.isConnected) {
+        syncPipOnVideo(tracked);
+      }
+    }
+  };
+
+  try {
+    chrome.storage?.local?.get('disableNativePip', (result) => {
+      if (typeof result?.disableNativePip === 'boolean') {
+        applyNativePipModeToAll(result.disableNativePip);
+      }
+    });
+    chrome.storage?.onChanged?.addListener((changes, area) => {
+      if (area === 'local' && changes.disableNativePip) {
+        const nextVal = changes.disableNativePip.newValue;
+        applyNativePipModeToAll(typeof nextVal === 'boolean' ? nextVal : true);
+      }
+    });
+  } catch {
+    // Ignore storage access errors in restricted contexts.
+  }
+
   const scanVideos = (): void => {
     const videos = document.querySelectorAll('video');
     for (const video of videos) {
       trackedVideos.add(video);
-      disableNativePictureInPicture(video);
+      syncPipOnVideo(video);
     }
     for (const tracked of trackedVideos) {
       if (!tracked.isConnected) {
@@ -394,7 +434,7 @@ function initVideoDetector(): void {
     (e) => {
       if (e.target instanceof HTMLVideoElement) {
         trackedVideos.add(e.target);
-        disableNativePictureInPicture(e.target);
+        syncPipOnVideo(e.target);
       }
     },
     true,
@@ -406,17 +446,19 @@ function initVideoDetector(): void {
         for (const node of mutation.addedNodes) {
           if (node instanceof HTMLVideoElement) {
             trackedVideos.add(node);
-            disableNativePictureInPicture(node);
+            syncPipOnVideo(node);
           } else if (node instanceof Element) {
             for (const nested of node.querySelectorAll('video')) {
               trackedVideos.add(nested);
-              disableNativePictureInPicture(nested);
+              syncPipOnVideo(nested);
             }
           }
         }
       } else if (mutation.target instanceof HTMLVideoElement) {
         trackedVideos.add(mutation.target);
-        disableNativePictureInPicture(mutation.target);
+        if (nativePipDisabled) {
+          disableNativePictureInPicture(mutation.target);
+        }
       }
     }
   });
@@ -432,12 +474,12 @@ function initVideoDetector(): void {
 
   scanVideos();
 
-  // Redirect site/player Picture-in-Picture triggers into FloatPlay instead of browser PiP.
+  // Redirect site/player Picture-in-Picture triggers into FloatPlay when native PiP is disabled.
   let handlingPip = false;
   document.addEventListener(
     'enterpictureinpicture',
     (event) => {
-      if (handlingPip) return;
+      if (!nativePipDisabled || handlingPip) return;
       const target = event.target;
       if (!(target instanceof HTMLVideoElement)) return;
       handlingPip = true;
@@ -524,6 +566,12 @@ function initVideoDetector(): void {
             setTimeout(() => iframe.remove(), 1000);
           }
           sendResponse({ ok: true });
+          return false;
+        }
+
+        case 'floatplay:setDisableNativePip': {
+          applyNativePipModeToAll(Boolean(message.disabled));
+          sendResponse({ ok: true, disabled: nativePipDisabled });
           return false;
         }
 
