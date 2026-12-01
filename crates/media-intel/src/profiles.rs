@@ -11,6 +11,7 @@ use chrono::Utc;
 use mpv_bridge::{OpenMediaPayload, PartialVideoModifiers, SkipSegmentCategory};
 use serde::{Deserialize, Serialize};
 
+use crate::stremio_api::StremioSession;
 use crate::{MediaIntelError, Result};
 
 /// Store filename written inside the application data directory.
@@ -131,6 +132,8 @@ pub struct StoreSnapshot {
     pub keybinds: HashMap<String, String>,
     #[serde(default)]
     pub exclude_from_capture: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stremio_session: Option<StremioSession>,
 }
 
 impl Default for StoreSnapshot {
@@ -143,6 +146,7 @@ impl Default for StoreSnapshot {
             resumes: Vec::new(),
             keybinds: HashMap::new(),
             exclude_from_capture: false,
+            stremio_session: None,
         }
     }
 }
@@ -469,6 +473,18 @@ impl ProfileStore {
 
     pub fn set_exclude_from_capture(&mut self, excluded: bool) {
         self.data.exclude_from_capture = excluded;
+    }
+
+    pub fn stremio_session(&self) -> Option<&StremioSession> {
+        self.data.stremio_session.as_ref()
+    }
+
+    pub fn set_stremio_session(&mut self, session: StremioSession) {
+        self.data.stremio_session = Some(session);
+    }
+
+    pub fn clear_stremio_session(&mut self) {
+        self.data.stremio_session = None;
     }
 }
 
@@ -822,5 +838,34 @@ mod tests {
         reloaded.save().unwrap();
         let reloaded_off = ProfileStore::load_or_init(&store_path).unwrap();
         assert!(!reloaded_off.exclude_from_capture());
+    }
+
+    #[test]
+    fn stremio_session_persists_and_clears_across_round_trip() {
+        let temp = TempDirGuard::new("stremio_session");
+        let store_path = store_path_in_app_data(&temp.path);
+
+        let mut store = ProfileStore::load_or_init(&store_path).unwrap();
+        assert!(store.stremio_session().is_none());
+
+        store.set_stremio_session(StremioSession {
+            auth_key: "auth-xyz".to_string(),
+            email: "user@stremio.example".to_string(),
+            user_id: Some("u-42".to_string()),
+            sync_progress_enabled: true,
+        });
+        store.save().unwrap();
+
+        let mut reloaded = ProfileStore::load_or_init(&store_path).unwrap();
+        let session = reloaded.stremio_session().unwrap();
+        assert_eq!(session.auth_key, "auth-xyz");
+        assert_eq!(session.email, "user@stremio.example");
+        assert_eq!(session.user_id.as_deref(), Some("u-42"));
+        assert!(session.sync_progress_enabled);
+
+        reloaded.clear_stremio_session();
+        reloaded.save().unwrap();
+        let reloaded_cleared = ProfileStore::load_or_init(&store_path).unwrap();
+        assert!(reloaded_cleared.stremio_session().is_none());
     }
 }

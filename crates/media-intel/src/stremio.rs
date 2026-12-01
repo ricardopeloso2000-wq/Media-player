@@ -361,7 +361,9 @@ fn percent_decode_path(segment: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn parse_stremio_local_url(raw_url: &str) -> (bool, Option<String>, Option<u32>) {
+/// Parses a Stremio Desktop local stream URL (`http://127.0.0.1:11470/<infoHash>/<fileIdx>`)
+/// returning `(is_stremio_local_stream, info_hash, file_index)`.
+pub fn parse_stremio_local_url(raw_url: &str) -> (bool, Option<String>, Option<u32>) {
     let Ok(parsed) = url::Url::parse(raw_url) else {
         return (false, None, None);
     };
@@ -820,6 +822,37 @@ pub struct CinemetaVideo {
     pub released: Option<String>,
 }
 
+/// Full episode metadata returned by Cinemeta `/meta/series/{imdb_id}.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CinemetaEpisode {
+    pub id: String,
+    #[serde(default)]
+    pub season: u32,
+    #[serde(default)]
+    pub episode: u32,
+    #[serde(default, alias = "name")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub overview: Option<String>,
+    #[serde(default)]
+    pub thumbnail: Option<String>,
+    #[serde(default)]
+    pub released: Option<String>,
+}
+
+/// Full series metadata returned by Cinemeta `/meta/series/{imdb_id}.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CinemetaSeriesMeta {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub poster: Option<String>,
+    #[serde(default)]
+    pub videos: Vec<CinemetaEpisode>,
+}
+
 /// Cinemeta catalog or metadata item (`tt...`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -871,6 +904,12 @@ struct CinemetaCatalogResponse {
 struct CinemetaMetaResponse {
     #[serde(default)]
     meta: Option<CinemetaMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CinemetaSeriesMetaResponse {
+    #[serde(default)]
+    meta: Option<CinemetaSeriesMeta>,
 }
 
 /// Async resolver client for Stremio Cinemeta (`https://v3-cinemeta.strem.io`).
@@ -981,6 +1020,32 @@ impl CinemetaClient {
         }
 
         let payload = resp.json::<CinemetaMetaResponse>().await?;
+        Ok(payload.meta)
+    }
+
+    /// Fetches full series metadata with episode thumbnails and overviews (`/meta/series/{imdb_id}.json`).
+    pub async fn fetch_series_meta(&self, imdb_id: &str) -> Result<Option<CinemetaSeriesMeta>> {
+        let trimmed = imdb_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let url = format!("{}/meta/series/{}.json", self.base_url, trimmed);
+
+        let resp = self.http.get(&url).send().await?;
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(MediaIntelError::HttpStatus {
+                status: status.as_u16(),
+                url,
+                body,
+            });
+        }
+
+        let payload = resp.json::<CinemetaSeriesMetaResponse>().await?;
         Ok(payload.meta)
     }
 
@@ -1242,5 +1307,57 @@ https://download.real-debrid.com/d/XYZ/Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.At
             .unwrap()
             .unwrap();
         assert_eq!(meta.year, Some(2024));
+    }
+
+    #[test]
+    fn parse_stremio_local_url_extracts_hash_and_file_index() {
+        let (is_local, hash, idx) = parse_stremio_local_url(
+            "http://127.0.0.1:11470/0123456789abcdef0123456789abcdef01234567/3",
+        );
+        assert!(is_local);
+        assert_eq!(
+            hash.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        assert_eq!(idx, Some(3));
+
+        let (not_local, _, _) = parse_stremio_local_url("https://example.com/video.mp4");
+        assert!(!not_local);
+    }
+
+    #[tokio::test]
+    async fn cinemeta_fetch_series_meta_parses_episodes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.contains("/meta/series/tt0944947.json"));
+            let body = r#"{"meta":{"id":"tt0944947","name":"Game of Thrones","poster":"https://img.example/poster.jpg","videos":[{"id":"tt0944947:1:1","season":1,"episode":1,"name":"Winter Is Coming","overview":"Pilot","thumbnail":"https://img.example/s01e01.jpg","released":"2011-04-17T00:00:00.000Z"}]}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let client = CinemetaClient::with_base_url(format!("http://{addr}")).unwrap();
+        let meta = client
+            .fetch_series_meta("tt0944947")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.id, "tt0944947");
+        assert_eq!(meta.name, "Game of Thrones");
+        assert_eq!(meta.videos.len(), 1);
+        assert_eq!(meta.videos[0].season, 1);
+        assert_eq!(meta.videos[0].episode, 1);
+        assert_eq!(meta.videos[0].title.as_deref(), Some("Winter Is Coming"));
+        assert_eq!(meta.videos[0].overview.as_deref(), Some("Pilot"));
     }
 }

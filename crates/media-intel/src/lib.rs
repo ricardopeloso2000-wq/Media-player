@@ -5,6 +5,7 @@ pub mod profiles;
 pub mod segments;
 pub mod silence_skipper;
 pub mod stremio;
+pub mod stremio_api;
 pub mod subtitles;
 pub mod trakt;
 
@@ -26,9 +27,15 @@ pub use silence_skipper::{
     SpeedTransition, DEFAULT_HOLD_BOOST_MULTIPLIER, DEFAULT_SPEECH_RETURN_GUARD,
 };
 pub use stremio::{
-    extract_imdb_id, is_hls_media_playlist, parse_release_info, parse_stremio_m3u,
-    parse_stremio_m3u_payloads, CinemetaClient, CinemetaMediaType, CinemetaMeta, CinemetaVideo,
-    ReleaseInfo, StremioPlaylistItem, CINEMETA_BASE_URL, STREMIO_STREAM_PORT,
+    extract_imdb_id, is_hls_media_playlist, parse_release_info, parse_stremio_local_url,
+    parse_stremio_m3u, parse_stremio_m3u_payloads, CinemetaClient, CinemetaEpisode,
+    CinemetaMediaType, CinemetaMeta, CinemetaSeriesMeta, CinemetaVideo, ReleaseInfo,
+    StremioPlaylistItem, CINEMETA_BASE_URL, STREMIO_STREAM_PORT,
+};
+pub use stremio_api::{
+    StremioAddonDescriptor, StremioAddonManifest, StremioAddonResource, StremioAddonStream,
+    StremioApiClient, StremioLibraryItem, StremioLibraryItemState, StremioLocalServerClient,
+    StremioSession, StremioTorrentFile, STREMIO_API_BASE_URL, STREMIO_LOCAL_BASE_URL,
 };
 pub use subtitles::{
     compute_opensubtitles_hash, compute_opensubtitles_hash_file,
