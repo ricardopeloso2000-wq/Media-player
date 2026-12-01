@@ -32,6 +32,11 @@ import {
   computeCursorFocalZoomPan,
 } from './gestures.ts';
 import type { InspectorTabId } from './inspector.ts';
+import {
+  DEFAULT_KEYBINDS,
+  mergeKeybinds,
+  type KeybindActionId,
+} from './keybinds.ts';
 import { UNDO_TOAST_DURATION_MS } from './hudState.ts';
 
 export type WindowLabel = 'main' | 'inspector';
@@ -98,6 +103,7 @@ export interface DesktopBridgeSnapshot {
   openSubtitlesLoading: boolean;
   trakt: TraktAuthState;
   contextProfiles: ContextProfile[];
+  keybinds: Record<KeybindActionId, string>;
 }
 
 export interface TauriApiAdapter {
@@ -374,6 +380,7 @@ export class FloatPlayDesktopBridge {
       openSubtitlesLoading: false,
       trakt: { connected: false, pendingCode: null },
       contextProfiles: [],
+      keybinds: { ...DEFAULT_KEYBINDS },
     };
   }
 
@@ -513,7 +520,7 @@ export class FloatPlayDesktopBridge {
         ? this.options.tauriApi.listen
         : (await import('@tauri-apps/api/event')).listen;
 
-      const [unlisteners, initial, bookmarks] = await Promise.all([
+      const [unlisteners, initial, bookmarks, savedKeybinds] = await Promise.all([
         Promise.all([
           listen<PlaybackState>('floatplay://state', (ev) => {
             this.updateSnapshot((prev) => ({
@@ -566,9 +573,16 @@ export class FloatPlayDesktopBridge {
               bookmarks: ev.payload,
             }), false);
           }),
+          listen<Record<string, string>>('floatplay://keybinds-changed', (ev) => {
+            this.updateSnapshot((prev) => ({
+              ...prev,
+              keybinds: mergeKeybinds(ev.payload),
+            }), false);
+          }),
         ]),
         this.invokeTauri<PlaybackState>('get_playback_state'),
         this.invokeTauri<Bookmark[]>('get_bookmarks'),
+        this.invokeTauri<Record<string, string>>('get_keybinds'),
       ]);
 
       if (this.disposed) {
@@ -584,13 +598,14 @@ export class FloatPlayDesktopBridge {
 
       this.unlistenTauri.push(...unlisteners);
 
-      if (initial || bookmarks) {
+      if (initial || bookmarks || savedKeybinds) {
         this.updateSnapshot(
           (prev) => ({
             ...prev,
             mode: 'tauri',
             state: initial ?? prev.state,
             bookmarks: bookmarks ?? prev.bookmarks,
+            keybinds: savedKeybinds ? mergeKeybinds(savedKeybinds) : prev.keybinds,
           }),
           false,
         );
@@ -1302,6 +1317,26 @@ export class FloatPlayDesktopBridge {
       await this.invokeTauri('set_skip_preferences', { prefs: nextPrefs });
     }
     this.updateSnapshot((prev) => ({ ...prev, skipPrefs: nextPrefs }));
+  }
+
+  async setKeybinds(
+    patch: Partial<Record<KeybindActionId, string>>,
+  ): Promise<Record<KeybindActionId, string>> {
+    const next = mergeKeybinds({ ...this.snapshot.keybinds, ...patch });
+    if (this.isTauriActive()) {
+      await this.invokeTauri<Record<string, string>>('set_keybinds', { keybinds: next });
+    }
+    this.updateSnapshot((prev) => ({ ...prev, keybinds: next }));
+    return next;
+  }
+
+  async resetKeybinds(): Promise<Record<KeybindActionId, string>> {
+    const next = { ...DEFAULT_KEYBINDS };
+    if (this.isTauriActive()) {
+      await this.invokeTauri<Record<string, string>>('set_keybinds', { keybinds: next });
+    }
+    this.updateSnapshot((prev) => ({ ...prev, keybinds: next }));
+    return next;
   }
 
   async triggerSkipSegment(segment: SkipSegment): Promise<void> {

@@ -5,6 +5,7 @@ import type {
   TabInboundMessage,
 } from '../lib/messages.ts';
 import {
+  disableNativePictureInPicture,
   extractDirectVideoSrc,
   extractVideoTrackSubtitles,
   isEligibleVideoSize,
@@ -247,6 +248,7 @@ function initVideoDetector(): void {
     const videos = document.querySelectorAll('video');
     for (const video of videos) {
       trackedVideos.add(video);
+      disableNativePictureInPicture(video);
     }
     for (const tracked of trackedVideos) {
       if (!tracked.isConnected) {
@@ -392,6 +394,7 @@ function initVideoDetector(): void {
     (e) => {
       if (e.target instanceof HTMLVideoElement) {
         trackedVideos.add(e.target);
+        disableNativePictureInPicture(e.target);
       }
     },
     true,
@@ -403,14 +406,17 @@ function initVideoDetector(): void {
         for (const node of mutation.addedNodes) {
           if (node instanceof HTMLVideoElement) {
             trackedVideos.add(node);
+            disableNativePictureInPicture(node);
           } else if (node instanceof Element) {
             for (const nested of node.querySelectorAll('video')) {
               trackedVideos.add(nested);
+              disableNativePictureInPicture(nested);
             }
           }
         }
       } else if (mutation.target instanceof HTMLVideoElement) {
         trackedVideos.add(mutation.target);
+        disableNativePictureInPicture(mutation.target);
       }
     }
   });
@@ -420,7 +426,7 @@ function initVideoDetector(): void {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['src', 'style', 'class'],
+      attributeFilter: ['src', 'style', 'class', 'disablepictureinpicture'],
     });
   }
 

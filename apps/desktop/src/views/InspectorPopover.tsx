@@ -31,6 +31,12 @@ import {
   stepDelayMs,
   type InspectorTabId,
 } from '../lib/inspector.ts';
+import {
+  DEFAULT_KEYBINDS,
+  KEYBIND_DEFINITIONS,
+  formatKeyCombo,
+  type KeybindActionId,
+} from '../lib/keybinds.ts';
 import type {
   DesktopBridgeSnapshot,
   FloatPlayDesktopBridge,
@@ -49,6 +55,7 @@ const TABS: Array<{ id: InspectorTabId; label: string; icon: typeof Zap }> = [
   { id: 'transform', label: 'Crop', icon: Crop },
   { id: 'color', label: 'Shaders', icon: Sun },
   { id: 'sync', label: 'Sync', icon: Tv },
+  { id: 'keys', label: 'Keys', icon: Keyboard },
 ];
 
 export function InspectorPopover({
@@ -58,7 +65,7 @@ export function InspectorPopover({
   initialTab,
   onClose,
 }: InspectorPopoverProps) {
-  const { state, games, skipPrefs, trakt, openSubtitlesResults, openSubtitlesLoading } =
+  const { state, games, skipPrefs, trakt, openSubtitlesResults, openSubtitlesLoading, keybinds } =
     snapshot;
   const mods = state.modifiers;
 
@@ -75,6 +82,31 @@ export function InspectorPopover({
   const [cropY, setCropY] = useState('138');
   const [subQuery, setSubQuery] = useState('');
   const [gameAttachError, setGameAttachError] = useState<string | null>(null);
+  const [recordingKeybind, setRecordingKeybind] = useState<KeybindActionId | null>(null);
+  const [keybindStatus, setKeybindStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!recordingKeybind) return;
+    const onCapture = (event: KeyboardEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === 'Escape') {
+        setRecordingKeybind(null);
+        setKeybindStatus('Cancelled');
+        return;
+      }
+      const combo = formatKeyCombo(event);
+      if (!combo) return;
+      const targetId = recordingKeybind;
+      setRecordingKeybind(null);
+      setKeybindStatus(null);
+      void bridge.setKeybinds({ [targetId]: combo }).catch((err) => {
+        setKeybindStatus(err instanceof Error ? err.message : 'Failed to save keybind');
+      });
+    };
+    window.addEventListener('keydown', onCapture, true);
+    return () => window.removeEventListener('keydown', onCapture, true);
+  }, [bridge, recordingKeybind]);
 
   useEffect(() => {
     if (initialTab) {
@@ -982,6 +1014,88 @@ export function InspectorPopover({
                 ))}
               </div>
             </section>
+          </div>
+        )}
+
+        {activeTab === 'keys' && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[11px] font-medium text-white/75">
+                Click a shortcut to rebind. Press <span className="text-white">Esc</span> to cancel.
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setRecordingKeybind(null);
+                  setKeybindStatus('Defaults restored');
+                  void bridge.resetKeybinds();
+                }}
+                className="flex shrink-0 items-center gap-1 rounded-md border border-white/15 bg-white/5 px-2 py-1 text-[10px] font-semibold text-white/80 hover:bg-white/10"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Reset All
+              </button>
+            </div>
+
+            {keybindStatus && (
+              <div className="rounded-md border border-cyan-400/30 bg-cyan-500/10 px-2.5 py-1.5 text-[11px] text-cyan-200">
+                {keybindStatus}
+              </div>
+            )}
+
+            {(['player', 'global'] as const).map((category) => (
+              <section key={category} className="space-y-1.5">
+                <div className="text-[10px] font-semibold tracking-wider text-white/50 uppercase">
+                  {category === 'player' ? 'Player Hotkeys' : 'Global Desktop Shortcuts'}
+                </div>
+                <div className="space-y-1.5">
+                  {KEYBIND_DEFINITIONS.filter((def) => def.category === category).map((def) => {
+                    const isRecording = recordingKeybind === def.id;
+                    const currentCombo = keybinds[def.id] ?? DEFAULT_KEYBINDS[def.id];
+                    const isModified = currentCombo !== def.defaultCombo;
+                    return (
+                      <div
+                        key={def.id}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5"
+                      >
+                        <span className="truncate text-[11px] font-medium text-white/85">
+                          {def.label}
+                        </span>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setKeybindStatus(null);
+                              setRecordingKeybind(isRecording ? null : def.id);
+                            }}
+                            className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold transition ${
+                              isRecording
+                                ? 'border-cyan-400 bg-cyan-500/25 text-cyan-100 animate-pulse'
+                                : 'border-white/15 bg-black/40 text-white/90 hover:border-white/30'
+                            }`}
+                          >
+                            {isRecording ? 'Press keys…' : currentCombo}
+                          </button>
+                          {isModified && (
+                            <button
+                              type="button"
+                              title={`Reset to ${def.defaultCombo}`}
+                              onClick={() => {
+                                setKeybindStatus(null);
+                                void bridge.setKeybinds({ [def.id]: def.defaultCombo });
+                              }}
+                              className="rounded-md p-1 text-white/50 hover:bg-white/10 hover:text-white"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            ))}
           </div>
         )}
       </div>

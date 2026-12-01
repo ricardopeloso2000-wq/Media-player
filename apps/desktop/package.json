@@ -8,7 +8,7 @@
     "build": "tsc && vite build",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.node.json --noEmit",
     "preview": "vite preview",
-    "test": "node --test test/gestures.test.ts test/timeline.test.ts test/commands.test.ts test/ipc.test.ts"
+    "test": "node --test test/gestures.test.ts test/timeline.test.ts test/commands.test.ts test/ipc.test.ts test/keybinds.test.ts"
   },
   "dependencies": {
     "@floatplay/protocol": "workspace:*",

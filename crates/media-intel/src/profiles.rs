@@ -2,6 +2,7 @@
 //! for Smart Context Profiles (`domain`, `imdb`, `preset`), timestamp `Bookmark`s,
 //! playback `QueueItem`s, and local watch resume positions (`ResumeEntry`).
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -126,6 +127,8 @@ pub struct StoreSnapshot {
     pub queue: Vec<QueueItem>,
     #[serde(default)]
     pub resumes: Vec<ResumeEntry>,
+    #[serde(default)]
+    pub keybinds: HashMap<String, String>,
 }
 
 impl Default for StoreSnapshot {
@@ -136,6 +139,7 @@ impl Default for StoreSnapshot {
             bookmarks: Vec::new(),
             queue: Vec::new(),
             resumes: Vec::new(),
+            keybinds: HashMap::new(),
         }
     }
 }
@@ -446,6 +450,14 @@ impl ProfileStore {
         });
         entries.truncate(limit);
         entries
+    }
+
+    pub fn keybinds(&self) -> &HashMap<String, String> {
+        &self.data.keybinds
+    }
+
+    pub fn set_keybinds(&mut self, keybinds: HashMap<String, String>) {
+        self.data.keybinds = keybinds;
     }
 }
 

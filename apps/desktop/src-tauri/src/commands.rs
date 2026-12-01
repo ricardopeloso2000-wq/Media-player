@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use local_rpc::{AuthDecisionRequest, RpcEvent};
@@ -10,7 +11,8 @@ use mpv_bridge::{
     PlaybackState, SubtitleInput, TrackType, VideoModifiers, WindowMode,
 };
 use overlay_win32::WindowMode as OverlayWindowMode;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 use crate::player::{
     apply_always_on_top, apply_opacity, apply_window_mode, emit_bookmarks_changed,
@@ -798,4 +800,68 @@ pub async fn detach_game_overlay(
         state: composed.clone(),
     });
     Ok(composed)
+}
+
+#[tauri::command]
+pub async fn get_keybinds(
+    state: State<'_, Arc<AppState>>,
+) -> Result<HashMap<String, String>, String> {
+    let store = state.profile_store.lock().await;
+    Ok(store.keybinds().clone())
+}
+
+#[tauri::command]
+pub async fn set_keybinds(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    keybinds: HashMap<String, String>,
+) -> Result<HashMap<String, String>, String> {
+    let (save_path, save_bytes) = {
+        let mut store = state.profile_store.lock().await;
+        store.set_keybinds(keybinds.clone());
+        store.prepare_save_bytes().map_err(|e| e.to_string())?
+    };
+    media_intel::write_snapshot_bytes_async(save_path, save_bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if let Some(reg) = app.try_state::<Arc<crate::GlobalShortcutRegistry>>() {
+        let (prev_game, prev_hide) = reg
+            .0
+            .read()
+            .map(|guard| *guard)
+            .map_err(|_| "global shortcut lock poisoned".to_string())?;
+
+        let next_game = keybinds
+            .get("globalGameCursor")
+            .and_then(|s| s.parse::<Shortcut>().ok())
+            .unwrap_or(prev_game);
+        let next_hide = keybinds
+            .get("globalShowHide")
+            .and_then(|s| s.parse::<Shortcut>().ok())
+            .unwrap_or(prev_hide);
+
+        let gs = app.global_shortcut();
+        if next_game != prev_game {
+            let _ = gs.unregister(prev_game);
+            if let Err(err) = gs.register(next_game) {
+                let _ = gs.register(prev_game);
+                return Err(format!("Failed to register global game-cursor shortcut: {err}"));
+            }
+        }
+        if next_hide != prev_hide {
+            let _ = gs.unregister(prev_hide);
+            if let Err(err) = gs.register(next_hide) {
+                let _ = gs.register(prev_hide);
+                return Err(format!("Failed to register global show/hide shortcut: {err}"));
+            }
+        }
+
+        if let Ok(mut guard) = reg.0.write() {
+            *guard = (next_game, next_hide);
+        }
+    }
+
+    let _ = app.emit("floatplay://keybinds-changed", &keybinds);
+    Ok(keybinds)
 }

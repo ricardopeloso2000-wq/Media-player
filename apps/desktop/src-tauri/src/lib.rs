@@ -15,6 +15,8 @@ use tauri::{
 };
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+pub struct GlobalShortcutRegistry(pub std::sync::RwLock<(Shortcut, Shortcut)>);
 use tracing::{info, warn};
 
 use crate::player::{
@@ -191,9 +193,9 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
     init_tracing();
     startup_timer.mark("t_tracing_ms");
 
-    let game_cursor_shortcut =
+    let default_game_cursor =
         Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
-    let show_hide_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyH);
+    let default_show_hide = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyH);
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
@@ -217,6 +219,10 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
                     if event.state != ShortcutState::Pressed {
                         return;
                     }
+                    let (game_cursor_shortcut, show_hide_shortcut) = app
+                        .try_state::<Arc<GlobalShortcutRegistry>>()
+                        .and_then(|reg| reg.0.read().ok().map(|guard| *guard))
+                        .unwrap_or((default_game_cursor, default_show_hide));
                     if *shortcut == game_cursor_shortcut {
                         if let Some(state) = app.try_state::<Arc<AppState>>() {
                             handle_game_cursor_hotkey(app, state.inner());
@@ -280,6 +286,7 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             });
             startup_timer.mark("t_stores_ms");
 
+            let saved_keybinds = profile_store.keybinds().clone();
             let ytdlp = Arc::new(YtDlpManager::new(&app_data_dir));
 
             let app_state = Arc::new(
@@ -364,12 +371,25 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
                 });
             }
 
+            let game_cursor_shortcut = saved_keybinds
+                .get("globalGameCursor")
+                .and_then(|s| s.parse::<Shortcut>().ok())
+                .unwrap_or(default_game_cursor);
+            let show_hide_shortcut = saved_keybinds
+                .get("globalShowHide")
+                .and_then(|s| s.parse::<Shortcut>().ok())
+                .unwrap_or(default_show_hide);
+            app.manage(Arc::new(GlobalShortcutRegistry(std::sync::RwLock::new((
+                game_cursor_shortcut,
+                show_hide_shortcut,
+            )))));
+
             // Register global shortcuts (ignore conflicts gracefully).
             if let Err(err) = app.global_shortcut().register(game_cursor_shortcut) {
-                warn!(error = %err, "failed to register Ctrl+Shift+Space global shortcut");
+                warn!(error = %err, "failed to register global game-cursor shortcut");
             }
             if let Err(err) = app.global_shortcut().register(show_hide_shortcut) {
-                warn!(error = %err, "failed to register Ctrl+Shift+H global shortcut");
+                warn!(error = %err, "failed to register global show/hide shortcut");
             }
 
             if let Err(err) = setup_tray(app) {
@@ -486,6 +506,8 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             commands::list_game_processes,
             commands::attach_game_overlay,
             commands::detach_game_overlay,
+            commands::get_keybinds,
+            commands::set_keybinds,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FloatPlay desktop application");

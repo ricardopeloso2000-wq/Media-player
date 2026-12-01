@@ -215,9 +215,9 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     // Yield a microtask tick so all parallel calls inside initTauri() have started
     await Promise.resolve();
 
-    // All 6 listeners + get_playback_state + get_bookmarks must be dispatched in parallel before any resolve
-    assert.equal(listenedEvents.length, 6);
-    assert.deepEqual(invokedCommands, ['get_playback_state', 'get_bookmarks']);
+    // All 7 listeners + get_playback_state + get_bookmarks + get_keybinds must be dispatched in parallel before any resolve
+    assert.equal(listenedEvents.length, 7);
+    assert.deepEqual(invokedCommands, ['get_playback_state', 'get_bookmarks', 'get_keybinds']);
     assert.equal(invokedCommands.includes('list_game_processes'), false);
 
     // Resolve all pending startup promises
@@ -238,6 +238,7 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     assert.deepEqual(invokedCommands, [
       'get_playback_state',
       'get_bookmarks',
+      'get_keybinds',
       'list_game_processes',
     ]);
     while (deferredResolvers.length > 0) {

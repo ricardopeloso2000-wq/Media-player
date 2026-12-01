@@ -74,3 +74,19 @@ export function extractDirectVideoSrc(video: HTMLVideoElement): string | undefin
   }
   return undefined;
 }
+
+export interface PipConfigurableVideo {
+  disablePictureInPicture?: boolean;
+  hasAttribute?: (name: string) => boolean;
+  setAttribute?: (name: string, value: string) => void;
+}
+
+/** Disables the browser's built-in Picture-in-Picture option on a `<video>` element. */
+export function disableNativePictureInPicture(video: PipConfigurableVideo): void {
+  if (!video.disablePictureInPicture) {
+    video.disablePictureInPicture = true;
+  }
+  if (typeof video.setAttribute === 'function' && !video.hasAttribute?.('disablepictureinpicture')) {
+    video.setAttribute('disablepictureinpicture', '');
+  }
+}

@@ -28,6 +28,7 @@ import {
 } from '@floatplay/protocol';
 import { EdgeGestureZone } from '../components/EdgeGestureZone.tsx';
 import { TimelineScrubber } from '../components/TimelineScrubber.tsx';
+import { matchesKeyCombo } from '../lib/keybinds.ts';
 
 const CommandPalette = lazy(() =>
   import('../components/CommandPalette.tsx').then((m) => ({
@@ -61,7 +62,7 @@ export function PlayerOverlay({
   snapshot,
   onOpenInspectorTab,
 }: PlayerOverlayProps) {
-  const { state, games, alwaysOnTop, inspectorOpen, authPrompt, undoSkipToast } =
+  const { state, games, alwaysOnTop, inspectorOpen, authPrompt, undoSkipToast, keybinds } =
     snapshot;
   const mods = state.modifiers;
   const inTauri = isTauriRuntime();
@@ -165,7 +166,7 @@ export function PlayerOverlay({
   // Global hotkeys inside Overlay
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      if (matchesKeyCombo(event, keybinds.commandPalette)) {
         event.preventDefault();
         registerActivity();
         setContextMenu(null);
@@ -192,55 +193,67 @@ export function PlayerOverlay({
         return;
       }
 
-      if (event.key === 'ArrowLeft') {
+      if (matchesKeyCombo(event, keybinds.playPause)) {
         event.preventDefault();
         registerActivity();
-        void bridge.seek(event.shiftKey ? -30 : -5, true);
-      } else if (event.key === 'ArrowRight') {
+        void bridge.togglePause();
+      } else if (matchesKeyCombo(event, keybinds.seekBackLarge)) {
         event.preventDefault();
         registerActivity();
-        void bridge.seek(event.shiftKey ? 30 : 5, true);
-      } else if (event.key === 'ArrowUp') {
+        void bridge.seek(-30, true);
+      } else if (matchesKeyCombo(event, keybinds.seekForwardLarge)) {
+        event.preventDefault();
+        registerActivity();
+        void bridge.seek(30, true);
+      } else if (matchesKeyCombo(event, keybinds.seekBack)) {
+        event.preventDefault();
+        registerActivity();
+        void bridge.seek(-5, true);
+      } else if (matchesKeyCombo(event, keybinds.seekForward)) {
+        event.preventDefault();
+        registerActivity();
+        void bridge.seek(5, true);
+      } else if (matchesKeyCombo(event, keybinds.volumeUp)) {
         event.preventDefault();
         registerActivity();
         void bridge.setModifiers({
           audio: { volume: Math.min(300, mods.audio.volume + 5) },
         });
-      } else if (event.key === 'ArrowDown') {
+      } else if (matchesKeyCombo(event, keybinds.volumeDown)) {
         event.preventDefault();
         registerActivity();
         void bridge.setModifiers({
           audio: { volume: Math.max(0, mods.audio.volume - 5) },
         });
-      } else if (event.key === ',' || event.key === '<') {
+      } else if (matchesKeyCombo(event, keybinds.frameBack)) {
         event.preventDefault();
         registerActivity();
         void bridge.frameStep('backward');
-      } else if (event.key === '.' || event.key === '>') {
+      } else if (matchesKeyCombo(event, keybinds.frameForward)) {
         event.preventDefault();
         registerActivity();
         void bridge.frameStep('forward');
-      } else if (event.key === '[') {
+      } else if (matchesKeyCombo(event, keybinds.speedDown)) {
         event.preventDefault();
         registerActivity();
         void bridge.setModifiers({
           speed: Math.max(0.1, Number((mods.speed - 0.1).toFixed(2))),
         });
-      } else if (event.key === ']') {
+      } else if (matchesKeyCombo(event, keybinds.speedUp)) {
         event.preventDefault();
         registerActivity();
         void bridge.setModifiers({
           speed: Math.min(8.0, Number((mods.speed + 0.1).toFixed(2))),
         });
-      } else if (event.key.toLowerCase() === 'm') {
+      } else if (matchesKeyCombo(event, keybinds.mute)) {
         event.preventDefault();
         registerActivity();
         void bridge.toggleMute();
-      } else if (event.key.toLowerCase() === 'i') {
+      } else if (matchesKeyCombo(event, keybinds.inspector)) {
         event.preventDefault();
         registerActivity();
         void bridge.toggleInspector();
-      } else if (event.key.toLowerCase() === 'f') {
+      } else if (matchesKeyCombo(event, keybinds.fullscreen)) {
         event.preventDefault();
         registerActivity();
         void bridge.setWindowMode(
@@ -254,6 +267,7 @@ export function PlayerOverlay({
   }, [
     bridge,
     contextMenu,
+    keybinds,
     mods.audio.volume,
     mods.speed,
     openCommandPalette,
