@@ -11,7 +11,15 @@ permissions:
 
 jobs:
   release-windows:
-    name: Build Windows Installers & Extension Bundle
+    name: Build Windows Installers (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          - arch: x86
+            target: i686-pc-windows-msvc
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -29,6 +37,8 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -41,36 +51,12 @@ jobs:
           pnpm -r typecheck
           pnpm -r test
 
-      - name: Build Web SDK and MV3 Browser Extension
-        run: |
-          pnpm --filter @floatplay/protocol --if-present build
-          pnpm --filter @floatplay/web-sdk --if-present build
-          pnpm --filter @floatplay/browser-extension --if-present build
-
-      - name: Package MV3 Browser Extension zips (Chrome & Firefox)
-        shell: pwsh
-        run: |
-          $stageDir = Join-Path $PWD "release-assets"
-          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
-          $extDist = Join-Path $PWD "apps\browser-extension\dist"
-          if (Test-Path -LiteralPath $extDist) {
-            $zipPath = Join-Path $stageDir "floatplay-browser-extension-chrome-mv3.zip"
-            Compress-Archive -Path "$extDist\*" -DestinationPath $zipPath -Force
-            Write-Host "Packaged Chrome MV3 extension archive at $zipPath"
-          }
-          $extFirefoxDist = Join-Path $PWD "apps\browser-extension\dist-firefox"
-          if (Test-Path -LiteralPath $extFirefoxDist) {
-            $ffZipPath = Join-Path $stageDir "floatplay-browser-extension-firefox-mv3.zip"
-            Compress-Archive -Path "$extFirefoxDist\*" -DestinationPath $ffZipPath -Force
-            Write-Host "Packaged Firefox MV3 extension archive at $ffZipPath"
-          }
-
-      - name: Download libmpv-2.dll and verify GLSL shaders
+      - name: Download libmpv-2.dll (${{ matrix.arch }}) and verify GLSL shaders
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/setup-mpv-windows.ps1 -OutDir apps/desktop/src-tauri/resources
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/setup-mpv-windows.ps1 -Arch ${{ matrix.arch }} -OutDir apps/desktop/src-tauri/resources -Force
           $dllPath = "apps\desktop\src-tauri\resources\libmpv-2.dll"
           if (-not (Test-Path -LiteralPath $dllPath)) {
             throw "libmpv-2.dll missing at $dllPath"
@@ -91,23 +77,27 @@ jobs:
           projectPath: apps/desktop
           tagName: ${{ github.ref_name }}
           releaseName: "FloatPlay ${{ github.ref_name }}"
-          releaseBody: "Windows installers bundling libmpv-2.dll, GLSL shaders, and the MV3 browser extension."
+          releaseBody: "Cross-platform FloatPlay desktop installers (Windows x64/x86, macOS Apple Silicon/Intel, Linux .deb/.rpm/.AppImage) and MV3 browser companion extensions (Chrome .zip, Firefox .zip & .xpi)."
           releaseDraft: false
           prerelease: false
           updaterJsonPreferNsis: true
-          args: --bundles msi,nsis
+          args: --target ${{ matrix.target }} --bundles msi,nsis
 
       - name: Build Windows Tauri installers (manual workflow dispatch)
         if: "!startsWith(github.ref, 'refs/tags/v')"
-        run: pnpm --filter @floatplay/desktop exec tauri build --bundles msi,nsis
+        run: pnpm --filter @floatplay/desktop exec tauri build --target ${{ matrix.target }} --bundles msi,nsis
 
-      - name: Stage release bundle outputs
+      - name: Stage Windows installer outputs
         shell: pwsh
         run: |
           $stageDir = Join-Path $PWD "release-assets"
           New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
-          Copy-Item -Path "apps\desktop\src-tauri\resources\libmpv-2.dll" -Destination $stageDir -Force
-          foreach ($bundleRoot in @("target\release\bundle", "apps\desktop\src-tauri\target\release\bundle")) {
+          foreach ($bundleRoot in @(
+            "target\${{ matrix.target }}\release\bundle",
+            "apps\desktop\src-tauri\target\${{ matrix.target }}\release\bundle",
+            "target\release\bundle",
+            "apps\desktop\src-tauri\target\release\bundle"
+          )) {
             if (Test-Path -LiteralPath $bundleRoot) {
               Get-ChildItem -Path $bundleRoot -Include "*.msi","*-setup.exe" -Recurse -File | ForEach-Object {
                 Copy-Item -LiteralPath $_.FullName -Destination $stageDir -Force
@@ -116,21 +106,61 @@ jobs:
           }
           Get-ChildItem -Path $stageDir -File
 
-      - name: Attach MV3 extension archives to GitHub Release
+      - name: Upload Windows installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: floatplay-windows-${{ matrix.arch }}-installers
+          path: release-assets/
+
+  release-extensions:
+    name: Package Browser Extensions (Chrome .zip, Firefox .zip & .xpi)
+    needs: [release-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install workspace dependencies
+        run: pnpm install
+
+      - name: Build Protocol, Web SDK, and MV3 Browser Extension
+        run: |
+          pnpm --filter @floatplay/protocol --if-present build
+          pnpm --filter @floatplay/web-sdk --if-present build
+          pnpm --filter @floatplay/browser-extension --if-present build
+
+      - name: Package Chrome .zip, Firefox .zip, and Firefox .xpi
+        run: |
+          mkdir -p release-extensions
+          (cd apps/browser-extension/dist && zip -r ../../../release-extensions/floatplay-browser-extension-chrome-mv3.zip .)
+          (cd apps/browser-extension/dist-firefox && zip -r ../../../release-extensions/floatplay-browser-extension-firefox-mv3.zip .)
+          cp release-extensions/floatplay-browser-extension-firefox-mv3.zip release-extensions/floatplay-browser-extension-firefox-mv3.xpi
+          ls -la release-extensions
+
+      - name: Attach MV3 extension packages to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          foreach ($name in @("floatplay-browser-extension-chrome-mv3.zip", "floatplay-browser-extension-firefox-mv3.zip")) {
-            $zipPath = Join-Path "release-assets" $name
-            if (Test-Path -LiteralPath $zipPath) {
-              gh release upload "${{ github.ref_name }}" $zipPath --clobber
-            }
-          }
+          for asset in \
+            release-extensions/floatplay-browser-extension-chrome-mv3.zip \
+            release-extensions/floatplay-browser-extension-firefox-mv3.zip \
+            release-extensions/floatplay-browser-extension-firefox-mv3.xpi; do
+            gh release upload "${{ github.ref_name }}" "$asset" --clobber
+          done
 
-      - name: Upload build artifacts
+      - name: Upload browser extension artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: floatplay-windows-release-assets
-          path: release-assets/
+          name: floatplay-browser-extensions
+          path: release-extensions/

@@ -3,11 +3,14 @@
     Downloads and extracts libmpv-2.dll (and optionally yt-dlp.exe) for FloatPlay on Windows.
 
 .DESCRIPTION
-    Fetches the latest x86_64 mpv-dev archive from shinchiro/mpv-winbuild-cmake,
+    Fetches the latest x86_64 or i686 mpv-dev archive from shinchiro/mpv-winbuild-cmake,
     extracts libmpv-2.dll into the target resource directory (default:
     apps/desktop/src-tauri/resources), verifies its PE header (and SHA-256 when
     provided by the GitHub release asset metadata), and optionally downloads
-    yt-dlp.exe with SHA2-256SUMS verification.
+    yt-dlp.exe (or yt-dlp_x86.exe for x86) with SHA2-256SUMS verification.
+
+.PARAMETER Arch
+    Target Windows architecture: "x64" (default, x86_64) or "x86" (i686).
 
 .PARAMETER OutDir
     Destination directory for libmpv-2.dll (and yt-dlp.exe when -IncludeYtDlp is set).
@@ -27,6 +30,8 @@
 #>
 [CmdletBinding()]
 param(
+    [ValidateSet("x64", "x86")]
+    [string]$Arch = "x64",
     [string]$OutDir = "",
     [string]$MpvReleaseTag = "latest",
     [switch]$IncludeYtDlp,
@@ -142,6 +147,7 @@ function Install-LibMpv {
     param(
         [Parameter(Mandatory = $true)][string]$TargetDir,
         [Parameter(Mandatory = $true)][string]$ReleaseTag,
+        [Parameter(Mandatory = $true)][string]$TargetArch,
         [Parameter(Mandatory = $true)][bool]$Overwrite
     )
 
@@ -152,6 +158,7 @@ function Install-LibMpv {
         return
     }
 
+    $mpvArchPrefix = if ($TargetArch -eq "x86") { "i686" } else { "x86_64" }
     $sevenZip = Find-SevenZipExecutable
     $apiUrl = if ($ReleaseTag -eq "latest") {
         "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest"
@@ -160,16 +167,18 @@ function Install-LibMpv {
     }
 
     $release = Invoke-RestMethod -Uri $apiUrl -Headers (Get-GitHubApiHeaders) -UseBasicParsing
+    $datedPattern = "^mpv-dev-$mpvArchPrefix-\d+.*\.7z$"
+    $fallbackPattern = "^mpv-dev-$mpvArchPrefix.*\.7z$"
     $asset = $release.assets |
-        Where-Object { $_.name -match '^mpv-dev-x86_64-\d+.*\.7z$' } |
+        Where-Object { $_.name -match $datedPattern } |
         Select-Object -First 1
     if ($null -eq $asset) {
         $asset = $release.assets |
-            Where-Object { $_.name -match '^mpv-dev-x86_64.*\.7z$' } |
+            Where-Object { $_.name -match $fallbackPattern } |
             Select-Object -First 1
     }
     if ($null -eq $asset) {
-        throw "Could not find an mpv-dev-x86_64 .7z asset in shinchiro/mpv-winbuild-cmake release '$($release.tag_name)'."
+        throw "Could not find an mpv-dev-$mpvArchPrefix .7z asset in shinchiro/mpv-winbuild-cmake release '$($release.tag_name)'."
     }
 
     $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("floatplay-mpv-" + [guid]::NewGuid().ToString("N"))
@@ -194,7 +203,7 @@ function Install-LibMpv {
 
         Assert-ValidPeBinary -FilePath $foundDll.FullName
         Copy-Item -LiteralPath $foundDll.FullName -Destination $destDll -Force
-        Write-Host "Installed libmpv-2.dll ($($release.tag_name)) to '$destDll'."
+        Write-Host "Installed libmpv-2.dll ($mpvArchPrefix, $($release.tag_name)) to '$destDll'."
     } finally {
         if (Test-Path -LiteralPath $tempDir) {
             Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -206,6 +215,7 @@ function Install-YtDlp {
     param(
         [Parameter(Mandatory = $true)][string]$TargetDir,
         [Parameter(Mandatory = $true)][string]$ReleaseTag,
+        [Parameter(Mandatory = $true)][string]$TargetArch,
         [Parameter(Mandatory = $true)][bool]$Overwrite
     )
 
@@ -216,6 +226,8 @@ function Install-YtDlp {
         return
     }
 
+    $assetName = if ($TargetArch -eq "x86") { "yt-dlp_x86.exe" } else { "yt-dlp.exe" }
+    $escapedAssetName = [regex]::Escape($assetName)
     $apiUrl = if ($ReleaseTag -eq "latest") {
         "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
     } else {
@@ -223,38 +235,38 @@ function Install-YtDlp {
     }
 
     $release = Invoke-RestMethod -Uri $apiUrl -Headers (Get-GitHubApiHeaders) -UseBasicParsing
-    $exeAsset = $release.assets | Where-Object { $_.name -eq "yt-dlp.exe" } | Select-Object -First 1
+    $exeAsset = $release.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
     $sumsAsset = $release.assets | Where-Object { $_.name -eq "SHA2-256SUMS" } | Select-Object -First 1
     if ($null -eq $exeAsset) {
-        throw "Could not find yt-dlp.exe in yt-dlp release '$($release.tag_name)'."
+        throw "Could not find $assetName in yt-dlp release '$($release.tag_name)'."
     }
 
     $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("floatplay-ytdlp-" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
     try {
-        $tmpExe = Join-Path $tempDir "yt-dlp.exe"
+        $tmpExe = Join-Path $tempDir $assetName
         Invoke-DownloadFile -Uri $exeAsset.browser_download_url -Destination $tmpExe
         Assert-ValidPeBinary -FilePath $tmpExe
 
         if ($null -ne $sumsAsset) {
             $sumsPath = Join-Path $tempDir "SHA2-256SUMS"
             Invoke-DownloadFile -Uri $sumsAsset.browser_download_url -Destination $sumsPath
-            $sumLine = Get-Content -LiteralPath $sumsPath | Where-Object { $_ -match '\s+\*?yt-dlp\.exe$' } | Select-Object -First 1
-            if ($null -eq $sumLine -or $sumLine -notmatch '^([a-fA-F0-9]{64})\s+\*?yt-dlp\.exe$') {
-                throw "Could not locate yt-dlp.exe checksum entry in SHA2-256SUMS."
+            $sumLine = Get-Content -LiteralPath $sumsPath | Where-Object { $_ -match "\s+\*?$escapedAssetName$" } | Select-Object -First 1
+            if ($null -eq $sumLine -or $sumLine -notmatch "^([a-fA-F0-9]{64})\s+\*?$escapedAssetName$") {
+                throw "Could not locate $assetName checksum entry in SHA2-256SUMS."
             }
             $expected = $Matches[1].ToLowerInvariant()
             $actual = (Get-FileHash -LiteralPath $tmpExe -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actual -ne $expected) {
-                throw "SHA-256 mismatch for yt-dlp.exe. Expected $expected, got $actual."
+                throw "SHA-256 mismatch for $assetName. Expected $expected, got $actual."
             }
-            Write-Host "Verified SHA-256 checksum ($expected) for yt-dlp.exe."
+            Write-Host "Verified SHA-256 checksum ($expected) for $assetName."
         } else {
             Assert-AssetDigestIfPresent -Asset $exeAsset -FilePath $tmpExe
         }
 
         Copy-Item -LiteralPath $tmpExe -Destination $destExe -Force
-        Write-Host "Installed yt-dlp.exe ($($release.tag_name)) to '$destExe'."
+        Write-Host "Installed $assetName ($($release.tag_name)) to '$destExe'."
     } finally {
         if (Test-Path -LiteralPath $tempDir) {
             Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -264,7 +276,7 @@ function Install-YtDlp {
 
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
-Install-LibMpv -TargetDir $OutDir -ReleaseTag $MpvReleaseTag -Overwrite ([bool]$Force)
+Install-LibMpv -TargetDir $OutDir -ReleaseTag $MpvReleaseTag -TargetArch $Arch -Overwrite ([bool]$Force)
 if ($IncludeYtDlp) {
-    Install-YtDlp -TargetDir $OutDir -ReleaseTag $YtDlpReleaseTag -Overwrite ([bool]$Force)
+    Install-YtDlp -TargetDir $OutDir -ReleaseTag $YtDlpReleaseTag -TargetArch $Arch -Overwrite ([bool]$Force)
 }

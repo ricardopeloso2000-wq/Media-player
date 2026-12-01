@@ -54,7 +54,7 @@ jobs:
       - name: Bundle libmpv.2.dylib and dependencies
         run: bash scripts/setup-mpv-macos.sh
 
-      - name: Build and release macOS .dmg & .app
+      - name: Build and release macOS .dmg
         if: startsWith(github.ref, 'refs/tags/v')
         uses: tauri-apps/tauri-action@v0
         env:
@@ -69,21 +69,21 @@ jobs:
           projectPath: apps/desktop
           tagName: ${{ github.ref_name }}
           releaseName: "FloatPlay ${{ github.ref_name }}"
-          releaseBody: "macOS installers bundling libmpv.2.dylib and GLSL shaders."
+          releaseBody: "macOS .dmg installers bundling libmpv.2.dylib and GLSL shaders."
           releaseDraft: false
           prerelease: false
-          args: --target ${{ matrix.target }} --config apps/desktop/src-tauri/tauri.macos.conf.json
+          args: --target ${{ matrix.target }} --bundles dmg --config apps/desktop/src-tauri/tauri.macos.conf.json
 
-      - name: Build macOS .dmg & .app (manual workflow dispatch)
+      - name: Build macOS .dmg (manual workflow dispatch)
         if: "!startsWith(github.ref, 'refs/tags/v')"
-        run: pnpm --filter @floatplay/desktop exec tauri build --target ${{ matrix.target }} --config apps/desktop/src-tauri/tauri.macos.conf.json
+        run: pnpm --filter @floatplay/desktop exec tauri build --target ${{ matrix.target }} --bundles dmg --config apps/desktop/src-tauri/tauri.macos.conf.json
 
       - name: Stage release bundle outputs
         run: |
           mkdir -p release-assets
           for root in "target/${{ matrix.target }}/release/bundle" "apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle"; do
             if [ -d "$root" ]; then
-              find "$root" -type f \( -name "*.dmg" -o -name "*.app.tar.gz" \) -exec cp -f {} release-assets/ \;
+              find "$root" -type f -name "*.dmg" -exec cp -f {} release-assets/ \;
             fi
           done
           ls -la release-assets
