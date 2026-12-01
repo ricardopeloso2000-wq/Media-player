@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+description = "FloatPlay Tauri v2 desktop host"
+
+[lib]
+name = "floatplay_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build.workspace = true
 
 [dependencies]
 mpv-bridge.workspace = true
@@ -12,8 +20,20 @@ overlay-win32.workspace = true
 local-rpc.workspace = true
 
 anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
+
+tauri.workspace = true
+tauri-plugin-deep-link.workspace = true
+tauri-plugin-global-shortcut.workspace = true
+tauri-plugin-single-instance.workspace = true
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

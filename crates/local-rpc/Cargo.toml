@@ -9,7 +9,7 @@ authors.workspace = true
 media-intel.workspace = true
 mpv-bridge.workspace = true
 
-anyhow.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
 reqwest.workspace = true

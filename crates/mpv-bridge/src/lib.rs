@@ -1,16 +1,637 @@
-//! Dynamic `libmpv` FFI bridge and real-time video/audio filter graph management.
+//! Dynamic `libmpv` FFI bridge, filter graph builders, and async playback engine.
+
+pub mod engine;
+pub mod ffi;
+pub mod filters;
+pub mod types;
+
+pub use engine::{
+    parse_mpv_chapter_list, parse_mpv_track_list, LibMpvConfig, LibMpvEngine, MediaEngine,
+    MockCommand, MockMpvEngine,
+};
+pub use ffi::{
+    build_discovery_candidates, platform_library_filenames, MpvContext, MpvLibrary,
+    MpvPropertyValue, RawMpvEvent,
+};
+pub use filters::{
+    build_crop_filter_command, build_cropdetect_attach_command, build_cropdetect_remove_command,
+    build_deband_filter_command, build_eq_filter_command, build_flip_filter_command,
+    build_init_options, build_init_options_for_platform, build_modifier_ops,
+    build_night_mode_filter_command, build_pitch_filter_command, build_shader_command,
+    build_sharpen_filter_command, build_silence_filter_command, compute_cursor_focal_zoom_pan,
+    escape_mpv_list_item, parse_cropdetect_metadata_json, resolve_shader_paths,
+    translate_http_headers, translate_payload_headers, MpvOp, TranslatedHeaders,
+};
+pub use types::{
+    AbLoopState, AudioSettings, ChapterInfo, ColorSettings, CropRect, CropSetting, EngineError,
+    EngineEvent, EqBandsDb, FrameStepDirection, GameProcessInfo, GraphicsApi, OpenMediaPayload,
+    PartialAudioSettings, PartialColorSettings, PartialSilenceSkipConfig, PartialVideoModifiers,
+    PitchCorrectionMode, PlaybackState, ShaderPreset, SilenceSkipConfig, SkipSegment,
+    SkipSegmentActionType, SkipSegmentCategory, SkipSegmentSource, SubtitleInput, SubtitleSource,
+    TrackInfo, TrackType, VideoModifiers, WindowMode, EQ_BAND_FREQUENCIES_HZ, OPACITY_MAX,
+    OPACITY_MIN, SPEED_MAX, SPEED_MIN, VOLUME_MAX, VOLUME_MIN,
+};
 
 /// Returns the crate identifier for workspace wiring checks.
+#[must_use]
 pub fn crate_name() -> &'static str {
     "mpv-bridge"
 }
 
 #[cfg(test)]
 mod tests {
-    use super::crate_name;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::*;
 
     #[test]
-    fn stub_exposes_crate_name() {
+    fn exposes_crate_name() {
         assert_eq!(crate_name(), "mpv-bridge");
+    }
+
+    #[test]
+    fn enum_json_encodings_match_ts_protocol() {
+        assert_eq!(
+            serde_json::to_string(&WindowMode::Overlay).unwrap(),
+            "\"overlay\""
+        );
+        assert_eq!(
+            serde_json::to_string(&WindowMode::GameHook).unwrap(),
+            "\"game_hook\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PitchCorrectionMode::Scaletempo2).unwrap(),
+            "\"scaletempo2\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PitchCorrectionMode::Rubberband).unwrap(),
+            "\"rubberband\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ShaderPreset::Anime4kFast).unwrap(),
+            "\"anime4k-fast\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ShaderPreset::Anime4kHq).unwrap(),
+            "\"anime4k-hq\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ShaderPreset::Fsrcnnx).unwrap(),
+            "\"fsrcnnx\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SkipSegmentCategory::MusicOfftopic).unwrap(),
+            "\"music_offtopic\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SkipSegmentSource::Sponsorblock).unwrap(),
+            "\"sponsorblock\""
+        );
+    }
+
+    #[test]
+    fn crop_setting_and_playback_state_serde_roundtrip() {
+        let auto_json = serde_json::to_string(&CropSetting::Auto).unwrap();
+        assert_eq!(auto_json, "\"auto\"");
+        assert_eq!(
+            serde_json::from_str::<CropSetting>(&auto_json).unwrap(),
+            CropSetting::Auto
+        );
+
+        let rect = CropSetting::Rect(CropRect {
+            w: 1920,
+            h: 800,
+            x: 0,
+            y: 140,
+        });
+        let rect_json = serde_json::to_string(&rect).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CropSetting>(&rect_json).unwrap(),
+            rect
+        );
+
+        let state = PlaybackState::default();
+        let val = serde_json::to_value(&state).unwrap();
+        assert_eq!(val["idle"], true);
+        assert!(val["media"].is_null());
+        assert!(val["attachedGame"].is_null());
+        assert!(val["error"].is_null());
+        assert_eq!(val["windowMode"], "overlay");
+        assert_eq!(val["abLoop"]["enabled"], false);
+        assert!(val["abLoop"]["aSec"].is_null());
+        assert_eq!(val["modifiers"]["aspectOverride"], "auto");
+        assert!(val["modifiers"].get("crop").is_none());
+
+        let roundtrip: PlaybackState = serde_json::from_value(val).unwrap();
+        assert_eq!(roundtrip, state);
+    }
+
+    #[test]
+    fn engine_event_tagged_camel_case_serialization() {
+        let ev = EngineEvent::TimePos {
+            time_pos_sec: 42.5,
+            duration_sec: Some(120.0),
+        };
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["type"], "timePos");
+        assert_eq!(v["timePosSec"], 42.5);
+        assert_eq!(v["durationSec"], 120.0);
+
+        let closed = EngineEvent::Closed {
+            last_time_pos_sec: 99.0,
+            url: None,
+        };
+        let cv = serde_json::to_value(&closed).unwrap();
+        assert_eq!(cv["type"], "closed");
+        assert_eq!(cv["lastTimePosSec"], 99.0);
+        assert!(cv.get("url").is_none());
+    }
+
+    #[test]
+    fn video_modifiers_merge_and_clamp() {
+        let base = VideoModifiers::default();
+        let patch = PartialVideoModifiers {
+            speed: Some(15.0),
+            rotate_deg: Some(-90.0),
+            color: Some(PartialColorSettings {
+                contrast: Some(250.0),
+                ..Default::default()
+            }),
+            audio: Some(PartialAudioSettings {
+                volume: Some(450.0),
+                night_mode: Some(true),
+                eq_bands_db: Some([-40.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 35.0]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let clamped = base.merge(&patch).clamp();
+        assert!((clamped.speed - SPEED_MAX).abs() < f64::EPSILON);
+        assert!((clamped.rotate_deg - 270.0).abs() < f64::EPSILON);
+        assert!((clamped.color.contrast - 100.0).abs() < f64::EPSILON);
+        assert!(clamped.color.brightness.abs() < f64::EPSILON);
+        assert!((clamped.audio.volume - VOLUME_MAX).abs() < f64::EPSILON);
+        assert!(clamped.audio.night_mode);
+        assert!((clamped.audio.eq_bands_db[0] - (-24.0)).abs() < f64::EPSILON);
+        assert!((clamped.audio.eq_bands_db[1] - 6.0).abs() < f64::EPSILON);
+        assert!((clamped.audio.eq_bands_db[9] - 24.0).abs() < f64::EPSILON);
+
+        let wrapped = VideoModifiers {
+            rotate_deg: 450.0,
+            speed: f64::NAN,
+            ..Default::default()
+        }
+        .clamp();
+        assert!((wrapped.rotate_deg - 90.0).abs() < f64::EPSILON);
+        assert!((wrapped.speed - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn ffi_discovery_handles_absent_library_without_panicking() {
+        let fake_dir = std::env::temp_dir().join("floatplay-nonexistent-mpv-dir");
+        let candidates = build_discovery_candidates(std::slice::from_ref(&fake_dir));
+        let expected_name = platform_library_filenames()[0];
+        assert!(candidates
+            .iter()
+            .any(|p| p == &fake_dir.join(expected_name)));
+
+        let err = MpvLibrary::discover_and_load(&[fake_dir]).unwrap_err();
+        match err {
+            EngineError::LibraryNotFound { searched } => assert!(!searched.is_empty()),
+            other => panic!("expected LibraryNotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn init_options_include_windows_d3d11_and_embedding() {
+        let win_opts = build_init_options_for_platform(Some(0x1234), true);
+        assert!(win_opts.contains(&("wid", "4660".to_string())));
+        assert!(win_opts.contains(&("vo", "gpu-next".to_string())));
+        assert!(win_opts.contains(&("gpu-api", "d3d11".to_string())));
+        assert!(win_opts.contains(&("hwdec", "auto-safe".to_string())));
+        assert!(win_opts.contains(&("keep-open", "yes".to_string())));
+        assert!(win_opts.contains(&("volume-max", "300".to_string())));
+        assert!(win_opts.contains(&("sub-ass-override", "scale".to_string())));
+
+        let linux_opts = build_init_options_for_platform(None, false);
+        assert!(!linux_opts.iter().any(|(k, _)| *k == "wid"));
+        assert!(!linux_opts.iter().any(|(k, _)| *k == "gpu-api"));
+    }
+
+    #[test]
+    fn http_headers_translate_and_escape_commas_quotes() {
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Referer".to_string(),
+            "https://web.stremio.com/\r\nX-Inject: evil".to_string(),
+        );
+        headers.insert("User-Agent".to_string(), "FloatPlay/1.0".to_string());
+        headers.insert("Cookie".to_string(), "a=\"1,2\"; b=3".to_string());
+        headers.insert("Authorization".to_string(), "Bearer tok".to_string());
+
+        let translated = translate_http_headers(Some(&headers));
+        assert_eq!(
+            translated.referrer.as_deref(),
+            Some("https://web.stremio.com/X-Inject: evil")
+        );
+        assert_eq!(translated.user_agent.as_deref(), Some("FloatPlay/1.0"));
+        assert_eq!(translated.http_header_fields.len(), 2);
+
+        let formatted = translated.format_http_header_fields();
+        let expected_cookie = "Cookie: a=\"1,2\"; b=3";
+        assert!(formatted.contains(&format!("%{}%{expected_cookie}", expected_cookie.len())));
+        assert!(formatted.contains("Authorization: Bearer tok"));
+
+        let cleared_ops = translate_http_headers(None).to_mpv_ops();
+        assert_eq!(
+            cleared_ops,
+            vec![
+                MpvOp::SetPropertyString {
+                    name: "referrer".to_string(),
+                    value: String::new(),
+                },
+                MpvOp::SetPropertyString {
+                    name: "user-agent".to_string(),
+                    value: String::new(),
+                },
+                MpvOp::SetPropertyString {
+                    name: "http-header-fields".to_string(),
+                    value: String::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn labeled_filter_builders_generate_exact_commands() {
+        assert_eq!(
+            build_pitch_filter_command(PitchCorrectionMode::Scaletempo2),
+            vec![
+                "af",
+                "add",
+                "@pitch:scaletempo2=max-speed=8.0:min-speed=0.1",
+            ]
+        );
+        assert_eq!(
+            build_pitch_filter_command(PitchCorrectionMode::Rubberband),
+            vec!["af", "add", "@pitch:rubberband=pitch=quality"]
+        );
+
+        let silence_on = SilenceSkipConfig {
+            enabled: true,
+            threshold_db: -35.0,
+            min_silence_sec: 0.35,
+            skip_speed: 3.0,
+        };
+        assert_eq!(
+            build_silence_filter_command(&silence_on),
+            vec![
+                "af",
+                "add",
+                "@silence:lavfi=[silencedetect=n=-35.0dB:d=0.350]"
+            ]
+        );
+        assert_eq!(
+            build_silence_filter_command(&SilenceSkipConfig::default()),
+            vec!["af", "remove", "@silence"]
+        );
+
+        assert_eq!(
+            build_night_mode_filter_command(true),
+            vec![
+                "af",
+                "add",
+                "@nightmode:lavfi=[dynaudnorm=f=150:g=15:p=0.95]",
+            ]
+        );
+
+        let flat_eq = [0.0; 10];
+        assert_eq!(
+            build_eq_filter_command(&flat_eq),
+            vec!["af", "remove", "@eq"]
+        );
+
+        let boosted_eq = [6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -6.0];
+        let eq_cmd = build_eq_filter_command(&boosted_eq);
+        assert_eq!(eq_cmd[0], "af");
+        assert_eq!(eq_cmd[1], "add");
+        assert!(eq_cmd[2].starts_with("@eq:lavfi=[superequalizer=1b="));
+        assert!(eq_cmd[2].contains(":18b="));
+
+        assert_eq!(
+            build_sharpen_filter_command(1.5),
+            vec!["vf", "add", "@sharpen:lavfi=[unsharp=5:5:1.50:5:5:0.0]"]
+        );
+        assert_eq!(
+            build_deband_filter_command(true),
+            vec!["vf", "add", "@deband:lavfi=[deband]"]
+        );
+    }
+
+    #[test]
+    fn cropdetect_metadata_parser_handles_strings_and_numbers() {
+        let json_str = r#"{"lavfi.cropdetect.w":"1920","lavfi.cropdetect.h":"800","lavfi.cropdetect.x":"0","lavfi.cropdetect.y":"140"}"#;
+        let rect = parse_cropdetect_metadata_json(json_str).unwrap();
+        assert_eq!(
+            rect,
+            CropRect {
+                w: 1920,
+                h: 800,
+                x: 0,
+                y: 140,
+            }
+        );
+
+        let json_num = r#"{"lavfi.cropdetect.w":1280,"lavfi.cropdetect.h":720,"lavfi.cropdetect.x":0,"lavfi.cropdetect.y":0}"#;
+        assert_eq!(
+            parse_cropdetect_metadata_json(json_num).unwrap(),
+            CropRect {
+                w: 1280,
+                h: 720,
+                x: 0,
+                y: 0,
+            }
+        );
+
+        let zero = r#"{"lavfi.cropdetect.w":"0","lavfi.cropdetect.h":"720","lavfi.cropdetect.x":"0","lavfi.cropdetect.y":"0"}"#;
+        assert!(parse_cropdetect_metadata_json(zero).is_err());
+    }
+
+    #[test]
+    fn cursor_focal_zoom_pan_preserves_hovered_point() {
+        let (z1, px1, py1) = compute_cursor_focal_zoom_pan(0.0, 0.0, 0.0, 1.0, 0.75, 0.25);
+        assert!((z1 - 1.0).abs() < 1e-12);
+        assert!((px1 - (-0.125)).abs() < 1e-12);
+        assert!((py1 - 0.125).abs() < 1e-12);
+
+        // Verify the video point (vx = 0.25, vy = -0.25) remains at window offset (0.25, -0.25).
+        let wx = 2.0_f64.powf(z1) * (0.25 + px1);
+        let wy = 2.0_f64.powf(z1) * (-0.25 + py1);
+        assert!((wx - 0.25).abs() < 1e-12);
+        assert!((wy - (-0.25)).abs() < 1e-12);
+
+        // Zooming back out at the same cursor returns to (0, 0, 0).
+        let (z0, px0, py0) = compute_cursor_focal_zoom_pan(z1, px1, py1, 0.0, 0.75, 0.25);
+        assert!(z0.abs() < 1e-12);
+        assert!(px0.abs() < 1e-12);
+        assert!(py0.abs() < 1e-12);
+
+        // Center cursor leaves pan unchanged.
+        let (_, cpx, cpy) = compute_cursor_focal_zoom_pan(0.0, 0.2, -0.3, 2.0, 0.5, 0.5);
+        assert!((cpx - 0.2).abs() < 1e-12);
+        assert!((cpy - (-0.3)).abs() < 1e-12);
+
+        // Non-finite inputs clamp safely without NaN propagation.
+        let (zn, pxn, pyn) = compute_cursor_focal_zoom_pan(f64::NAN, 0.0, 0.0, 10.0, f64::NAN, 2.0);
+        assert!((zn - 5.0).abs() < 1e-12);
+        assert!(pxn.abs() < 1e-12);
+        assert!(pyn.is_finite());
+    }
+
+    #[test]
+    fn shader_path_resolution_supports_flat_and_nested_dirs() {
+        assert!(resolve_shader_paths(ShaderPreset::None, Path::new("/shaders")).is_empty());
+        assert_eq!(
+            build_shader_command(ShaderPreset::None, Path::new("/shaders")),
+            vec!["change-list", "glsl-shaders", "clr", ""]
+        );
+
+        let fsr_paths = resolve_shader_paths(ShaderPreset::Fsr, Path::new("/shaders"));
+        assert_eq!(fsr_paths, vec![PathBuf::from("/shaders/FSR.glsl")]);
+
+        let anime_hq = resolve_shader_paths(ShaderPreset::Anime4kHq, Path::new("/shaders"));
+        assert_eq!(anime_hq.len(), 6);
+
+        let temp_root = std::env::temp_dir().join("floatplay-shader-test");
+        let nested = temp_root.join("fsrcnnx");
+        let _ = fs::create_dir_all(&nested);
+        let shader_file = nested.join("FSRCNNX_x2_8-0-4-1.glsl");
+        let _ = fs::write(&shader_file, "// test shader");
+
+        let resolved = resolve_shader_paths(ShaderPreset::Fsrcnnx, &temp_root);
+        assert_eq!(resolved, vec![shader_file]);
+
+        let cmd = build_shader_command(ShaderPreset::Fsrcnnx, &temp_root);
+        assert_eq!(cmd[0], "change-list");
+        assert_eq!(cmd[1], "glsl-shaders");
+        assert_eq!(cmd[2], "set");
+        assert!(cmd[3].contains("FSRCNNX_x2_8-0-4-1.glsl"));
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn modifier_diffing_emits_only_changed_operations() {
+        let base = VideoModifiers::default();
+        let next = base.merge(&PartialVideoModifiers {
+            deband: Some(true),
+            audio: Some(PartialAudioSettings {
+                volume: Some(150.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        let ops = build_modifier_ops(Some(&base), &next, Some(Path::new("/shaders")));
+        assert_eq!(
+            ops,
+            vec![
+                MpvOp::Command(vec![
+                    "vf".to_string(),
+                    "add".to_string(),
+                    "@deband:lavfi=[deband]".to_string(),
+                ]),
+                MpvOp::SetPropertyF64 {
+                    name: "volume".to_string(),
+                    value: 150.0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_mpv_track_and_chapter_lists() {
+        let track_json = r#"[
+            {"id":1,"type":"video","demux-w":1920,"demux-h":1080,"codec":"hevc","selected":true},
+            {"id":2,"type":"audio","lang":"jpn","title":"Japanese 5.1","audio-channels":6,"demux-samplerate":48000,"selected":true,"default":true},
+            {"id":3,"type":"sub","lang":"eng","title":"English","external":true,"selected":false}
+        ]"#;
+        let tracks = parse_mpv_track_list(track_json).unwrap();
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[0].width, Some(1920));
+        assert_eq!(tracks[1].channels, Some(6));
+        assert_eq!(tracks[1].sample_rate_hz, Some(48000));
+        assert_eq!(tracks[2].external, Some(true));
+
+        let chapter_json = r#"[
+            {"title":"Opening","time":0.0},
+            {"title":"Episode","time":90.0}
+        ]"#;
+        let chapters = parse_mpv_chapter_list(chapter_json, Some(1440.0)).unwrap();
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].end_sec, Some(90.0));
+        assert_eq!(chapters[1].end_sec, Some(1440.0));
+    }
+
+    #[tokio::test]
+    async fn mock_engine_drives_full_playback_and_events_lifecycle() {
+        let engine = MockMpvEngine::new().with_shader_dir("/app/shaders");
+        let mut rx = engine.subscribe_events();
+
+        // Seeking while idle fails cleanly.
+        assert!(matches!(
+            engine.seek(10.0, false).await,
+            Err(EngineError::NoActiveMedia)
+        ));
+
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Referer".to_string(),
+            "https://web.stremio.com/".to_string(),
+        );
+        headers.insert("Cookie".to_string(), "a=1,b=2".to_string());
+
+        engine
+            .load_media(OpenMediaPayload {
+                url: "http://127.0.0.1:11470/hash/0".to_string(),
+                title: Some("Show S01E01".to_string()),
+                headers: Some(headers),
+                subtitles: Some(vec![SubtitleInput {
+                    url: "https://subs.example/en.srt".to_string(),
+                    lang: "eng".to_string(),
+                    label: "English".to_string(),
+                    is_default: Some(true),
+                    source: Some(SubtitleSource::Stremio),
+                }]),
+                start_time_sec: Some(45.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let state = engine.state().await;
+        assert!(!state.idle);
+        assert!((state.time_pos_sec - 45.0).abs() < f64::EPSILON);
+        assert_eq!(state.tracks.len(), 3);
+
+        // Apply modifiers and preserve base speed under Silence Skipper effective speed.
+        let mods = engine
+            .apply_modifiers(PartialVideoModifiers {
+                speed: Some(1.5),
+                crop: Some(CropSetting::Auto),
+                shader_preset: Some(ShaderPreset::Fsr),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!((mods.speed - 1.5).abs() < f64::EPSILON);
+        assert_eq!(
+            mods.crop,
+            Some(CropSetting::Rect(CropRect {
+                w: 1920,
+                h: 800,
+                x: 0,
+                y: 140,
+            }))
+        );
+
+        engine.set_effective_speed(3.0, true, false).await.unwrap();
+        let boosted = engine.state().await;
+        assert!((boosted.modifiers.speed - 1.5).abs() < f64::EPSILON);
+        assert!((boosted.effective_speed - 3.0).abs() < f64::EPSILON);
+        assert!(boosted.silence_active);
+
+        engine.set_speed(2.0).await.unwrap();
+        assert!((engine.state().await.modifiers.speed - 2.0).abs() < f64::EPSILON);
+
+        engine.set_zoom_pan(1.0, -0.125, 0.125).await.unwrap();
+        let zoomed = engine.state().await;
+        assert!((zoomed.modifiers.zoom - 1.0).abs() < f64::EPSILON);
+
+        engine
+            .add_subtitle(SubtitleInput {
+                url: "https://subs.example/es.srt".to_string(),
+                lang: "spa".to_string(),
+                label: "Spanish".to_string(),
+                is_default: Some(true),
+                source: Some(SubtitleSource::Opensubtitles),
+            })
+            .await
+            .unwrap();
+        assert_eq!(engine.state().await.tracks.len(), 4);
+
+        engine.select_track(TrackType::Sub, None).await.unwrap();
+        assert!(engine
+            .state()
+            .await
+            .tracks
+            .iter()
+            .filter(|t| t.track_type == TrackType::Sub)
+            .all(|t| !t.selected));
+
+        engine.simulate_time_pos(50.0, Some(1400.0));
+        engine.simulate_silence_log("[silencedetect @ 0x1] silence_start: 50.25");
+        engine.seek(12.5, true).await.unwrap();
+        assert!((engine.state().await.time_pos_sec - 62.5).abs() < f64::EPSILON);
+
+        assert!(engine.toggle_pause().await.unwrap());
+        assert!(!engine.toggle_pause().await.unwrap());
+
+        engine
+            .frame_step(FrameStepDirection::Forward)
+            .await
+            .unwrap();
+        assert!(engine.state().await.paused);
+
+        let cleared = engine.clear_crop().await.unwrap();
+        assert!(cleared.crop.is_none());
+
+        let reset = engine.reset_modifiers().await.unwrap();
+        assert!((reset.speed - 1.0).abs() < f64::EPSILON);
+
+        engine.set_mock_crop_result(Err("no black bars".to_string()));
+        assert!(matches!(
+            engine.detect_crop().await,
+            Err(EngineError::CropDetectFailed(_))
+        ));
+
+        engine.simulate_eof(None);
+        assert!(engine.state().await.eof_reached);
+
+        engine.close_media().await.unwrap();
+        assert!(engine.state().await.idle);
+
+        let mut saw_silence_log = false;
+        let mut saw_crop = false;
+        let mut saw_eof = false;
+        let mut saw_closed = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                EngineEvent::SilenceLog { text, .. } if text.contains("silence_start:") => {
+                    saw_silence_log = true;
+                }
+                EngineEvent::CropDetected { crop } if crop.h == 800 => {
+                    saw_crop = true;
+                }
+                EngineEvent::Eof { reason_error: None } => {
+                    saw_eof = true;
+                }
+                EngineEvent::Closed { url, .. }
+                    if url.as_deref() == Some("http://127.0.0.1:11470/hash/0") =>
+                {
+                    saw_closed = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_silence_log);
+        assert!(saw_crop);
+        assert!(saw_eof);
+        assert!(saw_closed);
+        assert!(!engine.command_history().is_empty());
+        assert!(!engine.mpv_ops_history().is_empty());
     }
 }

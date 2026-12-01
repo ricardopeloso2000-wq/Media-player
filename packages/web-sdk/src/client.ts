@@ -1,0 +1,1135 @@
+import {
+  FLOATPLAY_RPC_HTTP_URL,
+  FLOATPLAY_RPC_WS_URL,
+  OPACITY_MAX,
+  OPACITY_MIN,
+  buildPlayUri,
+  buildWakeUri,
+  isPlaybackState,
+  isSubtitleInput,
+  isTrackType,
+  isWindowMode,
+  validateOpenMediaPayload,
+  validatePartialVideoModifiers,
+  validateRpcEvent,
+  type OpenMediaPayload,
+  type PartialVideoModifiers,
+  type PlaybackState,
+  type RpcEvent,
+  type RpcRequest,
+  type SubtitleInput,
+  type TrackType,
+  type WindowMode,
+} from '@floatplay/protocol';
+
+const WS_READY_STATE_CONNECTING = 0;
+const WS_READY_STATE_OPEN = 1;
+
+const DEFAULT_CONNECT_TIMEOUT_MS = 3000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
+const DEFAULT_AVAILABILITY_TIMEOUT_MS = 1500;
+const DEFAULT_WAKE_TIMEOUT_MS = 8000;
+const DEFAULT_WAKE_RETRY_INTERVAL_MS = 250;
+const DEFAULT_TOKEN_STORAGE_KEY = 'floatplay:rpc-token';
+
+/** All typed events emitted by {@link FloatPlayClient}. */
+export type FloatPlayEventName =
+  | 'state'
+  | 'closed'
+  | 'timePos'
+  | 'paused'
+  | 'speed'
+  | 'tracksChanged'
+  | 'skipSegments'
+  | 'windowModeChanged'
+  | 'authRequired'
+  | 'authResult'
+  | 'error'
+  | 'ready';
+
+/** Event payload map keyed by event name, matching `@floatplay/protocol` `RpcEvent`. */
+export type FloatPlayEventMap = {
+  [K in FloatPlayEventName]: Extract<RpcEvent, { type: K }>;
+};
+
+export type FloatPlayEventListener<K extends FloatPlayEventName> = (
+  event: FloatPlayEventMap[K],
+) => void;
+
+export interface WebSocketMessageEventLike {
+  data: unknown;
+}
+
+export interface WebSocketCloseEventLike {
+  code?: number;
+  reason?: string;
+}
+
+/** Minimal WebSocket structural interface supporting browser WebSocket and test mocks. */
+export interface WebSocketLike {
+  readonly readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  onopen: ((event: unknown) => void) | null;
+  onclose: ((event: WebSocketCloseEventLike) => void) | null;
+  onerror: ((event: unknown) => void) | null;
+  onmessage: ((event: WebSocketMessageEventLike) => void) | null;
+}
+
+export type WebSocketConstructorLike = new (url: string) => WebSocketLike;
+export type WebSocketFactory = (url: string) => WebSocketLike;
+export type UriLauncher = (uri: string) => void | Promise<void>;
+
+export interface FloatPlayClientOptions {
+  /** Base HTTP URL for health and state endpoints. Defaults to `http://127.0.0.1:21470`. */
+  httpUrl?: string;
+  /** WebSocket endpoint URL. Defaults to `ws://127.0.0.1:21470/v1/ws`. */
+  wsUrl?: string;
+  /** Human-readable client identifier sent during `hello` handshake. */
+  clientName?: string;
+  /** Semantic client version sent during `hello` handshake. */
+  clientVersion?: string;
+  /** Caller origin string for third-party web origin approval. */
+  origin?: string;
+  /** Previously granted origin approval token. */
+  token?: string;
+  /** Whether approved tokens should be cached in `localStorage` when available. Defaults to `true`. */
+  persistToken?: boolean;
+  /** Storage key used when persisting origin tokens in `localStorage`. */
+  tokenStorageKey?: string;
+  /** Allow `file://` media URLs (disabled by default for web callers). */
+  allowFileUrl?: boolean;
+  /** Timeout for initial WebSocket handshake in milliseconds. */
+  connectTimeoutMs?: number;
+  /** Timeout for RPC request acknowledgements in milliseconds. */
+  requestTimeoutMs?: number;
+  /** Total time to wait for FloatPlay to start after triggering `floatplay://`. */
+  wakeTimeoutMs?: number;
+  /** Delay between WebSocket reconnect attempts while waking FloatPlay. */
+  wakeRetryIntervalMs?: number;
+  /** Custom `fetch` implementation (useful for Node/tests). */
+  fetch?: typeof globalThis.fetch;
+  /** Custom `WebSocket` constructor (useful for Node/tests). */
+  WebSocket?: WebSocketConstructorLike;
+  /** Custom `WebSocket` factory function (takes precedence over `WebSocket`). */
+  createWebSocket?: WebSocketFactory;
+  /** Custom `floatplay://` deep-link launcher callback. */
+  launchUri?: UriLauncher;
+}
+
+export interface OpenMediaOptions {
+  /** Whether `local-rpc` should resolve page URLs (e.g. YouTube) using `yt-dlp`. */
+  resolveWithYtdlp?: boolean;
+  /**
+   * Deep-link wake strategy if the FloatPlay player is not running yet:
+   * - `'play'` (default): launches `floatplay://play?...` and retries WS connection.
+   * - `'wake'`: launches `floatplay://wake`, retries WS connection, then sends `openMedia`.
+   * - `'none'`: disables `floatplay://` fallback and rejects if unreachable.
+   */
+  wakeFallback?: 'play' | 'wake' | 'none';
+  /** Overrides default wake timeout for this call (ms). */
+  wakeTimeoutMs?: number;
+  /** Overrides default wake retry interval for this call (ms). */
+  wakeRetryIntervalMs?: number;
+  /**
+   * When `wakeFallback === 'play'`, controls whether WS `openMedia` is also dispatched
+   * after reconnecting if the player does not already report playing this URL.
+   */
+  sendOpenAfterPlayUri?: boolean;
+}
+
+/** Typed RPC error thrown by {@link FloatPlayClient}. */
+export class FloatPlayError extends Error {
+  readonly code: string;
+  readonly requestId?: string;
+
+  constructor(code: string, message: string, requestId?: string) {
+    super(message);
+    this.name = 'FloatPlayError';
+    this.code = code;
+    if (requestId !== undefined) {
+      this.requestId = requestId;
+    }
+  }
+}
+
+interface PendingRequest<T = unknown> {
+  kind: 'ack' | 'state' | 'pong';
+  resolve: (value: T) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * Client for communicating with the FloatPlay desktop player over localhost HTTP/WebSocket RPC
+ * (`127.0.0.1:21470`) with automatic `floatplay://` URI wake-up fallback.
+ */
+export class FloatPlayClient {
+  private readonly httpUrl: string;
+  private readonly wsUrl: string;
+  private readonly clientName: string;
+  private readonly clientVersion: string;
+  private readonly origin?: string;
+  private readonly persistToken: boolean;
+  private readonly tokenStorageKey: string;
+  private readonly allowFileUrl: boolean;
+  private readonly connectTimeoutMs: number;
+  private readonly requestTimeoutMs: number;
+  private readonly wakeTimeoutMs: number;
+  private readonly wakeRetryIntervalMs: number;
+  private readonly fetchImpl?: typeof globalThis.fetch;
+  private readonly wsFactory: WebSocketFactory;
+  private readonly launchUriImpl?: UriLauncher;
+
+  private token?: string;
+  private ws: WebSocketLike | null = null;
+  private handshakeReady = false;
+  private connectPromise: Promise<void> | null = null;
+  private requestCounter = 0;
+  private cachedState: PlaybackState | null = null;
+  private readonly pending = new Map<string, PendingRequest>();
+  private readonly listeners = new Map<
+    FloatPlayEventName,
+    Set<(event: never) => void>
+  >();
+
+  constructor(options: FloatPlayClientOptions = {}) {
+    this.httpUrl = (options.httpUrl ?? FLOATPLAY_RPC_HTTP_URL).replace(/\/+$/, '');
+    this.wsUrl = options.wsUrl ?? FLOATPLAY_RPC_WS_URL;
+    this.clientName = options.clientName ?? '@floatplay/web-sdk';
+    this.clientVersion = options.clientVersion ?? '0.1.0';
+    this.origin = options.origin ?? detectDefaultOrigin();
+    this.persistToken = options.persistToken ?? true;
+    this.tokenStorageKey = options.tokenStorageKey ?? DEFAULT_TOKEN_STORAGE_KEY;
+    this.allowFileUrl = options.allowFileUrl ?? false;
+    this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.wakeTimeoutMs = options.wakeTimeoutMs ?? DEFAULT_WAKE_TIMEOUT_MS;
+    this.wakeRetryIntervalMs = options.wakeRetryIntervalMs ?? DEFAULT_WAKE_RETRY_INTERVAL_MS;
+    this.fetchImpl = options.fetch ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : undefined);
+    this.launchUriImpl = options.launchUri;
+
+    if (options.createWebSocket) {
+      this.wsFactory = options.createWebSocket;
+    } else if (options.WebSocket) {
+      const WsCtor = options.WebSocket;
+      this.wsFactory = (url: string) => new WsCtor(url);
+    } else {
+      this.wsFactory = (url: string) => {
+        if (typeof globalThis.WebSocket !== 'function') {
+          throw new FloatPlayError(
+            'WEBSOCKET_UNAVAILABLE',
+            'No WebSocket implementation available in this runtime',
+          );
+        }
+        return new globalThis.WebSocket(url) as unknown as WebSocketLike;
+      };
+    }
+
+    this.token = options.token ?? (this.persistToken ? readStoredToken(this.tokenStorageKey) : undefined);
+  }
+
+  /** Returns `true` if a WebSocket session is open and `hello`/`ready` handshake completed. */
+  isConnected(): boolean {
+    return (
+      this.ws !== null &&
+      this.ws.readyState === WS_READY_STATE_OPEN &&
+      this.handshakeReady
+    );
+  }
+
+  /** Returns the most recently observed `PlaybackState` snapshot, or `null` if unknown. */
+  getCachedState(): PlaybackState | null {
+    return this.cachedState;
+  }
+
+  /** Returns the currently stored origin approval token, if any. */
+  getToken(): string | undefined {
+    return this.token;
+  }
+
+  /** Probes `GET http://127.0.0.1:21470/v1/health` to check whether FloatPlay is running. */
+  async isAvailable(timeoutMs = DEFAULT_AVAILABILITY_TIMEOUT_MS): Promise<boolean> {
+    if (!this.fetchImpl) {
+      return false;
+    }
+
+    const controller = typeof AbortController === 'function' ? new AbortController() : undefined;
+    const timer = setTimeout(() => {
+      controller?.abort();
+    }, timeoutMs);
+
+    try {
+      const response = await this.fetchImpl(`${this.httpUrl}/v1/health`, {
+        method: 'GET',
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      return response.ok;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Opens a WebSocket RPC connection and completes the `hello` / `ready` handshake. */
+  connect(): Promise<void> {
+    if (this.isConnected()) {
+      return Promise.resolve();
+    }
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
+
+    this.connectPromise = new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let socket: WebSocketLike;
+
+      try {
+        socket = this.wsFactory(this.wsUrl);
+      } catch (err) {
+        this.connectPromise = null;
+        reject(toFloatPlayError(err, 'CONNECTION_FAILED', 'Failed to construct WebSocket'));
+        return;
+      }
+
+      this.ws = socket;
+      this.handshakeReady = false;
+      const helloRequestId = this.nextRequestId();
+
+      const cleanupConnect = (): void => {
+        clearTimeout(connectTimer);
+        this.connectPromise = null;
+      };
+
+      const failConnect = (err: FloatPlayError): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanupConnect();
+        if (this.ws === socket) {
+          this.detachSocketHandlers(socket);
+          try {
+            if (
+              socket.readyState === WS_READY_STATE_CONNECTING ||
+              socket.readyState === WS_READY_STATE_OPEN
+            ) {
+              socket.close();
+            }
+          } catch {
+            // Ignore close errors during failed connect cleanup.
+          }
+          this.ws = null;
+          this.handshakeReady = false;
+        }
+        reject(err);
+      };
+
+      const succeedConnect = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        this.handshakeReady = true;
+        cleanupConnect();
+        resolve();
+      };
+
+      const connectTimer = setTimeout(() => {
+        failConnect(
+          new FloatPlayError(
+            'CONNECT_TIMEOUT',
+            `Timed out connecting to FloatPlay RPC at ${this.wsUrl} after ${this.connectTimeoutMs}ms`,
+          ),
+        );
+      }, this.connectTimeoutMs);
+
+      socket.onopen = () => {
+        const hello: RpcRequest = {
+          type: 'hello',
+          requestId: helloRequestId,
+          clientName: this.clientName,
+          clientVersion: this.clientVersion,
+          ...(this.origin ? { origin: this.origin } : {}),
+          ...(this.token ? { token: this.token } : {}),
+        };
+        try {
+          socket.send(JSON.stringify(hello));
+        } catch (err) {
+          failConnect(toFloatPlayError(err, 'SEND_FAILED', 'Failed to send hello handshake'));
+        }
+      };
+
+      socket.onmessage = (msgEvent) => {
+        const parsedEvent = this.parseIncomingEvent(msgEvent.data);
+        if (!parsedEvent) {
+          return;
+        }
+
+        if (!settled) {
+          if (parsedEvent.type === 'ready') {
+            this.handleRpcEvent(parsedEvent);
+            succeedConnect();
+            return;
+          }
+          if (parsedEvent.type === 'ack' && parsedEvent.requestId === helloRequestId) {
+            succeedConnect();
+            return;
+          }
+          if (
+            parsedEvent.type === 'error' &&
+            (parsedEvent.requestId === undefined || parsedEvent.requestId === helloRequestId)
+          ) {
+            this.handleRpcEvent(parsedEvent);
+            failConnect(
+              new FloatPlayError(parsedEvent.code, parsedEvent.message, parsedEvent.requestId),
+            );
+            return;
+          }
+        }
+
+        this.handleRpcEvent(parsedEvent);
+      };
+
+      socket.onerror = () => {
+        if (!settled) {
+          failConnect(
+            new FloatPlayError(
+              'CONNECTION_FAILED',
+              `WebSocket connection error talking to ${this.wsUrl}`,
+            ),
+          );
+        } else {
+          this.emit('error', {
+            type: 'error',
+            code: 'WEBSOCKET_ERROR',
+            message: 'WebSocket transport error',
+          });
+        }
+      };
+
+      socket.onclose = (closeEvent) => {
+        if (!settled) {
+          const reason = closeEvent?.reason ? `: ${closeEvent.reason}` : '';
+          failConnect(
+            new FloatPlayError(
+              'CONNECTION_CLOSED',
+              `WebSocket closed before handshake completed${reason}`,
+            ),
+          );
+          return;
+        }
+
+        if (this.ws === socket) {
+          this.detachSocketHandlers(socket);
+          this.ws = null;
+          this.handshakeReady = false;
+          this.rejectAllPending(
+            new FloatPlayError('DISCONNECTED', 'WebSocket connection to FloatPlay closed'),
+          );
+        }
+      };
+    });
+
+    return this.connectPromise;
+  }
+
+  /** Closes any active WebSocket connection and rejects pending RPC requests. */
+  disconnect(): void {
+    this.connectPromise = null;
+    this.handshakeReady = false;
+    this.rejectAllPending(new FloatPlayError('DISCONNECTED', 'Client disconnected'));
+
+    const socket = this.ws;
+    this.ws = null;
+    if (socket) {
+      this.detachSocketHandlers(socket);
+      try {
+        if (
+          socket.readyState === WS_READY_STATE_CONNECTING ||
+          socket.readyState === WS_READY_STATE_OPEN
+        ) {
+          socket.close(1000, 'Client disconnect');
+        }
+      } catch {
+        // Ignore errors when closing an already closing socket.
+      }
+    }
+  }
+
+  /**
+   * Opens media in FloatPlay. Sends `openMedia` over WebSocket if reachable; otherwise
+   * triggers `floatplay://play?...` (or `floatplay://wake`) and retries WebSocket connection.
+   */
+  async open(payload: OpenMediaPayload, options: OpenMediaOptions = {}): Promise<void> {
+    const validation = validateOpenMediaPayload(payload, { allowFileUrl: this.allowFileUrl });
+    if (!validation.ok) {
+      throw new FloatPlayError('INVALID_PAYLOAD', validation.errors.join('; '));
+    }
+
+    const wakeFallback = options.wakeFallback ?? 'play';
+
+    if (this.isConnected()) {
+      await this.sendOpenMedia(payload, options.resolveWithYtdlp);
+      return;
+    }
+
+    try {
+      await this.connect();
+      await this.sendOpenMedia(payload, options.resolveWithYtdlp);
+      return;
+    } catch (connectErr) {
+      if (wakeFallback === 'none') {
+        throw connectErr;
+      }
+    }
+
+    const uri =
+      wakeFallback === 'wake'
+        ? buildWakeUri({
+            ...(this.origin ? { origin: this.origin } : {}),
+            client: this.clientName,
+          })
+        : buildPlayUri(payload);
+
+    await this.triggerUriLaunch(uri);
+
+    const wakeTimeoutMs = options.wakeTimeoutMs ?? this.wakeTimeoutMs;
+    const retryIntervalMs = options.wakeRetryIntervalMs ?? this.wakeRetryIntervalMs;
+    await this.connectWithRetry(wakeTimeoutMs, retryIntervalMs);
+
+    if (wakeFallback === 'wake' || options.resolveWithYtdlp) {
+      await this.sendOpenMedia(payload, options.resolveWithYtdlp);
+      return;
+    }
+
+    const shouldSendOverWs =
+      options.sendOpenAfterPlayUri !== false &&
+      (!this.cachedState || this.cachedState.idle || this.cachedState.media?.url !== payload.url);
+    if (shouldSendOverWs) {
+      await this.sendOpenMedia(payload, options.resolveWithYtdlp);
+    }
+  }
+
+  /** Applies a deep-partial `VideoModifiers` patch to the active player. */
+  async setModifiers(partial: PartialVideoModifiers): Promise<void> {
+    const validation = validatePartialVideoModifiers(partial);
+    if (!validation.ok) {
+      throw new FloatPlayError('INVALID_MODIFIERS', validation.errors.join('; '));
+    }
+    await this.sendAckCommand({
+      type: 'setModifiers',
+      modifiers: partial,
+    });
+  }
+
+  /** Resets all video and audio modifiers back to defaults. */
+  async resetModifiers(): Promise<void> {
+    await this.sendAckCommand({ type: 'resetModifiers' });
+  }
+
+  /** Seeks to an absolute timestamp (`relative = false`) or relative offset (`relative = true`). */
+  async seek(timeSec: number, relative = false): Promise<void> {
+    if (!Number.isFinite(timeSec)) {
+      throw new FloatPlayError('INVALID_ARGUMENT', 'seek timeSec must be a finite number');
+    }
+    if (!relative && timeSec < 0) {
+      throw new FloatPlayError(
+        'INVALID_ARGUMENT',
+        'seek timeSec must be >= 0 for absolute seeks',
+      );
+    }
+    await this.sendAckCommand({
+      type: 'seek',
+      timeSec,
+      relative,
+    });
+  }
+
+  /** Explicitly pauses (`true`) or resumes (`false`) playback. */
+  async setPaused(paused: boolean): Promise<void> {
+    if (typeof paused !== 'boolean') {
+      throw new FloatPlayError('INVALID_ARGUMENT', 'paused must be a boolean');
+    }
+    await this.sendAckCommand({
+      type: 'setPaused',
+      paused,
+    });
+  }
+
+  /** Toggles play/pause state. */
+  async togglePause(): Promise<void> {
+    await this.sendAckCommand({ type: 'togglePause' });
+  }
+
+  /** Steps playback one frame forward or backward. */
+  async frameStep(direction: 'forward' | 'backward'): Promise<void> {
+    if (direction !== 'forward' && direction !== 'backward') {
+      throw new FloatPlayError('INVALID_ARGUMENT', 'direction must be "forward" or "backward"');
+    }
+    await this.sendAckCommand({
+      type: 'frameStep',
+      direction,
+    });
+  }
+
+  /** Switches desktop window mode (`overlay`, `standard`, `fullscreen`, `game_hook`). */
+  async setWindowMode(mode: WindowMode): Promise<void> {
+    if (!isWindowMode(mode)) {
+      throw new FloatPlayError('INVALID_ARGUMENT', `Invalid window mode: ${String(mode)}`);
+    }
+    await this.sendAckCommand({
+      type: 'setWindowMode',
+      mode,
+    });
+  }
+
+  /** Sets overlay window opacity (`0.15` to `1.0`). */
+  async setOpacity(opacity: number): Promise<void> {
+    if (!Number.isFinite(opacity) || opacity < OPACITY_MIN || opacity > OPACITY_MAX) {
+      throw new FloatPlayError(
+        'INVALID_ARGUMENT',
+        `opacity must be between ${OPACITY_MIN} and ${OPACITY_MAX}`,
+      );
+    }
+    await this.sendAckCommand({
+      type: 'setOpacity',
+      opacity,
+    });
+  }
+
+  /** Selects a video, audio, or subtitle track by ID (`null` disables track). */
+  async selectTrack(trackType: TrackType, trackId: number | null): Promise<void> {
+    if (!isTrackType(trackType)) {
+      throw new FloatPlayError('INVALID_ARGUMENT', `Invalid trackType: ${String(trackType)}`);
+    }
+    if (trackId !== null && (!Number.isInteger(trackId) || trackId < 0)) {
+      throw new FloatPlayError(
+        'INVALID_ARGUMENT',
+        'trackId must be null or a non-negative integer',
+      );
+    }
+    await this.sendAckCommand({
+      type: 'selectTrack',
+      trackType,
+      trackId,
+    });
+  }
+
+  /** Loads an external subtitle track into the active player session. */
+  async addSubtitle(sub: SubtitleInput): Promise<void> {
+    if (!isSubtitleInput(sub, { allowFileUrl: this.allowFileUrl })) {
+      throw new FloatPlayError('INVALID_SUBTITLE', 'Invalid SubtitleInput payload');
+    }
+    await this.sendAckCommand({
+      type: 'addSubtitle',
+      subtitle: sub,
+    });
+  }
+
+  /** Closes the currently active media in FloatPlay. */
+  async close(): Promise<void> {
+    await this.sendAckCommand({ type: 'closeMedia' });
+  }
+
+  /** Measures RPC round-trip via `ping` and returns server timestamp in milliseconds. */
+  async ping(): Promise<number> {
+    this.assertConnected();
+    const requestId = this.nextRequestId();
+    return this.sendWithPending<number>('pong', {
+      type: 'ping',
+      requestId,
+    });
+  }
+
+  /** Fetches the current `PlaybackState` via WebSocket (or HTTP `/v1/state` fallback). */
+  async getState(): Promise<PlaybackState> {
+    if (this.isConnected()) {
+      const requestId = this.nextRequestId();
+      return this.sendWithPending<PlaybackState>('state', {
+        type: 'getState',
+        requestId,
+      });
+    }
+
+    if (!this.fetchImpl) {
+      throw new FloatPlayError('NOT_CONNECTED', 'Not connected to FloatPlay WebSocket RPC');
+    }
+
+    const controller = typeof AbortController === 'function' ? new AbortController() : undefined;
+    const timer = setTimeout(() => {
+      controller?.abort();
+    }, this.requestTimeoutMs);
+
+    try {
+      const response = await this.fetchImpl(`${this.httpUrl}/v1/state`, {
+        method: 'GET',
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!response.ok) {
+        throw new FloatPlayError(
+          'HTTP_ERROR',
+          `GET /v1/state failed with status ${response.status}`,
+        );
+      }
+      const json: unknown = await response.json();
+      const candidate =
+        typeof json === 'object' && json !== null && 'state' in json
+          ? (json as { state: unknown }).state
+          : json;
+      if (!isPlaybackState(candidate)) {
+        throw new FloatPlayError('INVALID_RESPONSE', 'Server returned invalid PlaybackState');
+      }
+      this.cachedState = candidate;
+      return candidate;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Subscribes to a typed FloatPlay event and returns an unsubscribe function. */
+  on<K extends FloatPlayEventName>(event: K, cb: FloatPlayEventListener<K>): () => void {
+    let set = this.listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(event, set);
+    }
+    set.add(cb as (event: never) => void);
+    return () => {
+      this.off(event, cb);
+    };
+  }
+
+  /** Removes a previously registered listener for `event`. */
+  off<K extends FloatPlayEventName>(event: K, cb: FloatPlayEventListener<K>): void {
+    const set = this.listeners.get(event);
+    if (!set) {
+      return;
+    }
+    set.delete(cb as (event: never) => void);
+    if (set.size === 0) {
+      this.listeners.delete(event);
+    }
+  }
+
+  /** Registers a one-shot listener that automatically unsubscribes after its first delivery. */
+  once<K extends FloatPlayEventName>(event: K, cb: FloatPlayEventListener<K>): () => void {
+    const wrapper: FloatPlayEventListener<K> = (payload) => {
+      this.off(event, wrapper);
+      cb(payload);
+    };
+    return this.on(event, wrapper);
+  }
+
+  private async sendOpenMedia(
+    payload: OpenMediaPayload,
+    resolveWithYtdlp?: boolean,
+  ): Promise<void> {
+    await this.sendAckCommand({
+      type: 'openMedia',
+      payload,
+      ...(resolveWithYtdlp !== undefined ? { resolveWithYtdlp } : {}),
+    });
+  }
+
+  private async connectWithRetry(timeoutMs: number, retryIntervalMs: number): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    let lastError: unknown;
+
+    while (true) {
+      try {
+        await this.connect();
+        return;
+      } catch (err) {
+        lastError = err;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw toFloatPlayError(
+            lastError,
+            'WAKE_TIMEOUT',
+            `FloatPlay did not become reachable over WebSocket within ${timeoutMs}ms`,
+          );
+        }
+        await delay(Math.min(retryIntervalMs, remaining));
+      }
+    }
+  }
+
+  private async triggerUriLaunch(uri: string): Promise<void> {
+    if (this.launchUriImpl) {
+      await this.launchUriImpl(uri);
+      return;
+    }
+
+    if (typeof document !== 'undefined' && document.body) {
+      const iframe = document.createElement('iframe');
+      iframe.style.display = 'none';
+      iframe.setAttribute('aria-hidden', 'true');
+      iframe.src = uri;
+      document.body.appendChild(iframe);
+      setTimeout(() => {
+        iframe.remove();
+      }, 1000);
+      return;
+    }
+
+    if (typeof window !== 'undefined' && window.location) {
+      window.location.assign(uri);
+      return;
+    }
+
+    throw new FloatPlayError(
+      'NO_URI_LAUNCHER',
+      'No launchUri handler or browser DOM available to trigger floatplay:// URI',
+    );
+  }
+
+  private sendAckCommand(
+    requestWithoutId:
+      | Omit<Extract<RpcRequest, { type: 'openMedia' }>, 'requestId'>
+      | Omit<Extract<RpcRequest, { type: 'setModifiers' }>, 'requestId'>
+      | Omit<Extract<RpcRequest, { type: 'resetModifiers' }>, 'requestId'>
+      | Omit<Extract<RpcRequest, { type: 'seek' }>, 'requestId'>
+      | Omit<Extract<RpcRequest, { type: 'setPaused' }>, 'requestId'>
+      | Omit<Extract<RpcRequest, { type: 'togglePause' }>, 'requestId'>
+      | Omit<Extract<RpcRequest, { type: 'frameStep' }>, 'requestId'>
+      | Omit<Extract<RpcRequest, { type: 'setWindowMode' }>, 'requestId'>
+      | Omit<Extract<RpcRequest, { type: 'setOpacity' }>, 'requestId'>
+      | Omit<Extract<RpcRequest, { type: 'selectTrack' }>, 'requestId'>
+      | Omit<Extract<RpcRequest, { type: 'addSubtitle' }>, 'requestId'>
+      | Omit<Extract<RpcRequest, { type: 'closeMedia' }>, 'requestId'>,
+  ): Promise<void> {
+    this.assertConnected();
+    const requestId = this.nextRequestId();
+    const request = { ...requestWithoutId, requestId } as RpcRequest;
+    return this.sendWithPending<void>('ack', request);
+  }
+
+  private sendWithPending<T>(kind: PendingRequest['kind'], request: RpcRequest): Promise<T> {
+    this.assertConnected();
+    const socket = this.ws!;
+    const requestId = request.requestId ?? this.nextRequestId();
+    const withId = request.requestId ? request : ({ ...request, requestId } as RpcRequest);
+
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(requestId);
+        reject(
+          new FloatPlayError(
+            'REQUEST_TIMEOUT',
+            `RPC request "${withId.type}" (${requestId}) timed out after ${this.requestTimeoutMs}ms`,
+            requestId,
+          ),
+        );
+      }, this.requestTimeoutMs);
+
+      this.pending.set(requestId, {
+        kind,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timer,
+      });
+
+      try {
+        socket.send(JSON.stringify(withId));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(requestId);
+        reject(toFloatPlayError(err, 'SEND_FAILED', `Failed to send "${withId.type}"`, requestId));
+      }
+    });
+  }
+
+  private parseIncomingEvent(raw: unknown): RpcEvent | null {
+    if (typeof raw !== 'string') {
+      return null;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      this.emit('error', {
+        type: 'error',
+        code: 'INVALID_JSON',
+        message: 'Received malformed JSON frame from FloatPlay RPC',
+      });
+      return null;
+    }
+
+    const validated = validateRpcEvent(parsed);
+    if (!validated.ok) {
+      this.emit('error', {
+        type: 'error',
+        code: 'INVALID_EVENT',
+        message: validated.errors.join('; '),
+      });
+      return null;
+    }
+
+    return validated.value;
+  }
+
+  private handleRpcEvent(event: RpcEvent): void {
+    switch (event.type) {
+      case 'ack': {
+        const pending = this.pending.get(event.requestId);
+        if (pending && pending.kind === 'ack') {
+          clearTimeout(pending.timer);
+          this.pending.delete(event.requestId);
+          pending.resolve(undefined);
+        }
+        return;
+      }
+
+      case 'pong': {
+        if (event.requestId) {
+          const pending = this.pending.get(event.requestId);
+          if (pending && pending.kind === 'pong') {
+            clearTimeout(pending.timer);
+            this.pending.delete(event.requestId);
+            pending.resolve(event.timestampMs);
+          }
+        } else {
+          for (const [reqId, pending] of this.pending.entries()) {
+            if (pending.kind === 'pong') {
+              clearTimeout(pending.timer);
+              this.pending.delete(reqId);
+              pending.resolve(event.timestampMs);
+              break;
+            }
+          }
+        }
+        return;
+      }
+
+      case 'error': {
+        if (event.requestId) {
+          const pending = this.pending.get(event.requestId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            this.pending.delete(event.requestId);
+            pending.reject(new FloatPlayError(event.code, event.message, event.requestId));
+          }
+        }
+        this.emit('error', event);
+        return;
+      }
+
+      case 'state': {
+        this.cachedState = event.state;
+        for (const [reqId, pending] of this.pending.entries()) {
+          if (pending.kind === 'state') {
+            clearTimeout(pending.timer);
+            this.pending.delete(reqId);
+            pending.resolve(event.state);
+          }
+        }
+        this.emit('state', event);
+        return;
+      }
+
+      case 'authResult': {
+        if (event.approved && event.token) {
+          this.token = event.token;
+          if (this.persistToken) {
+            writeStoredToken(this.tokenStorageKey, event.token);
+          }
+        }
+        this.emit('authResult', event);
+        return;
+      }
+
+      case 'timePos': {
+        if (this.cachedState) {
+          this.cachedState = {
+            ...this.cachedState,
+            timePosSec: event.timePosSec,
+            ...(event.durationSec !== undefined ? { durationSec: event.durationSec } : {}),
+          };
+        }
+        this.emit('timePos', event);
+        return;
+      }
+
+      case 'paused': {
+        if (this.cachedState) {
+          this.cachedState = {
+            ...this.cachedState,
+            paused: event.paused,
+          };
+        }
+        this.emit('paused', event);
+        return;
+      }
+
+      case 'speed': {
+        if (this.cachedState) {
+          this.cachedState = {
+            ...this.cachedState,
+            modifiers: {
+              ...this.cachedState.modifiers,
+              speed: event.speed,
+            },
+            effectiveSpeed: event.effectiveSpeed,
+            ...(event.silenceActive !== undefined
+              ? { silenceActive: event.silenceActive }
+              : {}),
+            ...(event.holdBoostActive !== undefined
+              ? { holdBoostActive: event.holdBoostActive }
+              : {}),
+          };
+        }
+        this.emit('speed', event);
+        return;
+      }
+
+      case 'tracksChanged': {
+        if (this.cachedState) {
+          this.cachedState = {
+            ...this.cachedState,
+            tracks: event.tracks,
+          };
+        }
+        this.emit('tracksChanged', event);
+        return;
+      }
+
+      case 'skipSegments': {
+        if (this.cachedState) {
+          this.cachedState = {
+            ...this.cachedState,
+            skipSegments: event.segments,
+          };
+        }
+        this.emit('skipSegments', event);
+        return;
+      }
+
+      case 'windowModeChanged': {
+        if (this.cachedState) {
+          this.cachedState = {
+            ...this.cachedState,
+            windowMode: event.mode,
+          };
+        }
+        this.emit('windowModeChanged', event);
+        return;
+      }
+
+      case 'closed': {
+        if (this.cachedState) {
+          this.cachedState = {
+            ...this.cachedState,
+            idle: true,
+            timePosSec: event.lastTimePosSec,
+          };
+        }
+        this.emit('closed', event);
+        return;
+      }
+
+      case 'ready':
+        this.emit('ready', event);
+        return;
+
+      case 'authRequired':
+        this.emit('authRequired', event);
+        return;
+    }
+  }
+
+  private emit<K extends FloatPlayEventName>(event: K, payload: FloatPlayEventMap[K]): void {
+    const set = this.listeners.get(event);
+    if (!set || set.size === 0) {
+      return;
+    }
+    for (const listener of [...set]) {
+      try {
+        (listener as FloatPlayEventListener<K>)(payload);
+      } catch {
+        // Isolate subscriber exceptions so remaining listeners and the RPC loop continue cleanly.
+      }
+    }
+  }
+
+  private assertConnected(): void {
+    if (!this.isConnected()) {
+      throw new FloatPlayError('NOT_CONNECTED', 'Not connected to FloatPlay WebSocket RPC');
+    }
+  }
+
+  private nextRequestId(): string {
+    this.requestCounter += 1;
+    return `fp-${this.requestCounter}-${Date.now().toString(36)}`;
+  }
+
+  private detachSocketHandlers(socket: WebSocketLike): void {
+    socket.onopen = null;
+    socket.onclose = null;
+    socket.onerror = null;
+    socket.onmessage = null;
+  }
+
+  private rejectAllPending(error: FloatPlayError): void {
+    for (const [id, pending] of this.pending.entries()) {
+      clearTimeout(pending.timer);
+      this.pending.delete(id);
+      pending.reject(error);
+    }
+  }
+}
+
+function detectDefaultOrigin(): string | undefined {
+  if (typeof globalThis.location?.origin === 'string') {
+    const origin = globalThis.location.origin;
+    if (origin && origin !== 'null') {
+      return origin;
+    }
+  }
+  return undefined;
+}
+
+function readStoredToken(key: string): string | undefined {
+  if (typeof globalThis.window === 'undefined') {
+    return undefined;
+  }
+  try {
+    const storage = globalThis.window.localStorage;
+    const value = storage?.getItem(key);
+    return value && value.trim().length > 0 ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeStoredToken(key: string, token: string): void {
+  if (typeof globalThis.window === 'undefined') {
+    return;
+  }
+  try {
+    globalThis.window.localStorage?.setItem(key, token);
+  } catch {
+    // Ignore storage quota or sandbox access errors.
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function toFloatPlayError(
+  err: unknown,
+  fallbackCode: string,
+  fallbackMessage: string,
+  requestId?: string,
+): FloatPlayError {
+  if (err instanceof FloatPlayError) {
+    return err;
+  }
+  if (err instanceof Error) {
+    return new FloatPlayError(fallbackCode, err.message || fallbackMessage, requestId);
+  }
+  return new FloatPlayError(fallbackCode, fallbackMessage, requestId);
+}

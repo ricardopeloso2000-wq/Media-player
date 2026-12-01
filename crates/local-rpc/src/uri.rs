@@ -1,0 +1,594 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use mpv_bridge::types::{OpenMediaPayload, SubtitleInput};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::auth::validate_media_url;
+use crate::error::LocalRpcError;
+
+/// Localhost HTTP/WebSocket RPC port used by `@floatplay/web-sdk` and the MV3 extension.
+pub const FLOATPLAY_RPC_PORT: u16 = 21470;
+
+/// Default local torrent streaming port exposed by Stremio Desktop.
+pub const STREMIO_STREAM_PORT: u16 = 11470;
+
+/// Loopback IPv4 host bound by the local RPC server.
+pub const FLOATPLAY_RPC_HOST: &str = "127.0.0.1";
+
+/// Custom OS deep-link URI scheme registered by FloatPlay.
+pub const FLOATPLAY_URI_SCHEME: &str = "floatplay";
+
+/// URI prefix for custom deep links.
+pub const FLOATPLAY_URI_PREFIX: &str = "floatplay://";
+
+/// Canonical wake URI used to launch or focus a single-instance FloatPlay window.
+pub const FLOATPLAY_URI_WAKE: &str = "floatplay://wake";
+
+const PLAYLIST_EXTENSIONS: &[&str] = &["m3u", "m3u8"];
+
+const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "webm", "avi", "mov", "wmv", "flv", "m4v", "ts", "mts", "m2ts", "mpg", "mpeg",
+    "vob", "ogv", "3gp", "3g2", "divx", "asf", "rm", "rmvb", "f4v", "iso",
+];
+
+const STREAM_PROTOCOLS: &[&str] = &[
+    "http", "https", "rtsp", "rtmp", "rtmps", "srt", "udp", "mms", "mmsh",
+];
+
+/// Parsed `floatplay://` deep-link invocation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+pub enum ParsedFloatPlayUri {
+    Wake {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
+    },
+    Play {
+        payload: OpenMediaPayload,
+    },
+    Open {
+        payload: OpenMediaPayload,
+    },
+}
+
+/// Classification of a CLI / OS file-association argument passed to the desktop executable.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CliTarget {
+    /// `floatplay://wake`, `floatplay://play?...`, or `floatplay://open?...`
+    DeepLink(ParsedFloatPlayUri),
+    /// Local `.m3u` or `.m3u8` playlist file (e.g., Stremio external player playlist).
+    PlaylistFile(PathBuf),
+    /// Local video file path or `file://` local URI.
+    VideoFile(PathBuf),
+    /// Network stream URL (`http(s)://`, `rtsp://`, `rtmp://`, etc.).
+    StreamUrl { url: String, is_hls_playlist: bool },
+    /// Flag (e.g., `--minimized`) or non-media argument.
+    Ignored(String),
+}
+
+/// Validates an [`OpenMediaPayload`] against protocol, header, subtitle, and `file://` policy.
+pub fn validate_open_media_payload(
+    payload: &OpenMediaPayload,
+    allow_file_url: bool,
+) -> Result<(), LocalRpcError> {
+    validate_media_url(&payload.url, "url", allow_file_url)?;
+
+    if let Some(headers) = &payload.headers {
+        for key in headers.keys() {
+            if key.trim().is_empty() {
+                return Err(LocalRpcError::InvalidPayload(
+                    "headers keys must be non-empty strings".to_string(),
+                ));
+            }
+        }
+    }
+
+    if let Some(subtitles) = &payload.subtitles {
+        for (idx, sub) in subtitles.iter().enumerate() {
+            validate_subtitle_input(sub, idx, allow_file_url)?;
+        }
+    }
+
+    if let Some(imdb_id) = &payload.imdb_id {
+        if imdb_id.trim().is_empty() {
+            return Err(LocalRpcError::InvalidPayload(
+                "imdbId must be a non-empty string".to_string(),
+            ));
+        }
+    }
+
+    if let Some(start_time_sec) = payload.start_time_sec {
+        if !start_time_sec.is_finite() || start_time_sec < 0.0 {
+            return Err(LocalRpcError::InvalidPayload(
+                "startTimeSec must be a non-negative finite number".to_string(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_subtitle_input(
+    sub: &SubtitleInput,
+    idx: usize,
+    allow_file_url: bool,
+) -> Result<(), LocalRpcError> {
+    validate_media_url(&sub.url, &format!("subtitles[{idx}].url"), allow_file_url)?;
+    if sub.lang.trim().is_empty() {
+        return Err(LocalRpcError::InvalidPayload(format!(
+            "subtitles[{idx}].lang must be non-empty"
+        )));
+    }
+    if sub.label.trim().is_empty() {
+        return Err(LocalRpcError::InvalidPayload(format!(
+            "subtitles[{idx}].label must be non-empty"
+        )));
+    }
+    Ok(())
+}
+
+/// Builds a `floatplay://wake` URI with optional caller metadata.
+pub fn build_wake_uri(origin: Option<&str>, client: Option<&str>) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    let mut count = 0usize;
+
+    if let Some(origin) = origin.filter(|s| !s.is_empty()) {
+        serializer.append_pair("origin", origin);
+        count += 1;
+    }
+    if let Some(client) = client.filter(|s| !s.is_empty()) {
+        serializer.append_pair("client", client);
+        count += 1;
+    }
+
+    if count == 0 {
+        FLOATPLAY_URI_WAKE.to_string()
+    } else {
+        format!("{FLOATPLAY_URI_WAKE}?{}", serializer.finish())
+    }
+}
+
+/// Builds a `floatplay://play?...` URI encoding an [`OpenMediaPayload`].
+pub fn build_play_uri(payload: &OpenMediaPayload) -> Result<String, LocalRpcError> {
+    build_media_action_uri("play", payload)
+}
+
+/// Builds a `floatplay://open?...` URI encoding an [`OpenMediaPayload`].
+pub fn build_open_uri(payload: &OpenMediaPayload) -> Result<String, LocalRpcError> {
+    build_media_action_uri("open", payload)
+}
+
+fn build_media_action_uri(
+    action: &str,
+    payload: &OpenMediaPayload,
+) -> Result<String, LocalRpcError> {
+    validate_open_media_payload(payload, true)?;
+
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.append_pair("url", &payload.url);
+
+    if let Some(title) = &payload.title {
+        serializer.append_pair("title", title);
+    }
+    if let Some(start_time_sec) = payload.start_time_sec {
+        serializer.append_pair("startTimeSec", &start_time_sec.to_string());
+    }
+    if let Some(imdb_id) = &payload.imdb_id {
+        serializer.append_pair("imdbId", imdb_id);
+    }
+    if let Some(season) = payload.season {
+        serializer.append_pair("season", &season.to_string());
+    }
+    if let Some(episode) = payload.episode {
+        serializer.append_pair("episode", &episode.to_string());
+    }
+    if let Some(source_origin) = &payload.source_origin {
+        serializer.append_pair("sourceOrigin", source_origin);
+    }
+    if let Some(headers) = &payload.headers {
+        if !headers.is_empty() {
+            serializer.append_pair("headers", &serde_json::to_string(headers)?);
+        }
+    }
+    if let Some(subtitles) = &payload.subtitles {
+        if !subtitles.is_empty() {
+            serializer.append_pair("subtitles", &serde_json::to_string(subtitles)?);
+        }
+    }
+
+    Ok(format!(
+        "{FLOATPLAY_URI_PREFIX}{action}?{}",
+        serializer.finish()
+    ))
+}
+
+/// Parses and validates a `floatplay://` deep-link URI.
+///
+/// Mirrors `parseFloatPlayUri` in `packages/protocol/src/index.ts`.
+pub fn parse_floatplay_uri(
+    uri: &str,
+    allow_file_url: bool,
+) -> Result<ParsedFloatPlayUri, LocalRpcError> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Err(LocalRpcError::InvalidUri(
+            "URI must be a non-empty string".to_string(),
+        ));
+    }
+
+    let parsed = Url::parse(trimmed)?;
+    if !parsed.scheme().eq_ignore_ascii_case(FLOATPLAY_URI_SCHEME) {
+        return Err(LocalRpcError::UnsupportedScheme(
+            parsed.scheme().to_string(),
+        ));
+    }
+
+    let raw_action = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| parsed.path().trim_start_matches('/'))
+        .to_ascii_lowercase();
+
+    // Preserve the first occurrence of each query parameter, matching URLSearchParams.get().
+    let mut params: HashMap<String, String> = HashMap::new();
+    for (k, v) in parsed.query_pairs() {
+        params
+            .entry(k.into_owned())
+            .or_insert_with(|| v.into_owned());
+    }
+
+    match raw_action.as_str() {
+        "wake" => Ok(ParsedFloatPlayUri::Wake {
+            origin: params.remove("origin"),
+            client: params.remove("client"),
+        }),
+        "play" | "open" => {
+            let url_param = params
+                .remove("url")
+                .filter(|u| !u.trim().is_empty())
+                .ok_or(LocalRpcError::MissingQueryParam("url"))?;
+
+            let start_time_sec =
+                if let Some(raw) = params.remove("startTimeSec").or_else(|| params.remove("t")) {
+                    let num: f64 = raw.parse().map_err(|_| LocalRpcError::InvalidQueryParam {
+                        name: "startTimeSec",
+                        reason: format!("expected finite number, got `{raw}`"),
+                    })?;
+                    if !num.is_finite() || num < 0.0 {
+                        return Err(LocalRpcError::InvalidQueryParam {
+                            name: "startTimeSec",
+                            reason: "must be a non-negative finite number".to_string(),
+                        });
+                    }
+                    Some(num)
+                } else {
+                    None
+                };
+
+            let season = if let Some(raw) = params.remove("season") {
+                Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| LocalRpcError::InvalidQueryParam {
+                            name: "season",
+                            reason: format!("expected non-negative integer, got `{raw}`"),
+                        })?,
+                )
+            } else {
+                None
+            };
+
+            let episode = if let Some(raw) = params.remove("episode") {
+                Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| LocalRpcError::InvalidQueryParam {
+                            name: "episode",
+                            reason: format!("expected non-negative integer, got `{raw}`"),
+                        })?,
+                )
+            } else {
+                None
+            };
+
+            let headers = if let Some(raw) = params.remove("headers") {
+                let map: BTreeMap<String, String> =
+                    serde_json::from_str(&raw).map_err(|err| LocalRpcError::InvalidQueryParam {
+                        name: "headers",
+                        reason: format!("must be a valid JSON string map: {err}"),
+                    })?;
+                Some(map)
+            } else {
+                None
+            };
+
+            let subtitles = if let Some(raw) = params.remove("subtitles") {
+                let subs: Vec<SubtitleInput> =
+                    serde_json::from_str(&raw).map_err(|err| LocalRpcError::InvalidQueryParam {
+                        name: "subtitles",
+                        reason: format!("must be valid JSON array of SubtitleInput: {err}"),
+                    })?;
+                Some(subs)
+            } else {
+                None
+            };
+
+            let payload = OpenMediaPayload {
+                url: url_param,
+                title: params.remove("title"),
+                headers,
+                subtitles,
+                imdb_id: params.remove("imdbId"),
+                season,
+                episode,
+                start_time_sec,
+                source_origin: params.remove("sourceOrigin"),
+            };
+
+            validate_open_media_payload(&payload, allow_file_url)?;
+
+            if raw_action == "play" {
+                Ok(ParsedFloatPlayUri::Play { payload })
+            } else {
+                Ok(ParsedFloatPlayUri::Open { payload })
+            }
+        }
+        other => Err(LocalRpcError::InvalidUri(format!(
+            "unsupported floatplay:// action `{other}`"
+        ))),
+    }
+}
+
+/// Converts a local filesystem path into a canonical `file://` URL string.
+pub fn path_to_file_url(path: &Path) -> Result<String, LocalRpcError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    Url::from_file_path(&abs).map(|u| u.into()).map_err(|_| {
+        LocalRpcError::InvalidUri(format!(
+            "cannot convert path `{}` to file:// URL",
+            abs.display()
+        ))
+    })
+}
+
+/// Extracts a lowercased file extension across both `/` and `\` path separators.
+fn extract_extension_cross_platform(raw: &str) -> Option<String> {
+    let cleaned = raw.split(['?', '#']).next().unwrap_or(raw);
+    let file_name = cleaned.rsplit(['/', '\\']).next()?;
+    let (_, ext) = file_name.rsplit_once('.')?;
+    if ext.is_empty() {
+        None
+    } else {
+        Some(ext.to_ascii_lowercase())
+    }
+}
+
+/// Classifies a single CLI / OS file-association argument.
+pub fn classify_cli_arg(
+    raw_arg: &str,
+    allow_file_url_in_deep_link: bool,
+) -> Result<CliTarget, LocalRpcError> {
+    let trimmed = raw_arg.trim();
+    if trimmed.is_empty() {
+        return Ok(CliTarget::Ignored(raw_arg.to_string()));
+    }
+
+    // URI schemes
+    if trimmed
+        .get(..FLOATPLAY_URI_PREFIX.len())
+        .map(|p| p.eq_ignore_ascii_case(FLOATPLAY_URI_PREFIX))
+        .unwrap_or(false)
+    {
+        let parsed = parse_floatplay_uri(trimmed, allow_file_url_in_deep_link)?;
+        return Ok(CliTarget::DeepLink(parsed));
+    }
+
+    if let Ok(url) = Url::parse(trimmed) {
+        let scheme = url.scheme().to_ascii_lowercase();
+        if scheme == "file" {
+            let path = url.to_file_path().map_err(|_| {
+                LocalRpcError::InvalidUri(format!("invalid local file:// URI `{trimmed}`"))
+            })?;
+            return Ok(classify_local_path_by_ext(path, trimmed));
+        }
+        if STREAM_PROTOCOLS.contains(&scheme.as_str()) {
+            let is_hls_playlist = extract_extension_cross_platform(url.path())
+                .map(|ext| PLAYLIST_EXTENSIONS.contains(&ext.as_str()))
+                .unwrap_or(false);
+            return Ok(CliTarget::StreamUrl {
+                url: url.into(),
+                is_hls_playlist,
+            });
+        }
+        // Note: On Windows, `C:\path\video.mkv` parses as scheme `"c"` in `url::Url::parse`.
+        // Only treat multi-character unknown schemes as unsupported URIs, while single-letter
+        // schemes fall through to local path classification.
+        if scheme.len() > 1 {
+            return Err(LocalRpcError::UnsupportedScheme(scheme));
+        }
+    }
+
+    if trimmed.starts_with('-') {
+        return Ok(CliTarget::Ignored(trimmed.to_string()));
+    }
+
+    let target = classify_local_path_by_ext(PathBuf::from(trimmed), trimmed);
+    match target {
+        CliTarget::Ignored(_) if Path::new(trimmed).is_file() => {
+            Ok(CliTarget::VideoFile(PathBuf::from(trimmed)))
+        }
+        other => Ok(other),
+    }
+}
+
+fn classify_local_path_by_ext(path: PathBuf, raw_hint: &str) -> CliTarget {
+    match extract_extension_cross_platform(raw_hint).as_deref() {
+        Some(ext) if PLAYLIST_EXTENSIONS.contains(&ext) => CliTarget::PlaylistFile(path),
+        Some(ext) if VIDEO_EXTENSIONS.contains(&ext) => CliTarget::VideoFile(path),
+        _ => CliTarget::Ignored(raw_hint.to_string()),
+    }
+}
+
+/// Classifies an argument vector (optionally skipping `argv[0]`).
+pub fn classify_cli_args<I, S>(
+    args: I,
+    skip_executable_name: bool,
+    allow_file_url_in_deep_link: bool,
+) -> Vec<Result<CliTarget, LocalRpcError>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let skip = usize::from(skip_executable_name);
+    args.into_iter()
+        .skip(skip)
+        .map(|arg| classify_cli_arg(arg.as_ref(), allow_file_url_in_deep_link))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mpv_bridge::types::SubtitleSource;
+
+    #[test]
+    fn builds_and_parses_wake_uris() {
+        assert_eq!(build_wake_uri(None, None), "floatplay://wake");
+
+        let wake = build_wake_uri(Some("https://web.stremio.com"), Some("browser-extension"));
+        let parsed = parse_floatplay_uri(&wake, false).unwrap();
+        assert_eq!(
+            parsed,
+            ParsedFloatPlayUri::Wake {
+                origin: Some("https://web.stremio.com".to_string()),
+                client: Some("browser-extension".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn round_trips_full_open_media_payload_via_play_uri() {
+        let mut headers = BTreeMap::new();
+        headers.insert("Cookie".to_string(), "session=abc".to_string());
+        headers.insert(
+            "Referer".to_string(),
+            "https://web.stremio.com/".to_string(),
+        );
+
+        let payload = OpenMediaPayload {
+            url: "http://127.0.0.1:11470/hash/0".to_string(),
+            title: Some("Example Show S01E02".to_string()),
+            headers: Some(headers.clone()),
+            subtitles: Some(vec![SubtitleInput {
+                url: "https://subs.example/en.srt".to_string(),
+                lang: "eng".to_string(),
+                label: "English".to_string(),
+                is_default: Some(true),
+                source: Some(SubtitleSource::Stremio),
+            }]),
+            imdb_id: Some("tt0944947".to_string()),
+            season: Some(1),
+            episode: Some(2),
+            start_time_sec: Some(142.5),
+            source_origin: Some("stremio-web".to_string()),
+        };
+
+        let uri = build_play_uri(&payload).unwrap();
+        let parsed = parse_floatplay_uri(&uri, false).unwrap();
+        assert_eq!(parsed, ParsedFloatPlayUri::Play { payload });
+    }
+
+    #[test]
+    fn supports_open_action_t_alias_and_blocks_file_url_when_disallowed() {
+        let parsed = parse_floatplay_uri(
+            "floatplay://open?url=https%3A%2F%2Fexample.com%2Fvideo.m3u8&t=35",
+            false,
+        )
+        .unwrap();
+        match parsed {
+            ParsedFloatPlayUri::Open { payload } => {
+                assert_eq!(payload.start_time_sec, Some(35.0));
+                assert_eq!(payload.url, "https://example.com/video.m3u8");
+            }
+            other => panic!("expected Open, got {other:?}"),
+        }
+
+        let blocked = parse_floatplay_uri(
+            "floatplay://play?url=file%3A%2F%2F%2FC%3A%2Fmovie.mkv",
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(blocked, LocalRpcError::FileUrlForbidden(_)));
+
+        let allowed = parse_floatplay_uri(
+            "floatplay://play?url=file%3A%2F%2F%2FC%3A%2Fmovie.mkv",
+            true,
+        );
+        assert!(allowed.is_ok());
+    }
+
+    #[test]
+    fn rejects_malformed_and_invalid_uris() {
+        assert!(parse_floatplay_uri("", false).is_err());
+        assert!(parse_floatplay_uri("https://example.com/watch", false).is_err());
+        assert!(parse_floatplay_uri("floatplay://play", false).is_err());
+        assert!(parse_floatplay_uri("floatplay://unknown?url=https://a.b/v.mp4", false).is_err());
+        assert!(parse_floatplay_uri(
+            "floatplay://play?url=https://a.b/v.mp4&headers=not-json",
+            false
+        )
+        .is_err());
+        assert!(parse_floatplay_uri("floatplay://play?url=javascript:alert(1)", true).is_err());
+    }
+
+    #[test]
+    fn classifies_cli_arguments_for_playlists_videos_streams_and_deep_links() {
+        let args = [
+            "floatplay.exe",
+            "--minimized",
+            r"C:\Users\Rick\AppData\Local\Temp\stremio-export.m3u",
+            "/tmp/live-stream.m3u8",
+            r"D:\Movies\Anime.Episode.01.MKV",
+            "file:///C:/Movies/local-clip.mp4",
+            "https://cdn.example.com/master.m3u8?token=xyz",
+            "http://127.0.0.1:11470/hash/0",
+            "floatplay://wake?client=extension",
+        ];
+
+        let classified = classify_cli_args(args, true, false);
+        assert_eq!(classified.len(), 8);
+
+        assert!(matches!(classified[0], Ok(CliTarget::Ignored(_))));
+        assert!(matches!(classified[1], Ok(CliTarget::PlaylistFile(_))));
+        assert!(matches!(classified[2], Ok(CliTarget::PlaylistFile(_))));
+        assert!(matches!(classified[3], Ok(CliTarget::VideoFile(_))));
+        assert!(matches!(classified[4], Ok(CliTarget::VideoFile(_))));
+        assert!(matches!(
+            classified[5],
+            Ok(CliTarget::StreamUrl {
+                is_hls_playlist: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            classified[6],
+            Ok(CliTarget::StreamUrl {
+                is_hls_playlist: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            classified[7],
+            Ok(CliTarget::DeepLink(ParsedFloatPlayUri::Wake { .. }))
+        ));
+
+        // Webpage deep link trying to sneak file:// is rejected when allow_file_url_in_deep_link = false
+        let sneaky = classify_cli_arg("floatplay://play?url=file:///C:/secret.mp4", false);
+        assert!(matches!(sneaky, Err(LocalRpcError::FileUrlForbidden(_))));
+    }
+}

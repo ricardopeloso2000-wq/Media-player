@@ -58,3 +58,10 @@ windows = { version = "0.58", features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Tauri v2 desktop host & plugins
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
+tauri-build = { version = "2", features = [] }
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+tauri-plugin-deep-link = "2"
+tauri-plugin-global-shortcut = "2"

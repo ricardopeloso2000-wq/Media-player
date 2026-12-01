@@ -1,0 +1,1230 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use chrono::Utc;
+use local_rpc::{
+    classify_cli_args, extract_youtube_id_from_url, path_to_file_url, validate_open_media_payload,
+    CliTarget, LocalRpcError, ParsedFloatPlayUri, PlayerControlBridge, RpcEvent, YtDlpMediaInfo,
+};
+use media_intel::{
+    chapters_to_skip_segments, compute_media_key, compute_opensubtitles_hash_file,
+    compute_opensubtitles_hash_http, extract_domain_from_url, merge_and_sort_segments,
+    parse_release_info, parse_stremio_m3u_payloads, rank_subtitles, select_best_subtitle,
+    ResumeEntry, StremioSubtitleQuery,
+};
+use mpv_bridge::{
+    ChapterInfo, EngineEvent, FrameStepDirection, LibMpvConfig, LibMpvEngine, MediaEngine,
+    MockMpvEngine, MpvLibrary, OpenMediaPayload, PartialVideoModifiers, PlaybackState,
+    SubtitleInput, TrackType, VideoModifiers, WindowMode, OPACITY_MAX, OPACITY_MIN,
+};
+use overlay_win32::{compute_inspector_bounds, enumerate_monitors, Rect, SnapConfig};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size};
+use tokio::sync::broadcast;
+use tracing::{debug, info, warn};
+
+use crate::state::{
+    to_overlay_window_mode, AppState, InspectorChangedPayload, RpcAuthPromptPayload,
+    SkipUndoToastPayload, TimePosEventPayload,
+};
+
+/// Resolves the GLSL shader directory across installed bundle resources, exe dir, app data, and dev paths.
+pub fn resolve_shader_dir(resource_dir: Option<&Path>, app_data_dir: &Path) -> PathBuf {
+    let mut candidates = Vec::new();
+    if let Some(res) = resource_dir {
+        candidates.push(res.join("shaders"));
+        candidates.push(res.join("resources").join("shaders"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("shaders"));
+            candidates.push(dir.join("resources").join("shaders"));
+        }
+    }
+    candidates.push(app_data_dir.join("shaders"));
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shaders"));
+    candidates.push(PathBuf::from("shaders"));
+
+    for dir in &candidates {
+        if dir.is_dir() {
+            return dir.clone();
+        }
+    }
+    candidates
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from("shaders"))
+}
+
+/// Discovers and initializes `LibMpvEngine`, falling back to `MockMpvEngine` with an error message
+/// surfaced in `PlaybackState.error` if `libmpv` is missing or fails to initialize.
+pub fn build_media_engine(
+    wid: Option<i64>,
+    resource_dir: Option<&Path>,
+    app_data_dir: &Path,
+    shader_dir: &Path,
+) -> (Arc<dyn MediaEngine>, Option<String>) {
+    let mut search_dirs = Vec::new();
+    if let Some(res) = resource_dir {
+        search_dirs.push(res.to_path_buf());
+        search_dirs.push(res.join("resources"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            search_dirs.push(dir.to_path_buf());
+            search_dirs.push(dir.join("resources"));
+        }
+    }
+    search_dirs.push(app_data_dir.join("bin"));
+
+    match MpvLibrary::discover_and_load(&search_dirs) {
+        Ok(lib) => {
+            let cfg = LibMpvConfig {
+                wid,
+                shader_dir: shader_dir.to_path_buf(),
+                search_dirs,
+                log_level: "v".to_string(),
+            };
+            match LibMpvEngine::from_library(lib, cfg) {
+                Ok(engine) => {
+                    info!("Initialized LibMpvEngine (wid={:?})", wid);
+                    (Arc::new(engine), None)
+                }
+                Err(err) => {
+                    let msg = format!("libmpv init failed ({err}); running in fallback mode");
+                    warn!("{msg}");
+                    (
+                        Arc::new(MockMpvEngine::new().with_shader_dir(shader_dir)),
+                        Some(msg),
+                    )
+                }
+            }
+        }
+        Err(err) => {
+            let msg = format!(
+                "libmpv not found ({err}); running in fallback mode — run scripts/setup-mpv-windows.ps1 or bundle libmpv-2.dll"
+            );
+            warn!("{msg}");
+            (
+                Arc::new(MockMpvEngine::new().with_shader_dir(shader_dir)),
+                Some(msg),
+            )
+        }
+    }
+}
+
+/// Emits the composed `PlaybackState` to all Tauri windows (`floatplay://state`)
+/// and WebSocket RPC clients (`RpcEvent::State`).
+pub async fn emit_state_and_rpc(app: Option<&AppHandle>, state: &Arc<AppState>) {
+    let snapshot = state.compose_playback_state().await;
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit("floatplay://state", &snapshot);
+    }
+    state.broadcast_rpc(RpcEvent::State { state: snapshot });
+}
+
+/// Emits active media bookmarks to all Tauri windows (`floatplay://bookmarks-changed`).
+pub async fn emit_bookmarks_changed(app: Option<&AppHandle>, state: &Arc<AppState>) {
+    if let Some(app_handle) = app {
+        let bookmarks = state.active_bookmarks().await;
+        let _ = app_handle.emit("floatplay://bookmarks-changed", &bookmarks);
+    }
+}
+
+/// Opens media through the unified desktop + RPC pipeline:
+/// validates URL policy, optionally resolves with `yt-dlp`, applies saved Smart Context Profiles
+/// and local resume positions, loads into `MediaEngine`, and triggers async metadata/segment enrichment.
+pub async fn open_media_unified(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    mut payload: OpenMediaPayload,
+    resolve_with_ytdlp: bool,
+    allow_file_url: bool,
+    youtube_id_hint: Option<String>,
+    preloaded_chapters: Vec<ChapterInfo>,
+) -> Result<PlaybackState, String> {
+    validate_open_media_payload(&payload, allow_file_url).map_err(|e| e.to_string())?;
+
+    let mut yt_id = youtube_id_hint.or_else(|| extract_youtube_id_from_url(&payload.url));
+    let mut chapters = preloaded_chapters;
+
+    if resolve_with_ytdlp {
+        match state
+            .ytdlp
+            .extract(&payload.url, payload.headers.as_ref())
+            .await
+        {
+            Ok(resolved) => {
+                if yt_id.is_none() {
+                    yt_id = resolved.youtube_id.clone();
+                }
+                if chapters.is_empty() && !resolved.chapters.is_empty() {
+                    chapters = resolved.chapters.clone();
+                }
+                let orig_title = payload.title.clone();
+                let orig_subs = payload.subtitles.clone();
+                let orig_imdb = payload.imdb_id.clone();
+                let orig_season = payload.season;
+                let orig_episode = payload.episode;
+
+                payload = resolved.to_open_media_payload(
+                    payload.headers.as_ref(),
+                    payload.start_time_sec,
+                    payload.source_origin.clone(),
+                );
+                if payload.title.is_none() {
+                    payload.title = orig_title;
+                }
+                if let Some(extra_subs) = orig_subs {
+                    let mut subs = payload.subtitles.unwrap_or_default();
+                    subs.extend(extra_subs);
+                    payload.subtitles = Some(subs);
+                }
+                payload.imdb_id = orig_imdb;
+                payload.season = orig_season;
+                payload.episode = orig_episode;
+            }
+            Err(err) => {
+                warn!(url = %payload.url, error = %err, "yt-dlp extraction failed; attempting direct open");
+            }
+        }
+    }
+
+    // Apply Smart Context Profile & local resume position if available.
+    let domain = extract_domain_from_url(&payload.url);
+    let media_key = compute_media_key(
+        payload.imdb_id.as_deref(),
+        payload.season,
+        payload.episode,
+        &payload.url,
+    );
+
+    let profile_patch = {
+        let store = state.profile_store.lock().await;
+        if payload.start_time_sec.is_none() {
+            if let Some(resume) = store.get_resume(&media_key) {
+                let near_end =
+                    resume.duration_sec > 0.0 && resume.time_pos_sec >= resume.duration_sec * 0.95;
+                if resume.time_pos_sec > 5.0 && !near_end {
+                    payload.start_time_sec = Some(resume.time_pos_sec);
+                }
+            }
+        }
+        store
+            .resolve_profile_for_media(domain.as_deref(), payload.imdb_id.as_deref(), None)
+            .map(|p| p.modifiers.clone())
+    };
+
+    if let Some(patch) = profile_patch {
+        if let Err(err) = state.engine.apply_modifiers(patch).await {
+            debug!(error = %err, "failed to apply context profile modifiers");
+        }
+    }
+
+    // Reset host per-playback state before loading.
+    {
+        if let Ok(mut ov) = state.overlay.write() {
+            ov.ab_loop = Default::default();
+            ov.last_error = None;
+            ov.active_youtube_id = yt_id.clone();
+        }
+        if let Ok(mut saved) = state.last_resume_saved_sec.lock() {
+            *saved = payload.start_time_sec.unwrap_or(0.0);
+        }
+    }
+
+    let initial_segments = if !chapters.is_empty() {
+        chapters_to_skip_segments(&chapters, None)
+    } else {
+        Vec::new()
+    };
+    if let Ok(mut tracker) = state.segment_tracker.lock() {
+        tracker.reset(initial_segments.clone());
+    }
+
+    if let Err(err) = state.engine.load_media(payload.clone()).await {
+        let msg = err.to_string();
+        if let Ok(mut ov) = state.overlay.write() {
+            ov.last_error = Some(msg.clone());
+        }
+        emit_state_and_rpc(app, state).await;
+        return Err(msg);
+    }
+
+    // Sync SilenceSkipper base speed with current engine modifiers.
+    let current_state = state.engine.state().await;
+    if let Ok(mut skipper) = state.silence_skipper.lock() {
+        skipper.set_base_speed(current_state.modifiers.speed);
+        skipper.set_config(current_state.modifiers.silence_skip);
+    }
+
+    // Show and focus main overlay window on explicit open.
+    if let Some(app_handle) = app {
+        if let Some(win) = app_handle.get_webview_window("main") {
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+        }
+    }
+
+    // Spawn background enrichment for SponsorBlock + Cinemeta/OpenSubtitles.
+    let state_bg = Arc::clone(state);
+    let app_bg = app.cloned();
+    let payload_bg = payload.clone();
+    tauri::async_runtime::spawn(async move {
+        enrich_loaded_media(app_bg.as_ref(), &state_bg, &payload_bg, yt_id).await;
+    });
+
+    emit_bookmarks_changed(app, state).await;
+    let composed = state.compose_playback_state().await;
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit("floatplay://state", &composed);
+    }
+    state.broadcast_rpc(RpcEvent::State {
+        state: composed.clone(),
+    });
+    Ok(composed)
+}
+
+async fn enrich_loaded_media(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    payload: &OpenMediaPayload,
+    youtube_id: Option<String>,
+) {
+    let mut discovered_segments = Vec::new();
+    let sponsor_enabled = state
+        .skip_prefs
+        .read()
+        .map(|p| p.sponsor_block_enabled)
+        .unwrap_or(true);
+
+    if sponsor_enabled {
+        if let Some(vid) = youtube_id.as_deref() {
+            match state.sponsorblock.fetch_segments(vid, None).await {
+                Ok(segs) => discovered_segments.extend(segs),
+                Err(err) => debug!(video_id = vid, error = %err, "SponsorBlock lookup failed"),
+            }
+        }
+    }
+
+    if !discovered_segments.is_empty() {
+        let merged = {
+            if let Ok(mut tracker) = state.segment_tracker.lock() {
+                let mut combined = tracker.segments().to_vec();
+                combined.extend(discovered_segments);
+                let sorted = merge_and_sort_segments(combined);
+                tracker.update_segments(sorted.clone());
+                Some(sorted)
+            } else {
+                None
+            }
+        };
+        if let Some(segments) = merged {
+            state.broadcast_rpc(RpcEvent::SkipSegments { segments });
+            emit_state_and_rpc(app, state).await;
+        }
+    }
+
+    // Auto-resolve IMDb via Cinemeta if missing and title looks like a release.
+    let mut resolved_imdb = payload.imdb_id.clone();
+    let mut season = payload.season;
+    let mut episode = payload.episode;
+    let release_hint = payload
+        .title
+        .clone()
+        .or_else(|| payload.url.rsplit(['/', '\\']).next().map(str::to_string));
+
+    if let Some(ref hint) = release_hint {
+        let rel = parse_release_info(hint);
+        if season.is_none() {
+            season = rel.season;
+        }
+        if episode.is_none() {
+            episode = rel.episode;
+        }
+        if resolved_imdb.is_none() {
+            resolved_imdb = rel.imdb_id.clone();
+        }
+        if resolved_imdb.is_none() && !rel.title.trim().is_empty() {
+            if let Ok(Some(meta)) = state.cinemeta.resolve_imdb_id(&rel).await {
+                resolved_imdb = Some(meta.id);
+            }
+        }
+    }
+
+    // Auto-fetch external subtitle via Stremio OpenSubtitles v3 when none were provided.
+    let has_supplied_subs = payload
+        .subtitles
+        .as_ref()
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+
+    if !has_supplied_subs {
+        if let Some(imdb_id) = resolved_imdb {
+            let (video_hash, video_size) =
+                compute_hash_for_url(&payload.url, payload.headers.as_ref()).await;
+            let query = StremioSubtitleQuery {
+                imdb_id,
+                season,
+                episode,
+                video_hash,
+                video_size,
+                filename: release_hint,
+            };
+            if let Ok(mut candidates) = state.stremio_subs.fetch_subtitles(&query).await {
+                let prefs = vec!["en".to_string()];
+                rank_subtitles(&mut candidates, &prefs, query.filename.as_deref());
+                if let Some(best) =
+                    select_best_subtitle(&candidates, &prefs, query.filename.as_deref())
+                {
+                    if let Some(sub_input) = best.to_subtitle_input(Some(true)) {
+                        if let Err(err) = state.engine.add_subtitle(sub_input).await {
+                            debug!(error = %err, "failed to attach auto-discovered subtitle");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn compute_hash_for_url(
+    url_str: &str,
+    headers: Option<&std::collections::BTreeMap<String, String>>,
+) -> (Option<String>, Option<u64>) {
+    if let Ok(parsed) = url::Url::parse(url_str) {
+        if parsed.scheme().eq_ignore_ascii_case("file") {
+            if let Ok(path) = parsed.to_file_path() {
+                if let Ok((h, sz)) = compute_opensubtitles_hash_file(&path).await {
+                    return (Some(h), Some(sz));
+                }
+            }
+            return (None, None);
+        }
+        if parsed.scheme().eq_ignore_ascii_case("http")
+            || parsed.scheme().eq_ignore_ascii_case("https")
+        {
+            if let Ok(client) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()
+            {
+                let custom: Option<HashMap<String, String>> =
+                    headers.map(|h| h.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+                if let Ok((h, sz)) =
+                    compute_opensubtitles_hash_http(&client, url_str, custom.as_ref()).await
+                {
+                    return (Some(h), Some(sz));
+                }
+            }
+        }
+    }
+    (None, None)
+}
+
+/// Applies `WindowMode` to the native `OverlayHost` and Tauri window state.
+pub async fn apply_window_mode(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    mode: WindowMode,
+) -> Result<(), String> {
+    {
+        let mut host = state
+            .overlay_host
+            .lock()
+            .map_err(|_| "overlay host lock poisoned".to_string())?;
+        host.set_window_mode(to_overlay_window_mode(mode))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let topmost = matches!(mode, WindowMode::Overlay | WindowMode::GameHook);
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.window_mode = mode;
+        ov.always_on_top = topmost;
+    }
+
+    if let Some(app_handle) = app {
+        if let Some(win) = app_handle.get_webview_window("main") {
+            let _ = win.set_always_on_top(topmost);
+            let _ = win.set_fullscreen(matches!(mode, WindowMode::Fullscreen));
+            let _ = win.set_decorations(matches!(mode, WindowMode::Standard));
+        }
+    }
+
+    state.broadcast_rpc(RpcEvent::WindowModeChanged { mode });
+    emit_state_and_rpc(app, state).await;
+    Ok(())
+}
+
+/// Applies uniform opacity (`0.15..=1.0`) to the native `OverlayHost`.
+pub async fn apply_opacity(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    opacity: f64,
+) -> Result<(), String> {
+    if !opacity.is_finite() || !(OPACITY_MIN..=OPACITY_MAX).contains(&opacity) {
+        return Err(format!(
+            "opacity must be between {OPACITY_MIN} and {OPACITY_MAX}"
+        ));
+    }
+
+    {
+        let mut host = state
+            .overlay_host
+            .lock()
+            .map_err(|_| "overlay host lock poisoned".to_string())?;
+        host.set_opacity(opacity as f32)
+            .map_err(|e| e.to_string())?;
+    }
+
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.opacity = opacity;
+    }
+
+    emit_state_and_rpc(app, state).await;
+    Ok(())
+}
+
+/// Applies always-on-top posture to both `OverlayHost` and the Tauri `main` window.
+pub async fn apply_always_on_top(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    always_on_top: bool,
+) -> Result<(), String> {
+    {
+        let mut host = state
+            .overlay_host
+            .lock()
+            .map_err(|_| "overlay host lock poisoned".to_string())?;
+        host.set_always_on_top(always_on_top)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.always_on_top = always_on_top;
+    }
+    if let Some(app_handle) = app {
+        if let Some(win) = app_handle.get_webview_window("main") {
+            let _ = win.set_always_on_top(always_on_top);
+        }
+    }
+    Ok(())
+}
+
+/// Positions and shows/hides the side-anchored `inspector` popover window next to `main`.
+pub fn sync_inspector_window(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    open: bool,
+    tab: Option<String>,
+) -> Result<(), String> {
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.inspector_open = open;
+        if let Some(ref t) = tab {
+            ov.inspector_tab = t.clone();
+        }
+    }
+
+    if let Some(inspector) = app.get_webview_window("inspector") {
+        if open {
+            if let Some(main_win) = app.get_webview_window("main") {
+                if let (Ok(pos), Ok(size)) = (main_win.outer_position(), main_win.outer_size()) {
+                    let overlay_rect = Rect::new(
+                        pos.x,
+                        pos.y,
+                        i32::try_from(size.width).unwrap_or(480),
+                        i32::try_from(size.height).unwrap_or(270),
+                    );
+                    let monitors = enumerate_monitors().unwrap_or_default();
+                    let placement =
+                        compute_inspector_bounds(overlay_rect, &monitors, &SnapConfig::default());
+                    let _ = inspector.set_position(Position::Physical(PhysicalPosition::new(
+                        placement.bounds.x,
+                        placement.bounds.y,
+                    )));
+                    let _ = inspector.set_size(Size::Physical(PhysicalSize::new(
+                        u32::try_from(placement.bounds.width.max(200)).unwrap_or(340),
+                        u32::try_from(placement.bounds.height.max(200)).unwrap_or(440),
+                    )));
+                }
+            }
+            let _ = inspector.show();
+            let _ = inspector.set_always_on_top(true);
+            let _ = inspector.set_focus();
+        } else {
+            let _ = inspector.hide();
+        }
+    }
+
+    let _ = app.emit(
+        "floatplay://inspector-changed",
+        InspectorChangedPayload { open, tab },
+    );
+    Ok(())
+}
+
+/// Repositions the `inspector` window beside `main` if it is currently open.
+pub fn reposition_inspector_if_open(app: &AppHandle, state: &Arc<AppState>) {
+    let is_open = state
+        .overlay
+        .read()
+        .map(|ov| ov.inspector_open)
+        .unwrap_or(false);
+    if !is_open {
+        return;
+    }
+
+    let Some(main_win) = app.get_webview_window("main") else {
+        return;
+    };
+    let Some(inspector) = app.get_webview_window("inspector") else {
+        return;
+    };
+    if let (Ok(pos), Ok(size)) = (main_win.outer_position(), main_win.outer_size()) {
+        let overlay_rect = Rect::new(
+            pos.x,
+            pos.y,
+            i32::try_from(size.width).unwrap_or(480),
+            i32::try_from(size.height).unwrap_or(270),
+        );
+        let monitors = enumerate_monitors().unwrap_or_default();
+        let placement = compute_inspector_bounds(overlay_rect, &monitors, &SnapConfig::default());
+        let _ = inspector.set_position(Position::Physical(PhysicalPosition::new(
+            placement.bounds.x,
+            placement.bounds.y,
+        )));
+    }
+}
+
+/// Toggles visibility of the `main` overlay window (global show/hide hotkey & tray menu).
+pub fn toggle_main_visibility(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let visible = win.is_visible().unwrap_or(true);
+        if visible {
+            let _ = win.hide();
+            if let Some(inspector) = app.get_webview_window("inspector") {
+                let _ = inspector.hide();
+            }
+        } else {
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+        }
+    }
+}
+
+/// Toggles in-game cursor/HUD input capture when attached via `overlay_win32`,
+/// or toggles main overlay focus/visibility when not attached.
+pub fn handle_game_cursor_hotkey(app: &AppHandle, state: &Arc<AppState>) {
+    let toggled_mode = {
+        if let Ok(mut hook) = state.game_hook.lock() {
+            if hook.attached_game().is_some() {
+                hook.toggle_input_mode().ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some(mode) = toggled_mode {
+        info!(?mode, "Toggled in-game overlay input mode");
+        if let Some(win) = app.get_webview_window("main") {
+            if matches!(mode, overlay_win32::InGameInputMode::Captured) {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }
+        return;
+    }
+
+    // Fallback when not hooked into an exclusive fullscreen game: toggle HUD focus/visibility.
+    if let Some(win) = app.get_webview_window("main") {
+        if win.is_visible().unwrap_or(false) {
+            let _ = win.set_focus();
+        } else {
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }
+}
+
+/// `local_rpc::PlayerControlBridge` backed by [`AppState`] and [`AppHandle`].
+pub struct HostRpcBridge {
+    pub state: Arc<AppState>,
+    pub app: Option<AppHandle>,
+}
+
+impl HostRpcBridge {
+    pub fn new(state: Arc<AppState>, app: Option<AppHandle>) -> Self {
+        Self { state, app }
+    }
+}
+
+#[async_trait]
+impl PlayerControlBridge for HostRpcBridge {
+    async fn state(&self) -> Result<PlaybackState, LocalRpcError> {
+        Ok(self.state.compose_playback_state().await)
+    }
+
+    async fn open_media(&self, payload: OpenMediaPayload) -> Result<(), LocalRpcError> {
+        open_media_unified(
+            self.app.as_ref(),
+            &self.state,
+            payload,
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .map(|_| ())
+        .map_err(LocalRpcError::PlayerControl)
+    }
+
+    async fn open_ytdlp_media(
+        &self,
+        original: OpenMediaPayload,
+        resolved: YtDlpMediaInfo,
+    ) -> Result<(), LocalRpcError> {
+        let youtube_id = resolved.youtube_id.clone();
+        let chapters = resolved.chapters.clone();
+        let mut merged = resolved.to_open_media_payload(
+            original.headers.as_ref(),
+            original.start_time_sec,
+            original.source_origin,
+        );
+        if merged.title.is_none() {
+            merged.title = original.title;
+        }
+        if let Some(orig_subs) = original.subtitles {
+            let mut subs = merged.subtitles.unwrap_or_default();
+            subs.extend(orig_subs);
+            merged.subtitles = Some(subs);
+        }
+        merged.imdb_id = original.imdb_id;
+        merged.season = original.season;
+        merged.episode = original.episode;
+
+        open_media_unified(
+            self.app.as_ref(),
+            &self.state,
+            merged,
+            false,
+            false,
+            youtube_id,
+            chapters,
+        )
+        .await
+        .map(|_| ())
+        .map_err(LocalRpcError::PlayerControl)
+    }
+
+    async fn set_paused(&self, paused: bool) -> Result<(), LocalRpcError> {
+        self.state.engine.set_paused(paused).await?;
+        emit_state_and_rpc(self.app.as_ref(), &self.state).await;
+        Ok(())
+    }
+
+    async fn toggle_pause(&self) -> Result<bool, LocalRpcError> {
+        let next = self.state.engine.toggle_pause().await?;
+        emit_state_and_rpc(self.app.as_ref(), &self.state).await;
+        Ok(next)
+    }
+
+    async fn seek(&self, time_sec: f64, relative: bool) -> Result<(), LocalRpcError> {
+        self.state.engine.seek(time_sec, relative).await?;
+        Ok(())
+    }
+
+    async fn frame_step(&self, direction: FrameStepDirection) -> Result<(), LocalRpcError> {
+        self.state.engine.frame_step(direction).await?;
+        emit_state_and_rpc(self.app.as_ref(), &self.state).await;
+        Ok(())
+    }
+
+    async fn apply_modifiers(
+        &self,
+        patch: PartialVideoModifiers,
+    ) -> Result<VideoModifiers, LocalRpcError> {
+        let updated = self.state.engine.apply_modifiers(patch).await?;
+        let transition = {
+            if let Ok(mut skipper) = self.state.silence_skipper.lock() {
+                let tr_base = skipper.set_base_speed(updated.speed);
+                let tr_cfg = skipper.set_config(updated.silence_skip);
+                if tr_base.speed_changed || tr_cfg.speed_changed {
+                    Some((
+                        tr_cfg.new_effective_speed,
+                        tr_cfg.state.silence_active,
+                        tr_cfg.state.hold_boost_active,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((eff, s_act, h_act)) = transition {
+            let _ = self
+                .state
+                .engine
+                .set_effective_speed(eff, s_act, h_act)
+                .await;
+        }
+        emit_state_and_rpc(self.app.as_ref(), &self.state).await;
+        Ok(updated)
+    }
+
+    async fn reset_modifiers(&self) -> Result<VideoModifiers, LocalRpcError> {
+        let updated = self.state.engine.reset_modifiers().await?;
+        if let Ok(mut skipper) = self.state.silence_skipper.lock() {
+            skipper.set_base_speed(updated.speed);
+            skipper.set_config(updated.silence_skip);
+            skipper.set_hold_boost(false);
+        }
+        emit_state_and_rpc(self.app.as_ref(), &self.state).await;
+        Ok(updated)
+    }
+
+    async fn set_window_mode(&self, mode: WindowMode) -> Result<(), LocalRpcError> {
+        apply_window_mode(self.app.as_ref(), &self.state, mode)
+            .await
+            .map_err(LocalRpcError::PlayerControl)
+    }
+
+    async fn set_opacity(&self, opacity: f64) -> Result<(), LocalRpcError> {
+        apply_opacity(self.app.as_ref(), &self.state, opacity)
+            .await
+            .map_err(LocalRpcError::InvalidRequest)
+    }
+
+    async fn select_track(
+        &self,
+        track_type: TrackType,
+        track_id: Option<u64>,
+    ) -> Result<(), LocalRpcError> {
+        self.state.engine.select_track(track_type, track_id).await?;
+        emit_state_and_rpc(self.app.as_ref(), &self.state).await;
+        Ok(())
+    }
+
+    async fn add_subtitle(&self, subtitle: SubtitleInput) -> Result<(), LocalRpcError> {
+        self.state.engine.add_subtitle(subtitle).await?;
+        emit_state_and_rpc(self.app.as_ref(), &self.state).await;
+        Ok(())
+    }
+
+    async fn close_media(&self) -> Result<(), LocalRpcError> {
+        self.state.engine.close_media().await?;
+        if let Ok(mut ov) = self.state.overlay.write() {
+            ov.ab_loop = Default::default();
+            ov.active_youtube_id = None;
+        }
+        if let Ok(mut tracker) = self.state.segment_tracker.lock() {
+            tracker.reset(Vec::new());
+        }
+        emit_state_and_rpc(self.app.as_ref(), &self.state).await;
+        Ok(())
+    }
+
+    fn subscribe_events(&self) -> broadcast::Receiver<RpcEvent> {
+        self.state.rpc_events_tx.subscribe()
+    }
+}
+
+/// Spawns the background loop forwarding `EngineEvent`s, SilenceSkipper 40ms guards,
+/// A-B loop bounds, SegmentSkipTracker auto-skips, and local resume persistence.
+pub fn spawn_engine_event_loop(app: AppHandle, state: Arc<AppState>) {
+    let mut engine_rx = state.engine.subscribe_events();
+
+    tauri::async_runtime::spawn(async move {
+        let mut guard_tick = tokio::time::interval(Duration::from_millis(25));
+        guard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                recv = engine_rx.recv() => {
+                    match recv {
+                        Ok(event) => {
+                            handle_engine_event(&app, &state, event).await;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(skipped, "desktop engine event forwarder lagged");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = guard_tick.tick() => {
+                    let transition = {
+                        let Ok(mut skipper) = state.silence_skipper.lock() else {
+                            continue;
+                        };
+                        if skipper.is_speech_return_pending() {
+                            let tr = skipper.tick(Instant::now());
+                            if tr.speed_changed { Some(tr) } else { None }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(tr) = transition {
+                        let _ = state.engine.set_effective_speed(
+                            tr.new_effective_speed,
+                            tr.state.silence_active,
+                            tr.state.hold_boost_active,
+                        ).await;
+                        state.broadcast_rpc(RpcEvent::Speed {
+                            speed: tr.state.base_speed,
+                            effective_speed: tr.new_effective_speed,
+                            silence_active: Some(tr.state.silence_active),
+                            hold_boost_active: Some(tr.state.hold_boost_active),
+                        });
+                        emit_state_and_rpc(Some(&app), &state).await;
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: EngineEvent) {
+    match event {
+        EngineEvent::TimePos {
+            time_pos_sec,
+            duration_sec,
+        } => {
+            let _ = app.emit(
+                "floatplay://time-pos",
+                TimePosEventPayload {
+                    time_pos_sec,
+                    duration_sec,
+                },
+            );
+            state.broadcast_rpc(RpcEvent::TimePos {
+                time_pos_sec,
+                duration_sec,
+            });
+
+            // Enforce A-B loop.
+            let ab_target = state.overlay.read().ok().and_then(|ov| {
+                match (ov.ab_loop.enabled, ov.ab_loop.a_sec, ov.ab_loop.b_sec) {
+                    (true, Some(a), Some(b)) if b > a && time_pos_sec >= b => Some(a),
+                    _ => None,
+                }
+            });
+            if let Some(a_sec) = ab_target {
+                let _ = state.engine.seek(a_sec, false).await;
+                return;
+            }
+
+            // Evaluate auto-skip segments according to user preferences.
+            let prefs = state
+                .skip_prefs
+                .read()
+                .map(|p| p.clone())
+                .unwrap_or_default();
+            let skip_action = {
+                if let Ok(mut tracker) = state.segment_tracker.lock() {
+                    tracker
+                        .evaluate(time_pos_sec)
+                        .filter(|act| match act.segment.source {
+                            mpv_bridge::SkipSegmentSource::Sponsorblock => {
+                                prefs.sponsor_block_enabled
+                            }
+                            mpv_bridge::SkipSegmentSource::Aniskip => prefs.ani_skip_enabled,
+                            mpv_bridge::SkipSegmentSource::Chapter => {
+                                prefs.chapter_auto_skip_enabled
+                            }
+                            mpv_bridge::SkipSegmentSource::Manual => true,
+                        })
+                } else {
+                    None
+                }
+            };
+
+            if let Some(action) = skip_action {
+                let _ = state.engine.seek(action.seek_to_sec, false).await;
+                let expires_at_ms = Utc::now().timestamp_millis() + action.undo_window_ms as i64;
+                let _ = app.emit(
+                    "floatplay://skip-toast",
+                    SkipUndoToastPayload {
+                        segment: action.segment,
+                        from_sec: action.original_time_sec,
+                        to_sec: action.seek_to_sec,
+                        expires_at_ms,
+                    },
+                );
+            }
+
+            // Periodically persist local resume timestamp (every ~5s delta).
+            let should_save_resume = state
+                .last_resume_saved_sec
+                .lock()
+                .map(|mut last| {
+                    if (time_pos_sec - *last).abs() >= 5.0 {
+                        *last = time_pos_sec;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+
+            if should_save_resume {
+                let snap = state.engine.state().await;
+                if let Some(media) = snap.media {
+                    let media_key = compute_media_key(
+                        media.imdb_id.as_deref(),
+                        media.season,
+                        media.episode,
+                        &media.url,
+                    );
+                    let mut store = state.profile_store.lock().await;
+                    store.upsert_resume(ResumeEntry {
+                        media_key,
+                        url: media.url,
+                        title: media.title,
+                        imdb_id: media.imdb_id,
+                        season: media.season,
+                        episode: media.episode,
+                        time_pos_sec,
+                        duration_sec: duration_sec.unwrap_or(snap.duration_sec),
+                        updated_at: String::new(),
+                    });
+                    let _ = store.save_async().await;
+                }
+            }
+        }
+        EngineEvent::Paused { paused } => {
+            state.broadcast_rpc(RpcEvent::Paused { paused });
+            emit_state_and_rpc(Some(app), state).await;
+        }
+        EngineEvent::Speed {
+            speed,
+            effective_speed,
+        } => {
+            let st = state.engine.state().await;
+            state.broadcast_rpc(RpcEvent::Speed {
+                speed,
+                effective_speed,
+                silence_active: Some(st.silence_active),
+                hold_boost_active: Some(st.hold_boost_active),
+            });
+            emit_state_and_rpc(Some(app), state).await;
+        }
+        EngineEvent::TracksChanged { tracks } => {
+            state.broadcast_rpc(RpcEvent::TracksChanged { tracks });
+            emit_state_and_rpc(Some(app), state).await;
+        }
+        EngineEvent::ChaptersChanged { chapters } => {
+            let dur = state.engine.state().await.duration_sec;
+            let chapter_segs =
+                chapters_to_skip_segments(&chapters, if dur > 0.0 { Some(dur) } else { None });
+            let updated_segments = if let Ok(mut tracker) = state.segment_tracker.lock() {
+                let mut combined: Vec<_> = tracker
+                    .segments()
+                    .iter()
+                    .filter(|s| s.source != mpv_bridge::SkipSegmentSource::Chapter)
+                    .cloned()
+                    .collect();
+                combined.extend(chapter_segs);
+                let sorted = merge_and_sort_segments(combined);
+                tracker.update_segments(sorted.clone());
+                Some(sorted)
+            } else {
+                None
+            };
+            if let Some(segments) = updated_segments {
+                state.broadcast_rpc(RpcEvent::SkipSegments { segments });
+            }
+            emit_state_and_rpc(Some(app), state).await;
+        }
+        EngineEvent::SilenceLog { .. } => {
+            let transition = {
+                let Ok(mut skipper) = state.silence_skipper.lock() else {
+                    return;
+                };
+                skipper
+                    .on_engine_event(&event)
+                    .filter(|tr| tr.speed_changed)
+            };
+            if let Some(tr) = transition {
+                let _ = state
+                    .engine
+                    .set_effective_speed(
+                        tr.new_effective_speed,
+                        tr.state.silence_active,
+                        tr.state.hold_boost_active,
+                    )
+                    .await;
+                state.broadcast_rpc(RpcEvent::Speed {
+                    speed: tr.state.base_speed,
+                    effective_speed: tr.new_effective_speed,
+                    silence_active: Some(tr.state.silence_active),
+                    hold_boost_active: Some(tr.state.hold_boost_active),
+                });
+                emit_state_and_rpc(Some(app), state).await;
+            }
+        }
+        EngineEvent::CropDetected { .. } => {
+            emit_state_and_rpc(Some(app), state).await;
+        }
+        EngineEvent::Eof { .. } => {
+            emit_state_and_rpc(Some(app), state).await;
+        }
+        EngineEvent::Closed {
+            last_time_pos_sec,
+            url,
+        } => {
+            state.broadcast_rpc(RpcEvent::Closed {
+                last_time_pos_sec,
+                url,
+            });
+            emit_state_and_rpc(Some(app), state).await;
+        }
+        EngineEvent::StateChanged { state: eng_state } => {
+            let composed = state.merge_host_fields(eng_state);
+            let _ = app.emit("floatplay://state", &composed);
+            state.broadcast_rpc(RpcEvent::State { state: composed });
+        }
+    }
+}
+
+/// Forwards `OriginAuthStore` 1-time approval prompts to the HUD via `floatplay://auth-required`.
+pub fn spawn_auth_prompt_forwarder(app: AppHandle, state: Arc<AppState>) {
+    let mut prompt_rx = state.auth_store.subscribe_prompts();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match prompt_rx.recv().await {
+                Ok(prompt) => {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.show();
+                        let _ = win.unminimize();
+                        let _ = win.set_focus();
+                    }
+                    let _ = app.emit(
+                        "floatplay://auth-required",
+                        RpcAuthPromptPayload {
+                            origin: prompt.origin,
+                            message: prompt.message,
+                        },
+                    );
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+/// Processes CLI arguments, file-associated `.m3u`/`.m3u8` playlists, video files, and `floatplay://` URIs.
+///
+/// Security: `allow_file_url_in_deep_link` is always `false`, while direct OS file paths and `file://`
+/// arguments passed through trusted local CLI/single-instance invocations are converted and allowed.
+pub async fn handle_cli_args(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    args: Vec<String>,
+    skip_executable_name: bool,
+) {
+    let classified = classify_cli_args(args, skip_executable_name, false);
+    for result in classified {
+        match result {
+            Ok(CliTarget::DeepLink(parsed)) => match parsed {
+                ParsedFloatPlayUri::Wake { .. } => {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.show();
+                        let _ = win.unminimize();
+                        let _ = win.set_focus();
+                    }
+                }
+                ParsedFloatPlayUri::Play { payload } | ParsedFloatPlayUri::Open { payload } => {
+                    if let Err(err) = open_media_unified(
+                        Some(app),
+                        state,
+                        payload,
+                        false,
+                        false,
+                        None,
+                        Vec::new(),
+                    )
+                    .await
+                    {
+                        warn!(error = %err, "failed to open deep-link payload");
+                    }
+                    break;
+                }
+            },
+            Ok(CliTarget::PlaylistFile(path)) => match tokio::fs::read_to_string(&path).await {
+                Ok(content) => match parse_stremio_m3u_payloads(&content) {
+                    Ok(mut payloads) => {
+                        if let Some(first) = payloads.drain(..1).next() {
+                            if let Err(err) = open_media_unified(
+                                Some(app),
+                                state,
+                                first,
+                                false,
+                                true,
+                                None,
+                                Vec::new(),
+                            )
+                            .await
+                            {
+                                warn!(path = %path.display(), error = %err, "failed to open M3U item");
+                            }
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        warn!(path = %path.display(), error = %err, "invalid M3U playlist");
+                    }
+                },
+                Err(err) => {
+                    warn!(path = %path.display(), error = %err, "failed to read M3U playlist");
+                }
+            },
+            Ok(CliTarget::VideoFile(path)) => match path_to_file_url(&path) {
+                Ok(file_url) => {
+                    let title = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string);
+                    let payload = OpenMediaPayload {
+                        url: file_url,
+                        title,
+                        source_origin: Some("local-file".to_string()),
+                        ..Default::default()
+                    };
+                    if let Err(err) =
+                        open_media_unified(Some(app), state, payload, false, true, None, Vec::new())
+                            .await
+                    {
+                        warn!(path = %path.display(), error = %err, "failed to open local video");
+                    }
+                    break;
+                }
+                Err(err) => warn!(path = %path.display(), error = %err, "invalid file URL"),
+            },
+            Ok(CliTarget::StreamUrl { url, .. }) => {
+                let payload = OpenMediaPayload {
+                    url,
+                    source_origin: Some("cli-stream".to_string()),
+                    ..Default::default()
+                };
+                if let Err(err) =
+                    open_media_unified(Some(app), state, payload, false, false, None, Vec::new())
+                        .await
+                {
+                    warn!(error = %err, "failed to open stream URL");
+                }
+                break;
+            }
+            Ok(CliTarget::Ignored(_)) => {}
+            Err(err) => {
+                warn!(error = %err, "rejected CLI argument");
+            }
+        }
+    }
+}

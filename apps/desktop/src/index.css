@@ -1,0 +1,61 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    background-color: transparent !important;
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+}
+
+/* Sleek custom range sliders for the floating HUD & Inspector */
+input[type="range"].fp-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: rgba(255, 255, 255, 0.14);
+  height: 4px;
+  border-radius: 9999px;
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"].fp-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: #22d3ee;
+  border: 1.5px solid #09090b;
+  box-shadow: 0 0 8px rgba(34, 211, 238, 0.55);
+  transition: transform 120ms ease;
+}
+
+input[type="range"].fp-slider:hover::-webkit-slider-thumb {
+  transform: scale(1.18);
+}
+
+/* Thin subtle dark scrollbars inside InspectorPopover & CommandPalette */
+.fp-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.fp-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.fp-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 9999px;
+}
+
+.fp-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.3);
+}

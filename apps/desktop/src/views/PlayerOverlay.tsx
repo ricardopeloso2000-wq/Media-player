@@ -1,0 +1,886 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Command,
+  Film,
+  Gamepad2,
+  Layers,
+  Maximize2,
+  Minimize2,
+  Pause,
+  Pin,
+  PinOff,
+  Play,
+  RotateCcw,
+  ShieldAlert,
+  Sliders,
+  Volume2,
+  VolumeX,
+  X,
+  Zap,
+} from 'lucide-react';
+import {
+  OPACITY_MAX,
+  OPACITY_MIN,
+  type Bookmark,
+  type SkipSegment,
+  type WindowMode,
+} from '@floatplay/protocol';
+import { CommandPalette } from '../components/CommandPalette.tsx';
+import { EdgeGestureZone } from '../components/EdgeGestureZone.tsx';
+import { TimelineScrubber } from '../components/TimelineScrubber.tsx';
+import { buildDefaultCommandList } from '../lib/commands.ts';
+import type { WheelGestureAction } from '../lib/gestures.ts';
+import { IDLE_HIDE_TIMEOUT_MS, shouldKeepHudVisible } from '../lib/hudState.ts';
+import { getEqPresetBands, type InspectorTabId } from '../lib/inspector.ts';
+import {
+  isTauriRuntime,
+  type DesktopBridgeSnapshot,
+  type FloatPlayDesktopBridge,
+} from '../lib/ipc.ts';
+import { formatTimestamp } from '../lib/timeline.ts';
+
+export interface PlayerOverlayProps {
+  bridge: FloatPlayDesktopBridge;
+  snapshot: DesktopBridgeSnapshot;
+  onOpenInspectorTab?: (tab: InspectorTabId) => void;
+}
+
+interface ContextMenuState {
+  x: number;
+  y: number;
+}
+
+export function PlayerOverlay({
+  bridge,
+  snapshot,
+  onOpenInspectorTab,
+}: PlayerOverlayProps) {
+  const { state, bookmarks, games, alwaysOnTop, inspectorOpen, authPrompt, undoSkipToast } =
+    snapshot;
+  const mods = state.modifiers;
+  const inTauri = isTauriRuntime();
+
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [hoveringControls, setHoveringControls] = useState(false);
+  const [pointerActive, setPointerActive] = useState(true);
+  const [openUrlDraft, setOpenUrlDraft] = useState('');
+  const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const registerActivity = useCallback(() => {
+    setPointerActive(true);
+    if (idleTimerRef.current) {
+      clearTimeout(idleTimerRef.current);
+    }
+    idleTimerRef.current = setTimeout(() => {
+      setPointerActive(false);
+    }, IDLE_HIDE_TIMEOUT_MS);
+  }, []);
+
+  useEffect(() => {
+    registerActivity();
+    return () => {
+      if (idleTimerRef.current) {
+        clearTimeout(idleTimerRef.current);
+      }
+    };
+  }, [registerActivity]);
+
+  const hudVisible = shouldKeepHudVisible({
+    idleMedia: state.idle,
+    pointerActive,
+    hoveringControls,
+    paused: state.paused,
+    menuOpen: contextMenu !== null,
+    paletteOpen,
+    inspectorOpen,
+    hasApprovalToast: authPrompt !== null,
+    hasUndoToast: undoSkipToast !== null,
+  });
+
+  const openGamePicker = useCallback(async () => {
+    await bridge.refreshGameProcesses();
+    onOpenInspectorTab?.('sync');
+    await bridge.toggleInspector(true, 'sync');
+  }, [bridge, onOpenInspectorTab]);
+
+  const commands = useMemo(
+    () =>
+      buildDefaultCommandList(
+        {
+          togglePause: () => bridge.togglePause(),
+          seekRelative: (delta) => bridge.seek(delta, true),
+          seekAbsolute: (sec) => bridge.seek(sec, false),
+          frameStep: (dir) => bridge.frameStep(dir),
+          closeMedia: () => bridge.closeMedia(),
+          setSpeed: (speed) => bridge.setModifiers({ speed }),
+          toggleSilenceSkip: () =>
+            bridge.setModifiers({
+              silenceSkip: { enabled: !mods.silenceSkip.enabled },
+            }),
+          setAbPoint: async (point) => {
+            await bridge.setAbLoopPoint(point);
+          },
+          autoCrop: () => bridge.autoBlackBarCrop(),
+          clearCrop: () => bridge.setModifiers({ crop: undefined }),
+          setAspectRatio: (preset) => bridge.setModifiers({ aspectOverride: preset }),
+          rotate90: () =>
+            bridge.setModifiers({ rotateDeg: (mods.rotateDeg + 90) % 360 }),
+          toggleFlipH: () => bridge.setModifiers({ flipH: !mods.flipH }),
+          toggleFlipV: () => bridge.setModifiers({ flipV: !mods.flipV }),
+          resetZoomPan: () => bridge.setModifiers({ zoom: 0, panX: 0, panY: 0 }),
+          setShaderPreset: (preset) => bridge.setModifiers({ shaderPreset: preset }),
+          toggleDeband: () => bridge.setModifiers({ deband: !mods.deband }),
+          resetModifiers: () => bridge.resetModifiers(),
+          toggleNightMode: () =>
+            bridge.setModifiers({ audio: { nightMode: !mods.audio.nightMode } }),
+          applyEqPreset: (preset) =>
+            bridge.setModifiers({
+              audio: { eqBandsDb: getEqPresetBands(preset) },
+            }),
+          toggleMute: () => bridge.toggleMute(),
+          setWindowMode: (mode) => bridge.setWindowMode(mode),
+          toggleInspector: () => bridge.toggleInspector(),
+          toggleAlwaysOnTop: () => bridge.setAlwaysOnTop(!alwaysOnTop),
+          openGamePicker,
+          attachToGame: async (pid) => {
+            await bridge.attachToGame(pid);
+          },
+          detachFromGame: () => bridge.detachFromGame(),
+        },
+        state,
+        bookmarks,
+        games,
+      ),
+    [bridge, state, bookmarks, games, alwaysOnTop, mods, openGamePicker],
+  );
+
+  // Global hotkeys inside Overlay
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        registerActivity();
+        setContextMenu(null);
+        setPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      if (paletteOpen) return;
+      if (
+        event.target instanceof HTMLElement &&
+        (event.target.tagName === 'INPUT' ||
+          event.target.tagName === 'TEXTAREA' ||
+          event.target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (event.key === 'Escape') {
+        if (contextMenu) {
+          setContextMenu(null);
+        } else if (state.windowMode === 'fullscreen') {
+          void bridge.setWindowMode('overlay');
+        }
+        return;
+      }
+
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        registerActivity();
+        void bridge.seek(event.shiftKey ? -30 : -5, true);
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        registerActivity();
+        void bridge.seek(event.shiftKey ? 30 : 5, true);
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        registerActivity();
+        void bridge.setModifiers({
+          audio: { volume: Math.min(300, mods.audio.volume + 5) },
+        });
+      } else if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        registerActivity();
+        void bridge.setModifiers({
+          audio: { volume: Math.max(0, mods.audio.volume - 5) },
+        });
+      } else if (event.key === ',' || event.key === '<') {
+        event.preventDefault();
+        registerActivity();
+        void bridge.frameStep('backward');
+      } else if (event.key === '.' || event.key === '>') {
+        event.preventDefault();
+        registerActivity();
+        void bridge.frameStep('forward');
+      } else if (event.key === '[') {
+        event.preventDefault();
+        registerActivity();
+        void bridge.setModifiers({
+          speed: Math.max(0.1, Number((mods.speed - 0.1).toFixed(2))),
+        });
+      } else if (event.key === ']') {
+        event.preventDefault();
+        registerActivity();
+        void bridge.setModifiers({
+          speed: Math.min(8.0, Number((mods.speed + 0.1).toFixed(2))),
+        });
+      } else if (event.key.toLowerCase() === 'm') {
+        event.preventDefault();
+        registerActivity();
+        void bridge.toggleMute();
+      } else if (event.key.toLowerCase() === 'i') {
+        event.preventDefault();
+        registerActivity();
+        void bridge.toggleInspector();
+      } else if (event.key.toLowerCase() === 'f') {
+        event.preventDefault();
+        registerActivity();
+        void bridge.setWindowMode(
+          state.windowMode === 'fullscreen' ? 'overlay' : 'fullscreen',
+        );
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    bridge,
+    contextMenu,
+    mods.audio.volume,
+    mods.speed,
+    paletteOpen,
+    registerActivity,
+    state.windowMode,
+  ]);
+
+  const handleGestureAction = (action: WheelGestureAction) => {
+    switch (action.type) {
+      case 'opacity':
+        void bridge.setOpacity(action.opacity);
+        break;
+      case 'brightness':
+        void bridge.setModifiers({ color: { brightness: action.brightness } });
+        break;
+      case 'volume':
+        void bridge.setModifiers({ audio: { volume: action.volume } });
+        break;
+      case 'speed':
+        void bridge.setModifiers({ speed: action.speed });
+        break;
+      case 'zoom':
+        void bridge.setModifiers({
+          zoom: action.zoom,
+          panX: action.panX,
+          panY: action.panY,
+        });
+        break;
+    }
+  };
+
+  const postureOptions: Array<{
+    mode: WindowMode;
+    label: string;
+    icon: typeof Layers;
+  }> = [
+    { mode: 'overlay', label: 'Overlay', icon: Layers },
+    { mode: 'standard', label: 'Standard', icon: Minimize2 },
+    { mode: 'fullscreen', label: 'Fullscreen', icon: Maximize2 },
+  ];
+
+  // Visual CSS preview transform for standalone browser preview (never overlays real libmpv HWND in Tauri)
+  const previewVideoStyle = !inTauri
+    ? {
+        opacity: state.opacity,
+        transform: `translate(${mods.panX * 100}%, ${mods.panY * 100}%) scale(${2 ** mods.zoom}) rotate(${mods.rotateDeg}deg) scaleX(${mods.flipH ? -1 : 1}) scaleY(${mods.flipV ? -1 : 1})`,
+        filter: `brightness(${100 + mods.color.brightness}%) contrast(${100 + mods.color.contrast}%) saturate(${100 + mods.color.saturation}%) hue-rotate(${mods.color.hue * 1.8}deg)`,
+      }
+    : undefined;
+
+  return (
+    <div
+      className={`relative h-full w-full overflow-hidden bg-transparent ${
+        hudVisible ? '' : 'cursor-none'
+      }`}
+      onPointerMove={registerActivity}
+      onPointerDown={() => {
+        registerActivity();
+        if (contextMenu) setContextMenu(null);
+      }}
+      onDoubleClick={(event) => {
+        if (
+          event.target instanceof Element &&
+          event.target.closest('[data-hud-control="true"]')
+        ) {
+          return;
+        }
+        void bridge.setWindowMode(
+          state.windowMode === 'fullscreen' ? 'overlay' : 'fullscreen',
+        );
+      }}
+    >
+      <EdgeGestureZone
+        opacity={state.opacity}
+        brightness={mods.color.brightness}
+        volume={mods.audio.volume}
+        speed={mods.speed}
+        zoom={mods.zoom}
+        panX={mods.panX}
+        panY={mods.panY}
+        holdBoostMultiplier={snapshot.holdBoostMultiplier}
+        holdBoostActive={state.holdBoostActive}
+        showZoneGuides={hudVisible && !state.idle}
+        disableKeyboardGestures={paletteOpen}
+        onAction={handleGestureAction}
+        onTogglePause={() => void bridge.togglePause()}
+        onHoldBoostChange={(active) => void bridge.setHoldBoost(active)}
+        onOpenContextMenu={(x, y) => {
+          registerActivity();
+          setContextMenu({ x, y });
+        }}
+        onActivity={registerActivity}
+      >
+        {/* Browser-only simulated video backdrop so `vite` preview demonstrates transforms/filters */}
+        {!inTauri && !state.idle && (
+          <div
+            className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden bg-zinc-950"
+            style={previewVideoStyle}
+          >
+            <div className="relative flex h-full w-full flex-col items-center justify-center bg-[radial-gradient(circle_at_30%_30%,rgba(6,182,212,0.22),transparent_55%),radial-gradient(circle_at_75%_70%,rgba(99,102,241,0.2),transparent_50%),linear-gradient(160deg,#09090b_0%,#111827_55%,#09090b_100%)]">
+              <div className="rounded-2xl border border-white/10 bg-black/30 px-5 py-3 text-center backdrop-blur-sm">
+                <div className="text-[11px] font-semibold uppercase tracking-[0.22em] text-cyan-300/80">
+                  Browser Preview · libmpv Surface
+                </div>
+                <div className="mt-1 max-w-md truncate text-sm font-medium text-zinc-100">
+                  {state.media?.title ?? state.media?.url}
+                </div>
+                <div className="mt-1 flex flex-wrap items-center justify-center gap-2 text-[11px] text-zinc-400">
+                  <span>Shader: {mods.shaderPreset}</span>
+                  <span>·</span>
+                  <span>Aspect: {mods.aspectOverride ?? 'auto'}</span>
+                  {mods.crop && (
+                    <>
+                      <span>·</span>
+                      <span className="text-cyan-300">
+                        Crop:{' '}
+                        {mods.crop === 'auto'
+                          ? 'auto'
+                          : `${mods.crop.w}×${mods.crop.h}`}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+              {state.tracks.some((t) => t.type === 'sub' && t.selected) && (
+                <div className="mt-8 rounded-md bg-black/65 px-3 py-1 text-xs font-medium text-white shadow">
+                  [Subtitles active · delay {mods.subDelayMs} ms]
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Idle / Empty State Drop & Quick Open Card */}
+        {state.idle && (
+          <div className="absolute inset-0 flex items-center justify-center p-4 bg-zinc-950/75 backdrop-blur-xl">
+            <div
+              data-hud-control="true"
+              className="w-full max-w-sm rounded-2xl border border-white/12 bg-zinc-900/90 p-4 shadow-2xl"
+            >
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <div className="flex h-7 w-7 items-center justify-center rounded-xl bg-cyan-500/20 text-cyan-300">
+                    <Film className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h1 className="text-xs font-semibold text-zinc-100">
+                      FloatPlay Overlay
+                    </h1>
+                    <p className="text-[10px] text-zinc-400">
+                      {snapshot.wsConnected
+                        ? 'Connected to localhost RPC (21470)'
+                        : 'Open stream URL, Stremio .m3u, or press Ctrl+K'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void bridge.toggleInspector(true)}
+                  className="rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-zinc-300 hover:bg-white/10"
+                >
+                  Inspector
+                </button>
+              </div>
+
+              <form
+                className="mt-3 flex gap-1.5"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const url = openUrlDraft.trim();
+                  if (!url) return;
+                  void bridge.openMedia({ url, sourceOrigin: 'desktop-input' }, true);
+                  setOpenUrlDraft('');
+                }}
+              >
+                <input
+                  type="text"
+                  value={openUrlDraft}
+                  onChange={(e) => setOpenUrlDraft(e.target.value)}
+                  placeholder="https://… or http://127.0.0.1:11470/…"
+                  className="min-w-0 flex-1 rounded-lg border border-white/10 bg-black/40 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-cyan-400/50 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-cyan-400"
+                >
+                  Play
+                </button>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* Top Bar: Drag Region + Media Title + Top-Right Window Posture Pill */}
+        <div
+          className={`absolute inset-x-0 top-0 z-30 flex items-start justify-between gap-2 p-2.5 transition-opacity duration-300 ${
+            hudVisible
+              ? 'opacity-100'
+              : 'pointer-events-none opacity-0'
+          }`}
+        >
+          {/* Frameless window drag handle + compact media badge */}
+          <div
+            data-tauri-drag-region
+            className="flex min-w-0 flex-1 cursor-grab items-center gap-2 py-1 pl-1 active:cursor-grabbing"
+          >
+            {state.media?.title && (
+              <div className="pointer-events-none max-w-[210px] truncate rounded-full border border-white/10 bg-zinc-950/70 px-2.5 py-1 text-[11px] font-medium text-zinc-100 shadow-lg backdrop-blur-xl">
+                {state.media.title}
+              </div>
+            )}
+            {state.attachedGame && (
+              <div
+                data-hud-control="true"
+                className="flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-950/80 px-2 py-0.5 text-[10px] font-medium text-emerald-200 backdrop-blur-md"
+              >
+                <Gamepad2 className="h-3 w-3" />
+                <span className="max-w-[90px] truncate">
+                  {state.attachedGame.exeName}
+                </span>
+                <button
+                  type="button"
+                  title="Detach from game"
+                  onClick={() => void bridge.detachFromGame()}
+                  className="ml-0.5 rounded-full p-0.5 hover:bg-white/10"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Top-right Window Posture & Pin/Close Pill */}
+          <div
+            data-hud-control="true"
+            onPointerEnter={() => setHoveringControls(true)}
+            onPointerLeave={() => setHoveringControls(false)}
+            className="flex shrink-0 items-center gap-0.5 rounded-full border border-white/12 bg-zinc-950/78 p-1 shadow-xl backdrop-blur-xl"
+          >
+            {postureOptions.map(({ mode, label, icon: Icon }) => {
+              const active = state.windowMode === mode;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  title={label}
+                  onClick={() => void bridge.setWindowMode(mode)}
+                  className={`flex items-center gap-1 rounded-full px-2 py-1 text-[10px] font-medium transition-colors ${
+                    active
+                      ? 'bg-cyan-400/20 text-cyan-200'
+                      : 'text-zinc-300 hover:bg-white/10 hover:text-white'
+                  }`}
+                >
+                  <Icon className="h-3 w-3" />
+                  <span className="hidden sm:inline">{label}</span>
+                </button>
+              );
+            })}
+
+            <button
+              type="button"
+              title={
+                state.attachedGame
+                  ? `Attached: ${state.attachedGame.exeName} (Click to manage)`
+                  : 'Attach to Fullscreen Game (Opt-in)'
+              }
+              onClick={() => void openGamePicker()}
+              className={`flex items-center gap-1 rounded-full px-2 py-1 text-[10px] font-medium transition-colors ${
+                state.windowMode === 'game_hook' || state.attachedGame
+                  ? 'bg-emerald-400/20 text-emerald-200'
+                  : 'text-zinc-300 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              <Gamepad2 className="h-3 w-3" />
+              <span className="hidden md:inline">Attach to Game</span>
+            </button>
+
+            <div className="mx-0.5 h-3.5 w-px bg-white/12" />
+
+            <button
+              type="button"
+              title={alwaysOnTop ? 'Unpin Always-on-Top' : 'Pin Always-on-Top'}
+              aria-label={alwaysOnTop ? 'Unpin Always-on-Top' : 'Pin Always-on-Top'}
+              onClick={() => void bridge.setAlwaysOnTop(!alwaysOnTop)}
+              className={`rounded-full p-1 transition-colors ${
+                alwaysOnTop
+                  ? 'bg-amber-400/15 text-amber-300'
+                  : 'text-zinc-400 hover:bg-white/10 hover:text-zinc-100'
+              }`}
+            >
+              {alwaysOnTop ? (
+                <Pin className="h-3 w-3" />
+              ) : (
+                <PinOff className="h-3 w-3" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              title="Close Overlay"
+              aria-label="Close Overlay"
+              onClick={() => void bridge.closeOverlayWindow()}
+              className="rounded-full p-1 text-zinc-400 transition-colors hover:bg-rose-500/20 hover:text-rose-300"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+
+        {/* Toasts Stack (1-Time RPC Origin Approval + 5-Second Undo Skip) */}
+        <div
+          data-hud-control="true"
+          onPointerEnter={() => setHoveringControls(true)}
+          onPointerLeave={() => setHoveringControls(false)}
+          className="pointer-events-none absolute inset-x-3 bottom-20 z-30 flex flex-col items-end gap-2"
+        >
+          {authPrompt && (
+            <div className="pointer-events-auto flex max-w-xs items-center gap-2.5 rounded-2xl border border-amber-400/30 bg-zinc-950/92 px-3 py-2 text-xs shadow-2xl backdrop-blur-xl">
+              <ShieldAlert className="h-4 w-4 shrink-0 text-amber-300" />
+              <div className="min-w-0 flex-1">
+                <div className="truncate font-semibold text-zinc-100">
+                  Allow {authPrompt.origin}?
+                </div>
+                <div className="truncate text-[10px] text-zinc-400">
+                  {authPrompt.message}
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => void bridge.respondAuthPrompt(authPrompt.origin, true)}
+                  className="rounded-lg bg-cyan-500 px-2 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-cyan-400"
+                >
+                  Allow
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void bridge.respondAuthPrompt(authPrompt.origin, false)}
+                  className="rounded-lg bg-white/10 px-2 py-1 text-[11px] font-medium text-zinc-300 hover:bg-white/20"
+                >
+                  Deny
+                </button>
+              </div>
+            </div>
+          )}
+
+          {undoSkipToast && (
+            <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-cyan-400/30 bg-zinc-950/90 px-3 py-1.5 text-xs shadow-2xl backdrop-blur-xl">
+              <span className="text-[11px] text-zinc-200">
+                Skipped{' '}
+                <strong className="font-semibold text-cyan-300">
+                  {undoSkipToast.segment.label ?? undoSkipToast.segment.category}
+                </strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => void bridge.undoLastSkip()}
+                className="flex items-center gap-1 rounded-full bg-cyan-400/20 px-2 py-0.5 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-400/30"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Undo Skip
+              </button>
+              <button
+                type="button"
+                aria-label="Dismiss undo skip"
+                onClick={() => bridge.dismissUndoToast()}
+                className="rounded-full p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Frosted-Glass Bottom Control Pill */}
+        <div
+          className={`absolute inset-x-0 bottom-0 z-30 p-2.5 transition-opacity duration-300 ${
+            hudVisible
+              ? 'opacity-100'
+              : 'pointer-events-none opacity-0'
+          }`}
+        >
+          <div
+            data-hud-control="true"
+            onPointerEnter={() => setHoveringControls(true)}
+            onPointerLeave={() => setHoveringControls(false)}
+            className="mx-auto flex w-full items-center gap-2 rounded-2xl border border-white/12 bg-zinc-950/78 px-3 py-2 shadow-[0_12px_40px_rgba(0,0,0,0.65)] backdrop-blur-xl"
+          >
+            {/* Play / Pause */}
+            <button
+              type="button"
+              aria-label={state.paused ? 'Play' : 'Pause'}
+              onClick={() => void bridge.togglePause()}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-cyan-400 text-zinc-950 shadow hover:bg-cyan-300"
+            >
+              {state.paused ? (
+                <Play className="h-3.5 w-3.5 translate-x-[0.5px] fill-current" />
+              ) : (
+                <Pause className="h-3.5 w-3.5 fill-current" />
+              )}
+            </button>
+
+            {/* Time Readout + Timeline Scrubber */}
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <span className="shrink-0 font-mono text-[10px] text-zinc-300">
+                {formatTimestamp(state.timePosSec)}
+              </span>
+
+              <TimelineScrubber
+                timePosSec={state.timePosSec}
+                durationSec={state.durationSec}
+                chapters={state.chapters}
+                skipSegments={state.skipSegments}
+                bookmarks={bookmarks}
+                abLoop={state.abLoop}
+                onSeek={(sec) => void bridge.seek(sec, false)}
+                onSkipSegmentClick={(seg: SkipSegment) =>
+                  void bridge.triggerSkipSegment(seg)
+                }
+                onBookmarkClick={(bm: Bookmark) =>
+                  void bridge.seek(bm.timeSec, false)
+                }
+              />
+
+              <span className="shrink-0 font-mono text-[10px] text-zinc-400">
+                {formatTimestamp(state.durationSec)}
+              </span>
+            </div>
+
+            {/* Fine Speed Badge */}
+            <button
+              type="button"
+              title="Playback Speed (click to open Speed controls)"
+              onClick={() => {
+                onOpenInspectorTab?.('speed');
+                void bridge.toggleInspector(true, 'speed');
+              }}
+              className={`shrink-0 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold transition-colors ${
+                Math.abs(mods.speed - 1.0) > 0.01
+                  ? 'border-cyan-400/40 bg-cyan-400/15 text-cyan-200'
+                  : 'border-white/10 bg-white/5 text-zinc-200 hover:bg-white/10'
+              }`}
+            >
+              {state.effectiveSpeed.toFixed(2)}×
+            </button>
+
+            {/* Silence-Skip Active Pulse Badge */}
+            {mods.silenceSkip.enabled && (
+              <button
+                type="button"
+                title="Smart Silence Skipper active"
+                onClick={() =>
+                  void bridge.setModifiers({
+                    silenceSkip: { enabled: false },
+                  })
+                }
+                className={`flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                  state.silenceActive
+                    ? 'border-emerald-400/60 bg-emerald-400/20 text-emerald-200'
+                    : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full bg-emerald-400 ${
+                    state.silenceActive ? 'animate-ping' : ''
+                  }`}
+                />
+                <span className="hidden sm:inline">Silence</span>
+              </button>
+            )}
+
+            {/* Hold-to-Boost Badge */}
+            {state.holdBoostActive && (
+              <span className="flex shrink-0 items-center gap-1 rounded-full border border-amber-400/50 bg-amber-400/20 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                <Zap className="h-3 w-3 fill-current" />
+                Boost
+              </span>
+            )}
+
+            {/* Mute toggle (compact) */}
+            <button
+              type="button"
+              title={`Volume ${mods.audio.volume}%`}
+              aria-label="Toggle Mute"
+              onClick={() => void bridge.toggleMute()}
+              className="hidden shrink-0 rounded-full p-1 text-zinc-300 hover:bg-white/10 hover:text-white sm:inline-flex"
+            >
+              {mods.audio.volume === 0 ? (
+                <VolumeX className="h-3.5 w-3.5 text-rose-300" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5" />
+              )}
+            </button>
+
+            {/* Opacity Mini-Slider */}
+            <div
+              title={`Overlay Opacity: ${Math.round(state.opacity * 100)}%`}
+              className="hidden shrink-0 items-center gap-1.5 md:flex"
+            >
+              <span className="text-[10px] text-zinc-400">α</span>
+              <input
+                type="range"
+                aria-label="Overlay Opacity"
+                min={OPACITY_MIN}
+                max={OPACITY_MAX}
+                step={0.01}
+                value={state.opacity}
+                onChange={(e) => void bridge.setOpacity(Number(e.target.value))}
+                className="fp-slider w-14"
+              />
+            </div>
+
+            {/* Ctrl+K Command Palette Button */}
+            <button
+              type="button"
+              title="Command Palette (Ctrl+K)"
+              aria-label="Open Command Palette"
+              onClick={() => setPaletteOpen(true)}
+              className="shrink-0 rounded-full border border-white/10 bg-white/5 p-1.5 text-zinc-300 hover:bg-white/12 hover:text-white"
+            >
+              <Command className="h-3.5 w-3.5" />
+            </button>
+
+            {/* Inspector Popover Toggle */}
+            <button
+              type="button"
+              title="Toggle Inspector Popover"
+              aria-label="Toggle Inspector Popover"
+              onClick={() => void bridge.toggleInspector()}
+              className={`shrink-0 rounded-full border p-1.5 transition-colors ${
+                inspectorOpen
+                  ? 'border-cyan-400/50 bg-cyan-400/20 text-cyan-200'
+                  : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/12 hover:text-white'
+              }`}
+            >
+              <Sliders className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </EdgeGestureZone>
+
+      {/* Short Right-Click Context Menu */}
+      {contextMenu && (
+        <div
+          data-hud-control="true"
+          className="fixed z-40 min-w-[185px] rounded-xl border border-white/15 bg-zinc-950/95 p-1 text-xs shadow-2xl backdrop-blur-xl"
+          style={{
+            left: Math.min(contextMenu.x, Math.max(8, window.innerWidth - 200)),
+            top: Math.min(contextMenu.y, Math.max(8, window.innerHeight - 230)),
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => {
+              setContextMenu(null);
+              void bridge.togglePause();
+            }}
+            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-zinc-200 hover:bg-white/10"
+          >
+            <span>{state.paused ? 'Play' : 'Pause'}</span>
+            <kbd className="text-[10px] text-zinc-500">Space</kbd>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setContextMenu(null);
+              void bridge.autoBlackBarCrop();
+            }}
+            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-zinc-200 hover:bg-white/10"
+          >
+            <span>Auto Black-Bar Crop</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setContextMenu(null);
+              void bridge.setModifiers({
+                silenceSkip: { enabled: !mods.silenceSkip.enabled },
+              });
+            }}
+            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-zinc-200 hover:bg-white/10"
+          >
+            <span>
+              {mods.silenceSkip.enabled ? 'Disable Silence Skip' : 'Enable Silence Skip'}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setContextMenu(null);
+              setPaletteOpen(true);
+            }}
+            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-zinc-200 hover:bg-white/10"
+          >
+            <span>Command Palette…</span>
+            <kbd className="text-[10px] text-zinc-500">Ctrl+K</kbd>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setContextMenu(null);
+              void bridge.toggleInspector(true);
+            }}
+            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-zinc-200 hover:bg-white/10"
+          >
+            <span>Open Inspector</span>
+            <kbd className="text-[10px] text-zinc-500">I</kbd>
+          </button>
+          <div className="my-1 h-px bg-white/10" />
+          <button
+            type="button"
+            onClick={() => {
+              setContextMenu(null);
+              void bridge.closeOverlayWindow();
+            }}
+            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-rose-300 hover:bg-rose-500/15"
+          >
+            <span>Close Player</span>
+          </button>
+        </div>
+      )}
+
+      {/* Ctrl+K Fuzzy Command Palette */}
+      <CommandPalette
+        open={paletteOpen}
+        commands={commands}
+        onClose={() => setPaletteOpen(false)}
+        onSubmitOpenUrl={(url) =>
+          bridge.openMedia({ url, sourceOrigin: 'command-palette' }, true)
+        }
+        onSubmitAddBookmark={async (label) => {
+          await bridge.addBookmark(label);
+        }}
+      />
+    </div>
+  );
+}

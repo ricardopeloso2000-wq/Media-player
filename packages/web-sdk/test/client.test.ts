@@ -1,0 +1,530 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  FLOATPLAY_RPC_HTTP_URL,
+  FLOATPLAY_RPC_PORT,
+  FLOATPLAY_RPC_WS_URL,
+  createInitialPlaybackState,
+  type PlaybackState,
+  type RpcEvent,
+  type RpcRequest,
+} from '@floatplay/protocol';
+
+import {
+  FloatPlayClient,
+  FloatPlayError,
+  type WebSocketCloseEventLike,
+  type WebSocketLike,
+  type WebSocketMessageEventLike,
+} from '../src/index.ts';
+
+class MockWebSocket implements WebSocketLike {
+  readyState = 0; // CONNECTING
+  readonly url: string;
+  readonly sent: RpcRequest[] = [];
+  closed = false;
+  onopen: ((event: unknown) => void) | null = null;
+  onclose: ((event: WebSocketCloseEventLike) => void) | null = null;
+  onerror: ((event: unknown) => void) | null = null;
+  onmessage: ((event: WebSocketMessageEventLike) => void) | null = null;
+
+  constructor(url: string) {
+    this.url = url;
+  }
+
+  send(data: string): void {
+    this.sent.push(JSON.parse(data) as RpcRequest);
+  }
+
+  close(code?: number, reason?: string): void {
+    this.closed = true;
+    this.readyState = 3; // CLOSED
+    this.onclose?.({ code, reason });
+  }
+
+  simulateOpen(): void {
+    this.readyState = 1; // OPEN
+    this.onopen?.({});
+  }
+
+  simulateFail(reason = 'ECONNREFUSED'): void {
+    this.readyState = 3;
+    this.onerror?.(new Error(reason));
+    this.onclose?.({ code: 1006, reason });
+  }
+
+  simulateServerEvent(event: RpcEvent): void {
+    this.onmessage?.({ data: JSON.stringify(event) });
+  }
+}
+
+describe('@floatplay/web-sdk FloatPlayClient', () => {
+  it('probes localhost /v1/health in isAvailable()', async () => {
+    const requestedUrls: string[] = [];
+
+    const healthyClient = new FloatPlayClient({
+      fetch: async (input) => {
+        requestedUrls.push(String(input));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    assert.equal(await healthyClient.isAvailable(), true);
+    assert.deepEqual(requestedUrls, [`${FLOATPLAY_RPC_HTTP_URL}/v1/health`]);
+
+    const unhealthyClient = new FloatPlayClient({
+      fetch: async () => new Response('down', { status: 503 }),
+    });
+    assert.equal(await unhealthyClient.isAvailable(), false);
+
+    const timeoutClient = new FloatPlayClient({
+      fetch: async (_input, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new Error('Aborted'));
+          });
+        }),
+    });
+    assert.equal(await timeoutClient.isAvailable(25), false);
+  });
+
+  it('connects via WebSocket, sends hello handshake, and tracks ready state', async () => {
+    const sockets: MockWebSocket[] = [];
+    const client = new FloatPlayClient({
+      clientName: 'test-player-ui',
+      clientVersion: '1.2.3',
+      origin: 'https://movies.example.com',
+      token: 'tok-existing',
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        queueMicrotask(() => {
+          ws.simulateOpen();
+          queueMicrotask(() => {
+            ws.simulateServerEvent({
+              type: 'ready',
+              version: '0.1.0',
+              rpcPort: FLOATPLAY_RPC_PORT,
+              authenticated: true,
+            });
+          });
+        });
+        return ws;
+      },
+    });
+
+    const readyEvents: Array<Extract<RpcEvent, { type: 'ready' }>> = [];
+    client.on('ready', (ev) => readyEvents.push(ev));
+
+    // Concurrent connect calls share the same handshake.
+    await Promise.all([client.connect(), client.connect()]);
+
+    assert.equal(sockets.length, 1);
+    assert.equal(sockets[0]!.url, FLOATPLAY_RPC_WS_URL);
+    assert.equal(client.isConnected(), true);
+    assert.equal(readyEvents.length, 1);
+    assert.equal(readyEvents[0]!.authenticated, true);
+
+    const hello = sockets[0]!.sent[0];
+    assert.equal(hello?.type, 'hello');
+    if (hello?.type === 'hello') {
+      assert.equal(hello.clientName, 'test-player-ui');
+      assert.equal(hello.clientVersion, '1.2.3');
+      assert.equal(hello.origin, 'https://movies.example.com');
+      assert.equal(hello.token, 'tok-existing');
+    }
+
+    client.disconnect();
+    assert.equal(client.isConnected(), false);
+    assert.equal(sockets[0]!.closed, true);
+  });
+
+  it('triggers floatplay://play?... fallback when player is closed and retries WS connection', async () => {
+    const launchedUris: string[] = [];
+    let attempt = 0;
+    const createdSockets: MockWebSocket[] = [];
+
+    const client = new FloatPlayClient({
+      wakeRetryIntervalMs: 15,
+      wakeTimeoutMs: 500,
+      launchUri: (uri) => {
+        launchedUris.push(uri);
+      },
+      createWebSocket: (url) => {
+        attempt += 1;
+        const ws = new MockWebSocket(url);
+        createdSockets.push(ws);
+
+        if (attempt <= 2) {
+          queueMicrotask(() => ws.simulateFail('ECONNREFUSED'));
+        } else {
+          queueMicrotask(() => {
+            ws.simulateOpen();
+            queueMicrotask(() => {
+              ws.simulateServerEvent({
+                type: 'ready',
+                version: '0.1.0',
+                rpcPort: FLOATPLAY_RPC_PORT,
+                authenticated: true,
+              });
+            });
+          });
+        }
+        return ws;
+      },
+    });
+
+    const sendSpyOriginal = MockWebSocket.prototype.send;
+    MockWebSocket.prototype.send = function (data: string): void {
+      sendSpyOriginal.call(this, data);
+      const parsed = JSON.parse(data) as RpcRequest;
+      if (parsed.type === 'openMedia' && parsed.requestId) {
+        queueMicrotask(() => {
+          this.simulateServerEvent({
+            type: 'ack',
+            requestId: parsed.requestId!,
+            ok: true,
+          });
+        });
+      }
+    };
+
+    try {
+      await client.open({
+        url: 'https://cdn.example.com/master.m3u8',
+        title: 'Big Buck Bunny',
+        startTimeSec: 42,
+        headers: { Referer: 'https://example.com/' },
+      });
+    } finally {
+      MockWebSocket.prototype.send = sendSpyOriginal;
+    }
+
+    assert.equal(launchedUris.length, 1);
+    assert.match(launchedUris[0]!, /^floatplay:\/\/play\?/);
+    const parsedUri = new URL(launchedUris[0]!);
+    assert.equal(parsedUri.searchParams.get('url'), 'https://cdn.example.com/master.m3u8');
+    assert.equal(parsedUri.searchParams.get('title'), 'Big Buck Bunny');
+    assert.equal(parsedUri.searchParams.get('startTimeSec'), '42');
+    assert.equal(attempt, 3);
+    const activeSocket = createdSockets.at(-1);
+    assert.ok(activeSocket);
+    assert.equal(
+      activeSocket.sent.some((req) => req.type === 'openMedia'),
+      true,
+    );
+
+    client.disconnect();
+  });
+
+  it('supports wakeFallback: "wake" and avoids duplicate openMedia when state already reflects play URI', async () => {
+    const launchedUris: string[] = [];
+    let attempt = 0;
+
+    const makeWakeClient = (options: { preloadedUrl?: string }) => {
+      attempt = 0;
+      return new FloatPlayClient({
+        origin: 'https://app.example.com',
+        clientName: 'wake-app',
+        wakeRetryIntervalMs: 10,
+        wakeTimeoutMs: 500,
+        launchUri: (uri) => {
+          launchedUris.push(uri);
+        },
+        createWebSocket: (url) => {
+          attempt += 1;
+          const ws = new MockWebSocket(url);
+          const originalSend = ws.send.bind(ws);
+          ws.send = (data: string) => {
+            originalSend(data);
+            const req = JSON.parse(data) as RpcRequest;
+            if (req.type === 'openMedia' && req.requestId) {
+              queueMicrotask(() => {
+                ws.simulateServerEvent({ type: 'ack', requestId: req.requestId!, ok: true });
+              });
+            }
+          };
+
+          if (attempt === 1) {
+            queueMicrotask(() => ws.simulateFail());
+          } else {
+            queueMicrotask(() => {
+              ws.simulateOpen();
+              queueMicrotask(() => {
+                if (options.preloadedUrl) {
+                  const st = createInitialPlaybackState();
+                  st.idle = false;
+                  st.media = { url: options.preloadedUrl };
+                  ws.simulateServerEvent({ type: 'state', state: st });
+                }
+                ws.simulateServerEvent({
+                  type: 'ready',
+                  version: '0.1.0',
+                  rpcPort: FLOATPLAY_RPC_PORT,
+                  authenticated: true,
+                });
+              });
+            });
+          }
+          return ws;
+        },
+      });
+    };
+
+    const wakeClient = makeWakeClient({});
+    await wakeClient.open(
+      { url: 'https://youtube.com/watch?v=dQw4w9WgXcQ' },
+      { wakeFallback: 'wake', resolveWithYtdlp: true },
+    );
+    assert.equal(
+      launchedUris[0],
+      'floatplay://wake?origin=https%3A%2F%2Fapp.example.com&client=wake-app',
+    );
+    wakeClient.disconnect();
+
+    const preloadedClient = makeWakeClient({
+      preloadedUrl: 'https://cdn.example.com/already-loaded.mp4',
+    });
+    await preloadedClient.open(
+      { url: 'https://cdn.example.com/already-loaded.mp4' },
+      { wakeFallback: 'play' },
+    );
+    assert.equal(preloadedClient.getCachedState()?.media?.url, 'https://cdn.example.com/already-loaded.mp4');
+    preloadedClient.disconnect();
+
+    await assert.rejects(
+      () =>
+        wakeClient.open({ url: 'file:///C:/secret.mkv' }),
+      (err: unknown) => err instanceof FloatPlayError && err.code === 'INVALID_PAYLOAD',
+    );
+  });
+
+  it('serializes all RPC commands accurately and supports HTTP /v1/state fallback', async () => {
+    let serverSocket!: MockWebSocket;
+    const expectedState: PlaybackState = {
+      ...createInitialPlaybackState(),
+      idle: false,
+      media: { url: 'https://cdn.example.com/movie.mkv', title: 'Movie' },
+      timePosSec: 120,
+      durationSec: 3600,
+    };
+
+    const client = new FloatPlayClient({
+      fetch: async (url) => {
+        if (String(url).endsWith('/v1/state')) {
+          return new Response(JSON.stringify(expectedState), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        serverSocket = ws;
+        const rawSend = ws.send.bind(ws);
+        ws.send = (data: string) => {
+          rawSend(data);
+          const req = JSON.parse(data) as RpcRequest;
+          queueMicrotask(() => {
+            if (req.type === 'getState') {
+              ws.simulateServerEvent({ type: 'state', state: expectedState });
+            } else if (req.type === 'ping') {
+              ws.simulateServerEvent({
+                type: 'pong',
+                requestId: req.requestId,
+                timestampMs: 1732999999000,
+              });
+            } else if (req.requestId && req.type !== 'hello') {
+              ws.simulateServerEvent({ type: 'ack', requestId: req.requestId, ok: true });
+            }
+          });
+        };
+        queueMicrotask(() => {
+          ws.simulateOpen();
+          queueMicrotask(() => {
+            ws.simulateServerEvent({
+              type: 'ready',
+              version: '0.1.0',
+              rpcPort: FLOATPLAY_RPC_PORT,
+              authenticated: true,
+            });
+          });
+        });
+        return ws;
+      },
+    });
+
+    // Offline getState falls back to HTTP /v1/state
+    const httpState = await client.getState();
+    assert.equal(httpState.timePosSec, 120);
+
+    await client.connect();
+    await client.setModifiers({
+      speed: 1.75,
+      shaderPreset: 'anime4k-fast',
+      audio: { volume: 150, nightMode: true },
+    });
+    await client.resetModifiers();
+    await client.seek(95, false);
+    await client.seek(-10, true);
+    await client.setPaused(true);
+    await client.togglePause();
+    await client.frameStep('forward');
+    await client.setWindowMode('standard');
+    await client.setOpacity(0.75);
+    await client.selectTrack('sub', 2);
+    await client.selectTrack('audio', null);
+    await client.addSubtitle({
+      url: 'https://subs.example/en.vtt',
+      lang: 'eng',
+      label: 'English',
+      source: 'stremio',
+    });
+    const wsState = await client.getState();
+    assert.equal(wsState.media?.title, 'Movie');
+    assert.equal(await client.ping(), 1732999999000);
+    await client.close();
+
+    const types = serverSocket.sent.map((r) => r.type);
+    assert.deepEqual(types, [
+      'hello',
+      'setModifiers',
+      'resetModifiers',
+      'seek',
+      'seek',
+      'setPaused',
+      'togglePause',
+      'frameStep',
+      'setWindowMode',
+      'setOpacity',
+      'selectTrack',
+      'selectTrack',
+      'addSubtitle',
+      'getState',
+      'ping',
+      'closeMedia',
+    ]);
+
+    await assert.rejects(() => client.setOpacity(0.05), FloatPlayError);
+    await assert.rejects(() => client.seek(-5, false), FloatPlayError);
+    await assert.rejects(() => client.setModifiers({ speed: 20 }), FloatPlayError);
+
+    client.disconnect();
+  });
+
+  it('dispatches all typed events, updates cachedState, and captures approved auth token', async () => {
+    let socket!: MockWebSocket;
+    const client = new FloatPlayClient({
+      origin: 'https://thirdparty.example',
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        socket = ws;
+        queueMicrotask(() => {
+          ws.simulateOpen();
+          queueMicrotask(() => {
+            ws.simulateServerEvent({
+              type: 'ready',
+              version: '0.1.0',
+              rpcPort: FLOATPLAY_RPC_PORT,
+              authenticated: false,
+            });
+          });
+        });
+        return ws;
+      },
+    });
+
+    await client.connect();
+
+    const received: string[] = [];
+    const unsubscribeTime = client.on('timePos', (ev) => {
+      received.push(`timePos:${ev.timePosSec}`);
+    });
+    client.on('authRequired', (ev) => received.push(`authRequired:${ev.origin}`));
+    client.on('authResult', (ev) => received.push(`authResult:${ev.approved}:${ev.token}`));
+    client.on('state', (ev) => received.push(`state:${ev.state.windowMode}`));
+    client.on('paused', (ev) => received.push(`paused:${ev.paused}`));
+    client.on('speed', (ev) => received.push(`speed:${ev.effectiveSpeed}`));
+    client.on('tracksChanged', (ev) => received.push(`tracks:${ev.tracks.length}`));
+    client.on('skipSegments', (ev) => received.push(`segments:${ev.segments.length}`));
+    client.on('windowModeChanged', (ev) => received.push(`mode:${ev.mode}`));
+    client.on('closed', (ev) => received.push(`closed:${ev.lastTimePosSec}`));
+    client.on('error', (ev) => received.push(`error:${ev.code}`));
+
+    // Throwing listener must not break subsequent event delivery.
+    client.on('paused', () => {
+      throw new Error('listener boom');
+    });
+
+    socket.simulateServerEvent({
+      type: 'authRequired',
+      origin: 'https://thirdparty.example',
+      message: 'Allow https://thirdparty.example?',
+    });
+    socket.simulateServerEvent({
+      type: 'authResult',
+      origin: 'https://thirdparty.example',
+      approved: true,
+      token: 'granted-token-123',
+    });
+
+    assert.equal(client.getToken(), 'granted-token-123');
+
+    const baseState = createInitialPlaybackState();
+    baseState.idle = false;
+    socket.simulateServerEvent({ type: 'state', state: baseState });
+    socket.simulateServerEvent({ type: 'timePos', timePosSec: 55.5, durationSec: 200 });
+    unsubscribeTime();
+    socket.simulateServerEvent({ type: 'timePos', timePosSec: 99, durationSec: 200 });
+
+    socket.simulateServerEvent({ type: 'paused', paused: true });
+    socket.simulateServerEvent({
+      type: 'speed',
+      speed: 1.5,
+      effectiveSpeed: 3.0,
+      silenceActive: true,
+      holdBoostActive: false,
+    });
+    socket.simulateServerEvent({
+      type: 'tracksChanged',
+      tracks: [{ id: 1, type: 'audio', lang: 'jpn', selected: true }],
+    });
+    socket.simulateServerEvent({
+      type: 'skipSegments',
+      segments: [
+        {
+          id: 'intro-1',
+          startSec: 10,
+          endSec: 95,
+          category: 'op',
+          source: 'aniskip',
+        },
+      ],
+    });
+    socket.simulateServerEvent({ type: 'windowModeChanged', mode: 'fullscreen' });
+    socket.simulateServerEvent({ type: 'error', code: 'SUBTITLE_FAIL', message: '404' });
+    socket.simulateServerEvent({ type: 'closed', lastTimePosSec: 123.4, url: 'https://a/b.mp4' });
+
+    assert.deepEqual(received, [
+      'authRequired:https://thirdparty.example',
+      'authResult:true:granted-token-123',
+      'state:overlay',
+      'timePos:55.5',
+      'paused:true',
+      'speed:3',
+      'tracks:1',
+      'segments:1',
+      'mode:fullscreen',
+      'error:SUBTITLE_FAIL',
+      'closed:123.4',
+    ]);
+
+    const cached = client.getCachedState()!;
+    assert.equal(cached.timePosSec, 123.4);
+    assert.equal(cached.paused, true);
+    assert.equal(cached.effectiveSpeed, 3.0);
+    assert.equal(cached.silenceActive, true);
+    assert.equal(cached.windowMode, 'fullscreen');
+    assert.equal(cached.idle, true);
+
+    client.disconnect();
+  });
+});

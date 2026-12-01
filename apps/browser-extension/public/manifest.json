@@ -1,0 +1,54 @@
+{
+  "manifest_version": 3,
+  "name": "FloatPlay Companion",
+  "version": "0.1.0",
+  "description": "Pop out web videos, HLS/DASH streams, and Stremio Web directly into FloatPlay's floating overlay player with timestamp sync.",
+  "permissions": [
+    "webRequest",
+    "tabs",
+    "storage",
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_popup": "popup/index.html",
+    "default_title": "FloatPlay Companion",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content/videoDetector.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://web.stremio.com/*",
+        "https://app.stremio.com/*",
+        "https://strem.io/*",
+        "https://*.strem.io/*"
+      ],
+      "js": ["content/stremioWebAdapter.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

@@ -1,0 +1,354 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+
+use local_rpc::{OriginAuthStore, RpcEvent, RpcServerHandle, YtDlpManager};
+use media_intel::{
+    compute_media_key, AniSkipClient, Bookmark, CinemetaClient, OpenSubtitlesRestClient,
+    OpenSubtitlesRestConfig, ProfileStore, SegmentSkipTracker, SilenceSkipper, SponsorBlockClient,
+    StremioOpenSubtitlesClient, TraktClient, TraktConfig, TraktToken,
+};
+use mpv_bridge::{
+    AbLoopState, GameProcessInfo, GraphicsApi as MpvGraphicsApi, MediaEngine, PlaybackState,
+    SilenceSkipConfig, SkipSegment, SkipSegmentCategory, WindowMode,
+};
+use overlay_win32::{
+    GameCandidate, GameHookBackend, GameHookConfig, GraphicsApi as OverlayGraphicsApi,
+    NoopOverlayHost, OverlayHost, WindowMode as OverlayWindowMode,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, Mutex as AsyncMutex};
+
+/// Frontend-synchronized skip preferences matching `SkipPreferences` in `apps/desktop/src/lib/ipc.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkipPreferences {
+    pub sponsor_block_enabled: bool,
+    pub ani_skip_enabled: bool,
+    pub chapter_auto_skip_enabled: bool,
+    pub auto_skip_categories: Vec<SkipSegmentCategory>,
+}
+
+impl Default for SkipPreferences {
+    fn default() -> Self {
+        Self {
+            sponsor_block_enabled: true,
+            ani_skip_enabled: true,
+            chapter_auto_skip_enabled: false,
+            auto_skip_categories: vec![
+                SkipSegmentCategory::Sponsor,
+                SkipSegmentCategory::Op,
+                SkipSegmentCategory::Intro,
+            ],
+        }
+    }
+}
+
+/// Payload emitted on `floatplay://auth-required`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcAuthPromptPayload {
+    pub origin: String,
+    pub message: String,
+}
+
+/// Payload emitted on `floatplay://skip-toast`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkipUndoToastPayload {
+    pub segment: SkipSegment,
+    pub from_sec: f64,
+    pub to_sec: f64,
+    pub expires_at_ms: i64,
+}
+
+/// Payload emitted on `floatplay://time-pos`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimePosEventPayload {
+    pub time_pos_sec: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_sec: Option<f64>,
+}
+
+/// Payload emitted on `floatplay://inspector-changed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectorChangedPayload {
+    pub open: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
+}
+
+/// OpenSubtitles candidate DTO matching `OpenSubtitlesCandidate` in `apps/desktop/src/lib/ipc.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenSubtitlesCandidateDto {
+    pub id: String,
+    pub title: String,
+    pub lang: String,
+    pub label: String,
+    pub url: String,
+    pub downloads: u64,
+    pub hash_matched: bool,
+}
+
+/// Trakt device code DTO matching `TraktDeviceCodeInfo` in `apps/desktop/src/lib/ipc.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraktDeviceCodeInfoDto {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub expires_in_sec: u64,
+    pub interval_sec: u64,
+}
+
+/// Trakt auth state DTO matching `TraktAuthState` in `apps/desktop/src/lib/ipc.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraktAuthStateDto {
+    pub connected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_code: Option<TraktDeviceCodeInfoDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
+}
+
+/// Host-side window, overlay, loop, and status state layered over `MediaEngine::state()`.
+#[derive(Debug, Clone)]
+pub struct OverlayRuntimeState {
+    pub window_mode: WindowMode,
+    pub opacity: f64,
+    pub always_on_top: bool,
+    pub inspector_open: bool,
+    pub inspector_tab: String,
+    pub ab_loop: AbLoopState,
+    pub attached_game: Option<GameProcessInfo>,
+    pub fallback_error: Option<String>,
+    pub last_error: Option<String>,
+    pub active_youtube_id: Option<String>,
+    pub hud_visible: bool,
+}
+
+impl Default for OverlayRuntimeState {
+    fn default() -> Self {
+        Self {
+            window_mode: WindowMode::Overlay,
+            opacity: 1.0,
+            always_on_top: true,
+            inspector_open: false,
+            inspector_tab: "speed".to_string(),
+            ab_loop: AbLoopState::default(),
+            attached_game: None,
+            fallback_error: None,
+            last_error: None,
+            active_youtube_id: None,
+            hud_visible: true,
+        }
+    }
+}
+
+/// Shared Tauri v2 desktop application state.
+pub struct AppState {
+    pub engine: Arc<dyn MediaEngine>,
+    pub app_data_dir: PathBuf,
+    pub shader_dir: PathBuf,
+    pub overlay_host: Mutex<Box<dyn OverlayHost>>,
+    pub game_hook: Mutex<Box<dyn GameHookBackend>>,
+    pub game_hook_config: GameHookConfig,
+    pub silence_skipper: Mutex<SilenceSkipper>,
+    pub segment_tracker: Mutex<SegmentSkipTracker>,
+    pub skip_prefs: RwLock<SkipPreferences>,
+    pub profile_store: AsyncMutex<ProfileStore>,
+    pub auth_store: OriginAuthStore,
+    pub ytdlp: Arc<YtDlpManager>,
+    pub trakt_client: Option<TraktClient>,
+    pub trakt_token: RwLock<Option<TraktToken>>,
+    pub trakt_username: RwLock<Option<String>>,
+    pub stremio_subs: StremioOpenSubtitlesClient,
+    pub opensubs_rest: OpenSubtitlesRestClient,
+    pub sponsorblock: SponsorBlockClient,
+    pub aniskip: AniSkipClient,
+    pub cinemeta: CinemetaClient,
+    pub overlay: RwLock<OverlayRuntimeState>,
+    pub rpc_events_tx: broadcast::Sender<RpcEvent>,
+    pub rpc_server: AsyncMutex<Option<RpcServerHandle>>,
+    pub last_resume_saved_sec: Mutex<f64>,
+}
+
+impl AppState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        engine: Arc<dyn MediaEngine>,
+        app_data_dir: PathBuf,
+        shader_dir: PathBuf,
+        overlay_host: Box<dyn OverlayHost>,
+        game_hook: Box<dyn GameHookBackend>,
+        profile_store: ProfileStore,
+        auth_store: OriginAuthStore,
+        ytdlp: Arc<YtDlpManager>,
+        fallback_error: Option<String>,
+    ) -> anyhow::Result<Self> {
+        let (rpc_events_tx, _) = broadcast::channel(256);
+
+        let trakt_client = match (
+            std::env::var("FLOATPLAY_TRAKT_CLIENT_ID").ok(),
+            std::env::var("FLOATPLAY_TRAKT_CLIENT_SECRET").ok(),
+        ) {
+            (Some(cid), Some(csec)) if !cid.trim().is_empty() && !csec.trim().is_empty() => {
+                TraktClient::new(TraktConfig::new(cid, csec)).ok()
+            }
+            _ => None,
+        };
+
+        let mut os_rest_cfg = OpenSubtitlesRestConfig::default();
+        if let Ok(api_key) = std::env::var("FLOATPLAY_OPENSUBTITLES_API_KEY") {
+            if !api_key.trim().is_empty() {
+                os_rest_cfg = os_rest_cfg.with_api_key(api_key);
+            }
+        }
+        let opensubs_rest = OpenSubtitlesRestClient::new(os_rest_cfg)?;
+        let stremio_subs = StremioOpenSubtitlesClient::new()?;
+        let sponsorblock = SponsorBlockClient::new()?;
+        let aniskip = AniSkipClient::new()?;
+        let cinemeta = CinemetaClient::new()?;
+
+        let skip_prefs = SkipPreferences::default();
+        let mut tracker = SegmentSkipTracker::default();
+        tracker.set_auto_skip_categories(skip_prefs.auto_skip_categories.iter().copied());
+
+        let mut dll_search_paths = vec![app_data_dir.join("bin")];
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                dll_search_paths.push(dir.to_path_buf());
+                dll_search_paths.push(dir.join("resources"));
+            }
+        }
+
+        let overlay = OverlayRuntimeState {
+            fallback_error,
+            ..OverlayRuntimeState::default()
+        };
+
+        Ok(Self {
+            engine,
+            app_data_dir,
+            shader_dir,
+            overlay_host: Mutex::new(overlay_host),
+            game_hook: Mutex::new(game_hook),
+            game_hook_config: GameHookConfig {
+                dll_search_paths,
+                ..GameHookConfig::default()
+            },
+            silence_skipper: Mutex::new(SilenceSkipper::new(SilenceSkipConfig::default())),
+            segment_tracker: Mutex::new(tracker),
+            skip_prefs: RwLock::new(skip_prefs),
+            profile_store: AsyncMutex::new(profile_store),
+            auth_store,
+            ytdlp,
+            trakt_client,
+            trakt_token: RwLock::new(None),
+            trakt_username: RwLock::new(None),
+            stremio_subs,
+            opensubs_rest,
+            sponsorblock,
+            aniskip,
+            cinemeta,
+            overlay: RwLock::new(overlay),
+            rpc_events_tx,
+            rpc_server: AsyncMutex::new(None),
+            last_resume_saved_sec: Mutex::new(0.0),
+        })
+    }
+
+    /// Combines engine [`PlaybackState`] with host-managed window mode, opacity,
+    /// skip segments, A-B loop, attached game, and any fallback/error message.
+    pub async fn compose_playback_state(&self) -> PlaybackState {
+        let state = self.engine.state().await;
+        self.merge_host_fields(state)
+    }
+
+    /// Applies host-managed fields onto an existing [`PlaybackState`] snapshot.
+    pub fn merge_host_fields(&self, mut state: PlaybackState) -> PlaybackState {
+        if let Ok(ov) = self.overlay.read() {
+            state.window_mode = ov.window_mode;
+            state.opacity = ov.opacity;
+            state.ab_loop = ov.ab_loop;
+            state.attached_game = ov.attached_game.clone();
+            if state.error.is_none() {
+                state.error = ov.last_error.clone().or_else(|| ov.fallback_error.clone());
+            }
+        }
+        if let Ok(tracker) = self.segment_tracker.lock() {
+            state.skip_segments = tracker.segments().to_vec();
+        }
+        state
+    }
+
+    /// Computes canonical `mediaKey` for the currently loaded media, if any.
+    pub async fn active_media_key(&self) -> Option<String> {
+        let state = self.engine.state().await;
+        state
+            .media
+            .as_ref()
+            .map(|m| compute_media_key(m.imdb_id.as_deref(), m.season, m.episode, &m.url))
+    }
+
+    /// Lists bookmarks for the active media (or all bookmarks when idle).
+    pub async fn active_bookmarks(&self) -> Vec<Bookmark> {
+        let key = self.active_media_key().await;
+        let store = self.profile_store.lock().await;
+        match key {
+            Some(ref k) => store.bookmarks_for_media(k).into_iter().cloned().collect(),
+            None => store.snapshot().bookmarks.clone(),
+        }
+    }
+
+    /// Broadcasts an [`RpcEvent`] to connected WebSocket clients.
+    pub fn broadcast_rpc(&self, event: RpcEvent) {
+        let _ = self.rpc_events_tx.send(event);
+    }
+}
+
+/// Creates a default headless/cross-platform [`NoopOverlayHost`] fallback.
+pub fn noop_overlay_host() -> Box<dyn OverlayHost> {
+    Box::new(NoopOverlayHost::default())
+}
+
+/// Converts [`mpv_bridge::WindowMode`] to [`overlay_win32::WindowMode`].
+pub fn to_overlay_window_mode(mode: WindowMode) -> OverlayWindowMode {
+    match mode {
+        WindowMode::Overlay => OverlayWindowMode::Overlay,
+        WindowMode::Standard => OverlayWindowMode::Standard,
+        WindowMode::Fullscreen => OverlayWindowMode::Fullscreen,
+        WindowMode::GameHook => OverlayWindowMode::GameHook,
+    }
+}
+
+/// Converts [`overlay_win32::GraphicsApi`] to [`mpv_bridge::GraphicsApi`].
+pub fn to_mpv_graphics_api(api: OverlayGraphicsApi) -> MpvGraphicsApi {
+    match api {
+        OverlayGraphicsApi::Dx9 => MpvGraphicsApi::Dx9,
+        OverlayGraphicsApi::Dx11 => MpvGraphicsApi::Dx11,
+        OverlayGraphicsApi::Dx12 => MpvGraphicsApi::Dx12,
+        OverlayGraphicsApi::Opengl => MpvGraphicsApi::Opengl,
+        OverlayGraphicsApi::Vulkan => MpvGraphicsApi::Vulkan,
+        OverlayGraphicsApi::Unknown => MpvGraphicsApi::Unknown,
+    }
+}
+
+/// Converts an [`overlay_win32::GameCandidate`] into protocol [`mpv_bridge::GameProcessInfo`].
+pub fn candidate_to_game_info(candidate: &GameCandidate) -> GameProcessInfo {
+    GameProcessInfo {
+        pid: candidate.pid,
+        exe_name: candidate.exe_name.clone(),
+        window_title: candidate.window_title.clone(),
+        graphics_api: Some(to_mpv_graphics_api(candidate.graphics_api)),
+        is_fullscreen: Some(candidate.is_fullscreen),
+        blocked_by_anti_cheat: candidate.blocked_by_anti_cheat,
+        anti_cheat_reason: candidate.anti_cheat_reason.clone(),
+        attached: Some(candidate.attached),
+    }
+}

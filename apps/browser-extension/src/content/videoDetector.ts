@@ -1,0 +1,507 @@
+import type {
+  ActiveTabVideoState,
+  ExtensionRuntimeMessage,
+  PopOutResult,
+  TabInboundMessage,
+} from '../lib/messages.ts';
+import {
+  extractDirectVideoSrc,
+  extractVideoTrackSubtitles,
+  isEligibleVideoSize,
+} from '../lib/videoUtils.ts';
+
+declare global {
+  interface Window {
+    __floatplayVideoDetectorInstalled?: boolean;
+  }
+}
+
+function getBestPageTitle(): string {
+  const ogTitle = document
+    .querySelector('meta[property="og:title"]')
+    ?.getAttribute('content')
+    ?.trim();
+  return ogTitle || document.title?.trim() || window.location.hostname;
+}
+
+function isVideoVisible(video: HTMLVideoElement): { visible: boolean; rect: DOMRect } {
+  const rect = video.getBoundingClientRect();
+  if (!isEligibleVideoSize(rect.width, rect.height)) {
+    return { visible: false, rect };
+  }
+  const style = window.getComputedStyle(video);
+  if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+    return { visible: false, rect };
+  }
+  if (
+    rect.bottom <= 0 ||
+    rect.right <= 0 ||
+    rect.top >= window.innerHeight ||
+    rect.left >= window.innerWidth
+  ) {
+    return { visible: false, rect };
+  }
+  return { visible: true, rect };
+}
+
+function createShadowPill(): {
+  host: HTMLDivElement;
+  button: HTMLButtonElement;
+  label: HTMLSpanElement;
+  setStatus: (text: string, busy?: boolean) => void;
+} {
+  const host = document.createElement('div');
+  host.setAttribute('data-floatplay-pill-host', 'true');
+  host.style.cssText = [
+    'position: fixed',
+    'top: 0',
+    'left: 0',
+    'z-index: 2147483647',
+    'pointer-events: none',
+    'display: none',
+  ].join(';');
+
+  const shadow = host.attachShadow({ mode: 'open' });
+
+  const style = document.createElement('style');
+  style.textContent = `
+    :host {
+      all: initial;
+    }
+    .fp-pill {
+      pointer-events: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 12px;
+      border-radius: 9999px;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      background: rgba(15, 23, 42, 0.86);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      color: #f8fafc;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 12px;
+      font-weight: 600;
+      line-height: 1;
+      letter-spacing: 0.01em;
+      cursor: pointer;
+      box-shadow: 0 8px 24px rgba(2, 6, 23, 0.45);
+      transition: transform 140ms ease, background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+      user-select: none;
+    }
+    .fp-pill:hover {
+      background: rgba(15, 23, 42, 0.96);
+      border-color: rgba(56, 189, 248, 0.75);
+      transform: translateY(-1px);
+      box-shadow: 0 10px 28px rgba(14, 165, 233, 0.28);
+    }
+    .fp-pill:active {
+      transform: translateY(0);
+    }
+    .fp-pill[data-busy="true"] {
+      opacity: 0.78;
+      cursor: progress;
+    }
+    .fp-icon {
+      width: 14px;
+      height: 14px;
+      color: #38bdf8;
+      flex-shrink: 0;
+    }
+  `;
+
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'fp-pill';
+  button.setAttribute('aria-label', 'Pop out to FloatPlay');
+
+  const svgNs = 'http://www.w3.org/2000/svg';
+  const icon = document.createElementNS(svgNs, 'svg');
+  icon.setAttribute('viewBox', '0 0 24 24');
+  icon.setAttribute('fill', 'none');
+  icon.setAttribute('stroke', 'currentColor');
+  icon.setAttribute('stroke-width', '2');
+  icon.setAttribute('stroke-linecap', 'round');
+  icon.setAttribute('stroke-linejoin', 'round');
+  icon.setAttribute('class', 'fp-icon');
+
+  const rectEl = document.createElementNS(svgNs, 'rect');
+  rectEl.setAttribute('x', '3');
+  rectEl.setAttribute('y', '4');
+  rectEl.setAttribute('width', '18');
+  rectEl.setAttribute('height', '14');
+  rectEl.setAttribute('rx', '2.5');
+  const pipEl = document.createElementNS(svgNs, 'rect');
+  pipEl.setAttribute('x', '12');
+  pipEl.setAttribute('y', '10');
+  pipEl.setAttribute('width', '7');
+  pipEl.setAttribute('height', '5');
+  pipEl.setAttribute('rx', '1');
+  pipEl.setAttribute('fill', 'currentColor');
+  icon.append(rectEl, pipEl);
+
+  const label = document.createElement('span');
+  label.textContent = 'Pop out to FloatPlay';
+
+  button.append(icon, label);
+  shadow.append(style, button);
+
+  return {
+    host,
+    button,
+    label,
+    setStatus: (text: string, busy = false) => {
+      label.textContent = text;
+      button.dataset.busy = busy ? 'true' : 'false';
+    },
+  };
+}
+
+function initVideoDetector(): void {
+  if (window.__floatplayVideoDetectorInstalled) {
+    return;
+  }
+  window.__floatplayVideoDetectorInstalled = true;
+
+  const trackedVideos = new Set<HTMLVideoElement>();
+  let hoveredVideo: HTMLVideoElement | null = null;
+  let lastPoppedVideo: HTMLVideoElement | null = null;
+  let hideTimer: ReturnType<typeof setTimeout> | null = null;
+  let rafScheduled = false;
+  let pointerInsidePill = false;
+
+  const pill = createShadowPill();
+
+  const ensureHostMounted = (): void => {
+    const mountTarget = document.fullscreenElement ?? document.body ?? document.documentElement;
+    if (mountTarget && pill.host.parentElement !== mountTarget) {
+      mountTarget.appendChild(pill.host);
+    }
+  };
+
+  const positionPillOverVideo = (video: HTMLVideoElement): void => {
+    const { visible, rect } = isVideoVisible(video);
+    if (!visible) {
+      pill.host.style.display = 'none';
+      return;
+    }
+
+    ensureHostMounted();
+    pill.host.style.display = 'block';
+    const top = Math.max(8, Math.min(window.innerHeight - 40, rect.top + 12));
+    const rightEdge = Math.min(window.innerWidth - 12, rect.right - 12);
+    const pillWidth = pill.button.offsetWidth || 168;
+    const left = Math.max(8, rightEdge - pillWidth);
+    pill.host.style.top = `${Math.round(top)}px`;
+    pill.host.style.left = `${Math.round(left)}px`;
+  };
+
+  const clearHideTimer = (): void => {
+    if (hideTimer !== null) {
+      clearTimeout(hideTimer);
+      hideTimer = null;
+    }
+  };
+
+  const scheduleHide = (): void => {
+    clearHideTimer();
+    hideTimer = setTimeout(() => {
+      if (!pointerInsidePill) {
+        hoveredVideo = null;
+        pill.host.style.display = 'none';
+      }
+    }, 1200);
+  };
+
+  const findPrimaryVideo = (): HTMLVideoElement | null => {
+    if (lastPoppedVideo && lastPoppedVideo.isConnected) {
+      return lastPoppedVideo;
+    }
+    if (hoveredVideo && hoveredVideo.isConnected) {
+      return hoveredVideo;
+    }
+
+    let best: HTMLVideoElement | null = null;
+    let bestArea = 0;
+    for (const video of trackedVideos) {
+      if (!video.isConnected) {
+        trackedVideos.delete(video);
+        continue;
+      }
+      const { visible, rect } = isVideoVisible(video);
+      if (!visible) {
+        continue;
+      }
+      const area = rect.width * rect.height;
+      const playingBoost = !video.paused ? 1.5 : 1.0;
+      if (area * playingBoost > bestArea) {
+        bestArea = area * playingBoost;
+        best = video;
+      }
+    }
+    return best;
+  };
+
+  const scanVideos = (): void => {
+    const videos = document.querySelectorAll('video');
+    for (const video of videos) {
+      trackedVideos.add(video);
+    }
+    for (const tracked of trackedVideos) {
+      if (!tracked.isConnected) {
+        trackedVideos.delete(tracked);
+      }
+    }
+  };
+
+  const hitTestVideoAtPoint = (clientX: number, clientY: number): HTMLVideoElement | null => {
+    let best: HTMLVideoElement | null = null;
+    let smallestArea = Infinity;
+    for (const video of trackedVideos) {
+      if (!video.isConnected) {
+        trackedVideos.delete(video);
+        continue;
+      }
+      const { visible, rect } = isVideoVisible(video);
+      if (!visible) {
+        continue;
+      }
+      if (
+        clientX >= rect.left &&
+        clientX <= rect.right &&
+        clientY >= rect.top &&
+        clientY <= rect.bottom
+      ) {
+        const area = rect.width * rect.height;
+        if (area < smallestArea) {
+          smallestArea = area;
+          best = video;
+        }
+      }
+    }
+    return best;
+  };
+
+  const triggerPopOut = async (video: HTMLVideoElement): Promise<void> => {
+    lastPoppedVideo = video;
+    const currentTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    video.pause();
+
+    pill.setStatus('Opening FloatPlay...', true);
+    const directSrc = extractDirectVideoSrc(video);
+    const subtitles = extractVideoTrackSubtitles(video);
+
+    const msg: ExtensionRuntimeMessage = {
+      type: 'floatplay:popOut',
+      pageUrl: window.location.href,
+      pageTitle: getBestPageTitle(),
+      ...(directSrc ? { videoSrc: directSrc } : {}),
+      startTimeSec: currentTime,
+      ...(subtitles.length > 0 ? { subtitles } : {}),
+    };
+
+    try {
+      const result = (await chrome.runtime.sendMessage(msg)) as PopOutResult | undefined;
+      if (result?.ok) {
+        pill.setStatus('Opened in FloatPlay', false);
+      } else {
+        pill.setStatus(result?.error ? 'Launch Failed' : 'Pop out to FloatPlay', false);
+      }
+    } catch {
+      pill.setStatus('Pop out to FloatPlay', false);
+    }
+
+    setTimeout(() => {
+      pill.setStatus('Pop out to FloatPlay', false);
+    }, 1800);
+  };
+
+  pill.button.addEventListener('mouseenter', () => {
+    pointerInsidePill = true;
+    clearHideTimer();
+  });
+
+  pill.button.addEventListener('mouseleave', () => {
+    pointerInsidePill = false;
+    scheduleHide();
+  });
+
+  for (const evt of ['mousedown', 'pointerdown', 'mouseup'] as const) {
+    pill.button.addEventListener(evt, (e) => {
+      e.stopPropagation();
+    });
+  }
+
+  pill.button.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const target = hoveredVideo ?? findPrimaryVideo();
+    if (target) {
+      void triggerPopOut(target);
+    }
+  });
+
+  let lastPointerX = -1;
+  let lastPointerY = -1;
+
+  document.addEventListener(
+    'mousemove',
+    (e) => {
+      lastPointerX = e.clientX;
+      lastPointerY = e.clientY;
+      if (rafScheduled) {
+        return;
+      }
+      rafScheduled = true;
+      requestAnimationFrame(() => {
+        rafScheduled = false;
+        scanVideos();
+        const hit = hitTestVideoAtPoint(lastPointerX, lastPointerY);
+        if (hit) {
+          clearHideTimer();
+          hoveredVideo = hit;
+          positionPillOverVideo(hit);
+        } else if (hoveredVideo && !pointerInsidePill) {
+          scheduleHide();
+        }
+      });
+    },
+    { passive: true },
+  );
+
+  const repositionIfVisible = (): void => {
+    if (hoveredVideo && pill.host.style.display !== 'none') {
+      positionPillOverVideo(hoveredVideo);
+    }
+  };
+
+  window.addEventListener('scroll', repositionIfVisible, { passive: true, capture: true });
+  window.addEventListener('resize', repositionIfVisible, { passive: true });
+  document.addEventListener('fullscreenchange', () => {
+    ensureHostMounted();
+    repositionIfVisible();
+  });
+  document.addEventListener(
+    'loadedmetadata',
+    (e) => {
+      if (e.target instanceof HTMLVideoElement) {
+        trackedVideos.add(e.target);
+      }
+    },
+    true,
+  );
+
+  const observer = new MutationObserver((mutations) => {
+    for (const mutation of mutations) {
+      if (mutation.type === 'childList') {
+        for (const node of mutation.addedNodes) {
+          if (node instanceof HTMLVideoElement) {
+            trackedVideos.add(node);
+          } else if (node instanceof Element) {
+            for (const nested of node.querySelectorAll('video')) {
+              trackedVideos.add(nested);
+            }
+          }
+        }
+      } else if (mutation.target instanceof HTMLVideoElement) {
+        trackedVideos.add(mutation.target);
+      }
+    }
+  });
+
+  if (document.documentElement) {
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['src', 'style', 'class'],
+    });
+  }
+
+  scanVideos();
+
+  chrome.runtime.onMessage.addListener(
+    (
+      message: TabInboundMessage,
+      _sender: chrome.runtime.MessageSender,
+      sendResponse: (response?: unknown) => void,
+    ) => {
+      if (!message || typeof message !== 'object' || !('type' in message)) {
+        return false;
+      }
+
+      switch (message.type) {
+        case 'floatplay:syncTime': {
+          const target = findPrimaryVideo();
+          if (target && Number.isFinite(message.timePosSec) && message.timePosSec >= 0) {
+            try {
+              target.currentTime = message.timePosSec;
+              sendResponse({ ok: true, synced: true });
+            } catch {
+              sendResponse({ ok: false, synced: false });
+            }
+          } else {
+            sendResponse({ ok: true, synced: false });
+          }
+          return false;
+        }
+
+        case 'floatplay:getVideoState': {
+          scanVideos();
+          const target = findPrimaryVideo();
+          if (!target) {
+            const emptyState: ActiveTabVideoState = {
+              hasVideo: false,
+              currentTime: 0,
+              duration: 0,
+              paused: true,
+              subtitles: [],
+            };
+            sendResponse(emptyState);
+            return false;
+          }
+          const directSrc = extractDirectVideoSrc(target);
+          const state: ActiveTabVideoState = {
+            hasVideo: true,
+            currentTime: Number.isFinite(target.currentTime) ? target.currentTime : 0,
+            duration: Number.isFinite(target.duration) ? target.duration : 0,
+            paused: target.paused,
+            ...(directSrc ? { src: directSrc } : {}),
+            title: getBestPageTitle(),
+            subtitles: extractVideoTrackSubtitles(target),
+          };
+          sendResponse(state);
+          return false;
+        }
+
+        case 'floatplay:pauseVideo': {
+          const target = findPrimaryVideo();
+          if (target) {
+            target.pause();
+          }
+          sendResponse({ ok: true });
+          return false;
+        }
+
+        case 'floatplay:launchUri': {
+          if (typeof message.uri === 'string' && message.uri.startsWith('floatplay://')) {
+            const iframe = document.createElement('iframe');
+            iframe.style.display = 'none';
+            iframe.setAttribute('aria-hidden', 'true');
+            iframe.src = message.uri;
+            (document.body ?? document.documentElement).appendChild(iframe);
+            setTimeout(() => iframe.remove(), 1000);
+          }
+          sendResponse({ ok: true });
+          return false;
+        }
+
+        default:
+          return false;
+      }
+    },
+  );
+}
+
+initVideoDetector();

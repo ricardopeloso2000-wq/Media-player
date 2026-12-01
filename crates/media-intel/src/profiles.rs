@@ -1,0 +1,725 @@
+//! Pure-Rust atomic JSON persistence store (`<app_data>/floatplay_store.json`)
+//! for Smart Context Profiles (`domain`, `imdb`, `preset`), timestamp `Bookmark`s,
+//! playback `QueueItem`s, and local watch resume positions (`ResumeEntry`).
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use chrono::Utc;
+use mpv_bridge::{OpenMediaPayload, PartialVideoModifiers, SkipSegmentCategory};
+use serde::{Deserialize, Serialize};
+
+use crate::{MediaIntelError, Result};
+
+/// Store filename written inside the application data directory.
+pub const STORE_FILE_NAME: &str = "floatplay_store.json";
+
+/// Current on-disk JSON schema version.
+pub const STORE_SCHEMA_VERSION: u32 = 1;
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn default_store_version() -> u32 {
+    STORE_SCHEMA_VERSION
+}
+
+/// Returns the current UTC timestamp encoded as RFC 3339.
+pub fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339()
+}
+
+/// Generates a unique collision-free identifier with the given prefix.
+pub fn generate_id(prefix: &str) -> String {
+    let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    format!("{prefix}_{nanos}_{seq}")
+}
+
+/// Resolves `<app_data>/floatplay_store.json`.
+pub fn store_path_in_app_data(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join(STORE_FILE_NAME)
+}
+
+/// Key namespace for a [`ContextProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContextProfileKeyType {
+    Domain,
+    Imdb,
+    Preset,
+}
+
+/// Per-domain, per-series/movie IMDb, or named preset profile storing modifier defaults.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextProfile {
+    pub id: String,
+    pub key_type: ContextProfileKeyType,
+    pub key: String,
+    pub name: String,
+    pub modifiers: PartialVideoModifiers,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_skip_categories: Option<Vec<SkipSegmentCategory>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_audio_lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_sub_lang: Option<String>,
+    pub updated_at: String,
+}
+
+/// Persistent user timestamp bookmark bound to a canonical `mediaKey`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Bookmark {
+    pub id: String,
+    pub media_key: String,
+    pub time_sec: f64,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub created_at: String,
+}
+
+/// Persistent playback queue item.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueItem {
+    pub id: String,
+    pub payload: OpenMediaPayload,
+    pub added_at: String,
+    #[serde(default)]
+    pub played: bool,
+}
+
+/// Persistent local playback resume entry for instant reopen-at-timestamp.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeEntry {
+    pub media_key: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imdb_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode: Option<u32>,
+    pub time_pos_sec: f64,
+    pub duration_sec: f64,
+    pub updated_at: String,
+}
+
+/// On-disk JSON snapshot serialized to `floatplay_store.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreSnapshot {
+    #[serde(default = "default_store_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub profiles: Vec<ContextProfile>,
+    #[serde(default)]
+    pub bookmarks: Vec<Bookmark>,
+    #[serde(default)]
+    pub queue: Vec<QueueItem>,
+    #[serde(default)]
+    pub resumes: Vec<ResumeEntry>,
+}
+
+impl Default for StoreSnapshot {
+    fn default() -> Self {
+        Self {
+            version: STORE_SCHEMA_VERSION,
+            profiles: Vec::new(),
+            bookmarks: Vec::new(),
+            queue: Vec::new(),
+            resumes: Vec::new(),
+        }
+    }
+}
+
+/// Atomic JSON persistence store for FloatPlay profiles, bookmarks, queue, and resume positions.
+#[derive(Debug, Clone)]
+pub struct ProfileStore {
+    path: PathBuf,
+    data: StoreSnapshot,
+}
+
+impl ProfileStore {
+    /// Creates an empty in-memory store bound to `path` without touching disk yet.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            data: StoreSnapshot::default(),
+        }
+    }
+
+    /// Creates an empty in-memory store bound to `<app_data_dir>/floatplay_store.json`.
+    pub fn in_app_data(app_data_dir: &Path) -> Self {
+        Self::new(store_path_in_app_data(app_data_dir))
+    }
+
+    /// Loads `path` synchronously if it exists, or initializes an empty store if missing.
+    pub fn load_or_init(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        if !path.exists() {
+            return Ok(Self::new(path));
+        }
+        let bytes = std::fs::read(&path)?;
+        if bytes.is_empty() {
+            return Ok(Self::new(path));
+        }
+        let data: StoreSnapshot = serde_json::from_slice(&bytes)?;
+        Ok(Self { path, data })
+    }
+
+    /// Loads `path` asynchronously if it exists, or initializes an empty store if missing.
+    pub async fn load_or_init_async(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => {
+                if bytes.is_empty() {
+                    return Ok(Self::new(path));
+                }
+                let data: StoreSnapshot = serde_json::from_slice(&bytes)?;
+                Ok(Self { path, data })
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::new(path)),
+            Err(err) => Err(MediaIntelError::Io(err)),
+        }
+    }
+
+    /// Atomically writes the store JSON to disk using a sibling temp file + `sync_all` + `rename`.
+    pub fn save(&self) -> Result<()> {
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let payload = serde_json::to_vec_pretty(&self.data)?;
+        let tmp_path = self.sibling_temp_path(parent);
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, &self.path)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(MediaIntelError::Io(err));
+        }
+
+        Ok(())
+    }
+
+    /// Asynchronous variant of [`Self::save`] performing atomic write-and-rename via `tokio::fs`.
+    pub async fn save_async(&self) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        let payload = serde_json::to_vec_pretty(&self.data)?;
+        let tmp_path = self.sibling_temp_path(parent);
+
+        let write_result = async {
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .await?;
+            file.write_all(&payload).await?;
+            file.sync_all().await?;
+            drop(file);
+            tokio::fs::rename(&tmp_path, &self.path).await?;
+            Ok::<(), std::io::Error>(())
+        }
+        .await;
+
+        if let Err(err) = write_result {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(MediaIntelError::Io(err));
+        }
+
+        Ok(())
+    }
+
+    fn sibling_temp_path(&self, parent: &Path) -> PathBuf {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(STORE_FILE_NAME);
+        parent.join(format!("{base_name}.tmp.{}.{seq}", std::process::id()))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn snapshot(&self) -> &StoreSnapshot {
+        &self.data
+    }
+
+    // -----------------------------------------------------------------------
+    // Smart Context Profiles
+    // -----------------------------------------------------------------------
+
+    /// Inserts or updates a [`ContextProfile`], matching by `id` or `(key_type, normalized_key)`.
+    pub fn upsert_profile(&mut self, mut profile: ContextProfile) {
+        profile.key = normalize_profile_key(profile.key_type, &profile.key);
+        if profile.updated_at.trim().is_empty() {
+            profile.updated_at = now_rfc3339();
+        }
+        if let Some(existing) = self.data.profiles.iter_mut().find(|p| {
+            p.id == profile.id
+                || (p.key_type == profile.key_type
+                    && normalize_profile_key(p.key_type, &p.key) == profile.key)
+        }) {
+            *existing = profile;
+        } else {
+            self.data.profiles.push(profile);
+        }
+    }
+
+    /// Looks up a profile by `(key_type, key)`.
+    pub fn get_profile(
+        &self,
+        key_type: ContextProfileKeyType,
+        key: &str,
+    ) -> Option<&ContextProfile> {
+        let norm = normalize_profile_key(key_type, key);
+        self.data
+            .profiles
+            .iter()
+            .find(|p| p.key_type == key_type && normalize_profile_key(p.key_type, &p.key) == norm)
+    }
+
+    /// Resolves the highest-precedence profile for media (`imdb` > `domain` > `preset`).
+    pub fn resolve_profile_for_media(
+        &self,
+        domain: Option<&str>,
+        imdb_id: Option<&str>,
+        preset_name: Option<&str>,
+    ) -> Option<&ContextProfile> {
+        if let Some(imdb) = imdb_id.filter(|s| !s.trim().is_empty()) {
+            if let Some(found) = self.get_profile(ContextProfileKeyType::Imdb, imdb) {
+                return Some(found);
+            }
+        }
+        if let Some(dom) = domain.filter(|s| !s.trim().is_empty()) {
+            if let Some(found) = self.get_profile(ContextProfileKeyType::Domain, dom) {
+                return Some(found);
+            }
+        }
+        if let Some(preset) = preset_name.filter(|s| !s.trim().is_empty()) {
+            if let Some(found) = self.get_profile(ContextProfileKeyType::Preset, preset) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    pub fn remove_profile(&mut self, id: &str) -> bool {
+        let before = self.data.profiles.len();
+        self.data.profiles.retain(|p| p.id != id);
+        self.data.profiles.len() != before
+    }
+
+    pub fn list_profiles(&self) -> &[ContextProfile] {
+        &self.data.profiles
+    }
+
+    // -----------------------------------------------------------------------
+    // Bookmarks
+    // -----------------------------------------------------------------------
+
+    /// Adds or replaces a [`Bookmark`] by `id`.
+    pub fn add_bookmark(&mut self, mut bookmark: Bookmark) {
+        if bookmark.created_at.trim().is_empty() {
+            bookmark.created_at = now_rfc3339();
+        }
+        if let Some(existing) = self.data.bookmarks.iter_mut().find(|b| b.id == bookmark.id) {
+            *existing = bookmark;
+        } else {
+            self.data.bookmarks.push(bookmark);
+        }
+    }
+
+    /// Returns bookmarks for `media_key` sorted chronologically by `time_sec`.
+    pub fn bookmarks_for_media(&self, media_key: &str) -> Vec<&Bookmark> {
+        let mut list: Vec<&Bookmark> = self
+            .data
+            .bookmarks
+            .iter()
+            .filter(|b| b.media_key == media_key)
+            .collect();
+        list.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+        list
+    }
+
+    pub fn remove_bookmark(&mut self, id: &str) -> bool {
+        let before = self.data.bookmarks.len();
+        self.data.bookmarks.retain(|b| b.id != id);
+        self.data.bookmarks.len() != before
+    }
+
+    // -----------------------------------------------------------------------
+    // Queue
+    // -----------------------------------------------------------------------
+
+    pub fn enqueue(&mut self, mut item: QueueItem) {
+        if item.added_at.trim().is_empty() {
+            item.added_at = now_rfc3339();
+        }
+        self.data.queue.push(item);
+    }
+
+    pub fn next_unplayed(&self) -> Option<&QueueItem> {
+        self.data.queue.iter().find(|item| !item.played)
+    }
+
+    pub fn mark_played(&mut self, id: &str) -> bool {
+        if let Some(item) = self.data.queue.iter_mut().find(|i| i.id == id) {
+            item.played = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn pop_next(&mut self) -> Option<QueueItem> {
+        if let Some(pos) = self.data.queue.iter().position(|i| !i.played) {
+            Some(self.data.queue.remove(pos))
+        } else {
+            None
+        }
+    }
+
+    pub fn remove_queue_item(&mut self, id: &str) -> bool {
+        let before = self.data.queue.len();
+        self.data.queue.retain(|i| i.id != id);
+        self.data.queue.len() != before
+    }
+
+    pub fn clear_queue(&mut self) {
+        self.data.queue.clear();
+    }
+
+    pub fn queue(&self) -> &[QueueItem] {
+        &self.data.queue
+    }
+
+    // -----------------------------------------------------------------------
+    // Local Watch Resume Positions
+    // -----------------------------------------------------------------------
+
+    /// Inserts or updates a [`ResumeEntry`] keyed by `media_key`.
+    pub fn upsert_resume(&mut self, mut entry: ResumeEntry) {
+        if entry.updated_at.trim().is_empty() {
+            entry.updated_at = now_rfc3339();
+        }
+        if !entry.time_pos_sec.is_finite() || entry.time_pos_sec < 0.0 {
+            entry.time_pos_sec = 0.0;
+        }
+        if !entry.duration_sec.is_finite() || entry.duration_sec < 0.0 {
+            entry.duration_sec = 0.0;
+        }
+        if let Some(existing) = self
+            .data
+            .resumes
+            .iter_mut()
+            .find(|r| r.media_key == entry.media_key)
+        {
+            *existing = entry;
+        } else {
+            self.data.resumes.push(entry);
+        }
+    }
+
+    pub fn get_resume(&self, media_key: &str) -> Option<&ResumeEntry> {
+        self.data.resumes.iter().find(|r| r.media_key == media_key)
+    }
+
+    pub fn remove_resume(&mut self, media_key: &str) -> bool {
+        let before = self.data.resumes.len();
+        self.data.resumes.retain(|r| r.media_key != media_key);
+        self.data.resumes.len() != before
+    }
+
+    /// Returns up to `limit` most recently updated resume entries (newest first).
+    pub fn recent_resumes(&self, limit: usize) -> Vec<&ResumeEntry> {
+        let mut entries: Vec<&ResumeEntry> = self.data.resumes.iter().collect();
+        entries.sort_by(|a, b| {
+            let ta = chrono::DateTime::parse_from_rfc3339(&a.updated_at).ok();
+            let tb = chrono::DateTime::parse_from_rfc3339(&b.updated_at).ok();
+            match (tb, ta) {
+                (Some(tb_dt), Some(ta_dt)) => tb_dt.cmp(&ta_dt),
+                _ => b.updated_at.cmp(&a.updated_at),
+            }
+        });
+        entries.truncate(limit);
+        entries
+    }
+}
+
+/// Normalizes a profile key for lookup (`domain` strips `www.` and lowercases; `imdb` lowercases).
+pub fn normalize_profile_key(key_type: ContextProfileKeyType, key: &str) -> String {
+    let trimmed = key.trim().to_ascii_lowercase();
+    match key_type {
+        ContextProfileKeyType::Domain => {
+            if let Ok(parsed) = url::Url::parse(&trimmed) {
+                if let Some(host) = parsed.host_str() {
+                    return host.strip_prefix("www.").unwrap_or(host).to_string();
+                }
+            }
+            trimmed.strip_prefix("www.").unwrap_or(&trimmed).to_string()
+        }
+        ContextProfileKeyType::Imdb | ContextProfileKeyType::Preset => trimmed,
+    }
+}
+
+/// Extracts normalized hostname (without leading `www.`) from a stream or page URL.
+pub fn extract_domain_from_url(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    Some(host.strip_prefix("www.").unwrap_or(&host).to_string())
+}
+
+/// Computes a stable `mediaKey` for bookmarks and local watch resume entries.
+pub fn compute_media_key(
+    imdb_id: Option<&str>,
+    season: Option<u32>,
+    episode: Option<u32>,
+    url: &str,
+) -> String {
+    if let Some(imdb) = imdb_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm_imdb = imdb.to_ascii_lowercase();
+        return match (season, episode) {
+            (Some(s), Some(e)) => format!("imdb:{norm_imdb}:s{s:02}e{e:02}"),
+            _ => format!("imdb:{norm_imdb}"),
+        };
+    }
+
+    if let Ok(mut parsed) = url::Url::parse(url.trim()) {
+        parsed.set_fragment(None);
+        return format!("url:{parsed}");
+    }
+
+    format!("raw:{}", url.trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use mpv_bridge::{PartialAudioSettings, ShaderPreset};
+
+    use super::*;
+
+    static TEST_DIR_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(name: &str) -> Self {
+            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "floatplay_profile_test_{}_{}_{}",
+                std::process::id(),
+                seq,
+                name
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn atomic_store_persists_profiles_bookmarks_queue_and_resumes() {
+        let temp = TempDirGuard::new("sync");
+        let store_path = store_path_in_app_data(&temp.path);
+        assert_eq!(store_path.file_name().unwrap(), "floatplay_store.json");
+
+        let mut store = ProfileStore::load_or_init(&store_path).unwrap();
+        assert!(store.list_profiles().is_empty());
+
+        // 1. Smart Context Profiles (domain, imdb, preset) with precedence resolution.
+        store.upsert_profile(ContextProfile {
+            id: "p_domain".to_string(),
+            key_type: ContextProfileKeyType::Domain,
+            key: "www.YouTube.com".to_string(),
+            name: "YouTube Speedup".to_string(),
+            modifiers: PartialVideoModifiers {
+                speed: Some(1.5),
+                ..Default::default()
+            },
+            auto_skip_categories: Some(vec![SkipSegmentCategory::Sponsor]),
+            preferred_audio_lang: None,
+            preferred_sub_lang: None,
+            updated_at: "2026-11-30T10:00:00Z".to_string(),
+        });
+        store.upsert_profile(ContextProfile {
+            id: "p_imdb".to_string(),
+            key_type: ContextProfileKeyType::Imdb,
+            key: "TT0903747".to_string(),
+            name: "Breaking Bad Anime4K".to_string(),
+            modifiers: PartialVideoModifiers {
+                shader_preset: Some(ShaderPreset::Anime4kFast),
+                audio: Some(PartialAudioSettings {
+                    night_mode: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            auto_skip_categories: Some(vec![SkipSegmentCategory::Intro]),
+            preferred_audio_lang: Some("en".to_string()),
+            preferred_sub_lang: Some("en".to_string()),
+            updated_at: "2026-11-30T11:00:00Z".to_string(),
+        });
+        store.upsert_profile(ContextProfile {
+            id: "p_preset".to_string(),
+            key_type: ContextProfileKeyType::Preset,
+            key: "late-night".to_string(),
+            name: "Late Night".to_string(),
+            modifiers: PartialVideoModifiers::default(),
+            auto_skip_categories: None,
+            preferred_audio_lang: None,
+            preferred_sub_lang: None,
+            updated_at: "2026-11-30T09:00:00Z".to_string(),
+        });
+
+        let media_key = compute_media_key(
+            Some("tt0903747"),
+            Some(1),
+            Some(2),
+            "https://www.youtube.com/watch?v=abc",
+        );
+        assert_eq!(media_key, "imdb:tt0903747:s01e02");
+
+        // 2. Bookmarks
+        store.add_bookmark(Bookmark {
+            id: "bm2".to_string(),
+            media_key: media_key.clone(),
+            time_sec: 450.0,
+            label: "Second Act".to_string(),
+            note: None,
+            created_at: "2026-11-30T12:00:00Z".to_string(),
+        });
+        store.add_bookmark(Bookmark {
+            id: "bm1".to_string(),
+            media_key: media_key.clone(),
+            time_sec: 120.0,
+            label: "Opening Hook".to_string(),
+            note: Some("Great shot".to_string()),
+            created_at: "2026-11-30T11:59:00Z".to_string(),
+        });
+
+        // 3. Queue
+        store.enqueue(QueueItem {
+            id: "q1".to_string(),
+            payload: OpenMediaPayload {
+                url: "https://example.com/ep1.mkv".to_string(),
+                title: Some("Episode 1".to_string()),
+                ..Default::default()
+            },
+            added_at: "2026-11-30T10:00:00Z".to_string(),
+            played: false,
+        });
+
+        // 4. Resume entry
+        store.upsert_resume(ResumeEntry {
+            media_key: media_key.clone(),
+            url: "http://127.0.0.1:11470/hash/1".to_string(),
+            title: Some("Breaking Bad S01E02".to_string()),
+            imdb_id: Some("tt0903747".to_string()),
+            season: Some(1),
+            episode: Some(2),
+            time_pos_sec: 785.5,
+            duration_sec: 2880.0,
+            updated_at: "2026-11-30T12:30:00Z".to_string(),
+        });
+
+        store.save().unwrap();
+        assert!(store_path.exists());
+
+        // Reload from disk and verify everything round-tripped cleanly.
+        let mut reloaded = ProfileStore::load_or_init(&store_path).unwrap();
+        let resolved = reloaded
+            .resolve_profile_for_media(
+                extract_domain_from_url("https://www.youtube.com/watch?v=1").as_deref(),
+                Some("tt0903747"),
+                Some("late-night"),
+            )
+            .unwrap();
+        assert_eq!(resolved.id, "p_imdb");
+
+        let domain_only = reloaded
+            .resolve_profile_for_media(Some("youtube.com"), None, Some("late-night"))
+            .unwrap();
+        assert_eq!(domain_only.id, "p_domain");
+
+        let bms = reloaded.bookmarks_for_media(&media_key);
+        assert_eq!(bms.len(), 2);
+        assert_eq!(bms[0].id, "bm1");
+        assert_eq!(bms[1].id, "bm2");
+
+        let resume = reloaded.get_resume(&media_key).unwrap();
+        assert!((resume.time_pos_sec - 785.5).abs() < 1e-6);
+
+        assert_eq!(reloaded.next_unplayed().unwrap().id, "q1");
+        assert!(reloaded.mark_played("q1"));
+        assert!(reloaded.next_unplayed().is_none());
+
+        // Check no stray temp files remain in directory.
+        let entries: Vec<_> = std::fs::read_dir(&temp.path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn async_save_and_load_round_trip() {
+        let temp = TempDirGuard::new("async");
+        let store_path = store_path_in_app_data(&temp.path);
+
+        let mut store = ProfileStore::load_or_init_async(&store_path).await.unwrap();
+        store.upsert_resume(ResumeEntry {
+            media_key: "url:https://cdn.example.com/movie.mkv".to_string(),
+            url: "https://cdn.example.com/movie.mkv".to_string(),
+            title: Some("Movie".to_string()),
+            imdb_id: None,
+            season: None,
+            episode: None,
+            time_pos_sec: 42.0,
+            duration_sec: 1200.0,
+            updated_at: "2026-11-30T15:00:00Z".to_string(),
+        });
+        store.save_async().await.unwrap();
+
+        let loaded = ProfileStore::load_or_init_async(&store_path).await.unwrap();
+        assert_eq!(loaded.recent_resumes(5).len(), 1);
+        assert_eq!(loaded.recent_resumes(5)[0].time_pos_sec, 42.0);
+    }
+}

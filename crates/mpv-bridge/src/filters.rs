@@ -1,0 +1,726 @@
+//! Pure `libmpv` option builders, header translators, labeled filter graph
+//! commands, cursor-focal zoom/pan math, and GLSL shader path resolution.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::types::{
+    CropRect, CropSetting, EngineError, EqBandsDb, OpenMediaPayload, PitchCorrectionMode,
+    ShaderPreset, SilenceSkipConfig, VideoModifiers, EQ_BAND_FREQUENCIES_HZ,
+};
+
+/// Center frequencies (Hz) for FFmpeg `superequalizer` bands `1b`..`18b`.
+const SUPEREQUALIZER_BAND_FREQS_HZ: [f64; 18] = [
+    65.0, 92.0, 131.0, 185.0, 262.0, 370.0, 523.0, 740.0, 1047.0, 1480.0, 2093.0, 2960.0, 4186.0,
+    5920.0, 8372.0, 11840.0, 16744.0, 20000.0,
+];
+
+/// Abstract `libmpv` operation emitted by pure filter/modifier planners.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MpvOp {
+    SetPropertyString { name: String, value: String },
+    SetPropertyF64 { name: String, value: f64 },
+    SetPropertyI64 { name: String, value: i64 },
+    Command(Vec<String>),
+}
+
+/// Translated HTTP header fields for `libmpv` (`referrer`, `user-agent`, `http-header-fields`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TranslatedHeaders {
+    pub referrer: Option<String>,
+    pub user_agent: Option<String>,
+    pub http_header_fields: Vec<String>,
+}
+
+impl TranslatedHeaders {
+    /// Formats `http_header_fields` into an `mpv` `OPT_STRINGLIST`-safe string.
+    #[must_use]
+    pub fn format_http_header_fields(&self) -> String {
+        self.http_header_fields
+            .iter()
+            .map(|entry| escape_mpv_list_item(entry))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Converts translated headers into `mpv` property assignments, clearing
+    /// stale header properties when absent on the new payload.
+    #[must_use]
+    pub fn to_mpv_ops(&self) -> Vec<MpvOp> {
+        vec![
+            MpvOp::SetPropertyString {
+                name: "referrer".to_string(),
+                value: self.referrer.clone().unwrap_or_default(),
+            },
+            MpvOp::SetPropertyString {
+                name: "user-agent".to_string(),
+                value: self.user_agent.clone().unwrap_or_default(),
+            },
+            MpvOp::SetPropertyString {
+                name: "http-header-fields".to_string(),
+                value: self.format_http_header_fields(),
+            },
+        ]
+    }
+}
+
+/// Builds pre-initialization `libmpv` options for hardware decoding and HWND embedding.
+#[must_use]
+pub fn build_init_options(wid: Option<i64>) -> Vec<(&'static str, String)> {
+    build_init_options_for_platform(wid, cfg!(target_os = "windows"))
+}
+
+/// Platform-parameterized variant of [`build_init_options`] for deterministic tests.
+#[must_use]
+pub fn build_init_options_for_platform(
+    wid: Option<i64>,
+    is_windows: bool,
+) -> Vec<(&'static str, String)> {
+    let mut opts = Vec::with_capacity(11);
+    if let Some(hwnd) = wid {
+        opts.push(("wid", hwnd.to_string()));
+    }
+    opts.push(("vo", "gpu-next".to_string()));
+    if is_windows {
+        opts.push(("gpu-api", "d3d11".to_string()));
+    }
+    opts.push(("hwdec", "auto-safe".to_string()));
+    opts.push(("keep-open", "yes".to_string()));
+    opts.push(("volume-max", "300".to_string()));
+    opts.push(("sub-ass-override", "scale".to_string()));
+    opts.push(("idle", "yes".to_string()));
+    opts.push(("osc", "no".to_string()));
+    opts.push(("input-default-bindings", "no".to_string()));
+    opts.push(("input-vo-keyboard", "no".to_string()));
+    opts
+}
+
+/// Sanitizes an HTTP header name or value by stripping CR/LF/NUL characters.
+fn sanitize_header_text(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect()
+}
+
+/// Escapes a single item for an `mpv` comma-separated string list (`OPT_STRINGLIST`).
+///
+/// When the value contains commas, quotes, backslashes, percent signs, or
+/// leading/trailing whitespace, `mpv`'s length-prefixed `%<bytes>%<text>` form
+/// preserves every character verbatim.
+#[must_use]
+pub fn escape_mpv_list_item(item: &str) -> String {
+    let needs_len_prefix = item.is_empty()
+        || item.contains([',', '"', '\\', '%'])
+        || item.starts_with(char::is_whitespace)
+        || item.ends_with(char::is_whitespace);
+
+    if needs_len_prefix {
+        format!("%{}%{}", item.len(), item)
+    } else {
+        item.to_string()
+    }
+}
+
+/// Translates `OpenMediaPayload.headers` into `mpv` `referrer`, `user-agent`,
+/// and `http-header-fields` entries while safely escaping commas and quotes.
+#[must_use]
+pub fn translate_http_headers(headers: Option<&BTreeMap<String, String>>) -> TranslatedHeaders {
+    let mut out = TranslatedHeaders::default();
+    let Some(map) = headers else {
+        return out;
+    };
+
+    for (raw_key, raw_val) in map {
+        let key = sanitize_header_text(raw_key.trim());
+        if key.is_empty() {
+            continue;
+        }
+        let val = sanitize_header_text(raw_val);
+        let lower = key.to_ascii_lowercase();
+        if lower == "referer" || lower == "referrer" {
+            out.referrer = Some(val);
+        } else if lower == "user-agent" {
+            out.user_agent = Some(val);
+        } else {
+            out.http_header_fields.push(format!("{key}: {val}"));
+        }
+    }
+
+    out
+}
+
+/// Convenience helper translating headers directly from an [`OpenMediaPayload`].
+#[must_use]
+pub fn translate_payload_headers(payload: &OpenMediaPayload) -> TranslatedHeaders {
+    translate_http_headers(payload.headers.as_ref())
+}
+
+/// Builds the `af add @pitch:...` command arguments for the selected mode.
+#[must_use]
+pub fn build_pitch_filter_command(mode: PitchCorrectionMode) -> Vec<String> {
+    let spec = match mode {
+        PitchCorrectionMode::Scaletempo2 => "@pitch:scaletempo2=max-speed=8.0:min-speed=0.1",
+        PitchCorrectionMode::Rubberband => "@pitch:rubberband=pitch=quality",
+    };
+    vec!["af".to_string(), "add".to_string(), spec.to_string()]
+}
+
+/// Builds the `af add @silence:...` or `af remove @silence` command arguments.
+#[must_use]
+pub fn build_silence_filter_command(config: &SilenceSkipConfig) -> Vec<String> {
+    if config.enabled {
+        let clamped = config.clamp();
+        let spec = format!(
+            "@silence:lavfi=[silencedetect=n={:.1}dB:d={:.3}]",
+            clamped.threshold_db, clamped.min_silence_sec
+        );
+        vec!["af".to_string(), "add".to_string(), spec]
+    } else {
+        vec![
+            "af".to_string(),
+            "remove".to_string(),
+            "@silence".to_string(),
+        ]
+    }
+}
+
+/// Builds the `af add @nightmode:...` or `af remove @nightmode` command arguments.
+#[must_use]
+pub fn build_night_mode_filter_command(enabled: bool) -> Vec<String> {
+    if enabled {
+        vec![
+            "af".to_string(),
+            "add".to_string(),
+            "@nightmode:lavfi=[dynaudnorm=f=150:g=15:p=0.95]".to_string(),
+        ]
+    } else {
+        vec![
+            "af".to_string(),
+            "remove".to_string(),
+            "@nightmode".to_string(),
+        ]
+    }
+}
+
+/// Interpolates 10 octave-band EQ gains (dB) onto FFmpeg `superequalizer`'s 18 bands
+/// (`1b`..`18b`, linear amplitude `0.0..=20.0`) and returns `af add @eq:...` or `af remove @eq`.
+#[must_use]
+pub fn build_eq_filter_command(bands_db: &EqBandsDb) -> Vec<String> {
+    let is_flat = bands_db
+        .iter()
+        .all(|&db| !db.is_finite() || db.abs() < 0.01);
+    if is_flat {
+        return vec!["af".to_string(), "remove".to_string(), "@eq".to_string()];
+    }
+
+    let mut params = Vec::with_capacity(18);
+    for (idx, &target_hz) in SUPEREQUALIZER_BAND_FREQS_HZ.iter().enumerate() {
+        let gain_db = interpolate_eq_db(bands_db, target_hz).clamp(-24.0, 24.0);
+        let linear = 10.0_f64.powf(gain_db / 20.0).clamp(0.0, 20.0);
+        params.push(format!("{}b={:.3}", idx + 1, linear));
+    }
+
+    vec![
+        "af".to_string(),
+        "add".to_string(),
+        format!("@eq:lavfi=[superequalizer={}]", params.join(":")),
+    ]
+}
+
+fn interpolate_eq_db(bands_db: &EqBandsDb, freq_hz: f64) -> f64 {
+    let log_f = freq_hz.ln();
+    let first_hz = f64::from(EQ_BAND_FREQUENCIES_HZ[0]);
+    if freq_hz <= first_hz {
+        return bands_db[0];
+    }
+
+    let last_idx = EQ_BAND_FREQUENCIES_HZ.len() - 1;
+    let last_hz = f64::from(EQ_BAND_FREQUENCIES_HZ[last_idx]);
+    if freq_hz >= last_hz {
+        return bands_db[last_idx];
+    }
+
+    for i in 0..last_idx {
+        let f0 = f64::from(EQ_BAND_FREQUENCIES_HZ[i]);
+        let f1 = f64::from(EQ_BAND_FREQUENCIES_HZ[i + 1]);
+        if (f0..=f1).contains(&freq_hz) {
+            let t = (log_f - f0.ln()) / (f1.ln() - f0.ln());
+            let d0 = if bands_db[i].is_finite() {
+                bands_db[i]
+            } else {
+                0.0
+            };
+            let d1 = if bands_db[i + 1].is_finite() {
+                bands_db[i + 1]
+            } else {
+                0.0
+            };
+            return d0 + t * (d1 - d0);
+        }
+    }
+
+    0.0
+}
+
+/// Builds the temporary `@cropdetect` attach command (`vf add @cropdetect:...`).
+#[must_use]
+pub fn build_cropdetect_attach_command() -> Vec<String> {
+    vec![
+        "vf".to_string(),
+        "add".to_string(),
+        "@cropdetect:lavfi=[cropdetect=24:2:0]".to_string(),
+    ]
+}
+
+/// Builds the `@cropdetect` removal command (`vf remove @cropdetect`).
+#[must_use]
+pub fn build_cropdetect_remove_command() -> Vec<String> {
+    vec![
+        "vf".to_string(),
+        "remove".to_string(),
+        "@cropdetect".to_string(),
+    ]
+}
+
+/// Builds `vf add @crop:crop=w:h:x:y` or `vf remove @crop`.
+#[must_use]
+pub fn build_crop_filter_command(crop: Option<CropRect>) -> Vec<String> {
+    match crop {
+        Some(rect) if rect.w > 0 && rect.h > 0 => vec![
+            "vf".to_string(),
+            "add".to_string(),
+            format!("@crop:crop={}:{}:{}:{}", rect.w, rect.h, rect.x, rect.y),
+        ],
+        _ => vec!["vf".to_string(), "remove".to_string(), "@crop".to_string()],
+    }
+}
+
+/// Parses `vf-metadata/cropdetect` JSON emitted by `libmpv` into a [`CropRect`].
+pub fn parse_cropdetect_metadata_json(json_str: &str) -> Result<CropRect, EngineError> {
+    let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json_str)
+        .map_err(|err| EngineError::CropDetectFailed(format!("invalid metadata JSON: {err}")))?;
+
+    let parse_dim = |key: &str| -> Result<u32, EngineError> {
+        let val = map.get(key).ok_or_else(|| {
+            EngineError::CropDetectFailed(format!("missing `{key}` in cropdetect metadata"))
+        })?;
+        match val {
+            serde_json::Value::Number(num) => num
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| EngineError::CropDetectFailed(format!("invalid `{key}` number"))),
+            serde_json::Value::String(s) => s
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| EngineError::CropDetectFailed(format!("invalid `{key}` value `{s}`"))),
+            _ => Err(EngineError::CropDetectFailed(format!(
+                "unexpected JSON type for `{key}`"
+            ))),
+        }
+    };
+
+    let rect = CropRect {
+        w: parse_dim("lavfi.cropdetect.w")?,
+        h: parse_dim("lavfi.cropdetect.h")?,
+        x: parse_dim("lavfi.cropdetect.x")?,
+        y: parse_dim("lavfi.cropdetect.y")?,
+    };
+    if rect.w == 0 || rect.h == 0 {
+        return Err(EngineError::CropDetectFailed(
+            "detected crop rectangle has zero width or height".to_string(),
+        ));
+    }
+    Ok(rect)
+}
+
+/// Builds `vf add @sharpen:...` or `vf remove @sharpen`.
+#[must_use]
+pub fn build_sharpen_filter_command(sharpen: f64) -> Vec<String> {
+    let clamped = if sharpen.is_finite() {
+        sharpen.clamp(0.0, 5.0)
+    } else {
+        0.0
+    };
+    if clamped > 0.0 {
+        vec![
+            "vf".to_string(),
+            "add".to_string(),
+            format!("@sharpen:lavfi=[unsharp=5:5:{clamped:.2}:5:5:0.0]"),
+        ]
+    } else {
+        vec![
+            "vf".to_string(),
+            "remove".to_string(),
+            "@sharpen".to_string(),
+        ]
+    }
+}
+
+/// Builds `vf add @deband:...` or `vf remove @deband`.
+#[must_use]
+pub fn build_deband_filter_command(enabled: bool) -> Vec<String> {
+    if enabled {
+        vec![
+            "vf".to_string(),
+            "add".to_string(),
+            "@deband:lavfi=[deband]".to_string(),
+        ]
+    } else {
+        vec![
+            "vf".to_string(),
+            "remove".to_string(),
+            "@deband".to_string(),
+        ]
+    }
+}
+
+/// Builds labeled flip video filter commands (`@fliph` / `@flipv`).
+#[must_use]
+pub fn build_flip_filter_command(horizontal: bool, enabled: bool) -> Vec<String> {
+    let (label, filter_name) = if horizontal {
+        ("@fliph", "hflip")
+    } else {
+        ("@flipv", "vflip")
+    };
+    if enabled {
+        vec![
+            "vf".to_string(),
+            "add".to_string(),
+            format!("{label}:lavfi=[{filter_name}]"),
+        ]
+    } else {
+        vec!["vf".to_string(), "remove".to_string(), label.to_string()]
+    }
+}
+
+/// Computes new `(zoom, pan_x, pan_y)` keeping the video point under normalized
+/// cursor coordinates `(norm_cursor_x, norm_cursor_y)` (`0.0..=1.0`) anchored.
+#[must_use]
+pub fn compute_cursor_focal_zoom_pan(
+    current_zoom: f64,
+    current_pan_x: f64,
+    current_pan_y: f64,
+    new_zoom: f64,
+    norm_cursor_x: f64,
+    norm_cursor_y: f64,
+) -> (f64, f64, f64) {
+    let old_z = if current_zoom.is_finite() {
+        current_zoom.clamp(-5.0, 5.0)
+    } else {
+        0.0
+    };
+    let new_z = if new_zoom.is_finite() {
+        new_zoom.clamp(-5.0, 5.0)
+    } else {
+        old_z
+    };
+    let old_px = if current_pan_x.is_finite() {
+        current_pan_x.clamp(-5.0, 5.0)
+    } else {
+        0.0
+    };
+    let old_py = if current_pan_y.is_finite() {
+        current_pan_y.clamp(-5.0, 5.0)
+    } else {
+        0.0
+    };
+    let cx = if norm_cursor_x.is_finite() {
+        norm_cursor_x.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let cy = if norm_cursor_y.is_finite() {
+        norm_cursor_y.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+
+    let wx = cx - 0.5;
+    let wy = cy - 0.5;
+    let inv_scale_delta = 2.0_f64.powf(-new_z) - 2.0_f64.powf(-old_z);
+
+    let new_px = (old_px + wx * inv_scale_delta).clamp(-5.0, 5.0);
+    let new_py = (old_py + wy * inv_scale_delta).clamp(-5.0, 5.0);
+    (new_z, new_px, new_py)
+}
+
+/// Resolves bundled GLSL shader file paths for a [`ShaderPreset`] under `shader_dir`.
+#[must_use]
+pub fn resolve_shader_paths(preset: ShaderPreset, shader_dir: &Path) -> Vec<PathBuf> {
+    let (subdir, files): (&str, &[&str]) = match preset {
+        ShaderPreset::None => return Vec::new(),
+        ShaderPreset::Anime4kFast => (
+            "anime4k-fast",
+            &[
+                "Anime4K_Clamp_Highlights.glsl",
+                "Anime4K_Restore_CNN_M.glsl",
+                "Anime4K_Upscale_CNN_x2_M.glsl",
+            ],
+        ),
+        ShaderPreset::Anime4kHq => (
+            "anime4k-hq",
+            &[
+                "Anime4K_Clamp_Highlights.glsl",
+                "Anime4K_Restore_CNN_VL.glsl",
+                "Anime4K_Upscale_CNN_x2_VL.glsl",
+                "Anime4K_AutoDownscalePre_x2.glsl",
+                "Anime4K_AutoDownscalePre_x4.glsl",
+                "Anime4K_Upscale_CNN_x2_M.glsl",
+            ],
+        ),
+        ShaderPreset::Fsr => ("fsr", &["FSR.glsl"]),
+        ShaderPreset::Fsrcnnx => ("fsrcnnx", &["FSRCNNX_x2_8-0-4-1.glsl"]),
+    };
+
+    files
+        .iter()
+        .map(|file| {
+            let nested = shader_dir.join(subdir).join(file);
+            if nested.is_file() {
+                nested
+            } else {
+                shader_dir.join(file)
+            }
+        })
+        .collect()
+}
+
+/// Builds `change-list glsl-shaders ...` command arguments for a [`ShaderPreset`].
+#[must_use]
+pub fn build_shader_command(preset: ShaderPreset, shader_dir: &Path) -> Vec<String> {
+    let paths = resolve_shader_paths(preset, shader_dir);
+    if paths.is_empty() {
+        return vec![
+            "change-list".to_string(),
+            "glsl-shaders".to_string(),
+            "clr".to_string(),
+            String::new(),
+        ];
+    }
+
+    #[cfg(target_os = "windows")]
+    let sep = ";";
+    #[cfg(not(target_os = "windows"))]
+    let sep = ":";
+
+    let joined = paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(sep);
+
+    vec![
+        "change-list".to_string(),
+        "glsl-shaders".to_string(),
+        "set".to_string(),
+        joined,
+    ]
+}
+
+/// Computes the minimal ordered sequence of [`MpvOp`] calls needed to transition
+/// `libmpv` from `prev` (or full application when `None`) to `next`.
+#[must_use]
+pub fn build_modifier_ops(
+    prev: Option<&VideoModifiers>,
+    next: &VideoModifiers,
+    shader_dir: Option<&Path>,
+) -> Vec<MpvOp> {
+    let mut ops = Vec::new();
+    let changed = |cond: bool| prev.is_none() || cond;
+
+    if changed(prev.is_some_and(|p| (p.speed - next.speed).abs() > f64::EPSILON)) {
+        ops.push(MpvOp::SetPropertyF64 {
+            name: "speed".to_string(),
+            value: next.speed,
+        });
+    }
+
+    if changed(prev.is_some_and(|p| p.pitch_correction != next.pitch_correction)) {
+        ops.push(MpvOp::Command(build_pitch_filter_command(
+            next.pitch_correction,
+        )));
+    }
+
+    if changed(prev.is_some_and(|p| p.silence_skip != next.silence_skip))
+        && (prev.is_some() || next.silence_skip.enabled)
+    {
+        ops.push(MpvOp::Command(build_silence_filter_command(
+            &next.silence_skip,
+        )));
+    }
+
+    if changed(prev.is_some_and(|p| (p.zoom - next.zoom).abs() > f64::EPSILON)) {
+        ops.push(MpvOp::SetPropertyF64 {
+            name: "video-zoom".to_string(),
+            value: next.zoom,
+        });
+    }
+
+    if changed(prev.is_some_and(|p| (p.pan_x - next.pan_x).abs() > f64::EPSILON)) {
+        ops.push(MpvOp::SetPropertyF64 {
+            name: "video-pan-x".to_string(),
+            value: next.pan_x,
+        });
+    }
+
+    if changed(prev.is_some_and(|p| (p.pan_y - next.pan_y).abs() > f64::EPSILON)) {
+        ops.push(MpvOp::SetPropertyF64 {
+            name: "video-pan-y".to_string(),
+            value: next.pan_y,
+        });
+    }
+
+    if changed(prev.is_some_and(|p| p.crop != next.crop)) {
+        match next.crop {
+            Some(CropSetting::Rect(rect)) => {
+                ops.push(MpvOp::Command(build_crop_filter_command(Some(rect))));
+            }
+            None if prev.is_some() => {
+                ops.push(MpvOp::Command(build_crop_filter_command(None)));
+            }
+            None | Some(CropSetting::Auto) => {
+                // Auto-crop detection runs asynchronously via `MediaEngine::detect_crop`.
+            }
+        }
+    }
+
+    if changed(prev.is_some_and(|p| p.aspect_override != next.aspect_override)) {
+        let aspect = match next.aspect_override.as_deref() {
+            None | Some("auto") | Some("") => "-1".to_string(),
+            Some(custom) => custom.to_string(),
+        };
+        ops.push(MpvOp::SetPropertyString {
+            name: "video-aspect-override".to_string(),
+            value: aspect,
+        });
+    }
+
+    if changed(prev.is_some_and(|p| (p.rotate_deg - next.rotate_deg).abs() > f64::EPSILON)) {
+        let deg = if next.rotate_deg.is_finite() {
+            (next.rotate_deg.round() as i64).rem_euclid(360)
+        } else {
+            0
+        };
+        ops.push(MpvOp::SetPropertyI64 {
+            name: "video-rotate".to_string(),
+            value: deg,
+        });
+    }
+
+    if changed(prev.is_some_and(|p| p.flip_h != next.flip_h)) && (prev.is_some() || next.flip_h) {
+        ops.push(MpvOp::Command(build_flip_filter_command(true, next.flip_h)));
+    }
+
+    if changed(prev.is_some_and(|p| p.flip_v != next.flip_v)) && (prev.is_some() || next.flip_v) {
+        ops.push(MpvOp::Command(build_flip_filter_command(
+            false,
+            next.flip_v,
+        )));
+    }
+
+    if changed(
+        prev.is_some_and(|p| (p.color.brightness - next.color.brightness).abs() > f64::EPSILON),
+    ) {
+        ops.push(MpvOp::SetPropertyF64 {
+            name: "brightness".to_string(),
+            value: next.color.brightness,
+        });
+    }
+    if changed(prev.is_some_and(|p| (p.color.contrast - next.color.contrast).abs() > f64::EPSILON))
+    {
+        ops.push(MpvOp::SetPropertyF64 {
+            name: "contrast".to_string(),
+            value: next.color.contrast,
+        });
+    }
+    if changed(
+        prev.is_some_and(|p| (p.color.saturation - next.color.saturation).abs() > f64::EPSILON),
+    ) {
+        ops.push(MpvOp::SetPropertyF64 {
+            name: "saturation".to_string(),
+            value: next.color.saturation,
+        });
+    }
+    if changed(prev.is_some_and(|p| (p.color.gamma - next.color.gamma).abs() > f64::EPSILON)) {
+        ops.push(MpvOp::SetPropertyF64 {
+            name: "gamma".to_string(),
+            value: next.color.gamma,
+        });
+    }
+    if changed(prev.is_some_and(|p| (p.color.hue - next.color.hue).abs() > f64::EPSILON)) {
+        ops.push(MpvOp::SetPropertyF64 {
+            name: "hue".to_string(),
+            value: next.color.hue,
+        });
+    }
+
+    if changed(prev.is_some_and(|p| (p.sharpen - next.sharpen).abs() > f64::EPSILON))
+        && (prev.is_some() || next.sharpen > 0.0)
+    {
+        ops.push(MpvOp::Command(build_sharpen_filter_command(next.sharpen)));
+    }
+
+    if changed(prev.is_some_and(|p| p.deband != next.deband)) && (prev.is_some() || next.deband) {
+        ops.push(MpvOp::Command(build_deband_filter_command(next.deband)));
+    }
+
+    if changed(prev.is_some_and(|p| p.shader_preset != next.shader_preset)) {
+        if let Some(dir) = shader_dir {
+            ops.push(MpvOp::Command(build_shader_command(
+                next.shader_preset,
+                dir,
+            )));
+        } else if next.shader_preset == ShaderPreset::None {
+            ops.push(MpvOp::Command(build_shader_command(
+                ShaderPreset::None,
+                Path::new(""),
+            )));
+        }
+    }
+
+    if changed(prev.is_some_and(|p| (p.audio.volume - next.audio.volume).abs() > f64::EPSILON)) {
+        ops.push(MpvOp::SetPropertyF64 {
+            name: "volume".to_string(),
+            value: next.audio.volume,
+        });
+    }
+
+    if changed(prev.is_some_and(|p| p.audio.night_mode != next.audio.night_mode))
+        && (prev.is_some() || next.audio.night_mode)
+    {
+        ops.push(MpvOp::Command(build_night_mode_filter_command(
+            next.audio.night_mode,
+        )));
+    }
+
+    let eq_is_flat = next
+        .audio
+        .eq_bands_db
+        .iter()
+        .all(|&db| !db.is_finite() || db.abs() < 0.01);
+    if changed(prev.is_some_and(|p| p.audio.eq_bands_db != next.audio.eq_bands_db))
+        && (prev.is_some() || !eq_is_flat)
+    {
+        ops.push(MpvOp::Command(build_eq_filter_command(
+            &next.audio.eq_bands_db,
+        )));
+    }
+
+    if changed(prev.is_some_and(|p| (p.audio.delay_ms - next.audio.delay_ms).abs() > f64::EPSILON))
+    {
+        ops.push(MpvOp::SetPropertyF64 {
+            name: "audio-delay".to_string(),
+            value: next.audio.delay_ms / 1000.0,
+        });
+    }
+
+    if changed(prev.is_some_and(|p| (p.sub_delay_ms - next.sub_delay_ms).abs() > f64::EPSILON)) {
+        ops.push(MpvOp::SetPropertyF64 {
+            name: "sub-delay".to_string(),
+            value: next.sub_delay_ms / 1000.0,
+        });
+    }
+
+    ops
+}

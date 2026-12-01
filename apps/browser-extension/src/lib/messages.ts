@@ -1,0 +1,99 @@
+import type {
+  OpenMediaPayload,
+  PartialVideoModifiers,
+  PlaybackState,
+  SubtitleInput,
+  WindowMode,
+} from '@floatplay/protocol';
+import type { SniffedStream } from './sniffer.ts';
+import type { StremioParsedState } from './stremio.ts';
+
+export interface ActiveTabVideoState {
+  hasVideo: boolean;
+  currentTime: number;
+  duration: number;
+  paused: boolean;
+  src?: string;
+  title?: string;
+  subtitles: SubtitleInput[];
+}
+
+export interface TabInspectionResponse {
+  ok: true;
+  available: boolean;
+  connected: boolean;
+  authRequiredOrigin?: string;
+  playbackState: PlaybackState | null;
+  tabId: number | null;
+  tabUrl: string | null;
+  tabTitle: string | null;
+  ytdlpPreferred: boolean;
+  streams: SniffedStream[];
+  bestStream: SniffedStream | null;
+  stremio: (StremioParsedState & { payload?: OpenMediaPayload | null }) | null;
+  videoState: ActiveTabVideoState | null;
+}
+
+export type ControlAction =
+  | { kind: 'setModifiers'; modifiers: PartialVideoModifiers }
+  | { kind: 'resetModifiers' }
+  | { kind: 'setWindowMode'; mode: WindowMode }
+  | { kind: 'setOpacity'; opacity: number }
+  | { kind: 'togglePause' }
+  | { kind: 'seek'; timeSec: number; relative?: boolean }
+  | { kind: 'closeMedia' }
+  | { kind: 'reconnect' };
+
+export type ExtensionRuntimeMessage =
+  | {
+      type: 'floatplay:getTabInfo';
+      tabId?: number;
+    }
+  | {
+      type: 'floatplay:popOut';
+      payload?: Partial<OpenMediaPayload> & { url?: string };
+      pageUrl?: string;
+      pageTitle?: string;
+      videoSrc?: string;
+      startTimeSec?: number;
+      subtitles?: SubtitleInput[];
+      resolveWithYtdlp?: boolean;
+      preferredStreamUrl?: string;
+    }
+  | {
+      type: 'floatplay:stremioState';
+      stremio: StremioParsedState;
+      payload?: OpenMediaPayload | null;
+    }
+  | {
+      type: 'floatplay:control';
+      action: ControlAction;
+    };
+
+export type TabInboundMessage =
+  | {
+      type: 'floatplay:syncTime';
+      timePosSec: number;
+      url?: string;
+    }
+  | {
+      type: 'floatplay:getVideoState';
+    }
+  | {
+      type: 'floatplay:pauseVideo';
+    }
+  | {
+      type: 'floatplay:launchUri';
+      uri: string;
+    }
+  | {
+      type: 'floatplay:collectStremioMedia';
+      startTimeSec?: number;
+    };
+
+export interface PopOutResult {
+  ok: boolean;
+  error?: string;
+  launchedUrl?: string;
+  resolveWithYtdlp?: boolean;
+}
