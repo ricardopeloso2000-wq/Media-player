@@ -19,7 +19,7 @@ use crate::ffi::{
 };
 use crate::filters::{
     build_crop_filter_command, build_cropdetect_attach_command, build_cropdetect_remove_command,
-    build_init_options, build_modifier_ops, parse_cropdetect_metadata_json,
+    build_init_options, build_modifier_ops, escape_mpv_list_item, parse_cropdetect_metadata_json,
     translate_payload_headers, MpvOp,
 };
 use crate::types::{
@@ -137,6 +137,9 @@ pub struct LibMpvEngine {
     events_tx: broadcast::Sender<EngineEvent>,
     op_lock: Mutex<()>,
     had_custom_headers: AtomicBool,
+    had_external_audio: AtomicBool,
+    had_start_time: AtomicBool,
+    had_force_title: AtomicBool,
     silence_log_enabled: AtomicBool,
     shutdown: Arc<AtomicBool>,
     event_thread: std::sync::Mutex<Option<JoinHandle<()>>>,
@@ -182,6 +185,23 @@ impl LibMpvEngine {
                 }
             } else {
                 ctx.set_option_string(opt_name, &opt_val)?;
+            }
+        }
+
+        // Fast-start stream-open & cache tuning for low-latency YouTube/HTTP playback.
+        for (opt_name, opt_val) in [
+            ("demuxer-lavf-probesize", "262144"),
+            ("demuxer-lavf-analyzeduration", "0.5"),
+            ("cache-pause-initial", "no"),
+            ("cache-pause-wait", "0.2"),
+            ("icy", "no"),
+            (
+                "stream-lavf-o",
+                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,http_persistent=1",
+            ),
+        ] {
+            if let Err(err) = ctx.set_option_string(opt_name, opt_val) {
+                debug!(option = opt_name, error = %err, "ignoring unsupported fast-start mpv option");
             }
         }
 
@@ -242,6 +262,9 @@ impl LibMpvEngine {
             events_tx,
             op_lock: Mutex::new(()),
             had_custom_headers: AtomicBool::new(false),
+            had_external_audio: AtomicBool::new(false),
+            had_start_time: AtomicBool::new(false),
+            had_force_title: AtomicBool::new(false),
             silence_log_enabled: AtomicBool::new(false),
             shutdown,
             event_thread: std::sync::Mutex::new(Some(handle)),
@@ -363,31 +386,44 @@ impl MediaEngine for LibMpvEngine {
                 .store(has_headers, Ordering::Release);
         }
 
-        let title_str = payload.title.clone().unwrap_or_default();
-        self.ctx
-            .set_property_string("force-media-title", &title_str)?;
+        let title_str = payload.title.as_deref().unwrap_or("").trim();
+        if !title_str.is_empty() {
+            self.ctx
+                .set_property_string("force-media-title", title_str)?;
+            self.had_force_title.store(true, Ordering::Release);
+        } else if self.had_force_title.swap(false, Ordering::AcqRel) {
+            self.ctx.set_property_string("force-media-title", "")?;
+        }
 
+        // Attach external audio via `audio-files` before `loadfile` so libmpv opens video and
+        // audio streams concurrently instead of waiting for `FileLoaded` -> `audio-add`.
         let ext_audio = payload
             .audio_url
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        {
-            let mut pending = self
-                .pending_audio
-                .lock()
-                .map_err(|_| EngineError::Other("audio queue lock poisoned".to_string()))?;
-            *pending = ext_audio;
+        if let Some(ref audio_url) = ext_audio {
+            let escaped = escape_mpv_list_item(audio_url);
+            self.ctx.set_property_string("audio-files", &escaped)?;
+            self.had_external_audio.store(true, Ordering::Release);
+        } else if self.had_external_audio.swap(false, Ordering::AcqRel) {
+            self.ctx.set_property_string("audio-files", "")?;
+        }
+        if let Ok(mut pending) = self.pending_audio.lock() {
+            *pending = None;
         }
 
         match payload.start_time_sec {
             Some(sec) if sec.is_finite() && sec > 0.0 => {
                 self.ctx
                     .set_property_string("start", &format!("{sec:.3}"))?;
+                self.had_start_time.store(true, Ordering::Release);
             }
             _ => {
-                self.ctx.set_property_string("start", "none")?;
+                if self.had_start_time.swap(false, Ordering::AcqRel) {
+                    self.ctx.set_property_string("start", "none")?;
+                }
             }
         }
 
@@ -806,6 +842,9 @@ impl MediaEngine for LibMpvEngine {
         }
         if let Ok(mut pending_audio) = self.pending_audio.lock() {
             *pending_audio = None;
+        }
+        if self.had_external_audio.swap(false, Ordering::AcqRel) {
+            let _ = self.ctx.set_property_string("audio-files", "");
         }
         self.ctx.command(&["stop"])?;
 

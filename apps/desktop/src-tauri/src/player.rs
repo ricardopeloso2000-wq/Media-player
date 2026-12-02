@@ -124,6 +124,7 @@ pub async fn open_media_unified(
     youtube_id_hint: Option<String>,
     preloaded_chapters: Vec<ChapterInfo>,
 ) -> Result<PlaybackState, String> {
+    let open_started = Instant::now();
     validate_open_media_payload(&payload, allow_file_url).map_err(|e| e.to_string())?;
 
     if payload.playback_backend == PlaybackBackend::Webview
@@ -172,10 +173,20 @@ pub async fn open_media_unified(
     if let Ok(mut host) = state.overlay_host.lock() {
         let _ = host.set_visible(true);
     }
+    // Show and focus the overlay window immediately before extraction/loadfile so the
+    // surface is ready and the user gets instant visual feedback.
+    if let Some(app_handle) = app {
+        if let Some(win) = app_handle.get_webview_window("main") {
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+        }
+    }
 
     let mut yt_id = youtube_id_hint.or_else(|| extract_youtube_id_from_url(&payload.url));
     let mut chapters = preloaded_chapters;
 
+    let ytdlp_started = Instant::now();
     if resolve_with_ytdlp && !is_direct_stream_url(&payload.url) {
         match state
             .ytdlp
@@ -224,12 +235,33 @@ pub async fn open_media_unified(
         }
     }
 
+    let ytdlp_ms = ytdlp_started.elapsed().as_millis();
     let explicit_start_time_provided = payload.start_time_sec.is_some();
 
-    // Sync previous Stremio playback progress before switching media.
+    // Sync previous Stremio playback progress in the background without blocking media open.
     let prev_state = state.engine.state().await;
-    if prev_state.media.is_some() && prev_state.time_pos_sec > 5.0 {
-        spawn_stremio_progress_sync(state, prev_state.time_pos_sec, prev_state.duration_sec).await;
+    if let Some(ref prev_media) = prev_state.media {
+        if prev_state.time_pos_sec > 5.0 {
+            let sync_state = Arc::clone(state);
+            let imdb_id = prev_media.imdb_id.clone();
+            let season = prev_media.season;
+            let episode = prev_media.episode;
+            let title = prev_media.title.clone();
+            let pos = prev_state.time_pos_sec;
+            let dur = prev_state.duration_sec;
+            tauri::async_runtime::spawn(async move {
+                spawn_stremio_progress_sync_for_media(
+                    &sync_state,
+                    imdb_id,
+                    season,
+                    episode,
+                    title,
+                    pos,
+                    dur,
+                )
+                .await;
+            });
+        }
     }
 
     // Apply Smart Context Profile & local resume position if available.
@@ -258,8 +290,10 @@ pub async fn open_media_unified(
     };
 
     if let Some(patch) = profile_patch {
-        if let Err(err) = state.engine.apply_modifiers(patch).await {
-            debug!(error = %err, "failed to apply context profile modifiers");
+        if prev_state.modifiers.merge(&patch).clamp() != prev_state.modifiers {
+            if let Err(err) = state.engine.apply_modifiers(patch).await {
+                debug!(error = %err, "failed to apply context profile modifiers");
+            }
         }
     }
 
@@ -292,6 +326,7 @@ pub async fn open_media_unified(
         tracker.reset(initial_segments.clone());
     }
 
+    let load_started = Instant::now();
     if let Err(err) = state.engine.load_media(payload.clone()).await {
         let msg = err.to_string();
         if let Ok(mut ov) = state.overlay.write() {
@@ -300,6 +335,7 @@ pub async fn open_media_unified(
         emit_state_and_rpc(app, state).await;
         return Err(msg);
     }
+    let load_media_ms = load_started.elapsed().as_millis();
 
     // Sync SilenceSkipper base speed with current engine modifiers.
     let current_state = state.engine.state().await;
@@ -308,20 +344,12 @@ pub async fn open_media_unified(
         skipper.set_config(current_state.modifiers.silence_skip);
     }
 
-    // Show and focus main overlay window on explicit open.
-    if let Some(app_handle) = app {
-        if let Some(win) = app_handle.get_webview_window("main") {
-            let _ = win.show();
-            let _ = win.unminimize();
-            let _ = win.set_focus();
-        }
-    }
-
     // Spawn background enrichment for SponsorBlock + Cinemeta/OpenSubtitles + Stremio sync/context.
     let state_bg = Arc::clone(state);
     let app_bg = app.cloned();
     let payload_bg = payload.clone();
     tauri::async_runtime::spawn(async move {
+        emit_bookmarks_changed(app_bg.as_ref(), &state_bg).await;
         enrich_loaded_media(
             app_bg.as_ref(),
             &state_bg,
@@ -332,7 +360,6 @@ pub async fn open_media_unified(
         .await;
     });
 
-    emit_bookmarks_changed(app, state).await;
     let composed = state.compose_playback_state().await;
     if let Some(app_handle) = app {
         let _ = app_handle.emit("floatplay://state", &composed);
@@ -340,6 +367,13 @@ pub async fn open_media_unified(
     state.broadcast_rpc(RpcEvent::State {
         state: composed.clone(),
     });
+    info!(
+        ytdlp_ms,
+        load_media_ms,
+        total_open_ms = open_started.elapsed().as_millis(),
+        has_audio_url = payload.audio_url.is_some(),
+        "open_media_unified dispatched"
+    );
     Ok(composed)
 }
 
