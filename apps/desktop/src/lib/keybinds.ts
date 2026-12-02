@@ -126,6 +126,34 @@ export function matchesKeyCombo(
   return false;
 }
 
+/**
+ * Returns `true` when `PlayerOverlay`'s `keydown` handler should trigger `playPause`.
+ * Bare `Space` without Ctrl/Meta/Alt is delegated to `EdgeGestureZone` (short-tap toggle vs hold-to-boost)
+ * so pressing Space does not toggle pause twice on `keydown` + `keyup`.
+ */
+export function shouldHandlePlayPauseInGlobalKeydown(
+  event: KeyEventLike & { code?: string; repeat?: boolean },
+  combo: string | undefined,
+  primaryModifierLabel: 'Ctrl' | 'Cmd' = 'Ctrl',
+  gestureZoneHandlesBareSpace = true,
+): boolean {
+  if (!matchesKeyCombo(event, combo, primaryModifierLabel)) {
+    return false;
+  }
+  if (event.repeat) {
+    return false;
+  }
+  const isBareSpace =
+    (event.code === 'Space' || event.key === ' ') &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey;
+  if (gestureZoneHandlesBareSpace && isBareSpace) {
+    return false;
+  }
+  return true;
+}
+
 /** Merges persisted keybind overrides onto `DEFAULT_KEYBINDS`, ignoring empty/unknown keys. */
 export function mergeKeybinds(
   overrides?: Partial<Record<string, string>> | null,

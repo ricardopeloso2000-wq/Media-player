@@ -19,6 +19,8 @@ import {
   FloatPlayDesktopBridge,
   createDemoGames,
   createDemoPlaybackState,
+  findNextStremioEpisode,
+  pickBestStremioAddonStream,
   type StremioAddonStream,
   type StremioAuthState,
   type StremioSeriesContext,
@@ -625,5 +627,90 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     assert.ok(tauriCalls.some((c) => c.command === 'play_stremio_addon_stream'));
 
     tauriBridge.dispose();
+  });
+
+  it('finds next episode across seasons and switches via local torrent or matching addon bingeGroup', async () => {
+    const ctx: StremioSeriesContext = {
+      imdbId: 'tt0944947',
+      seriesTitle: 'Game of Thrones',
+      activeInfoHash: 'hash-s1',
+      activeFileIndex: 1,
+      activeSeason: 1,
+      activeEpisode: 2,
+      activeBingeGroup: 'torrentio|1080p-group',
+      seasons: [1, 2],
+      addonStreamsAvailable: true,
+      episodes: [
+        {
+          id: 'tt0944947:1:1',
+          season: 1,
+          episode: 1,
+          title: 'Winter Is Coming',
+          localFileIndex: 0,
+          isCurrent: false,
+          watched: true,
+        },
+        {
+          id: 'tt0944947:1:2',
+          season: 1,
+          episode: 2,
+          title: 'The Kingsroad',
+          localFileIndex: 1,
+          isCurrent: true,
+          watched: false,
+        },
+        {
+          id: 'tt0944947:2:1',
+          season: 2,
+          episode: 1,
+          title: 'The North Remembers',
+          localFileIndex: null,
+          isCurrent: false,
+          watched: false,
+        },
+      ],
+    };
+
+    const nextEp = findNextStremioEpisode(ctx);
+    assert.equal(nextEp?.id, 'tt0944947:2:1');
+
+    const picked = pickBestStremioAddonStream(
+      [
+        { addonName: 'Other', url: 'https://other.example/1.mp4', bingeGroup: 'other' },
+        { addonName: 'Torrentio', infoHash: 'abc', bingeGroup: 'torrentio|1080p-group' },
+      ],
+      ctx.activeBingeGroup,
+    );
+    assert.equal(picked?.addonName, 'Torrentio');
+
+    const finale = findNextStremioEpisode({
+      ...ctx,
+      activeSeason: 2,
+      activeEpisode: 1,
+      episodes: ctx.episodes.map((ep) => ({
+        ...ep,
+        isCurrent: ep.id === 'tt0944947:2:1',
+      })),
+    });
+    assert.equal(finale, null);
+
+    const demoBridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: true,
+    });
+    const nextRes = await demoBridge.playNextStremioEpisode();
+    assert.equal(nextRes.switched, true);
+    assert.equal(nextRes.nextEpisode?.episode, 2);
+    assert.equal(demoBridge.getSnapshot().state.media?.episode, 2);
+
+    await demoBridge.addStremioAddon('https://torrentio.strem.fun/manifest.json');
+    assert.deepEqual(demoBridge.getSnapshot().stremioAuth.customAddons, [
+      'https://torrentio.strem.fun/manifest.json',
+    ]);
+    await demoBridge.removeStremioAddon('https://torrentio.strem.fun/manifest.json');
+    assert.deepEqual(demoBridge.getSnapshot().stremioAuth.customAddons, []);
+
+    demoBridge.dispose();
   });
 });

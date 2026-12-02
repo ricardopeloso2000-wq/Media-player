@@ -270,6 +270,9 @@ pub async fn open_media_unified(
             ov.last_error = None;
             ov.active_youtube_id = yt_id.clone();
             ov.stremio_context = None;
+            if payload.source_origin.as_deref() != Some("stremio-addon") {
+                ov.active_binge_group = None;
+            }
         }
         if let Ok(mut saved) = state.last_resume_saved_sec.lock() {
             *saved = payload.start_time_sec.unwrap_or(0.0);
@@ -398,9 +401,12 @@ async fn enrich_loaded_media(
 
         let (is_stremio_local, info_hash, active_file_index) =
             parse_stremio_local_url(&payload.url);
-        let stremio_session = {
+        let (stremio_session, has_custom_addons) = {
             let store = state.profile_store.lock().await;
-            store.stremio_session().cloned()
+            (
+                store.stremio_session().cloned(),
+                !store.custom_stremio_addons().is_empty(),
+            )
         };
 
         let has_supplied_subs = payload
@@ -409,18 +415,47 @@ async fn enrich_loaded_media(
             .map(|s| !s.is_empty())
             .unwrap_or(false);
 
-        let torrent_files_fut = async {
-            let Some(ref hash) = info_hash else {
-                return Vec::new();
-            };
-            match state.stremio_local.fetch_torrent_files(hash).await {
+        let torrent_files = match info_hash {
+            Some(ref hash) => match state.stremio_local.fetch_torrent_files(hash).await {
                 Ok(files) => files,
                 Err(err) => {
                     debug!(info_hash = %hash, error = %err, "Stremio local stats.json lookup failed");
                     Vec::new()
                 }
-            }
+            },
+            None => Vec::new(),
         };
+
+        if (resolved_imdb.is_none() || season.is_none() || episode.is_none())
+            && !torrent_files.is_empty()
+        {
+            let active_file = active_file_index
+                .and_then(|idx| torrent_files.iter().find(|f| f.index == idx))
+                .or_else(|| torrent_files.first());
+            if let Some(file) = active_file {
+                if season.is_none() {
+                    season = file.season;
+                }
+                if episode.is_none() {
+                    episode = file.episode;
+                }
+                let file_rel = parse_release_info(&file.name);
+                if season.is_none() {
+                    season = file_rel.season;
+                }
+                if episode.is_none() {
+                    episode = file_rel.episode;
+                }
+                if resolved_imdb.is_none() {
+                    resolved_imdb = file_rel.imdb_id.clone();
+                }
+                if resolved_imdb.is_none() && !file_rel.title.trim().is_empty() {
+                    if let Ok(Some(meta)) = state.cinemeta.resolve_imdb_id(&file_rel).await {
+                        resolved_imdb = Some(meta.id);
+                    }
+                }
+            }
+        }
 
         let series_meta_fut = async {
             let imdb_id = resolved_imdb.as_ref()?;
@@ -486,12 +521,8 @@ async fn enrich_loaded_media(
             }
         };
 
-        let (torrent_files, series_meta, library_item, ()) = tokio::join!(
-            torrent_files_fut,
-            series_meta_fut,
-            library_item_fut,
-            subs_fut
-        );
+        let (series_meta, library_item, ()) =
+            tokio::join!(series_meta_fut, library_item_fut, subs_fut);
 
         if let (Some(ref imdb_id), Some(ref item)) = (&resolved_imdb, &library_item) {
             let current_pos_sec = state.engine.state().await.time_pos_sec;
@@ -516,10 +547,10 @@ async fn enrich_loaded_media(
         let watched_video_id = library_item
             .as_ref()
             .and_then(|item| item.state.video_id.as_deref());
-        let addon_streams_available = stremio_session.is_some();
+        let addon_streams_available = stremio_session.is_some() || has_custom_addons;
 
         if let Some(ref imdb_id) = resolved_imdb {
-            if let Some(ctx) = build_stremio_series_context(
+            if let Some(mut ctx) = build_stremio_series_context(
                 imdb_id,
                 series_meta.as_ref(),
                 &torrent_files,
@@ -531,6 +562,7 @@ async fn enrich_loaded_media(
                 addon_streams_available,
             ) {
                 if let Ok(mut ov) = state.overlay.write() {
+                    ctx.active_binge_group = ov.active_binge_group.clone();
                     ov.stremio_context = Some(ctx.clone());
                 }
                 emit_stremio_context(app, Some(&ctx));
@@ -1130,6 +1162,8 @@ impl PlayerControlBridge for HostRpcBridge {
         if let Ok(mut ov) = self.state.overlay.write() {
             ov.ab_loop = Default::default();
             ov.active_youtube_id = None;
+            ov.stremio_context = None;
+            ov.active_binge_group = None;
         }
         if let Ok(mut tracker) = self.state.segment_tracker.lock() {
             tracker.reset(Vec::new());
@@ -1733,6 +1767,7 @@ pub fn build_stremio_series_context(
         seasons: seasons_set.into_iter().collect(),
         episodes,
         addon_streams_available,
+        active_binge_group: None,
     })
 }
 

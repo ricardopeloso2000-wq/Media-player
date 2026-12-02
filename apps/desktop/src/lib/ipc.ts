@@ -92,6 +92,7 @@ export interface StremioAuthState {
   email?: string | null;
   syncProgressEnabled: boolean;
   statusMessage?: string | null;
+  customAddons?: string[];
 }
 
 export interface StremioEpisodeItem {
@@ -116,6 +117,7 @@ export interface StremioSeriesContext {
   seasons: number[];
   episodes: StremioEpisodeItem[];
   addonStreamsAvailable: boolean;
+  activeBingeGroup?: string | null;
 }
 
 export interface StremioAddonStream {
@@ -127,6 +129,8 @@ export interface StremioAddonStream {
   infoHash?: string | null;
   fileIdx?: number | null;
   bingeGroup?: string | null;
+  sources?: string[];
+  proxyHeaders?: Record<string, string> | null;
 }
 
 export interface DesktopBridgeSnapshot {
@@ -374,6 +378,58 @@ export function createDemoBookmarks(): Bookmark[] {
   ];
 }
 
+export function findNextStremioEpisode(
+  ctx: StremioSeriesContext | null | undefined,
+): StremioEpisodeItem | null {
+  if (!ctx || ctx.episodes.length === 0) {
+    return null;
+  }
+  const includeSpecials = ctx.activeSeason === 0;
+  const ordered = ctx.episodes
+    .filter((ep) => includeSpecials || ep.season > 0)
+    .slice()
+    .sort((a, b) => (a.season !== b.season ? a.season - b.season : a.episode - b.episode));
+
+  if (ordered.length === 0) {
+    return null;
+  }
+
+  let currentIndex = ordered.findIndex(
+    (ep) =>
+      ep.isCurrent ||
+      (ctx.activeSeason != null &&
+        ctx.activeEpisode != null &&
+        ep.season === ctx.activeSeason &&
+        ep.episode === ctx.activeEpisode),
+  );
+  if (currentIndex < 0) {
+    return null;
+  }
+  return currentIndex + 1 < ordered.length ? ordered[currentIndex + 1]! : null;
+}
+
+export function pickBestStremioAddonStream(
+  streams: StremioAddonStream[],
+  preferredBingeGroup?: string | null,
+): StremioAddonStream | null {
+  if (streams.length === 0) {
+    return null;
+  }
+  if (preferredBingeGroup) {
+    const exactGroup = streams.find(
+      (s) => s.bingeGroup && s.bingeGroup === preferredBingeGroup,
+    );
+    if (exactGroup) {
+      return exactGroup;
+    }
+  }
+  const directHttp = streams.find((s) => Boolean(s.url && s.url.trim()));
+  if (directHttp) {
+    return directHttp;
+  }
+  return streams.find((s) => Boolean(s.infoHash && s.infoHash.trim())) ?? streams[0] ?? null;
+}
+
 export function createDemoStremioContext(): StremioSeriesContext {
   return {
     imdbId: 'tt12590266',
@@ -501,6 +557,7 @@ export class FloatPlayDesktopBridge {
         email: null,
         syncProgressEnabled: true,
         statusMessage: null,
+        customAddons: [],
       },
       stremioContext: this.options.seedDemoMedia && !tauriActive
         ? createDemoStremioContext()
@@ -1739,6 +1796,7 @@ export class FloatPlayDesktopBridge {
       throw new Error('Email and password are required');
     }
     const nextAuth: StremioAuthState = {
+      ...this.snapshot.stremioAuth,
       connected: true,
       email: trimmedEmail,
       syncProgressEnabled: true,
@@ -1762,6 +1820,7 @@ export class FloatPlayDesktopBridge {
       throw new Error('Auth key is required');
     }
     const nextAuth: StremioAuthState = {
+      ...this.snapshot.stremioAuth,
       connected: true,
       email: 'stremio-user@example.com',
       syncProgressEnabled: true,
@@ -1798,10 +1857,68 @@ export class FloatPlayDesktopBridge {
     }
 
     const nextAuth: StremioAuthState = {
+      ...this.snapshot.stremioAuth,
       connected: false,
       email: null,
       syncProgressEnabled: true,
       statusMessage: null,
+    };
+    this.updateSnapshot((prev) => ({ ...prev, stremioAuth: nextAuth }));
+    return nextAuth;
+  }
+
+  async addStremioAddon(manifestUrl: string): Promise<StremioAuthState> {
+    if (this.isTauriActive()) {
+      const auth = await this.invokeTauriStrict<StremioAuthState>('add_stremio_addon', {
+        manifestUrl,
+      });
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        stremioAuth: auth,
+        stremioContext: prev.stremioContext
+          ? { ...prev.stremioContext, addonStreamsAvailable: true }
+          : null,
+      }));
+      return auth;
+    }
+
+    const trimmed = manifestUrl.trim();
+    if (!trimmed) {
+      throw new Error('Addon manifest URL is required');
+    }
+    const existing = this.snapshot.stremioAuth.customAddons ?? [];
+    const customAddons = existing.includes(trimmed) ? existing : [...existing, trimmed];
+    const nextAuth: StremioAuthState = {
+      ...this.snapshot.stremioAuth,
+      customAddons,
+      statusMessage: 'Added Stremio addon',
+    };
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      stremioAuth: nextAuth,
+      stremioContext: prev.stremioContext
+        ? { ...prev.stremioContext, addonStreamsAvailable: true }
+        : null,
+    }));
+    return nextAuth;
+  }
+
+  async removeStremioAddon(manifestUrl: string): Promise<StremioAuthState> {
+    if (this.isTauriActive()) {
+      const auth = await this.invokeTauriStrict<StremioAuthState>('remove_stremio_addon', {
+        manifestUrl,
+      });
+      this.updateSnapshot((prev) => ({ ...prev, stremioAuth: auth }));
+      return auth;
+    }
+
+    const customAddons = (this.snapshot.stremioAuth.customAddons ?? []).filter(
+      (url) => url !== manifestUrl,
+    );
+    const nextAuth: StremioAuthState = {
+      ...this.snapshot.stremioAuth,
+      customAddons,
+      statusMessage: 'Removed Stremio addon',
     };
     this.updateSnapshot((prev) => ({ ...prev, stremioAuth: nextAuth }));
     return nextAuth;
@@ -1952,6 +2069,7 @@ export class FloatPlayDesktopBridge {
               activeFileIndex: stream.fileIdx ?? null,
               activeSeason: season,
               activeEpisode: episode,
+              activeBingeGroup: stream.bingeGroup ?? null,
               episodes: prev.stremioContext.episodes.map((ep) => ({
                 ...ep,
                 isCurrent: ep.season === season && ep.episode === episode,
@@ -1994,6 +2112,7 @@ export class FloatPlayDesktopBridge {
             activeFileIndex: stream.fileIdx ?? null,
             activeSeason: season,
             activeEpisode: episode,
+            activeBingeGroup: stream.bingeGroup ?? null,
             episodes: prev.stremioContext.episodes.map((ep) => ({
               ...ep,
               isCurrent: ep.season === season && ep.episode === episode,
@@ -2002,6 +2121,71 @@ export class FloatPlayDesktopBridge {
         : null,
     }));
     return nextState;
+  }
+
+  async playNextStremioEpisode(): Promise<{
+    switched: boolean;
+    nextEpisode: StremioEpisodeItem | null;
+    needsAddonSetup?: boolean;
+    message?: string;
+  }> {
+    const ctx = this.snapshot.stremioContext;
+    const nextEp = findNextStremioEpisode(ctx);
+    if (!ctx || !nextEp) {
+      return {
+        switched: false,
+        nextEpisode: null,
+        message: 'No next episode available in series.',
+      };
+    }
+
+    const sPad = String(nextEp.season).padStart(2, '0');
+    const ePad = String(nextEp.episode).padStart(2, '0');
+    const epTitle = `${ctx.seriesTitle} · S${sPad}E${ePad} — ${nextEp.title}`;
+
+    if (nextEp.localFileIndex != null && ctx.activeInfoHash) {
+      await this.playStremioLocalEpisode(
+        ctx.activeInfoHash,
+        nextEp.localFileIndex,
+        epTitle,
+        ctx.imdbId,
+        nextEp.season,
+        nextEp.episode,
+      );
+      return { switched: true, nextEpisode: nextEp };
+    }
+
+    try {
+      const streams = await this.fetchStremioEpisodeStreams(
+        ctx.imdbId,
+        nextEp.season,
+        nextEp.episode,
+      );
+      const best = pickBestStremioAddonStream(streams, ctx.activeBingeGroup);
+      if (!best) {
+        return {
+          switched: false,
+          nextEpisode: nextEp,
+          needsAddonSetup: true,
+          message: `No streams found for S${sPad}E${ePad}. Pick a stream in Episodes.`,
+        };
+      }
+      await this.playStremioAddonStream(
+        best,
+        ctx.imdbId,
+        nextEp.season,
+        nextEp.episode,
+        epTitle,
+      );
+      return { switched: true, nextEpisode: nextEp };
+    } catch (err) {
+      return {
+        switched: false,
+        nextEpisode: nextEp,
+        needsAddonSetup: true,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   async ensureGameProcessesLoaded(): Promise<GameProcessInfo[]> {

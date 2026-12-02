@@ -193,7 +193,7 @@ export function parseStremioWebHash(urlOrHash: string): StremioParsedState {
   // Extract canonical IMDb ID (`tt...`) and optional `:season:episode` videoId tuple.
   const episodeTupleMatch = decodedFull.match(/\b(tt\d{6,10}):(\d{1,4}):(\d{1,4})\b/i);
   const imdbOnlyMatch = decodedFull.match(/\b(tt\d{6,10})\b/i);
-  const imdbId = (episodeTupleMatch?.[1] ?? imdbOnlyMatch?.[1])?.toLowerCase();
+  let imdbId = (episodeTupleMatch?.[1] ?? imdbOnlyMatch?.[1])?.toLowerCase();
 
   let season: number | undefined;
   let episode: number | undefined;
@@ -255,17 +255,59 @@ export function parseStremioWebHash(urlOrHash: string): StremioParsedState {
           typeof jsonObj.stream === 'object' && jsonObj.stream !== null
             ? (jsonObj.stream as Record<string, unknown>)
             : jsonObj;
-        if (typeof innerStream.url === 'string' && /^https?:\/\//i.test(innerStream.url)) {
+        if (
+          !streamUrl &&
+          typeof innerStream.url === 'string' &&
+          /^https?:\/\//i.test(innerStream.url)
+        ) {
           streamUrl = innerStream.url;
+        } else if (
+          !streamUrl &&
+          typeof innerStream.infoHash === 'string' &&
+          innerStream.infoHash.trim()
+        ) {
+          const hash = innerStream.infoHash.trim().toLowerCase();
+          const idx =
+            typeof innerStream.fileIdx === 'number' && Number.isFinite(innerStream.fileIdx)
+              ? Math.max(0, Math.floor(innerStream.fileIdx))
+              : 0;
+          streamUrl = `http://127.0.0.1:11470/${hash}/${idx}`;
         }
-        headers = extractHeadersFromStreamObj(innerStream);
-        subtitles = parseSubtitlesField(innerStream.subtitles ?? jsonObj.subtitles);
-        if (typeof jsonObj.title === 'string' && jsonObj.title.trim()) {
-          title = jsonObj.title.trim();
-        } else if (typeof innerStream.title === 'string' && innerStream.title.trim()) {
-          title = innerStream.title.trim();
+        headers = headers ?? extractHeadersFromStreamObj(innerStream);
+        if (subtitles.length === 0) {
+          subtitles = parseSubtitlesField(innerStream.subtitles ?? jsonObj.subtitles);
         }
-        break;
+        if (!title) {
+          if (typeof jsonObj.title === 'string' && jsonObj.title.trim()) {
+            title = jsonObj.title.trim();
+          } else if (typeof innerStream.title === 'string' && innerStream.title.trim()) {
+            title = innerStream.title.trim();
+          }
+        }
+        const metaObj =
+          typeof jsonObj.metaItem === 'object' && jsonObj.metaItem !== null
+            ? (jsonObj.metaItem as Record<string, unknown>)
+            : jsonObj;
+        for (const candidate of [
+          jsonObj.videoId,
+          jsonObj.video_id,
+          metaObj.id,
+          metaObj.imdb_id,
+          innerStream.bingeGroup,
+        ]) {
+          if (typeof candidate !== 'string') continue;
+          const epTuple = candidate.match(/\b(tt\d{6,10}):(\d{1,4}):(\d{1,4})\b/i);
+          if (epTuple?.[1] && epTuple[2] && epTuple[3]) {
+            imdbId = imdbId ?? epTuple[1].toLowerCase();
+            season = season ?? Number(epTuple[2]);
+            episode = episode ?? Number(epTuple[3]);
+          } else if (!imdbId) {
+            const idOnly = candidate.match(/\b(tt\d{6,10})\b/i);
+            if (idOnly?.[1]) {
+              imdbId = idOnly[1].toLowerCase();
+            }
+          }
+        }
       }
     }
 

@@ -16,7 +16,7 @@ pub const STREMIO_API_BASE_URL: &str = "https://api.strem.io";
 /// Default Stremio Desktop local streaming server base URL.
 pub const STREMIO_LOCAL_BASE_URL: &str = "http://127.0.0.1:11470";
 
-const ADDON_QUERY_TIMEOUT: Duration = Duration::from_secs(6);
+const ADDON_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 
 const VIDEO_EXTENSIONS: &[&str] = &[".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts"];
 
@@ -86,6 +86,15 @@ pub struct StremioLibraryItem {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 /// Resource entry in a Stremio addon manifest (either a string or a scoped object).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -93,22 +102,25 @@ pub enum StremioAddonResource {
     Name(String),
     Detailed {
         name: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         types: Vec<String>,
         #[serde(rename = "idPrefixes", default)]
         id_prefixes: Option<Vec<String>>,
     },
+    Unknown(serde_json::Value),
 }
 
 /// Subset of a Stremio addon manifest needed to route stream queries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StremioAddonManifest {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub resources: Vec<StremioAddonResource>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub types: Vec<String>,
     #[serde(default)]
     pub id_prefixes: Option<Vec<String>>,
@@ -126,16 +138,24 @@ pub struct StremioAddonDescriptor {
 
 impl StremioAddonDescriptor {
     /// Returns `true` when this addon declares support for `"stream"` on `"series"`
-    /// and its `idPrefixes` (if specified) match `imdb_id`.
+    /// (or `"anime"` for `kitsu:` IDs) and its `idPrefixes` (if specified) match `imdb_id`.
     #[must_use]
     pub fn supports_series_stream(&self, imdb_id: &str) -> bool {
+        let is_kitsu = imdb_id.trim().to_ascii_lowercase().starts_with("kitsu:");
+        let matches_type = |t: &str| {
+            t.eq_ignore_ascii_case("series") || (is_kitsu && t.eq_ignore_ascii_case("anime"))
+        };
+
         let mut resource_match = false;
         let mut resource_prefixes: Option<&Vec<String>> = None;
 
         for resource in &self.manifest.resources {
             match resource {
-                StremioAddonResource::Name(name) if name == "stream" => {
-                    if self.manifest.types.iter().any(|t| t == "series") {
+                StremioAddonResource::Name(name)
+                    if name.eq_ignore_ascii_case("stream")
+                        || name.eq_ignore_ascii_case("streams") =>
+                {
+                    if self.manifest.types.iter().any(|t| matches_type(t)) {
                         resource_match = true;
                         break;
                     }
@@ -144,11 +164,13 @@ impl StremioAddonDescriptor {
                     name,
                     types,
                     id_prefixes,
-                } if name == "stream" => {
+                } if name.eq_ignore_ascii_case("stream")
+                    || name.eq_ignore_ascii_case("streams") =>
+                {
                     let type_ok = if types.is_empty() {
-                        self.manifest.types.iter().any(|t| t == "series")
+                        self.manifest.types.iter().any(|t| matches_type(t))
                     } else {
-                        types.iter().any(|t| t == "series")
+                        types.iter().any(|t| matches_type(t))
                     };
                     if type_ok {
                         resource_match = true;
@@ -171,20 +193,28 @@ impl StremioAddonDescriptor {
         }
     }
 
-    /// Base URL for addon HTTP requests (strips trailing `/manifest.json` and `/`).
+    /// Base URL for addon HTTP requests (normalizes `stremio://` -> `https://` and strips `/manifest.json`).
     #[must_use]
     pub fn base_url(&self) -> String {
         let trimmed = self.transport_url.trim().trim_end_matches('/');
-        trimmed
+        let normalized = if let Some(rest) = trimmed
+            .strip_prefix("stremio://")
+            .or_else(|| trimmed.strip_prefix("STREMIO://"))
+        {
+            format!("https://{rest}")
+        } else {
+            trimmed.to_string()
+        };
+        normalized
             .strip_suffix("/manifest.json")
-            .unwrap_or(trimmed)
+            .unwrap_or(&normalized)
             .trim_end_matches('/')
             .to_string()
     }
 }
 
 /// Normalized stream candidate returned by a Stremio addon for an episode.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StremioAddonStream {
     pub addon_name: String,
@@ -202,6 +232,18 @@ pub struct StremioAddonStream {
     pub file_idx: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binge_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_headers: Option<BTreeMap<String, String>>,
+}
+
+/// Aggregated result and non-fatal per-addon errors returned by [`StremioApiClient::fetch_episode_streams_with_report`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StremioAddonQueryReport {
+    pub streams: Vec<StremioAddonStream>,
+    pub queried_addons: usize,
+    pub errors: Vec<String>,
 }
 
 /// Video file inside an active torrent on Stremio's local streaming server.
@@ -251,14 +293,14 @@ struct StremioUserBody {
 
 #[derive(Debug, Deserialize)]
 struct StremioAddonCollectionResult {
-    #[serde(default)]
-    addons: Vec<StremioAddonDescriptor>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    addons: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawAddonStreamResponse {
-    #[serde(default)]
-    streams: Vec<RawAddonStream>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    streams: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -274,8 +316,10 @@ struct RawAddonStream {
     url: Option<String>,
     #[serde(default)]
     info_hash: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_flexible_u32_opt")]
     file_idx: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    sources: Vec<String>,
     #[serde(default)]
     behavior_hints: Option<RawStreamBehaviorHints>,
 }
@@ -285,6 +329,117 @@ struct RawAddonStream {
 struct RawStreamBehaviorHints {
     #[serde(default)]
     binge_group: Option<String>,
+    #[serde(default)]
+    proxy_headers: Option<RawStreamProxyHeaders>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawStreamProxyHeaders {
+    #[serde(default)]
+    request: Option<BTreeMap<String, String>>,
+}
+
+fn deserialize_flexible_u32_opt<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match opt {
+        Some(serde_json::Value::Number(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<u32>().ok(),
+        _ => None,
+    })
+}
+
+fn parse_magnet_btih(magnet_url: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = magnet_url.trim();
+    if !trimmed.to_ascii_lowercase().starts_with("magnet:") {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    let mut info_hash = None;
+    let mut sources = Vec::new();
+    for (k, v) in parsed.query_pairs() {
+        if k.eq_ignore_ascii_case("xt") {
+            if let Some(hash) = v
+                .trim()
+                .strip_prefix("urn:btih:")
+                .or_else(|| v.trim().strip_prefix("URN:BTIH:"))
+            {
+                let clean = hash.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    info_hash = Some(clean);
+                }
+            }
+        } else if k.eq_ignore_ascii_case("tr") && !v.trim().is_empty() {
+            sources.push(format!("tracker:{}", v.trim()));
+        }
+    }
+    info_hash.map(|h| (h, sources))
+}
+
+fn normalize_raw_stream(
+    addon_name: &str,
+    raw_val: serde_json::Value,
+) -> Option<StremioAddonStream> {
+    let s: RawAddonStream = serde_json::from_value(raw_val).ok()?;
+    let mut url = s
+        .url
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty());
+    let mut info_hash = s
+        .info_hash
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty());
+    let mut sources = s
+        .sources
+        .into_iter()
+        .map(|src| src.trim().to_string())
+        .filter(|src| !src.is_empty())
+        .collect::<Vec<_>>();
+
+    if let Some(ref raw_url) = url {
+        if let Some((mag_hash, mag_sources)) = parse_magnet_btih(raw_url) {
+            if info_hash.is_none() {
+                info_hash = Some(mag_hash);
+            }
+            if sources.is_empty() {
+                sources = mag_sources;
+            }
+            url = None;
+        }
+    }
+
+    if url.is_none() && info_hash.is_none() {
+        return None;
+    }
+
+    let (binge_group, proxy_headers) = match s.behavior_hints {
+        Some(bh) => {
+            let headers = bh
+                .proxy_headers
+                .and_then(|ph| ph.request)
+                .filter(|map| !map.is_empty());
+            (bh.binge_group, headers)
+        }
+        None => (None, None),
+    };
+
+    Some(StremioAddonStream {
+        addon_name: addon_name.to_string(),
+        name: s.name,
+        title: s.title,
+        description: s.description,
+        url,
+        info_hash,
+        file_idx: s.file_idx,
+        binge_group,
+        sources,
+        proxy_headers,
+    })
 }
 
 /// Async client for `https://api.strem.io` cloud sync and addon collection endpoints.
@@ -469,7 +624,8 @@ impl StremioApiClient {
         Ok(())
     }
 
-    /// Fetches the user's installed Stremio addons (`POST /api/addonCollectionGet`).
+    /// Fetches the user's installed Stremio addons (`POST /api/addonCollectionGet`),
+    /// resiliently skipping individual malformed addon entries rather than failing the whole list.
     pub async fn get_addon_collection(
         &self,
         auth_key: &str,
@@ -489,21 +645,58 @@ impl StremioApiClient {
             )
             .await?;
 
-        Ok(result.addons)
+        let mut parsed = Vec::with_capacity(result.addons.len());
+        for raw_addon in result.addons {
+            if let Ok(desc) = serde_json::from_value::<StremioAddonDescriptor>(raw_addon) {
+                parsed.push(desc);
+            }
+        }
+        Ok(parsed)
     }
 
-    /// Queries all installed series-stream addons concurrently (with a 6s per-addon timeout)
-    /// and returns normalized [`StremioAddonStream`] results.
-    pub async fn fetch_episode_streams(
+    /// Fetches and validates an external Stremio addon `manifest.json` URL (e.g. Torrentio)
+    /// into a [`StremioAddonDescriptor`].
+    pub async fn fetch_addon_descriptor(
+        &self,
+        manifest_url: &str,
+    ) -> Result<StremioAddonDescriptor> {
+        let normalized = crate::profiles::normalize_stremio_addon_url(manifest_url)?;
+        let resp = self
+            .http
+            .get(&normalized)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(MediaIntelError::HttpStatus {
+                status: status.as_u16(),
+                url: normalized,
+                body: text,
+            });
+        }
+        let manifest: StremioAddonManifest = serde_json::from_str(&text)?;
+        let transport_name = (!manifest.name.trim().is_empty()).then(|| manifest.name.clone());
+        Ok(StremioAddonDescriptor {
+            transport_url: normalized,
+            transport_name,
+            manifest,
+        })
+    }
+
+    /// Queries all installed series-stream addons concurrently (with a 15s per-addon timeout)
+    /// and returns normalized [`StremioAddonStream`] results plus per-addon diagnostic errors.
+    pub async fn fetch_episode_streams_with_report(
         &self,
         addons: &[StremioAddonDescriptor],
         imdb_id: &str,
         season: u32,
         episode: u32,
-    ) -> Vec<StremioAddonStream> {
+    ) -> StremioAddonQueryReport {
         let trimmed_imdb = imdb_id.trim();
         if trimmed_imdb.is_empty() {
-            return Vec::new();
+            return StremioAddonQueryReport::default();
         }
 
         let mut handles = Vec::new();
@@ -515,51 +708,77 @@ impl StremioApiClient {
             if base.is_empty() {
                 continue;
             }
-            let addon_name = addon.manifest.name.clone();
+            let addon_name = if addon.manifest.name.trim().is_empty() {
+                addon.transport_name.clone().unwrap_or_else(|| base.clone())
+            } else {
+                addon.manifest.name.clone()
+            };
             let url = format!("{base}/stream/series/{trimmed_imdb}:{season}:{episode}.json");
             let http = self.http.clone();
 
             handles.push(tokio::spawn(async move {
                 let fut = async {
-                    let resp = http.get(&url).send().await.ok()?;
-                    if !resp.status().is_success() {
-                        return None;
+                    let resp = http
+                        .get(&url)
+                        .header(reqwest::header::ACCEPT, "application/json")
+                        .send()
+                        .await
+                        .map_err(|e| format!("{addon_name}: {e}"))?;
+                    let status = resp.status();
+                    if !status.is_success() {
+                        return Err(format!("{addon_name}: HTTP {}", status.as_u16()));
                     }
-                    let parsed = resp.json::<RawAddonStreamResponse>().await.ok()?;
-                    Some(
-                        parsed
-                            .streams
-                            .into_iter()
-                            .filter(|s| s.url.is_some() || s.info_hash.is_some())
-                            .map(|s| StremioAddonStream {
-                                addon_name: addon_name.clone(),
-                                name: s.name,
-                                title: s.title,
-                                description: s.description,
-                                url: s.url,
-                                info_hash: s.info_hash,
-                                file_idx: s.file_idx,
-                                binge_group: s.behavior_hints.and_then(|bh| bh.binge_group),
-                            })
-                            .collect::<Vec<_>>(),
-                    )
+                    let text = resp
+                        .text()
+                        .await
+                        .map_err(|e| format!("{addon_name}: {e}"))?;
+                    let parsed: RawAddonStreamResponse = serde_json::from_str(&text)
+                        .map_err(|e| format!("{addon_name}: invalid JSON ({e})"))?;
+                    Ok(parsed
+                        .streams
+                        .into_iter()
+                        .filter_map(|raw_val| normalize_raw_stream(&addon_name, raw_val))
+                        .collect::<Vec<_>>())
                 };
 
-                tokio::time::timeout(ADDON_QUERY_TIMEOUT, fut)
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default()
+                match tokio::time::timeout(ADDON_QUERY_TIMEOUT, fut).await {
+                    Ok(res) => res,
+                    Err(_) => Err(format!(
+                        "{addon_name}: request timed out after {}s",
+                        ADDON_QUERY_TIMEOUT.as_secs()
+                    )),
+                }
             }));
         }
 
+        let queried_addons = handles.len();
         let mut out = Vec::new();
+        let mut errors = Vec::new();
         for handle in handles {
-            if let Ok(mut streams) = handle.await {
-                out.append(&mut streams);
+            match handle.await {
+                Ok(Ok(mut streams)) => out.append(&mut streams),
+                Ok(Err(err)) => errors.push(err),
+                Err(join_err) => errors.push(format!("addon task failed: {join_err}")),
             }
         }
-        out
+        StremioAddonQueryReport {
+            streams: out,
+            queried_addons,
+            errors,
+        }
+    }
+
+    /// Queries all installed series-stream addons concurrently and returns normalized [`StremioAddonStream`] results.
+    pub async fn fetch_episode_streams(
+        &self,
+        addons: &[StremioAddonDescriptor],
+        imdb_id: &str,
+        season: u32,
+        episode: u32,
+    ) -> Vec<StremioAddonStream> {
+        self.fetch_episode_streams_with_report(addons, imdb_id, season, episode)
+            .await
+            .streams
     }
 }
 
@@ -667,7 +886,21 @@ impl StremioLocalServerClient {
     /// Ensures the torrent is registered on the local server (`POST /<info_hash>/create`)
     /// and returns the playable HTTP stream URL `http://127.0.0.1:11470/<info_hash>/<file_idx>`.
     pub async fn ensure_torrent_stream(&self, info_hash: &str, file_idx: u32) -> Result<String> {
-        let hash = info_hash.trim();
+        self.ensure_torrent_stream_with_options(info_hash, Some(file_idx), &[], None, None)
+            .await
+    }
+
+    /// Registers a torrent on Stremio Desktop's local server (forwarding addon tracker `sources`
+    /// when supplied) and resolves the matching episode `file_idx` via `/stats.json` when omitted.
+    pub async fn ensure_torrent_stream_with_options(
+        &self,
+        info_hash: &str,
+        file_idx: Option<u32>,
+        sources: &[String],
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> Result<String> {
+        let hash = info_hash.trim().to_ascii_lowercase();
         if hash.is_empty() {
             return Err(MediaIntelError::InvalidInput(
                 "infoHash must not be empty".to_string(),
@@ -675,7 +908,29 @@ impl StremioLocalServerClient {
         }
 
         let create_url = format!("{}/{hash}/create", self.base_url);
-        let resp = self.http.post(&create_url).json(&json!({})).send().await?;
+        let body = if sources.is_empty() {
+            json!({ "torrent": { "infoHash": hash } })
+        } else {
+            json!({
+                "torrent": { "infoHash": hash },
+                "peerSearch": {
+                    "sources": sources,
+                    "min": 40,
+                    "max": 200,
+                }
+            })
+        };
+
+        let resp = self.http.post(&create_url).json(&body).send().await.map_err(|err| {
+            if err.is_connect() {
+                MediaIntelError::InvalidInput(format!(
+                    "Stremio Desktop streaming server is not reachable at {}. Start Stremio Desktop to play P2P torrent streams, or pick a Debrid/HTTP stream.",
+                    self.base_url
+                ))
+            } else {
+                MediaIntelError::Http(err)
+            }
+        })?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -686,7 +941,28 @@ impl StremioLocalServerClient {
             });
         }
 
-        Ok(format!("{}/{hash}/{file_idx}", self.base_url))
+        let resolved_idx = match file_idx {
+            Some(idx) => idx,
+            None => {
+                if let Ok(files) = self.fetch_torrent_files(&hash).await {
+                    files
+                        .iter()
+                        .find(|f| {
+                            season.is_some()
+                                && episode.is_some()
+                                && f.season == season
+                                && f.episode == episode
+                        })
+                        .or_else(|| files.iter().max_by_key(|f| f.length))
+                        .map(|f| f.index)
+                        .unwrap_or(0)
+                } else {
+                    0
+                }
+            }
+        };
+
+        Ok(format!("{}/{hash}/{resolved_idx}", self.base_url))
     }
 }
 
@@ -872,5 +1148,102 @@ mod tests {
 
         let url = client.ensure_torrent_stream("deadbeef", 1).await.unwrap();
         assert_eq!(url, format!("http://{addr}/deadbeef/1"));
+    }
+
+    #[tokio::test]
+    async fn addon_collection_and_streams_tolerate_quirks_and_resolve_missing_file_idx() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+
+                let body = if req.contains("POST /api/addonCollectionGet") {
+                    format!(
+                        r#"{{"result":{{"addons":[{{"invalidAddon":true}},{{"transportUrl":"stremio://broken.invalid"}},{{"transportUrl":"http://{addr}/torrentio/manifest.json","manifest":{{"id":"com.stremio.torrentio.addon","name":"Torrentio","resources":[{{"name":"stream","types":["movie","series"],"idPrefixes":["tt"]}}],"types":null,"idPrefixes":null}}}}]}}}}"#
+                    )
+                } else if req.contains("GET /torrentio/stream/series/tt0944947:1:2.json") {
+                    r#"{"streams":[{"fileIdx":"not-a-number"},{"name":"Torrentio\n1080p","infoHash":"DEADBEEF","fileIdx":"1","sources":["tracker:udp://tracker.opentrackr.org:1337/announce"],"behaviorHints":{"bingeGroup":"torrentio|abc"}}]}"#.to_string()
+                } else if req.contains("POST /deadbeef/create") {
+                    assert!(req.contains("tracker.opentrackr.org"));
+                    r#"{"infoHash":"deadbeef"}"#.to_string()
+                } else if req.contains("GET /deadbeef/stats.json") {
+                    r#"{"files":[{"index":0,"name":"ReadMe.txt","length":50},{"index":3,"name":"Show.S01E02.mkv","length":1500}]}"#.to_string()
+                } else {
+                    "{}".to_string()
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let api = StremioApiClient::with_base_url(format!("http://{addr}")).unwrap();
+        let addons = api.get_addon_collection("auth-ok").await.unwrap();
+        assert_eq!(addons.len(), 1);
+        assert_eq!(addons[0].manifest.name, "Torrentio");
+
+        let report = api
+            .fetch_episode_streams_with_report(&addons, "tt0944947", 1, 2)
+            .await;
+        assert_eq!(report.queried_addons, 1);
+        assert!(report.errors.is_empty());
+        assert_eq!(report.streams.len(), 1);
+        assert_eq!(report.streams[0].info_hash.as_deref(), Some("deadbeef"));
+        assert_eq!(report.streams[0].file_idx, Some(1));
+        assert_eq!(
+            report.streams[0].sources,
+            vec!["tracker:udp://tracker.opentrackr.org:1337/announce"]
+        );
+
+        let local = StremioLocalServerClient::with_base_url(format!("http://{addr}")).unwrap();
+        let url = local
+            .ensure_torrent_stream_with_options(
+                "DEADBEEF",
+                None,
+                &report.streams[0].sources,
+                Some(1),
+                Some(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(url, format!("http://{addr}/deadbeef/3"));
+    }
+
+    #[ignore = "requires network access to torrentio.strem.fun"]
+    #[tokio::test]
+    async fn live_torrentio_manifest_and_episode_streams_smoke_test() {
+        let client = StremioApiClient::new().unwrap();
+        let manifest: StremioAddonManifest = client
+            .http
+            .get("https://torrentio.strem.fun/manifest.json")
+            .send()
+            .await
+            .expect("GET torrentio manifest")
+            .json()
+            .await
+            .expect("parse torrentio manifest");
+
+        let descriptor = StremioAddonDescriptor {
+            transport_url: "https://torrentio.strem.fun/manifest.json".to_string(),
+            transport_name: None,
+            manifest,
+        };
+        assert!(descriptor.supports_series_stream("tt0944947"));
+
+        let streams = client
+            .fetch_episode_streams(&[descriptor], "tt0944947", 1, 1)
+            .await;
+        eprintln!("[torrentio-smoke] fetched {} streams", streams.len());
+        assert!(!streams.is_empty(), "expected non-empty Torrentio streams");
     }
 }

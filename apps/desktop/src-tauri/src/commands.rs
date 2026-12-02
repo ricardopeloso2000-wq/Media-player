@@ -92,6 +92,7 @@ pub async fn close_media(app: AppHandle, state: State<'_, Arc<AppState>>) -> Res
         ov.active_youtube_id = None;
         ov.last_error = None;
         ov.stremio_context = None;
+        ov.active_binge_group = None;
     }
     if let Ok(mut tracker) = state.segment_tracker.lock() {
         tracker.reset(Vec::new());
@@ -1059,6 +1060,7 @@ pub fn get_platform_capabilities() -> PlatformCapabilities {
 
 fn session_to_auth_dto(
     session: Option<&media_intel::StremioSession>,
+    custom_addons: &[String],
     status_message: Option<String>,
 ) -> StremioAuthStateDto {
     match session {
@@ -1067,12 +1069,14 @@ fn session_to_auth_dto(
             email: Some(s.email.clone()),
             sync_progress_enabled: s.sync_progress_enabled,
             status_message,
+            custom_addons: custom_addons.to_vec(),
         },
         None => StremioAuthStateDto {
             connected: false,
             email: None,
             sync_progress_enabled: true,
             status_message,
+            custom_addons: custom_addons.to_vec(),
         },
     }
 }
@@ -1082,7 +1086,11 @@ pub async fn get_stremio_auth_state(
     state: State<'_, Arc<AppState>>,
 ) -> Result<StremioAuthStateDto, String> {
     let store = state.profile_store.lock().await;
-    Ok(session_to_auth_dto(store.stremio_session(), None))
+    Ok(session_to_auth_dto(
+        store.stremio_session(),
+        store.custom_stremio_addons(),
+        None,
+    ))
 }
 
 #[tauri::command]
@@ -1096,11 +1104,16 @@ pub async fn login_stremio(
         .login(&email, &password)
         .await
         .map_err(|e| e.to_string())?;
-    let dto = session_to_auth_dto(Some(&session), Some("Connected to Stremio".to_string()));
-    let (save_path, save_bytes) = {
+    let (dto, save_path, save_bytes) = {
         let mut store = state.profile_store.lock().await;
-        store.set_stremio_session(session);
-        store.prepare_save_bytes().map_err(|e| e.to_string())?
+        store.set_stremio_session(session.clone());
+        let dto = session_to_auth_dto(
+            Some(&session),
+            store.custom_stremio_addons(),
+            Some("Connected to Stremio".to_string()),
+        );
+        let (path, bytes) = store.prepare_save_bytes().map_err(|e| e.to_string())?;
+        (dto, path, bytes)
     };
     media_intel::write_snapshot_bytes_async(save_path, save_bytes)
         .await
@@ -1118,11 +1131,16 @@ pub async fn connect_stremio_auth_key(
         .validate_auth_key(&auth_key)
         .await
         .map_err(|e| e.to_string())?;
-    let dto = session_to_auth_dto(Some(&session), Some("Connected to Stremio".to_string()));
-    let (save_path, save_bytes) = {
+    let (dto, save_path, save_bytes) = {
         let mut store = state.profile_store.lock().await;
-        store.set_stremio_session(session);
-        store.prepare_save_bytes().map_err(|e| e.to_string())?
+        store.set_stremio_session(session.clone());
+        let dto = session_to_auth_dto(
+            Some(&session),
+            store.custom_stremio_addons(),
+            Some("Connected to Stremio".to_string()),
+        );
+        let (path, bytes) = store.prepare_save_bytes().map_err(|e| e.to_string())?;
+        (dto, path, bytes)
     };
     media_intel::write_snapshot_bytes_async(save_path, save_bytes)
         .await
@@ -1141,8 +1159,8 @@ pub async fn set_stremio_sync_enabled(
             return Err("Not connected to a Stremio account".to_string());
         };
         session.sync_progress_enabled = enabled;
-        let dto = session_to_auth_dto(Some(&session), None);
-        store.set_stremio_session(session);
+        store.set_stremio_session(session.clone());
+        let dto = session_to_auth_dto(Some(&session), store.custom_stremio_addons(), None);
         let (path, bytes) = store.prepare_save_bytes().map_err(|e| e.to_string())?;
         (dto, path, bytes)
     };
@@ -1156,18 +1174,85 @@ pub async fn set_stremio_sync_enabled(
 pub async fn disconnect_stremio(
     state: State<'_, Arc<AppState>>,
 ) -> Result<StremioAuthStateDto, String> {
-    let (save_path, save_bytes) = {
+    let (dto, save_path, save_bytes) = {
         let mut store = state.profile_store.lock().await;
         store.clear_stremio_session();
-        store.prepare_save_bytes().map_err(|e| e.to_string())?
+        let dto = session_to_auth_dto(
+            None,
+            store.custom_stremio_addons(),
+            Some("Disconnected from Stremio".to_string()),
+        );
+        let (path, bytes) = store.prepare_save_bytes().map_err(|e| e.to_string())?;
+        (dto, path, bytes)
     };
     media_intel::write_snapshot_bytes_async(save_path, save_bytes)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(session_to_auth_dto(
-        None,
-        Some("Disconnected from Stremio".to_string()),
-    ))
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn add_stremio_addon(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    manifest_url: String,
+) -> Result<StremioAuthStateDto, String> {
+    let descriptor = state
+        .stremio_api
+        .fetch_addon_descriptor(&manifest_url)
+        .await
+        .map_err(|e| format!("Failed to load addon manifest: {e}"))?;
+    let addon_label = if descriptor.manifest.name.trim().is_empty() {
+        descriptor.base_url()
+    } else {
+        descriptor.manifest.name.clone()
+    };
+
+    let (dto, save_path, save_bytes) = {
+        let mut store = state.profile_store.lock().await;
+        store
+            .add_custom_stremio_addon(&descriptor.transport_url)
+            .map_err(|e| e.to_string())?;
+        let dto = session_to_auth_dto(
+            store.stremio_session(),
+            store.custom_stremio_addons(),
+            Some(format!("Added Stremio addon: {addon_label}")),
+        );
+        let (path, bytes) = store.prepare_save_bytes().map_err(|e| e.to_string())?;
+        (dto, path, bytes)
+    };
+    media_intel::write_snapshot_bytes_async(save_path, save_bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut ov) = state.overlay.write() {
+        if let Some(ref mut ctx) = ov.stremio_context {
+            ctx.addon_streams_available = true;
+            emit_stremio_context(Some(&app), Some(ctx));
+        }
+    }
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn remove_stremio_addon(
+    state: State<'_, Arc<AppState>>,
+    manifest_url: String,
+) -> Result<StremioAuthStateDto, String> {
+    let (dto, save_path, save_bytes) = {
+        let mut store = state.profile_store.lock().await;
+        store.remove_custom_stremio_addon(&manifest_url);
+        let dto = session_to_auth_dto(
+            store.stremio_session(),
+            store.custom_stremio_addons(),
+            Some("Removed Stremio addon".to_string()),
+        );
+        let (path, bytes) = store.prepare_save_bytes().map_err(|e| e.to_string())?;
+        (dto, path, bytes)
+    };
+    media_intel::write_snapshot_bytes_async(save_path, save_bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -1217,24 +1302,78 @@ pub async fn fetch_stremio_episode_streams(
     season: u32,
     episode: u32,
 ) -> Result<Vec<StremioAddonStreamDto>, String> {
-    let auth_key = {
+    let (auth_key, custom_urls) = {
         let store = state.profile_store.lock().await;
-        store
-            .stremio_session()
-            .map(|s| s.auth_key.clone())
-            .ok_or_else(|| {
-                "Sign in to your Stremio account in Sync to fetch addon streams".to_string()
-            })?
+        (
+            store.stremio_session().map(|s| s.auth_key.clone()),
+            store.custom_stremio_addons().to_vec(),
+        )
     };
-    let addons = state
+    if auth_key.is_none() && custom_urls.is_empty() {
+        return Err(
+            "Sign in to your Stremio account in Sync or add an addon manifest URL (e.g. Torrentio) to fetch streams."
+                .to_string(),
+        );
+    }
+
+    let mut addons = Vec::new();
+    let mut seen_bases = std::collections::HashSet::new();
+    let mut collection_errors = Vec::new();
+
+    if let Some(key) = auth_key {
+        match state.stremio_api.get_addon_collection(&key).await {
+            Ok(list) => {
+                for addon in list {
+                    let base = addon.base_url().to_ascii_lowercase();
+                    if seen_bases.insert(base) {
+                        addons.push(addon);
+                    }
+                }
+            }
+            Err(err) => collection_errors.push(format!("Stremio account addons: {err}")),
+        }
+    }
+
+    if !custom_urls.is_empty() {
+        let mut handles = Vec::with_capacity(custom_urls.len());
+        for url in custom_urls {
+            let api = state.stremio_api.clone();
+            handles.push(tokio::spawn(async move {
+                (url.clone(), api.fetch_addon_descriptor(&url).await)
+            }));
+        }
+        for handle in handles {
+            if let Ok((url, res)) = handle.await {
+                match res {
+                    Ok(addon) => {
+                        let base = addon.base_url().to_ascii_lowercase();
+                        if seen_bases.insert(base) {
+                            addons.push(addon);
+                        }
+                    }
+                    Err(err) => collection_errors.push(format!("Custom addon ({url}): {err}")),
+                }
+            }
+        }
+    }
+
+    if addons.is_empty() {
+        if !collection_errors.is_empty() {
+            return Err(collection_errors.join("; "));
+        }
+        return Ok(Vec::new());
+    }
+
+    let report = state
         .stremio_api
-        .get_addon_collection(&auth_key)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(state
-        .stremio_api
-        .fetch_episode_streams(&addons, &imdb_id, season, episode)
-        .await)
+        .fetch_episode_streams_with_report(&addons, &imdb_id, season, episode)
+        .await;
+    if report.streams.is_empty() && (!report.errors.is_empty() || !collection_errors.is_empty()) {
+        let mut all_errors = collection_errors;
+        all_errors.extend(report.errors);
+        return Err(all_errors.join("; "));
+    }
+    Ok(report.streams)
 }
 
 #[tauri::command]
@@ -1247,22 +1386,34 @@ pub async fn play_stremio_addon_stream(
     episode: u32,
     title: String,
 ) -> Result<PlaybackState, String> {
+    let headers = stream.proxy_headers.clone();
+    let binge_group = stream.binge_group.clone();
     let url = if let Some(direct_url) = stream.url.filter(|u| !u.trim().is_empty()) {
         direct_url
     } else if let Some(hash) = stream.info_hash.filter(|h| !h.trim().is_empty()) {
-        let file_idx = stream.file_idx.unwrap_or(0);
         state
             .stremio_local
-            .ensure_torrent_stream(&hash, file_idx)
+            .ensure_torrent_stream_with_options(
+                &hash,
+                stream.file_idx,
+                &stream.sources,
+                Some(season),
+                Some(episode),
+            )
             .await
             .map_err(|e| e.to_string())?
     } else {
         return Err("Selected stream has neither a URL nor an infoHash".to_string());
     };
 
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.active_binge_group = binge_group;
+    }
+
     let payload = OpenMediaPayload {
         url,
         title: Some(title),
+        headers,
         imdb_id: Some(imdb_id),
         season: Some(season),
         episode: Some(episode),

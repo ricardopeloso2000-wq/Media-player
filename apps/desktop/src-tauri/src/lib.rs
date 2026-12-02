@@ -592,6 +592,8 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             commands::connect_stremio_auth_key,
             commands::set_stremio_sync_enabled,
             commands::disconnect_stremio,
+            commands::add_stremio_addon,
+            commands::remove_stremio_addon,
             commands::get_stremio_series_context,
             commands::play_stremio_local_episode,
             commands::fetch_stremio_episode_streams,

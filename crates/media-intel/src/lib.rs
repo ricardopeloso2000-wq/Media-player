@@ -12,10 +12,10 @@ pub mod trakt;
 use thiserror::Error;
 
 pub use profiles::{
-    compute_media_key, extract_domain_from_url, generate_id, normalize_profile_key, now_rfc3339,
-    store_path_in_app_data, write_snapshot_bytes_async, Bookmark, ContextProfile,
-    ContextProfileKeyType, ProfileStore, QueueItem, ResumeEntry, StoreSnapshot, STORE_FILE_NAME,
-    STORE_SCHEMA_VERSION,
+    compute_media_key, extract_domain_from_url, generate_id, normalize_profile_key,
+    normalize_stremio_addon_url, now_rfc3339, store_path_in_app_data, write_snapshot_bytes_async,
+    Bookmark, ContextProfile, ContextProfileKeyType, ProfileStore, QueueItem, ResumeEntry,
+    StoreSnapshot, STORE_FILE_NAME, STORE_SCHEMA_VERSION,
 };
 pub use segments::{
     chapters_to_skip_segments, merge_and_sort_segments, AniSkipClient, SegmentSkipTracker,
@@ -33,9 +33,10 @@ pub use stremio::{
     StremioPlaylistItem, CINEMETA_BASE_URL, STREMIO_STREAM_PORT,
 };
 pub use stremio_api::{
-    StremioAddonDescriptor, StremioAddonManifest, StremioAddonResource, StremioAddonStream,
-    StremioApiClient, StremioLibraryItem, StremioLibraryItemState, StremioLocalServerClient,
-    StremioSession, StremioTorrentFile, STREMIO_API_BASE_URL, STREMIO_LOCAL_BASE_URL,
+    StremioAddonDescriptor, StremioAddonManifest, StremioAddonQueryReport, StremioAddonResource,
+    StremioAddonStream, StremioApiClient, StremioLibraryItem, StremioLibraryItemState,
+    StremioLocalServerClient, StremioSession, StremioTorrentFile, STREMIO_API_BASE_URL,
+    STREMIO_LOCAL_BASE_URL,
 };
 pub use subtitles::{
     compute_opensubtitles_hash, compute_opensubtitles_hash_file,

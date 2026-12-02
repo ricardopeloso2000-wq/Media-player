@@ -7,6 +7,7 @@ import {
   formatKeyCombo,
   matchesKeyCombo,
   mergeKeybinds,
+  shouldHandlePlayPauseInGlobalKeydown,
 } from '../src/lib/keybinds.ts';
 
 describe('keybinds configuration helpers', () => {
@@ -39,5 +40,44 @@ describe('keybinds configuration helpers', () => {
     assert.equal(merged.mute, 'Ctrl+M');
     assert.equal(merged.inspector, DEFAULT_KEYBINDS.inspector);
     assert.equal(merged.fullscreen, DEFAULT_KEYBINDS.fullscreen);
+  });
+
+  it('skips bare Space in global keydown when EdgeGestureZone owns Space tap-vs-hold', () => {
+    assert.equal(
+      shouldHandlePlayPauseInGlobalKeydown(
+        { key: ' ', code: 'Space', ctrlKey: false, metaKey: false, altKey: false },
+        'Space',
+        'Ctrl',
+        true,
+      ),
+      false,
+    );
+    assert.equal(
+      shouldHandlePlayPauseInGlobalKeydown(
+        { key: 'k', code: 'KeyK' },
+        'K',
+        'Ctrl',
+        true,
+      ),
+      true,
+    );
+    assert.equal(
+      shouldHandlePlayPauseInGlobalKeydown(
+        { key: 'k', code: 'KeyK', repeat: true },
+        'K',
+        'Ctrl',
+        true,
+      ),
+      false,
+    );
+    assert.equal(
+      shouldHandlePlayPauseInGlobalKeydown(
+        { key: ' ', code: 'Space', ctrlKey: true },
+        'Ctrl+Space',
+        'Ctrl',
+        true,
+      ),
+      true,
+    );
   });
 });

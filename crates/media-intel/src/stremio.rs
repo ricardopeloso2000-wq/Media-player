@@ -455,8 +455,61 @@ pub fn parse_release_info(input: &str) -> ReleaseInfo {
     static BRACKET_TAG_RE: OnceLock<Regex> = OnceLock::new();
 
     let raw = input.trim().to_string();
-    let base_name = raw.rsplit(['/', '\\']).next().unwrap_or(&raw).trim();
-    let base_name = percent_decode_path(base_name).unwrap_or_else(|| base_name.to_string());
+    let prepared = if raw.contains('\n') {
+        let lines: Vec<&str> = raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let first_line = lines.first().copied().unwrap_or("");
+        let release_line = lines
+            .iter()
+            .copied()
+            .find(|l| {
+                let lower = l.to_ascii_lowercase();
+                [".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext))
+            })
+            .or_else(|| {
+                lines.iter().copied().find(|l| {
+                    !l.eq_ignore_ascii_case("torrentio")
+                        && !l.starts_with('👤')
+                        && !l.starts_with('💾')
+                })
+            })
+            .unwrap_or(first_line);
+        let segment = release_line
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(release_line)
+            .trim();
+        let cleaned_first = first_line
+            .trim()
+            .trim_start_matches(|c: char| !c.is_alphanumeric());
+        let cleaned_prefix: String = cleaned_first
+            .chars()
+            .take(6)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if segment.to_ascii_lowercase().starts_with('s')
+            && segment.len() > 2
+            && !cleaned_prefix.is_empty()
+            && !cleaned_first.eq_ignore_ascii_case("torrentio")
+            && !segment.to_ascii_lowercase().contains(&cleaned_prefix)
+        {
+            format!("{cleaned_first} {segment}")
+        } else {
+            segment.to_string()
+        }
+    } else {
+        raw.rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&raw)
+            .trim()
+            .to_string()
+    };
+    let base_name = percent_decode_path(&prepared).unwrap_or(prepared);
 
     let ext_re = EXT_RE.get_or_init(|| {
         Regex::new(r"(?i)\.(mkv|mp4|avi|mov|webm|m4v|ts|wmv|flv|mpg|mpeg|srt|ass|vtt)$")
@@ -1359,5 +1412,22 @@ https://download.real-debrid.com/d/XYZ/Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.At
         assert_eq!(meta.videos[0].episode, 1);
         assert_eq!(meta.videos[0].title.as_deref(), Some("Winter Is Coming"));
         assert_eq!(meta.videos[0].overview.as_deref(), Some("Pilot"));
+    }
+
+    #[test]
+    fn parses_multiline_torrentio_stream_titles() {
+        let info = parse_release_info(
+            "Torrentio\n4k DV | HDR\nGame.of.Thrones.S01E02.1080p.WEB-DL.mkv\n👤 118 💾 4.2 GB",
+        );
+        assert_eq!(info.season, Some(1));
+        assert_eq!(info.episode, Some(2));
+        assert_eq!(info.title, "Game of Thrones");
+
+        let pack_info = parse_release_info(
+            "Game Of Thrones Seasons 1+2\nSeason 1/1/S01E01 - Winter Is Coming.avi\n👤 9 💾 550 MB",
+        );
+        assert_eq!(pack_info.season, Some(1));
+        assert_eq!(pack_info.episode, Some(1));
+        assert!(pack_info.title.contains("Game Of Thrones"));
     }
 }

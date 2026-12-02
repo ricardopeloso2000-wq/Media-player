@@ -246,6 +246,35 @@ describe('@floatplay/browser-extension Stremio Web hash & IMDb parser', () => {
       'User-Agent': 'Chrome/130',
     });
   });
+
+  it('extracts P2P infoHash stream URL and later meta segments from Stremio Web player hashes', () => {
+    const streamSeg = Buffer.from(
+      JSON.stringify({
+        infoHash: '546A34F3D494AA47D5EB7B18806927C250C67862',
+        fileIdx: 2,
+      }),
+      'utf8',
+    ).toString('base64url');
+    const metaSeg = Buffer.from(
+      JSON.stringify({
+        title: 'Game of Thrones S01E03',
+        videoId: 'tt0944947:1:3',
+      }),
+      'utf8',
+    ).toString('base64url');
+
+    const parsed = parseStremioWebHash(
+      `https://web.stremio.com/#/player/${streamSeg}/${metaSeg}`,
+    );
+    assert.equal(
+      parsed.streamUrl,
+      'http://127.0.0.1:11470/546a34f3d494aa47d5eb7b18806927c250c67862/2',
+    );
+    assert.equal(parsed.imdbId, 'tt0944947');
+    assert.equal(parsed.season, 1);
+    assert.equal(parsed.episode, 3);
+    assert.equal(parsed.title, 'Game of Thrones S01E03');
+  });
 });
 
 describe('@floatplay/browser-extension pop-out resolver & video threshold', () => {

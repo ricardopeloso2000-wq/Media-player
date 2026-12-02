@@ -129,6 +129,8 @@ pub struct StremioAuthStateDto {
     pub sync_progress_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_message: Option<String>,
+    #[serde(default)]
+    pub custom_addons: Vec<String>,
 }
 
 /// Stremio episode item DTO matching `StremioEpisodeItem` in `apps/desktop/src/lib/ipc.ts`.
@@ -166,6 +168,8 @@ pub struct StremioSeriesContextDto {
     pub seasons: Vec<u32>,
     pub episodes: Vec<StremioEpisodeItemDto>,
     pub addon_streams_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_binge_group: Option<String>,
 }
 
 /// Stremio addon stream DTO matching `StremioAddonStream` in `apps/desktop/src/lib/ipc.ts`.
@@ -191,6 +195,7 @@ pub struct OverlayRuntimeState {
     pub web_player_url: Option<String>,
     pub web_player_payload: Option<OpenMediaPayload>,
     pub stremio_context: Option<StremioSeriesContextDto>,
+    pub active_binge_group: Option<String>,
 }
 
 impl Default for OverlayRuntimeState {
@@ -213,6 +218,7 @@ impl Default for OverlayRuntimeState {
             web_player_url: None,
             web_player_payload: None,
             stremio_context: None,
+            active_binge_group: None,
         }
     }
 }

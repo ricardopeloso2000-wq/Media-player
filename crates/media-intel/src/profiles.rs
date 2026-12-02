@@ -134,6 +134,8 @@ pub struct StoreSnapshot {
     pub exclude_from_capture: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stremio_session: Option<StremioSession>,
+    #[serde(default)]
+    pub custom_stremio_addons: Vec<String>,
 }
 
 impl Default for StoreSnapshot {
@@ -147,6 +149,7 @@ impl Default for StoreSnapshot {
             keybinds: HashMap::new(),
             exclude_from_capture: false,
             stremio_session: None,
+            custom_stremio_addons: Vec::new(),
         }
     }
 }
@@ -486,6 +489,70 @@ impl ProfileStore {
     pub fn clear_stremio_session(&mut self) {
         self.data.stremio_session = None;
     }
+
+    pub fn custom_stremio_addons(&self) -> &[String] {
+        &self.data.custom_stremio_addons
+    }
+
+    pub fn add_custom_stremio_addon(&mut self, raw_url: &str) -> Result<String> {
+        let normalized = normalize_stremio_addon_url(raw_url)?;
+        if !self
+            .data
+            .custom_stremio_addons
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&normalized))
+        {
+            self.data.custom_stremio_addons.push(normalized.clone());
+        }
+        Ok(normalized)
+    }
+
+    pub fn remove_custom_stremio_addon(&mut self, raw_url: &str) -> bool {
+        let target =
+            normalize_stremio_addon_url(raw_url).unwrap_or_else(|_| raw_url.trim().to_string());
+        let before = self.data.custom_stremio_addons.len();
+        self.data.custom_stremio_addons.retain(|u| {
+            !u.eq_ignore_ascii_case(&target) && !u.eq_ignore_ascii_case(raw_url.trim())
+        });
+        self.data.custom_stremio_addons.len() != before
+    }
+}
+
+/// Normalizes a user-supplied Stremio addon URL (`stremio://` -> `https://`, ensures `/manifest.json` suffix).
+pub fn normalize_stremio_addon_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MediaIntelError::InvalidInput(
+            "Stremio addon URL must not be empty".to_string(),
+        ));
+    }
+    let http_url = if let Some(rest) = trimmed
+        .strip_prefix("stremio://")
+        .or_else(|| trimmed.strip_prefix("STREMIO://"))
+    {
+        format!("https://{rest}")
+    } else if !trimmed.contains("://") {
+        format!("https://{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+
+    let mut parsed = url::Url::parse(&http_url)?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(MediaIntelError::InvalidInput(
+            "Stremio addon URL must use http://, https://, or stremio://".to_string(),
+        ));
+    }
+    let path = parsed.path().trim_end_matches('/');
+    if !path.ends_with("/manifest.json") && path != "/manifest.json" {
+        let next_path = if path.is_empty() {
+            "/manifest.json".to_string()
+        } else {
+            format!("{path}/manifest.json")
+        };
+        parsed.set_path(&next_path);
+    }
+    Ok(parsed.to_string())
 }
 
 fn sibling_temp_path_for(target: &Path, parent: &Path) -> PathBuf {
@@ -867,5 +934,31 @@ mod tests {
         reloaded.save().unwrap();
         let reloaded_cleared = ProfileStore::load_or_init(&store_path).unwrap();
         assert!(reloaded_cleared.stremio_session().is_none());
+    }
+
+    #[test]
+    fn custom_stremio_addons_normalize_dedup_persist_and_remove() {
+        let temp = TempDirGuard::new("custom_stremio_addons");
+        let store_path = store_path_in_app_data(&temp.path);
+
+        let mut store = ProfileStore::load_or_init(&store_path).unwrap();
+        let added = store
+            .add_custom_stremio_addon("stremio://torrentio.strem.fun")
+            .unwrap();
+        assert_eq!(added, "https://torrentio.strem.fun/manifest.json");
+        store
+            .add_custom_stremio_addon("https://torrentio.strem.fun/manifest.json")
+            .unwrap();
+        assert_eq!(store.custom_stremio_addons().len(), 1);
+
+        store.save().unwrap();
+        let mut reloaded = ProfileStore::load_or_init(&store_path).unwrap();
+        assert_eq!(
+            reloaded.custom_stremio_addons(),
+            &["https://torrentio.strem.fun/manifest.json"]
+        );
+
+        assert!(reloaded.remove_custom_stremio_addon("https://torrentio.strem.fun/manifest.json"));
+        assert!(reloaded.custom_stremio_addons().is_empty());
     }
 }

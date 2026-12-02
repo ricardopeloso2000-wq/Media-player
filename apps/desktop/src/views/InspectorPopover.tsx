@@ -15,6 +15,7 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  SkipForward,
   Sparkles,
   Sun,
   Tv,
@@ -41,11 +42,12 @@ import {
   formatKeyCombo,
   type KeybindActionId,
 } from '../lib/keybinds.ts';
-import type {
-  DesktopBridgeSnapshot,
-  FloatPlayDesktopBridge,
-  StremioAddonStream,
-  StremioEpisodeItem,
+import {
+  findNextStremioEpisode,
+  type DesktopBridgeSnapshot,
+  type FloatPlayDesktopBridge,
+  type StremioAddonStream,
+  type StremioEpisodeItem,
 } from '../lib/ipc.ts';
 
 export interface InspectorPopoverProps {
@@ -115,13 +117,15 @@ export function InspectorPopover({
   const [streamsError, setStreamsError] = useState<string | null>(null);
   const [switchingEpisodeId, setSwitchingEpisodeId] = useState<string | null>(null);
 
-  // Stremio Account state
+  // Stremio Account & Custom Addons state
   const [stremioEmail, setStremioEmail] = useState('');
   const [stremioPassword, setStremioPassword] = useState('');
   const [stremioAuthKey, setStremioAuthKey] = useState('');
+  const [stremioAddonUrl, setStremioAddonUrl] = useState('');
   const [showAuthKeyInput, setShowAuthKeyInput] = useState(false);
   const [stremioLoading, setStremioLoading] = useState(false);
   const [stremioError, setStremioError] = useState<string | null>(null);
+  const nextStremioEpisode = findNextStremioEpisode(stremioContext);
 
   useEffect(() => {
     if (!stremioContext) return;
@@ -1091,6 +1095,71 @@ export function InspectorPopover({
                   {stremioError}
                 </div>
               )}
+
+              {/* Custom Stremio Addon Manifest URLs (e.g. Torrentio) */}
+              <div className="space-y-1.5 border-t border-white/10 pt-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-medium text-zinc-300">
+                    Custom Stremio Addons (Torrentio, etc.)
+                  </span>
+                </div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!stremioAddonUrl.trim()) return;
+                    setStremioError(null);
+                    setStremioLoading(true);
+                    void bridge
+                      .addStremioAddon(stremioAddonUrl)
+                      .then(() => setStremioAddonUrl(''))
+                      .catch((err) =>
+                        setStremioError(
+                          err instanceof Error ? err.message : String(err),
+                        ),
+                      )
+                      .finally(() => setStremioLoading(false));
+                  }}
+                  className="flex gap-1.5"
+                >
+                  <input
+                    type="text"
+                    aria-label="Stremio Addon Manifest URL"
+                    placeholder="https://torrentio.strem.fun/manifest.json"
+                    value={stremioAddonUrl}
+                    onChange={(e) => setStremioAddonUrl(e.target.value)}
+                    className="min-w-0 flex-1 rounded-lg border border-white/10 bg-black/40 px-2 py-1 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:border-cyan-400/50 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={stremioLoading || !stremioAddonUrl.trim()}
+                    className="shrink-0 rounded-lg border border-violet-400/40 bg-violet-500/20 px-2.5 py-1 text-[10px] font-semibold text-violet-200 hover:bg-violet-500/30 disabled:opacity-50"
+                  >
+                    Add
+                  </button>
+                </form>
+                {(stremioAuth.customAddons ?? []).length > 0 && (
+                  <div className="space-y-1">
+                    {(stremioAuth.customAddons ?? []).map((addonUrl) => (
+                      <div
+                        key={addonUrl}
+                        className="flex items-center justify-between gap-2 rounded-md border border-white/8 bg-black/30 px-2 py-1 text-[10px]"
+                      >
+                        <span className="min-w-0 flex-1 truncate font-mono text-zinc-300">
+                          {addonUrl}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`Remove ${addonUrl}`}
+                          onClick={() => void bridge.removeStremioAddon(addonUrl)}
+                          className="shrink-0 rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-rose-300"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </section>
 
             {/* Trakt OAuth2 Device-Code Card */}
@@ -1458,6 +1527,34 @@ export function InspectorPopover({
                         : ''}
                     </div>
                   </div>
+                  {nextStremioEpisode && (
+                    <button
+                      type="button"
+                      disabled={switchingEpisodeId !== null}
+                      onClick={() => {
+                        setSwitchingEpisodeId(nextStremioEpisode.id);
+                        setStreamsError(null);
+                        void bridge
+                          .playNextStremioEpisode()
+                          .then((res) => {
+                            if (!res.switched && res.message) {
+                              setStreamsError(res.message);
+                            }
+                          })
+                          .catch((err) =>
+                            setStreamsError(
+                              err instanceof Error ? err.message : String(err),
+                            ),
+                          )
+                          .finally(() => setSwitchingEpisodeId(null));
+                      }}
+                      className="flex shrink-0 items-center gap-1 rounded-lg border border-cyan-400/40 bg-cyan-500/20 px-2 py-1 text-[10px] font-semibold text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-50"
+                    >
+                      <SkipForward className="h-3 w-3 fill-current" />
+                      Next S{String(nextStremioEpisode.season).padStart(2, '0')}E
+                      {String(nextStremioEpisode.episode).padStart(2, '0')}
+                    </button>
+                  )}
                 </div>
 
                 {/* Season Selector Pills */}
@@ -1647,9 +1744,10 @@ export function InspectorPopover({
                                 episodeStreams.length === 0 && (
                                   <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-400">
                                     <span>
-                                      {stremioAuth.connected
+                                      {stremioAuth.connected ||
+                                      (stremioAuth.customAddons?.length ?? 0) > 0
                                         ? 'No addon streams found for this episode.'
-                                        : 'Sign in to Stremio to fetch addon streams.'}
+                                        : 'Sign in to Stremio or add a custom addon URL (e.g. Torrentio) in Sync.'}
                                     </span>
                                     {!stremioAuth.connected && (
                                       <button
@@ -1657,7 +1755,7 @@ export function InspectorPopover({
                                         onClick={() => selectTab('sync')}
                                         className="shrink-0 rounded-md bg-cyan-500/20 px-2 py-0.5 font-semibold text-cyan-200 hover:bg-cyan-500/30"
                                       >
-                                        Sync → Stremio
+                                        Sync → Addons
                                       </button>
                                     )}
                                   </div>

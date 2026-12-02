@@ -13,6 +13,7 @@ import {
   Play,
   RotateCcw,
   ShieldAlert,
+  SkipForward,
   Sliders,
   Volume2,
   VolumeX,
@@ -29,7 +30,10 @@ import {
 } from '@floatplay/protocol';
 import { EdgeGestureZone } from '../components/EdgeGestureZone.tsx';
 import { TimelineScrubber } from '../components/TimelineScrubber.tsx';
-import { matchesKeyCombo } from '../lib/keybinds.ts';
+import {
+  matchesKeyCombo,
+  shouldHandlePlayPauseInGlobalKeydown,
+} from '../lib/keybinds.ts';
 
 const CommandPalette = lazy(() =>
   import('../components/CommandPalette.tsx').then((m) => ({
@@ -41,6 +45,7 @@ import type { WheelGestureAction } from '../lib/gestures.ts';
 import { IDLE_HIDE_TIMEOUT_MS, shouldKeepHudVisible } from '../lib/hudState.ts';
 import { type InspectorTabId } from '../lib/inspector.ts';
 import {
+  findNextStremioEpisode,
   isTauriRuntime,
   type DesktopBridgeSnapshot,
   type FloatPlayDesktopBridge,
@@ -84,7 +89,40 @@ export function PlayerOverlay({
   const [hoveringControls, setHoveringControls] = useState(false);
   const [pointerActive, setPointerActive] = useState(true);
   const [openUrlDraft, setOpenUrlDraft] = useState('');
+  const [nextEpisodeLoading, setNextEpisodeLoading] = useState(false);
+  const [nextEpisodeError, setNextEpisodeError] = useState<string | null>(null);
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const nextStremioEpisode = useMemo(
+    () => findNextStremioEpisode(stremioContext),
+    [stremioContext],
+  );
+
+  const handleNextEpisode = useCallback(async () => {
+    if (!nextStremioEpisode || nextEpisodeLoading) return;
+    setNextEpisodeError(null);
+    setNextEpisodeLoading(true);
+    try {
+      const res = await bridge.playNextStremioEpisode();
+      if (!res.switched) {
+        if (res.needsAddonSetup) {
+          onOpenInspectorTab?.('episodes');
+          await bridge.toggleInspector(true, 'episodes');
+        }
+        if (res.message) {
+          setNextEpisodeError(res.message);
+        }
+      }
+    } catch (err) {
+      setNextEpisodeError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setNextEpisodeLoading(false);
+    }
+  }, [bridge, nextEpisodeLoading, nextStremioEpisode, onOpenInspectorTab]);
+
+  useEffect(() => {
+    setNextEpisodeError(null);
+  }, [stremioContext?.activeSeason, stremioContext?.activeEpisode]);
 
   const openCommandPalette = useCallback(
     (open: boolean) => {
@@ -204,7 +242,14 @@ export function PlayerOverlay({
         return;
       }
 
-      if (matchesKeyCombo(event, keybinds.playPause, primaryMod)) {
+      if (
+        shouldHandlePlayPauseInGlobalKeydown(
+          event,
+          keybinds.playPause,
+          primaryMod,
+          !paletteOpen,
+        )
+      ) {
         event.preventDefault();
         registerActivity();
         void bridge.togglePause();
@@ -693,12 +738,22 @@ export function PlayerOverlay({
           onPointerLeave={() => setHoveringControls(false)}
           className="pointer-events-none absolute inset-x-3 bottom-20 z-30 flex flex-col items-end gap-2"
         >
-          {state.error && (
+          {(state.error || nextEpisodeError) && (
             <div className="pointer-events-auto flex max-w-sm items-start gap-2 rounded-2xl border border-rose-400/35 bg-zinc-950/92 px-3 py-2 text-xs text-rose-100 shadow-2xl backdrop-blur-xl">
               <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
               <div className="min-w-0 flex-1 break-words text-[11px] leading-snug">
-                {state.error}
+                {nextEpisodeError ?? state.error}
               </div>
+              {nextEpisodeError && (
+                <button
+                  type="button"
+                  aria-label="Dismiss error"
+                  onClick={() => setNextEpisodeError(null)}
+                  className="rounded-full p-0.5 text-rose-300 hover:bg-white/10 hover:text-white"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
             </div>
           )}
 
@@ -778,7 +833,10 @@ export function PlayerOverlay({
             <button
               type="button"
               aria-label={state.paused ? 'Play' : 'Pause'}
-              onClick={() => void bridge.togglePause()}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                void bridge.togglePause();
+              }}
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-cyan-400 text-zinc-950 shadow hover:bg-cyan-300"
             >
               {state.paused ? (
@@ -787,6 +845,23 @@ export function PlayerOverlay({
                 <Pause className="h-3.5 w-3.5 fill-current" />
               )}
             </button>
+
+            {/* Next Episode (Stremio Series) */}
+            {stremioContext && nextStremioEpisode && (
+              <button
+                type="button"
+                disabled={nextEpisodeLoading}
+                aria-label="Next Episode"
+                title={`Next Episode: S${String(nextStremioEpisode.season).padStart(2, '0')}E${String(nextStremioEpisode.episode).padStart(2, '0')} — ${nextStremioEpisode.title}`}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  void handleNextEpisode();
+                }}
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/15 bg-white/8 text-zinc-100 transition-colors hover:border-cyan-400/50 hover:bg-cyan-500/25 hover:text-cyan-100 disabled:opacity-50"
+              >
+                <SkipForward className="h-3.5 w-3.5 fill-current" />
+              </button>
+            )}
 
             {/* Time Readout + Timeline Scrubber */}
             <div className="flex min-w-0 flex-1 items-center gap-2">
