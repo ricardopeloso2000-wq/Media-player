@@ -8,7 +8,6 @@ import {
   KeyRound,
   Keyboard,
   ListVideo,
-  Play,
   RefreshCw,
   RotateCcw,
   RotateCw,
@@ -17,7 +16,6 @@ import {
   ShieldCheck,
   SkipForward,
   Sparkles,
-  Sun,
   Tv,
   X,
   Zap,
@@ -28,7 +26,6 @@ import {
   SPEED_MIN,
 } from '@floatplay/protocol';
 import {
-  SHADER_CARDS,
   formatDelayMs,
   formatZoomMultiplier,
   parseCropInputs,
@@ -44,9 +41,9 @@ import {
 } from '../lib/keybinds.ts';
 import {
   findNextStremioEpisode,
+  pickBestStremioAddonStream,
   type DesktopBridgeSnapshot,
   type FloatPlayDesktopBridge,
-  type StremioAddonStream,
   type StremioEpisodeItem,
 } from '../lib/ipc.ts';
 
@@ -61,10 +58,16 @@ export interface InspectorPopoverProps {
 const TABS: Array<{ id: InspectorTabId; label: string; icon: typeof Zap }> = [
   { id: 'speed', label: 'Speed', icon: Zap },
   { id: 'transform', label: 'Crop', icon: Crop },
-  { id: 'color', label: 'Shaders', icon: Sun },
   { id: 'sync', label: 'Sync', icon: Tv },
   { id: 'keys', label: 'Keys', icon: Keyboard },
 ];
+
+function normalizeVisibleTab(tab?: InspectorTabId): InspectorTabId {
+  if (!tab || tab === 'audio' || tab === 'color') {
+    return 'speed';
+  }
+  return tab;
+}
 
 export function InspectorPopover({
   bridge,
@@ -92,11 +95,7 @@ export function InspectorPopover({
     : TABS;
 
   const [activeTab, setActiveTab] = useState<InspectorTabId>(
-    initialTab && initialTab !== 'audio'
-      ? initialTab
-      : snapshot.inspectorTab && snapshot.inspectorTab !== 'audio'
-        ? snapshot.inspectorTab
-        : 'speed',
+    normalizeVisibleTab(initialTab ?? snapshot.inspectorTab),
   );
   const [cropW, setCropW] = useState('1920');
   const [cropH, setCropH] = useState('804');
@@ -111,11 +110,9 @@ export function InspectorPopover({
   const [selectedSeason, setSelectedSeason] = useState<number>(
     stremioContext?.activeSeason ?? stremioContext?.seasons[0] ?? 1,
   );
-  const [expandedEpisodeId, setExpandedEpisodeId] = useState<string | null>(null);
-  const [episodeStreams, setEpisodeStreams] = useState<StremioAddonStream[]>([]);
-  const [streamsLoading, setStreamsLoading] = useState(false);
   const [streamsError, setStreamsError] = useState<string | null>(null);
   const [switchingEpisodeId, setSwitchingEpisodeId] = useState<string | null>(null);
+  const [failedThumbnails, setFailedThumbnails] = useState<Record<string, boolean>>({});
 
   // Stremio Account & Custom Addons state
   const [stremioEmail, setStremioEmail] = useState('');
@@ -164,12 +161,12 @@ export function InspectorPopover({
 
   useEffect(() => {
     if (initialTab) {
-      setActiveTab(initialTab);
+      setActiveTab(normalizeVisibleTab(initialTab));
     }
   }, [initialTab]);
 
   useEffect(() => {
-    setActiveTab(snapshot.inspectorTab);
+    setActiveTab(normalizeVisibleTab(snapshot.inspectorTab));
   }, [snapshot.inspectorTab]);
 
   useEffect(() => {
@@ -715,47 +712,6 @@ export function InspectorPopover({
                   <FlipVertical className="h-3.5 w-3.5" />
                   Flip V
                 </button>
-              </div>
-            </section>
-          </div>
-        )}
-
-        {/* TAB 3: SHADERS */}
-        {activeTab === 'color' && (
-          <div className="space-y-3">
-            {/* 1-Click Shader Cards */}
-            <section className="space-y-1.5">
-              <div className="font-medium text-zinc-200">GLSL Shader Presets</div>
-              <div className="grid grid-cols-2 gap-1.5">
-                {SHADER_CARDS.map((card) => {
-                  const active = mods.shaderPreset === card.id;
-                  return (
-                    <button
-                      key={card.id}
-                      type="button"
-                      onClick={() =>
-                        void bridge.setModifiers({ shaderPreset: card.id })
-                      }
-                      className={`rounded-xl border p-2 text-left transition-colors ${
-                        active
-                          ? 'border-cyan-400/60 bg-cyan-400/15 text-white'
-                          : 'border-white/10 bg-white/[0.03] text-zinc-300 hover:bg-white/8'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="truncate text-[11px] font-semibold">
-                          {card.name}
-                        </span>
-                        <span className="rounded bg-white/10 px-1 py-0.5 text-[9px] text-zinc-300">
-                          {card.badge}
-                        </span>
-                      </div>
-                      <p className="mt-0.5 line-clamp-2 text-[10px] text-zinc-400">
-                        {card.subtitle}
-                      </p>
-                    </button>
-                  );
-                })}
               </div>
             </section>
           </div>
@@ -1568,7 +1524,6 @@ export function InspectorPopover({
                           type="button"
                           onClick={() => {
                             setSelectedSeason(seasonNum);
-                            setExpandedEpisodeId(null);
                             setStreamsError(null);
                           }}
                           className={`rounded-lg border px-2 py-0.5 text-[10px] font-semibold transition-colors ${
@@ -1584,6 +1539,12 @@ export function InspectorPopover({
                   </div>
                 )}
 
+                {streamsError && (
+                  <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[10px] text-rose-200">
+                    {streamsError}
+                  </div>
+                )}
+
                 {/* Episode List */}
                 <div className="space-y-1.5">
                   {stremioContext.episodes
@@ -1594,12 +1555,16 @@ export function InspectorPopover({
                       const epTitle = `${stremioContext.seriesTitle} · S${sPad}E${ePad} — ${ep.title}`;
                       const hasInstant =
                         ep.localFileIndex != null && Boolean(stremioContext.activeInfoHash);
-                      const isExpanded = expandedEpisodeId === ep.id;
+                      const fallbackThumb = stremioContext.imdbId.startsWith('tt')
+                        ? `https://episodes.metahub.space/${stremioContext.imdbId}/${ep.season}/${ep.episode}/w780.jpg`
+                        : null;
+                      const thumbUrl = ep.thumbnail || fallbackThumb;
+                      const thumbFailed = Boolean(failedThumbnails[ep.id]);
 
                       const handleEpisodeClick = () => {
+                        setSwitchingEpisodeId(ep.id);
+                        setStreamsError(null);
                         if (hasInstant && stremioContext.activeInfoHash) {
-                          setSwitchingEpisodeId(ep.id);
-                          setStreamsError(null);
                           void bridge
                             .playStremioLocalEpisode(
                               stremioContext.activeInfoHash,
@@ -1618,28 +1583,37 @@ export function InspectorPopover({
                           return;
                         }
 
-                        if (isExpanded) {
-                          setExpandedEpisodeId(null);
-                          return;
-                        }
-
-                        setExpandedEpisodeId(ep.id);
-                        setEpisodeStreams([]);
-                        setStreamsError(null);
-                        setStreamsLoading(true);
                         void bridge
                           .fetchStremioEpisodeStreams(
                             stremioContext.imdbId,
                             ep.season,
                             ep.episode,
                           )
-                          .then((streams) => setEpisodeStreams(streams))
+                          .then((streams) => {
+                            const best = pickBestStremioAddonStream(
+                              streams,
+                              stremioContext.activeBingeGroup,
+                            );
+                            if (!best) {
+                              setStreamsError(
+                                `No playable stream found for S${sPad}E${ePad}.`,
+                              );
+                              return;
+                            }
+                            return bridge.playStremioAddonStream(
+                              best,
+                              stremioContext.imdbId,
+                              ep.season,
+                              ep.episode,
+                              epTitle,
+                            );
+                          })
                           .catch((err) =>
                             setStreamsError(
                               err instanceof Error ? err.message : String(err),
                             ),
                           )
-                          .finally(() => setStreamsLoading(false));
+                          .finally(() => setSwitchingEpisodeId(null));
                       };
 
                       return (
@@ -1656,16 +1630,36 @@ export function InspectorPopover({
                               type="button"
                               disabled={switchingEpisodeId === ep.id}
                               onClick={handleEpisodeClick}
-                              className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                              className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:opacity-60"
                             >
-                              {ep.thumbnail ? (
+                              {thumbUrl && !thumbFailed ? (
                                 <img
-                                  src={ep.thumbnail}
+                                  src={thumbUrl}
                                   alt={ep.title}
+                                  loading="lazy"
+                                  onError={(e) => {
+                                    const img = e.currentTarget;
+                                    const posterFallback = stremioContext.imdbId.startsWith('tt')
+                                      ? `https://images.metahub.space/background/medium/${stremioContext.imdbId}/img`
+                                      : null;
+                                    if (
+                                      posterFallback &&
+                                      img.dataset.fallbackApplied !== '1' &&
+                                      img.src !== posterFallback
+                                    ) {
+                                      img.dataset.fallbackApplied = '1';
+                                      img.src = posterFallback;
+                                    } else {
+                                      setFailedThumbnails((prev) => ({
+                                        ...prev,
+                                        [ep.id]: true,
+                                      }));
+                                    }
+                                  }}
                                   className="h-9 w-16 shrink-0 rounded-md object-cover bg-black/40"
                                 />
                               ) : (
-                                <div className="flex h-9 w-12 shrink-0 items-center justify-center rounded-md border border-white/10 bg-black/40 font-mono text-[10px] font-bold text-zinc-300">
+                                <div className="flex h-9 w-16 shrink-0 items-center justify-center rounded-md border border-white/10 bg-black/40 font-mono text-[10px] font-bold text-zinc-300">
                                   E{ePad}
                                 </div>
                               )}
@@ -1695,124 +1689,7 @@ export function InspectorPopover({
                                 </div>
                               </div>
                             </button>
-
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (isExpanded) {
-                                  setExpandedEpisodeId(null);
-                                  return;
-                                }
-                                setExpandedEpisodeId(ep.id);
-                                setEpisodeStreams([]);
-                                setStreamsError(null);
-                                setStreamsLoading(true);
-                                void bridge
-                                  .fetchStremioEpisodeStreams(
-                                    stremioContext.imdbId,
-                                    ep.season,
-                                    ep.episode,
-                                  )
-                                  .then((streams) => setEpisodeStreams(streams))
-                                  .catch((err) =>
-                                    setStreamsError(
-                                      err instanceof Error ? err.message : String(err),
-                                    ),
-                                  )
-                                  .finally(() => setStreamsLoading(false));
-                              }}
-                              className="shrink-0 rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[10px] font-medium text-zinc-300 hover:bg-white/10 hover:text-white"
-                            >
-                              Streams
-                            </button>
                           </div>
-
-                          {isExpanded && (
-                            <div className="border-t border-white/8 bg-black/30 p-2 space-y-1.5">
-                              {streamsLoading && (
-                                <div className="text-[10px] text-zinc-400">
-                                  Querying Stremio addons…
-                                </div>
-                              )}
-                              {streamsError && (
-                                <div className="rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">
-                                  {streamsError}
-                                </div>
-                              )}
-                              {!streamsLoading &&
-                                !streamsError &&
-                                episodeStreams.length === 0 && (
-                                  <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-400">
-                                    <span>
-                                      {stremioAuth.connected ||
-                                      (stremioAuth.customAddons?.length ?? 0) > 0
-                                        ? 'No addon streams found for this episode.'
-                                        : 'Sign in to Stremio or add a custom addon URL (e.g. Torrentio) in Sync.'}
-                                    </span>
-                                    {!stremioAuth.connected && (
-                                      <button
-                                        type="button"
-                                        onClick={() => selectTab('sync')}
-                                        className="shrink-0 rounded-md bg-cyan-500/20 px-2 py-0.5 font-semibold text-cyan-200 hover:bg-cyan-500/30"
-                                      >
-                                        Sync → Addons
-                                      </button>
-                                    )}
-                                  </div>
-                                )}
-                              {!streamsLoading &&
-                                episodeStreams.map((stream, idx) => (
-                                  <div
-                                    key={`${ep.id}-stream-${idx}`}
-                                    className="flex items-center justify-between gap-2 rounded-lg border border-white/8 bg-white/[0.03] px-2 py-1.5"
-                                  >
-                                    <div className="min-w-0 flex-1">
-                                      <div className="flex items-center gap-1.5">
-                                        <span className="rounded bg-violet-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-violet-200">
-                                          {stream.addonName}
-                                        </span>
-                                        {stream.name && (
-                                          <span className="truncate text-[10px] font-medium text-zinc-200">
-                                            {stream.name}
-                                          </span>
-                                        )}
-                                      </div>
-                                      {(stream.title || stream.description) && (
-                                        <div className="mt-0.5 line-clamp-2 text-[10px] text-zinc-400">
-                                          {stream.title ?? stream.description}
-                                        </div>
-                                      )}
-                                    </div>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setSwitchingEpisodeId(ep.id);
-                                        void bridge
-                                          .playStremioAddonStream(
-                                            stream,
-                                            stremioContext.imdbId,
-                                            ep.season,
-                                            ep.episode,
-                                            epTitle,
-                                          )
-                                          .catch((err) =>
-                                            setStreamsError(
-                                              err instanceof Error
-                                                ? err.message
-                                                : String(err),
-                                            ),
-                                          )
-                                          .finally(() => setSwitchingEpisodeId(null));
-                                      }}
-                                      className="flex shrink-0 items-center gap-1 rounded-md bg-cyan-500/20 px-2 py-1 text-[10px] font-semibold text-cyan-200 hover:bg-cyan-500/30"
-                                    >
-                                      <Play className="h-2.5 w-2.5 fill-current" />
-                                      Play
-                                    </button>
-                                  </div>
-                                ))}
-                            </div>
-                          )}
                         </div>
                       );
                     })}

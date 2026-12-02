@@ -1185,6 +1185,13 @@ mod tests {
                 season: Some(1),
                 episode: Some(2),
             },
+            StremioTorrentFile {
+                index: 9,
+                name: "GoT.S01E03.mkv".to_string(),
+                length: 1200,
+                season: Some(1),
+                episode: Some(3),
+            },
         ];
 
         let ctx = crate::player::build_stremio_series_context(
@@ -1203,13 +1210,19 @@ mod tests {
         assert_eq!(ctx.imdb_id, "tt0944947");
         assert_eq!(ctx.series_title, "Game of Thrones");
         assert_eq!(ctx.seasons, vec![1, 2]);
-        assert_eq!(ctx.episodes.len(), 3);
+        assert_eq!(ctx.episodes.len(), 4);
         assert_eq!(ctx.episodes[0].local_file_index, Some(3));
         assert!(ctx.episodes[0].watched);
         assert!(!ctx.episodes[0].is_current);
         assert_eq!(ctx.episodes[1].local_file_index, Some(7));
         assert!(ctx.episodes[1].is_current);
-        assert_eq!(ctx.episodes[2].local_file_index, None);
+        assert_eq!(ctx.episodes[2].episode, 3);
+        assert_eq!(ctx.episodes[2].local_file_index, Some(9));
+        assert_eq!(
+            ctx.episodes[2].thumbnail.as_deref(),
+            Some("https://episodes.metahub.space/tt0944947/1/3/w780.jpg")
+        );
+        assert_eq!(ctx.episodes[3].local_file_index, None);
         assert!(ctx.addon_streams_available);
     }
 

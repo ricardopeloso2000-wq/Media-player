@@ -1674,6 +1674,28 @@ pub fn resolve_stremio_resume_sec(
     Some(offset_ms as f64 / 1000.0)
 }
 
+fn resolve_episode_thumbnail(
+    imdb_id: &str,
+    season: u32,
+    episode: u32,
+    explicit: Option<&str>,
+    series_poster: Option<&str>,
+) -> Option<String> {
+    if let Some(url) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(url.to_string());
+    }
+    let trimmed_imdb = imdb_id.trim();
+    if trimmed_imdb.starts_with("tt") && episode > 0 {
+        return Some(format!(
+            "https://episodes.metahub.space/{trimmed_imdb}/{season}/{episode}/w780.jpg"
+        ));
+    }
+    series_poster
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Merges Cinemeta series metadata and Stremio local torrent files into [`StremioSeriesContextDto`].
 #[allow(clippy::too_many_arguments)]
 pub fn build_stremio_series_context(
@@ -1689,10 +1711,15 @@ pub fn build_stremio_series_context(
 ) -> Option<StremioSeriesContextDto> {
     let mut episodes = Vec::new();
     let mut seasons_set = BTreeSet::new();
+    let mut seen_episodes = BTreeSet::new();
+    let series_poster = meta.and_then(|m| m.poster.as_deref());
 
     if let Some(series_meta) = meta {
         for ep in &series_meta.videos {
             if ep.episode == 0 && ep.season == 0 {
+                continue;
+            }
+            if !seen_episodes.insert((ep.season, ep.episode)) {
                 continue;
             }
             let local_file_index = torrent_files
@@ -1710,40 +1737,77 @@ pub fn build_stremio_series_context(
                 .filter(|t| !t.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Episode {}", ep.episode));
+            let thumbnail = resolve_episode_thumbnail(
+                imdb_id,
+                ep.season,
+                ep.episode,
+                ep.thumbnail.as_deref(),
+                series_poster,
+            );
 
             seasons_set.insert(ep.season);
             episodes.push(StremioEpisodeItemDto {
-                id: ep.id.clone(),
+                id: if ep.id.trim().is_empty() {
+                    format!("{imdb_id}:{}:{}", ep.season, ep.episode)
+                } else {
+                    ep.id.clone()
+                },
                 season: ep.season,
                 episode: ep.episode,
                 title,
-                thumbnail: ep.thumbnail.clone(),
+                thumbnail,
                 released: ep.released.clone(),
                 local_file_index,
                 is_current,
                 watched,
             });
         }
-    } else if !torrent_files.is_empty() {
-        for f in torrent_files {
-            if let (Some(s), Some(e)) = (f.season, f.episode) {
-                let id = format!("{imdb_id}:{s}:{e}");
-                let is_current = (active_season == Some(s) && active_episode == Some(e))
-                    || active_file_index == Some(f.index);
-                let watched = watched_video_id == Some(id.as_str());
-                seasons_set.insert(s);
-                episodes.push(StremioEpisodeItemDto {
-                    id,
-                    season: s,
-                    episode: e,
-                    title: format!("Episode {e}"),
-                    thumbnail: None,
-                    released: None,
-                    local_file_index: Some(f.index),
-                    is_current,
-                    watched,
-                });
+    }
+
+    // Always merge any local torrent episodes that were missing from Cinemeta metadata.
+    for f in torrent_files {
+        if let (Some(s), Some(e)) = (f.season, f.episode) {
+            if !seen_episodes.insert((s, e)) {
+                continue;
             }
+            let id = format!("{imdb_id}:{s}:{e}");
+            let is_current = (active_season == Some(s) && active_episode == Some(e))
+                || active_file_index == Some(f.index);
+            let watched = watched_video_id == Some(id.as_str());
+            let thumbnail = resolve_episode_thumbnail(imdb_id, s, e, None, series_poster);
+            seasons_set.insert(s);
+            episodes.push(StremioEpisodeItemDto {
+                id,
+                season: s,
+                episode: e,
+                title: format!("Episode {e}"),
+                thumbnail,
+                released: None,
+                local_file_index: Some(f.index),
+                is_current,
+                watched,
+            });
+        }
+    }
+
+    // Ensure the currently playing episode is always represented in the list.
+    if let (Some(s), Some(e)) = (active_season, active_episode) {
+        if seen_episodes.insert((s, e)) {
+            let id = format!("{imdb_id}:{s}:{e}");
+            let watched = watched_video_id == Some(id.as_str());
+            let thumbnail = resolve_episode_thumbnail(imdb_id, s, e, None, series_poster);
+            seasons_set.insert(s);
+            episodes.push(StremioEpisodeItemDto {
+                id,
+                season: s,
+                episode: e,
+                title: format!("Episode {e}"),
+                thumbnail,
+                released: None,
+                local_file_index: active_file_index,
+                is_current: true,
+                watched,
+            });
         }
     }
 

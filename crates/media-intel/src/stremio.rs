@@ -876,13 +876,55 @@ pub struct CinemetaVideo {
 }
 
 /// Full episode metadata returned by Cinemeta `/meta/series/{imdb_id}.json`.
+fn deserialize_null_u32<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match opt {
+        Some(serde_json::Value::Number(n)) => {
+            n.as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0)
+        }
+        Some(serde_json::Value::String(s)) => s.trim().parse::<u32>().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+fn deserialize_resilient_episodes<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<CinemetaEpisode>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw_items =
+        Option::<Vec<serde_json::Value>>::deserialize(deserializer)?.unwrap_or_default();
+    let mut out = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        if let Ok(mut ep) = serde_json::from_value::<CinemetaEpisode>(item) {
+            if ep.season == 0 && ep.episode == 0 {
+                let mut parts = ep.id.split(':');
+                let _id_part = parts.next();
+                if let (Some(s_str), Some(e_str)) = (parts.next(), parts.next()) {
+                    if let (Ok(s), Ok(e)) = (s_str.parse::<u32>(), e_str.parse::<u32>()) {
+                        ep.season = s;
+                        ep.episode = e;
+                    }
+                }
+            }
+            out.push(ep);
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CinemetaEpisode {
+    #[serde(default)]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_u32")]
     pub season: u32,
-    #[serde(default)]
+    #[serde(default, alias = "number", deserialize_with = "deserialize_null_u32")]
     pub episode: u32,
     #[serde(default, alias = "name")]
     pub title: Option<String>,
@@ -902,7 +944,7 @@ pub struct CinemetaSeriesMeta {
     pub name: String,
     #[serde(default)]
     pub poster: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_resilient_episodes")]
     pub videos: Vec<CinemetaEpisode>,
 }
 
