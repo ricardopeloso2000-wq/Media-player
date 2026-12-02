@@ -1046,6 +1046,8 @@ fn run_mpv_event_loop(
                         level,
                         text,
                     });
+                } else if matches!(level.as_str(), "fatal" | "error" | "warn") {
+                    warn!(mpv_prefix = %prefix, mpv_level = %level, mpv_text = %text.trim(), "libmpv log");
                 }
             }
             RawMpvEvent::PropertyChange { name, value, .. } => {

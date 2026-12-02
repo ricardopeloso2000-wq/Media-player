@@ -21,10 +21,9 @@ pub const YOUTUBE_INNERTUBE_PLAYER_API: &str =
 
 const DEFAULT_EXTRACT_TIMEOUT_SECS: u64 = 30;
 const INNERTUBE_REQUEST_TIMEOUT: Duration = Duration::from_millis(2500);
-const ANDROID_INNERTUBE_UA: &str =
-    "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip";
-const IOS_INNERTUBE_UA: &str =
-    "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+const INNERTUBE_VISITOR_TTL: Duration = Duration::from_secs(3600);
+const VISIONOS_INNERTUBE_UA: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 /// Maximum number of resolved `yt-dlp` extraction entries retained in memory.
 pub const YTDLP_CACHE_MAX_ENTRIES: usize = 64;
 /// Default in-memory TTL for VOD `yt-dlp` extractions (5 minutes).
@@ -411,6 +410,7 @@ pub struct YtDlpManager {
     cache_max_entries: usize,
     http_client: reqwest::Client,
     cached_binary: Arc<RwLock<Option<PathBuf>>>,
+    visitor_data: Arc<Mutex<Option<(String, Instant)>>>,
     extract_cache: Arc<Mutex<HashMap<ExtractCacheKey, CachedExtractEntry>>>,
     in_flight: Arc<Mutex<InFlightMap>>,
     ensure_lock: Arc<tokio::sync::Mutex<()>>,
@@ -431,6 +431,7 @@ impl Default for YtDlpManager {
             cache_max_entries: YTDLP_CACHE_MAX_ENTRIES,
             http_client: build_shared_http_client(),
             cached_binary: Arc::new(RwLock::new(None)),
+            visitor_data: Arc::new(Mutex::new(None)),
             extract_cache: Arc::new(Mutex::new(HashMap::new())),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             ensure_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -868,35 +869,120 @@ impl YtDlpManager {
         self.extract_via_ytdlp_subprocess(url, headers).await
     }
 
-    async fn extract_youtube_innertube(&self, video_id: &str) -> Result<YtDlpMediaInfo, String> {
-        let profiles = [
-            InnerTubeClientProfile::android(),
-            InnerTubeClientProfile::ios(),
-        ];
-        let mut last_err = String::new();
-        for profile in profiles {
-            match self.fetch_innertube_client(video_id, profile).await {
-                Ok(info) => return Ok(info),
-                Err(err) => last_err = err,
+    /// Pre-warms the YouTube InnerTube TLS connection and `visitorData` session token
+    /// asynchronously in the background so the first YouTube extraction has zero setup overhead.
+    pub fn warm_innertube_session(&self) {
+        if !self.native_innertube_enabled {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let manager = self.clone();
+            handle.spawn(async move {
+                let _ = manager.get_or_fetch_visitor_data(false).await;
+            });
+        }
+    }
+
+    fn innertube_visitor_url(&self) -> String {
+        if self.innertube_api_url.contains("/youtubei/v1/player") {
+            self.innertube_api_url
+                .replace("/youtubei/v1/player", "/youtubei/v1/visitor_id")
+        } else {
+            "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false".to_string()
+        }
+    }
+
+    async fn get_or_fetch_visitor_data(&self, force_refresh: bool) -> Option<String> {
+        if !force_refresh {
+            if let Ok(guard) = self.visitor_data.lock() {
+                if let Some((ref id, fetched_at)) = *guard {
+                    if fetched_at.elapsed() < INNERTUBE_VISITOR_TTL {
+                        return Some(id.clone());
+                    }
+                }
             }
         }
-        Err(last_err)
+
+        let visitor_url = self.innertube_visitor_url();
+        let resp = self
+            .http_client
+            .post(&visitor_url)
+            .header(reqwest::header::USER_AGENT, VISIONOS_INNERTUBE_UA)
+            .timeout(INNERTUBE_REQUEST_TIMEOUT)
+            .json(&serde_json::json!({
+                "context": {
+                    "client": {
+                        "clientName": "WEB",
+                        "clientVersion": "2.20260101.00.00"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .ok()?;
+
+        if !resp.status().is_success() {
+            return None;
+        }
+
+        let json: serde_json::Value = resp.json().await.ok()?;
+        let visitor_id = json
+            .get("responseContext")
+            .and_then(|ctx| ctx.get("visitorData"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+
+        if let Ok(mut guard) = self.visitor_data.lock() {
+            *guard = Some((visitor_id.clone(), Instant::now()));
+        }
+        Some(visitor_id)
+    }
+
+    async fn extract_youtube_innertube(&self, video_id: &str) -> Result<YtDlpMediaInfo, String> {
+        let profile = InnerTubeClientProfile::visionos();
+        let visitor_id = self.get_or_fetch_visitor_data(false).await;
+        match self
+            .fetch_innertube_client(video_id, profile, visitor_id.as_deref())
+            .await
+        {
+            Ok(info) => Ok(info),
+            Err(err) if err.contains("LOGIN_REQUIRED") && visitor_id.is_some() => {
+                let refreshed = self.get_or_fetch_visitor_data(true).await;
+                if refreshed.as_deref() != visitor_id.as_deref() && refreshed.is_some() {
+                    self.fetch_innertube_client(video_id, profile, refreshed.as_deref())
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn fetch_innertube_client(
         &self,
         video_id: &str,
         profile: InnerTubeClientProfile,
+        visitor_id: Option<&str>,
     ) -> Result<YtDlpMediaInfo, String> {
         let body = profile.request_body(video_id);
-        let resp = self
+        let mut req = self
             .http_client
             .post(&self.innertube_api_url)
             .header(reqwest::header::USER_AGENT, profile.user_agent)
             .header("X-YouTube-Client-Name", profile.client_id)
             .header("X-YouTube-Client-Version", profile.client_version)
+            .header("Origin", "https://www.youtube.com")
             .timeout(INNERTUBE_REQUEST_TIMEOUT)
-            .json(&body)
+            .json(&body);
+
+        if let Some(vid) = visitor_id {
+            req = req.header("X-Goog-Visitor-Id", vid);
+        }
+
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("{} request failed: {e}", profile.client_name))?;
@@ -998,31 +1084,17 @@ struct InnerTubeClientProfile {
 }
 
 impl InnerTubeClientProfile {
-    const fn android() -> Self {
+    const fn visionos() -> Self {
         Self {
-            client_name: "ANDROID",
-            client_id: "3",
-            client_version: "20.10.38",
-            user_agent: ANDROID_INNERTUBE_UA,
-            android_sdk_version: Some(34),
-            device_make: None,
-            device_model: None,
-            os_name: None,
-            os_version: None,
-        }
-    }
-
-    const fn ios() -> Self {
-        Self {
-            client_name: "IOS",
-            client_id: "5",
-            client_version: "20.10.4",
-            user_agent: IOS_INNERTUBE_UA,
+            client_name: "VISIONOS",
+            client_id: "101",
+            client_version: "1.02",
+            user_agent: VISIONOS_INNERTUBE_UA,
             android_sdk_version: None,
             device_make: Some("Apple"),
-            device_model: Some("iPhone16,2"),
-            os_name: Some("iPhone"),
-            os_version: Some("18.3.2.22D82"),
+            device_model: Some("RealityDevice17,1"),
+            os_name: Some("visionOS"),
+            os_version: Some("26.5.23O471"),
         }
     }
 
@@ -1037,13 +1109,18 @@ impl InnerTubeClientProfile {
             serde_json::Value::String(self.client_version.to_string()),
         );
         client.insert(
+            "userAgent".to_string(),
+            serde_json::Value::String(self.user_agent.to_string()),
+        );
+        client.insert(
             "hl".to_string(),
             serde_json::Value::String("en".to_string()),
         );
         client.insert(
-            "gl".to_string(),
-            serde_json::Value::String("US".to_string()),
+            "timeZone".to_string(),
+            serde_json::Value::String("UTC".to_string()),
         );
+        client.insert("utcOffsetMinutes".to_string(), serde_json::json!(0));
         if let Some(sdk) = self.android_sdk_version {
             client.insert("androidSdkVersion".to_string(), serde_json::json!(sdk));
         }
@@ -2438,7 +2515,7 @@ mod tests {
         assert_eq!(info.duration_sec, Some(212.0));
         assert_eq!(
             info.http_headers.get("User-Agent").map(String::as_str),
-            Some(ANDROID_INNERTUBE_UA)
+            Some(VISIONOS_INNERTUBE_UA)
         );
         assert_eq!(info.subtitles.len(), 2);
         assert_eq!(info.subtitles[0].lang, "en");

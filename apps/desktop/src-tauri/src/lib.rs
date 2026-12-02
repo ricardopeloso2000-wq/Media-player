@@ -345,6 +345,12 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             let ytdlp = Arc::new(
                 YtDlpManager::new(&app_data_dir).with_resource_dirs(ytdlp_resource_dirs),
             );
+            {
+                let warm_ytdlp = Arc::clone(&ytdlp);
+                tauri::async_runtime::spawn(async move {
+                    warm_ytdlp.warm_innertube_session();
+                });
+            }
 
             let app_state = Arc::new(
                 AppState::new(
@@ -1257,6 +1263,9 @@ mod tests {
     #[ignore = "requires dist/FloatPlay/{libmpv-2.dll,yt-dlp.exe} and network"]
     #[tokio::test]
     async fn live_youtube_extract_and_libmpv_load_smoke_test() {
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .try_init();
         let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -1274,8 +1283,10 @@ mod tests {
         );
 
         let manager = YtDlpManager::system_only().with_binary_path(&ytdlp_bin);
+        let test_url = std::env::var("FLOATPLAY_SMOKE_URL")
+            .unwrap_or_else(|_| "https://www.youtube.com/watch?v=jNQXAC9IVRw".to_string());
         let extracted = manager
-            .extract("https://www.youtube.com/watch?v=jNQXAC9IVRw", None)
+            .extract(&test_url, None)
             .await
             .expect("yt-dlp extract");
         eprintln!(
