@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -28,7 +29,7 @@ use crate::auth::{
 };
 use crate::error::LocalRpcError;
 use crate::uri::{validate_open_media_payload, FLOATPLAY_RPC_HOST, FLOATPLAY_RPC_PORT};
-use crate::ytdlp::{is_direct_stream_url, YtDlpManager, YtDlpMediaInfo};
+use crate::ytdlp::{is_direct_stream_url, PrefetchResult, YtDlpManager, YtDlpMediaInfo};
 
 const RPC_BROADCAST_CAPACITY: usize = 256;
 
@@ -600,6 +601,7 @@ pub fn build_rpc_router(state: RpcAppState) -> Router {
         .route("/v1/health", get(health_handler))
         .route("/v1/state", get(state_handler))
         .route("/v1/open", post(open_handler))
+        .route("/v1/prefetch", post(prefetch_handler))
         .route("/v1/auth/decision", post(auth_decision_handler))
         .route("/v1/ws", get(ws_handler))
         .with_state(state)
@@ -775,6 +777,21 @@ enum HttpOpenBody {
     },
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrefetchPayload {
+    url: String,
+    #[serde(default)]
+    headers: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum HttpPrefetchBody {
+    Wrapped { payload: PrefetchPayload },
+    Direct(PrefetchPayload),
+}
+
 fn extract_origin_header(headers: &HeaderMap) -> Result<Option<&str>, LocalRpcError> {
     match headers.get(header::ORIGIN) {
         Some(val) => val
@@ -930,6 +947,57 @@ async fn open_handler(
         ok: true,
         token: issued_token,
     }))
+}
+
+async fn prefetch_handler(
+    State(state): State<RpcAppState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    Json(body): Json<HttpPrefetchBody>,
+) -> Result<Json<PrefetchResult>, ApiError> {
+    let http_origin = extract_origin_header(&headers).map_err(ApiError::from_rpc)?;
+    let token = extract_token(&headers, query.token.as_deref());
+
+    let payload = match body {
+        HttpPrefetchBody::Wrapped { payload } => payload,
+        HttpPrefetchBody::Direct(payload) => payload,
+    };
+
+    validate_media_url(&payload.url, "url", false).map_err(ApiError::from_rpc)?;
+    if let Some(hdrs) = &payload.headers {
+        for (k, v) in hdrs {
+            if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+                return Err(ApiError::from_rpc(LocalRpcError::InvalidPayload(
+                    "headers must not contain CR/LF characters".to_string(),
+                )));
+            }
+        }
+    }
+
+    if !(http_origin.is_some() && is_trusted_hud_origin(http_origin)) {
+        match state
+            .auth_store
+            .evaluate_access(http_origin, None, token.as_deref(), None, false)
+            .map_err(ApiError::from_rpc)?
+        {
+            AccessDecision::Allowed { .. } => {}
+            AccessDecision::Denied { origin, reason } => {
+                return Err(ApiError::from_rpc(LocalRpcError::OriginRejected {
+                    origin,
+                    reason,
+                }));
+            }
+            AccessDecision::NeedsApproval { prompt } => {
+                return Err(ApiError::from_rpc(LocalRpcError::OriginPendingApproval {
+                    origin: prompt.origin,
+                    prompt_id: prompt.prompt_id,
+                }));
+            }
+        }
+    }
+
+    let result = state.ytdlp.prefetch(&payload.url, payload.headers.as_ref());
+    Ok(Json(result))
 }
 
 async fn auth_decision_handler(
@@ -2417,5 +2485,173 @@ mod tests {
         );
 
         handle.stop().await;
+    }
+
+    #[tokio::test]
+    async fn http_prefetch_warms_youtube_cache_and_enforces_auth_boundary() {
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let mock_app = Router::new().route(
+            "/youtubei/v1/player",
+            post(move || {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "playabilityStatus": { "status": "OK" },
+                        "videoDetails": {
+                            "videoId": "dQw4w9WgXcQ",
+                            "title": "Prefetched Video",
+                            "lengthSeconds": "120",
+                            "isLive": false
+                        },
+                        "streamingData": {
+                            "adaptiveFormats": [
+                                {
+                                    "url": "https://rr1.googlevideo.com/prefetched_v.mp4",
+                                    "mimeType": "video/mp4",
+                                    "height": 1080,
+                                    "bitrate": 2000000
+                                },
+                                {
+                                    "url": "https://rr1.googlevideo.com/prefetched_a.m4a",
+                                    "mimeType": "audio/mp4",
+                                    "averageBitrate": 128000
+                                }
+                            ]
+                        }
+                    }))
+                }
+            }),
+        );
+        let mock_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let engine = Arc::new(MockMpvEngine::new());
+        let bridge: Arc<dyn PlayerControlBridge> =
+            Arc::new(EngineBridgeAdapter::new(engine.clone()));
+        let auth_store = OriginAuthStore::in_memory(
+            AuthConfig::default().with_paired_extension_token("prefetch-tok"),
+        );
+        let ytdlp = Arc::new(
+            YtDlpManager::system_only()
+                .with_innertube_api_url(format!("http://{mock_addr}/youtubei/v1/player")),
+        );
+
+        let handle = spawn_rpc_server(
+            RpcServerConfig::for_testing(),
+            bridge,
+            auth_store,
+            ytdlp.clone(),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+
+        // 1. file:// URL is blocked even on prefetch.
+        let file_resp = client
+            .post(format!("{}/v1/prefetch", handle.http_url()))
+            .header("x-floatplay-token", "prefetch-tok")
+            .json(&serde_json::json!({ "url": "file:///C:/secret.mp4" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(file_resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Unapproved origin gets 403 without prompting.
+        let unauth_resp = client
+            .post(format!("{}/v1/prefetch", handle.http_url()))
+            .header(header::ORIGIN, "https://unknown.example")
+            .json(&serde_json::json!({ "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::FORBIDDEN);
+
+        // 3. Authorized prefetch returns immediately and warms cache in background.
+        let pf_resp = client
+            .post(format!("{}/v1/prefetch", handle.http_url()))
+            .header("x-floatplay-token", "prefetch-tok")
+            .json(&serde_json::json!({ "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pf_resp.status(), StatusCode::OK);
+        let pf_json: serde_json::Value = pf_resp.json().await.unwrap();
+        assert_eq!(pf_json["ok"], true);
+        assert_eq!(pf_json["direct"], false);
+
+        // Open immediately (coalesces or hits warm cache) with a different timestamp param.
+        let t_open = std::time::Instant::now();
+        let open_resp = client
+            .post(format!("{}/v1/open", handle.http_url()))
+            .header("x-floatplay-token", "prefetch-tok")
+            .json(&serde_json::json!({
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=55",
+                "resolveWithYtdlp": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        let open_elapsed = t_open.elapsed();
+        assert_eq!(open_resp.status(), StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            engine.state().await.media.as_ref().unwrap().url,
+            "https://rr1.googlevideo.com/prefetched_v.mp4"
+        );
+        assert_eq!(
+            engine
+                .state()
+                .await
+                .media
+                .as_ref()
+                .unwrap()
+                .audio_url
+                .as_deref(),
+            Some("https://rr1.googlevideo.com/prefetched_a.m4a")
+        );
+
+        // Subsequent prefetch reports cached=true.
+        let pf_cached = client
+            .post(format!("{}/v1/prefetch", handle.http_url()))
+            .header("x-floatplay-token", "prefetch-tok")
+            .json(&serde_json::json!({ "url": "https://youtu.be/dQw4w9WgXcQ" }))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(pf_cached["cached"], true);
+
+        // Direct stream prefetch reports direct=true, cached=true.
+        let pf_direct = client
+            .post(format!("{}/v1/prefetch", handle.http_url()))
+            .header("x-floatplay-token", "prefetch-tok")
+            .json(&serde_json::json!({ "url": "https://cdn.example.com/movie.mp4" }))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(pf_direct["direct"], true);
+        assert_eq!(pf_direct["cached"], true);
+
+        eprintln!(
+            "[bench][local-rpc] prefetched youtube /v1/open: elapsed={:.3}ms",
+            open_elapsed.as_secs_f64() * 1000.0
+        );
+
+        handle.stop().await;
+        mock_task.abort();
     }
 }
