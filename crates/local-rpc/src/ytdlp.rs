@@ -22,9 +22,9 @@ pub const YOUTUBE_INNERTUBE_PLAYER_API: &str =
 const DEFAULT_EXTRACT_TIMEOUT_SECS: u64 = 30;
 const INNERTUBE_REQUEST_TIMEOUT: Duration = Duration::from_millis(2500);
 const ANDROID_INNERTUBE_UA: &str =
-    "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip";
+    "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip";
 const IOS_INNERTUBE_UA: &str =
-    "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)";
+    "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 /// Maximum number of resolved `yt-dlp` extraction entries retained in memory.
 pub const YTDLP_CACHE_MAX_ENTRIES: usize = 64;
 /// Default in-memory TTL for VOD `yt-dlp` extractions (5 minutes).
@@ -320,6 +320,7 @@ pub struct PrefetchResult {
 fn build_shared_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent("FloatPlay/0.1.0")
+        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
         .pool_max_idle_per_host(8)
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Duration::from_secs(30))
@@ -922,6 +923,7 @@ impl YtDlpManager {
 
         let mut cmd = Command::new(&bin_path);
         cmd.arg("--dump-single-json")
+            .arg("--force-ipv4")
             .arg("--no-playlist")
             .arg("--no-warnings")
             .arg("--ignore-config")
@@ -1000,7 +1002,7 @@ impl InnerTubeClientProfile {
         Self {
             client_name: "ANDROID",
             client_id: "3",
-            client_version: "19.29.37",
+            client_version: "20.10.38",
             user_agent: ANDROID_INNERTUBE_UA,
             android_sdk_version: Some(34),
             device_make: None,
@@ -1014,13 +1016,13 @@ impl InnerTubeClientProfile {
         Self {
             client_name: "IOS",
             client_id: "5",
-            client_version: "19.29.1",
+            client_version: "20.10.4",
             user_agent: IOS_INNERTUBE_UA,
             android_sdk_version: None,
             device_make: Some("Apple"),
             device_model: Some("iPhone16,2"),
             os_name: Some("iPhone"),
-            os_version: Some("17.5.1"),
+            os_version: Some("18.3.2.22D82"),
         }
     }
 
@@ -2221,7 +2223,7 @@ mod tests {
             p
         };
 
-        let manager = YtDlpManager::new(&dir);
+        let manager = YtDlpManager::new(&dir).with_native_innertube(false);
         assert_eq!(
             manager.locate_binary().as_deref(),
             Some(script_path.as_path())

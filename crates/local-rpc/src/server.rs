@@ -2192,7 +2192,11 @@ mod tests {
             Arc::new(EngineBridgeAdapter::new(engine.clone()));
         let auth_store =
             OriginAuthStore::in_memory(AuthConfig::default().with_paired_extension_token("tok-1"));
-        let ytdlp = Arc::new(YtDlpManager::system_only().with_binary_path(&script_path));
+        let ytdlp = Arc::new(
+            YtDlpManager::system_only()
+                .with_binary_path(&script_path)
+                .with_native_innertube(false),
+        );
 
         let handle = spawn_rpc_server(RpcServerConfig::for_testing(), bridge, auth_store, ytdlp)
             .await
