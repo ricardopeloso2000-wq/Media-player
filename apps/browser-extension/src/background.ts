@@ -25,9 +25,12 @@ import {
   TabStreamRingBuffer,
   classifyStreamUrl,
   extractPlaybackHeaders,
+  extractYouTubeVideoId,
   isDrmStreamingSite,
+  isPrefetchableYouTubeUrl,
   isYtdlpPreferredSite,
 } from './lib/sniffer.ts';
+import { isStremioWebUrl } from './lib/stremio.ts';
 
 interface PendingRequestInfo {
   tabId: number;
@@ -47,6 +50,7 @@ export interface BackgroundRpcClient {
   isConnected(): boolean;
   isAvailable(timeoutMs?: number): Promise<boolean>;
   connect(): Promise<void>;
+  prefetch?: FloatPlayClient['prefetch'];
   open(payload: OpenMediaPayload, options?: OpenMediaOptions): Promise<void>;
   getState(): Promise<PlaybackState>;
   getCachedState(): PlaybackState | null;
@@ -72,7 +76,9 @@ export interface ChromeApiSubset {
   tabs: Pick<
     typeof chrome.tabs,
     'query' | 'get' | 'sendMessage' | 'create' | 'remove' | 'onRemoved' | 'onUpdated'
-  >;
+  > & {
+    onActivated?: typeof chrome.tabs.onActivated;
+  };
   webRequest: Pick<
     typeof chrome.webRequest,
     'onBeforeSendHeaders' | 'onHeadersReceived' | 'onCompleted' | 'onErrorOccurred'
@@ -85,6 +91,7 @@ export interface BackgroundControllerOptions {
   rpcClient?: BackgroundRpcClient;
   warmCooldownMs?: number;
   warmProbeTimeoutMs?: number;
+  prefetchCooldownMs?: number;
   now?: () => number;
 }
 
@@ -92,6 +99,8 @@ const MAX_PENDING_HEADERS = 500;
 const STALE_PENDING_MS = 60_000;
 const DEFAULT_WARM_COOLDOWN_MS = 4000;
 const DEFAULT_WARM_PROBE_TIMEOUT_MS = 150;
+const DEFAULT_PREFETCH_COOLDOWN_MS = 90_000;
+const MAX_PREFETCHED_VIDEOS = 50;
 
 function resolveExtensionOrigin(chromeApi?: ChromeApiSubset): string {
   try {
@@ -108,12 +117,14 @@ export function createBackgroundController(options: BackgroundControllerOptions)
   const { chromeApi } = options;
   const warmCooldownMs = options.warmCooldownMs ?? DEFAULT_WARM_COOLDOWN_MS;
   const warmProbeTimeoutMs = options.warmProbeTimeoutMs ?? DEFAULT_WARM_PROBE_TIMEOUT_MS;
+  const prefetchCooldownMs = options.prefetchCooldownMs ?? DEFAULT_PREFETCH_COOLDOWN_MS;
   const now = options.now ?? (() => Date.now());
 
   const ringBuffer = new TabStreamRingBuffer(25);
   const pendingRequests = new Map<string, PendingRequestInfo>();
   const stremioCache = new Map<number, CachedStremioTabState>();
   const tabLastOrigin = new Map<number, string>();
+  const prefetchedVideos = new Map<string, number>();
 
   let activeSession: ActivePopOutSession | null = null;
   let authRequiredOrigin: string | undefined;
@@ -225,6 +236,49 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     return warmPromise;
   };
 
+  /**
+   * Proactively asks a running FloatPlay `local-rpc` instance to resolve and cache a YouTube
+   * video URL in the background. Deduplicated per video ID via `prefetchCooldownMs`, and never
+   * wakes a closed desktop app.
+   */
+  const prefetchYouTubeUrl = async (rawUrl: string): Promise<boolean> => {
+    const videoId = extractYouTubeVideoId(rawUrl);
+    if (!videoId || !rpcClient.prefetch) {
+      return false;
+    }
+
+    const ts = now();
+    const prevAt = prefetchedVideos.get(videoId);
+    if (prevAt !== undefined && ts - prevAt < prefetchCooldownMs) {
+      return false;
+    }
+
+    const available = rpcClient.isConnected() ? true : await warmRpcConnection();
+    if (!available) {
+      return false;
+    }
+
+    prefetchedVideos.set(videoId, ts);
+    if (prefetchedVideos.size > MAX_PREFETCHED_VIDEOS) {
+      const oldestKey = prefetchedVideos.keys().next().value;
+      if (oldestKey !== undefined) {
+        prefetchedVideos.delete(oldestKey);
+      }
+    }
+
+    try {
+      const res = await rpcClient.prefetch(rawUrl);
+      if (!res?.ok) {
+        prefetchedVideos.delete(videoId);
+        return false;
+      }
+      return true;
+    } catch {
+      prefetchedVideos.delete(videoId);
+      return false;
+    }
+  };
+
   const prunePendingRequests = (ts = now()): void => {
     if (pendingRequests.size <= MAX_PENDING_HEADERS) {
       return;
@@ -321,6 +375,10 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     const bestStream = tabId !== null ? ringBuffer.getBestStream(tabId) : null;
     const stremio = tabId !== null ? stremioCache.get(tabId) ?? null : null;
 
+    if (rpcInfo.available && tabUrl && isPrefetchableYouTubeUrl(tabUrl)) {
+      void prefetchYouTubeUrl(tabUrl);
+    }
+
     return {
       ok: true,
       available: rpcInfo.available,
@@ -343,8 +401,15 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     msg: Extract<ExtensionRuntimeMessage, { type: 'floatplay:popOut' }>,
     senderTab?: chrome.tabs.Tab,
   ): Promise<PopOutResult> => {
-    // Opportunistically warm the RPC socket while collecting tab/video/Stremio metadata.
-    const warmTask = rpcClient.isConnected() ? Promise.resolve(true) : warmRpcConnection();
+    // Only join an already in-flight warm handshake or warm in parallel with popup tab queries;
+    // avoid double-probing localhost if desktop is closed when triggered from content script.
+    const warmTask = rpcClient.isConnected()
+      ? Promise.resolve(true)
+      : warmPromise
+        ? warmPromise
+        : senderTab === undefined
+          ? warmRpcConnection()
+          : Promise.resolve(false);
 
     const tab = senderTab ?? (await getActiveTab());
     const tabId = tab?.id;
@@ -360,11 +425,12 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     let subtitles = msg.subtitles;
     let pausePromise: Promise<unknown> | null = null;
 
-    // If triggered from Popup, query video state & Stremio metadata concurrently.
+    // If triggered from Popup, query video state & (only on Stremio tabs) Stremio metadata concurrently.
     if (senderTab === undefined) {
+      const shouldQueryStremio = !pageUrl || isStremioWebUrl(pageUrl);
       const [videoState] = await Promise.all([
         queryTabVideoState(tabId),
-        queryStremioMedia(tabId, msg.startTimeSec),
+        shouldQueryStremio ? queryStremioMedia(tabId, msg.startTimeSec) : Promise.resolve(null),
       ]);
       if (videoState?.hasVideo) {
         videoSrc = videoSrc ?? videoState.src;
@@ -567,7 +633,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       }
     });
 
-    chromeApi.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    chromeApi.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       if (!changeInfo.url) {
         return;
       }
@@ -583,9 +649,28 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         if (isYtdlpPreferredSite(changeInfo.url) || isDrmStreamingSite(changeInfo.url)) {
           void warmRpcConnection();
         }
+        if (tab?.active !== false && isPrefetchableYouTubeUrl(changeInfo.url)) {
+          void prefetchYouTubeUrl(changeInfo.url);
+        }
       } catch {
         // Ignore non-standard tab URLs like chrome://
       }
+    });
+
+    chromeApi.tabs.onActivated?.addListener((activeInfo) => {
+      void (async () => {
+        const tab = await chromeApi.tabs.get(activeInfo.tabId).catch(() => null);
+        const url = tab?.url;
+        if (!url) {
+          return;
+        }
+        if (isYtdlpPreferredSite(url) || isDrmStreamingSite(url)) {
+          void warmRpcConnection();
+        }
+        if (isPrefetchableYouTubeUrl(url)) {
+          void prefetchYouTubeUrl(url);
+        }
+      })();
     });
 
     chromeApi.runtime.onMessage.addListener(
@@ -624,6 +709,16 @@ export function createBackgroundController(options: BackgroundControllerOptions)
           case 'floatplay:control':
             void handleControl(message.action).then(sendResponse);
             return true;
+
+          case 'floatplay:prewarm': {
+            const pageUrl = message.pageUrl ?? sender.tab?.url;
+            void warmRpcConnection();
+            if (pageUrl && isPrefetchableYouTubeUrl(pageUrl)) {
+              void prefetchYouTubeUrl(pageUrl);
+            }
+            sendResponse({ ok: true });
+            return false;
+          }
 
           default:
             return false;
@@ -677,6 +772,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     ringBuffer,
     stremioCache,
     warmRpcConnection,
+    prefetchYouTubeUrl,
     handleGetTabInfo,
     handlePopOut,
     handleControl,

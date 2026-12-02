@@ -69,6 +69,10 @@ export type ExtensionRuntimeMessage =
   | {
       type: 'floatplay:control';
       action: ControlAction;
+    }
+  | {
+      type: 'floatplay:prewarm';
+      pageUrl?: string;
     };
 
 export type TabInboundMessage =

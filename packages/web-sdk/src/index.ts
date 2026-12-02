@@ -6,6 +6,8 @@ export {
   type FloatPlayEventMap,
   type FloatPlayEventName,
   type OpenMediaOptions,
+  type PrefetchOptions,
+  type PrefetchResult,
   type UriLauncher,
   type WebSocketCloseEventLike,
   type WebSocketConstructorLike,

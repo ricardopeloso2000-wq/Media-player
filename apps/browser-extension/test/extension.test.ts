@@ -12,7 +12,9 @@ import {
   TabStreamRingBuffer,
   classifyStreamUrl,
   extractPlaybackHeaders,
+  extractYouTubeVideoId,
   isDrmStreamingSite,
+  isPrefetchableYouTubeUrl,
   isYtdlpPreferredSite,
 } from '../src/lib/sniffer.ts';
 import {
@@ -704,5 +706,122 @@ describe('@floatplay/browser-extension background warming & parallel RPC', () =>
     const info = await controller.handleGetTabInfo();
     assert.equal(info.drmStreamingSite, true);
     assert.equal(info.ytdlpPreferred, false);
+  });
+
+  it('identifies prefetchable YouTube video URLs and skips feeds/search', () => {
+    assert.equal(extractYouTubeVideoId('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s'), 'dQw4w9WgXcQ');
+    assert.equal(extractYouTubeVideoId('https://www.youtube.com/shorts/abcDEF12345'), 'abcDEF12345');
+    assert.equal(extractYouTubeVideoId('https://youtu.be/dQw4w9WgXcQ?si=xyz'), 'dQw4w9WgXcQ');
+    assert.equal(extractYouTubeVideoId('https://m.youtube.com/live/liveStream99'), 'liveStream99');
+    assert.equal(isPrefetchableYouTubeUrl('https://www.youtube.com/'), false);
+    assert.equal(isPrefetchableYouTubeUrl('https://www.youtube.com/results?search_query=test'), false);
+    assert.equal(isPrefetchableYouTubeUrl('https://vimeo.com/76979871'), false);
+  });
+
+  it('proactively prefetches YouTube URLs on tab update/prewarm with deduplication and avoids double-probe on pop-out', async () => {
+    const prefetched: string[] = [];
+    let isAvailableCalls = 0;
+    let fakeNow = 10_000;
+
+    let onUpdatedListener:
+      | ((tabId: number, changeInfo: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void)
+      | undefined;
+    let onMessageListener:
+      | ((
+          msg: unknown,
+          sender: chrome.runtime.MessageSender,
+          sendResponse: (res?: unknown) => void,
+        ) => boolean)
+      | undefined;
+
+    const base = createMockChromeApi({
+      tabUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      tabTitle: 'Never Gonna Give You Up',
+    });
+    const chromeApi: ChromeApiSubset = {
+      ...base.chromeApi,
+      runtime: {
+        ...base.chromeApi.runtime,
+        onMessage: {
+          addListener: (fn: typeof onMessageListener) => {
+            onMessageListener = fn;
+          },
+        } as unknown as ChromeApiSubset['runtime']['onMessage'],
+      },
+      tabs: {
+        ...base.chromeApi.tabs,
+        onUpdated: {
+          addListener: (fn: typeof onUpdatedListener) => {
+            onUpdatedListener = fn;
+          },
+        } as unknown as ChromeApiSubset['tabs']['onUpdated'],
+      },
+    };
+
+    const rpc = createMockBackgroundRpc({ available: true });
+    const rpcClient: BackgroundRpcClient = {
+      ...rpc.rpcClient,
+      isAvailable: async (timeoutMs) => {
+        isAvailableCalls += 1;
+        return rpc.rpcClient.isAvailable(timeoutMs);
+      },
+      prefetch: async (url) => {
+        prefetched.push(url);
+        return { ok: true, cached: false, direct: false };
+      },
+    };
+
+    const controller = createBackgroundController({
+      chromeApi,
+      rpcClient,
+      prefetchCooldownMs: 60_000,
+      now: () => fakeNow,
+    });
+    controller.registerListeners();
+
+    // Tab navigation to YouTube watch triggers warm + prefetch
+    onUpdatedListener?.(
+      42,
+      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' },
+      { id: 42, active: true, url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(prefetched, ['https://www.youtube.com/watch?v=dQw4w9WgXcQ']);
+
+    // Hover prewarm for same video ID within cooldown is deduplicated
+    onMessageListener?.(
+      { type: 'floatplay:prewarm', pageUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12s' },
+      { tab: { id: 42 } as chrome.tabs.Tab },
+      () => undefined,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(prefetched.length, 1);
+
+    // Navigating to a Shorts video prefetches the new video ID
+    onUpdatedListener?.(
+      42,
+      { url: 'https://www.youtube.com/shorts/shortVid123' },
+      { id: 42, active: true, url: 'https://www.youtube.com/shorts/shortVid123' } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(prefetched, [
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      'https://www.youtube.com/shorts/shortVid123',
+    ]);
+
+    // When desktop is closed and content script triggers pop-out, background does NOT double-probe isAvailable()
+    rpc.setAvailable(false);
+    isAvailableCalls = 0;
+    const popRes = await controller.handlePopOut(
+      {
+        type: 'floatplay:popOut',
+        pageUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        pageTitle: 'Never Gonna Give You Up',
+        startTimeSec: 12,
+      },
+      { id: 42, url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' } as chrome.tabs.Tab,
+    );
+    assert.equal(popRes.ok, true);
+    assert.equal(isAvailableCalls, 0);
   });
 });

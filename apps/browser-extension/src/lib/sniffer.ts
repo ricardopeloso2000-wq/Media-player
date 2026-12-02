@@ -164,6 +164,59 @@ export function isYtdlpPreferredSite(rawUrl: string): boolean {
   return false;
 }
 
+const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{6,32}$/;
+
+/**
+ * Extracts the YouTube video ID from watch, shorts, live, embed, or `youtu.be` URLs,
+ * or returns `null` for non-video pages (feeds, search, channels, non-YouTube URLs).
+ */
+export function extractYouTubeVideoId(rawUrl: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    return null;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (host === 'youtu.be') {
+    const id = parsed.pathname.split('/').filter(Boolean)[0] ?? '';
+    return YOUTUBE_VIDEO_ID_RE.test(id) ? id : null;
+  }
+
+  const isYouTubeHost =
+    host === 'youtube.com' ||
+    host.endsWith('.youtube.com') ||
+    host === 'youtube-nocookie.com' ||
+    host.endsWith('.youtube-nocookie.com');
+  if (!isYouTubeHost) {
+    return null;
+  }
+
+  const path = parsed.pathname;
+  if (path === '/watch' || path === '/watch/') {
+    const id = parsed.searchParams.get('v')?.trim() ?? '';
+    return YOUTUBE_VIDEO_ID_RE.test(id) ? id : null;
+  }
+
+  const match = path.match(/^\/(?:shorts|live|embed)\/([^/?#]+)/i);
+  if (match?.[1] && YOUTUBE_VIDEO_ID_RE.test(match[1])) {
+    return match[1];
+  }
+
+  return null;
+}
+
+/** Returns `true` when the URL is a specific YouTube video/short/live URL suitable for prefetching. */
+export function isPrefetchableYouTubeUrl(rawUrl: string): boolean {
+  return extractYouTubeVideoId(rawUrl) !== null;
+}
+
 /**
  * Returns `true` when the URL belongs to a Widevine/PlayReady DRM streaming service that
  * should open inside FloatPlay's embedded WebView2 DRM player instead of `yt-dlp` / `libmpv`.

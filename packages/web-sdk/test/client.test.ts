@@ -777,4 +777,98 @@ describe('@floatplay/web-sdk FloatPlayClient', () => {
     assert.ok(openMs < 100, `expected preconnected open() < 100ms, got ${openMs.toFixed(1)}ms`);
     client.disconnect();
   });
+
+  it('joins an in-flight connect() in open() without a duplicate health probe', async () => {
+    let fetchCalls = 0;
+    let socket!: MockWebSocket;
+
+    const client = new FloatPlayClient({
+      fetch: async () => {
+        fetchCalls += 1;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        socket = ws;
+        const originalSend = ws.send.bind(ws);
+        ws.send = (data: string) => {
+          originalSend(data);
+          const req = JSON.parse(data) as RpcRequest;
+          if (req.type === 'openMedia' && req.requestId) {
+            queueMicrotask(() => {
+              ws.simulateServerEvent({ type: 'ack', requestId: req.requestId!, ok: true });
+            });
+          }
+        };
+        setTimeout(() => {
+          ws.simulateOpen();
+          queueMicrotask(() => {
+            ws.simulateServerEvent({
+              type: 'ready',
+              version: '0.1.0',
+              rpcPort: FLOATPLAY_RPC_PORT,
+              authenticated: true,
+            });
+          });
+        }, 15);
+        return ws;
+      },
+    });
+
+    const connectTask = client.connect();
+    await client.open({ url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }, { resolveWithYtdlp: true });
+    await connectTask;
+
+    assert.equal(fetchCalls, 0);
+    assert.deepEqual(
+      socket.sent.map((r) => r.type),
+      ['hello', 'openMedia'],
+    );
+    client.disconnect();
+  });
+
+  it('sends POST /v1/prefetch safely and returns null when unreachable or invalid', async () => {
+    const requests: Array<{ url: string; method?: string; body?: string }> = [];
+
+    const okClient = new FloatPlayClient({
+      fetch: async (input, init) => {
+        requests.push({
+          url: String(input),
+          method: init?.method,
+          body: typeof init?.body === 'string' ? init.body : undefined,
+        });
+        return new Response(JSON.stringify({ ok: true, cached: false, direct: false }), {
+          status: 200,
+        });
+      },
+    });
+
+    const res = await okClient.prefetch('https://www.youtube.com/watch?v=dQw4w9WgXcQ', {
+      headers: { 'User-Agent': 'TestUA' },
+    });
+    assert.deepEqual(res, { ok: true, cached: false, direct: false });
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]!.url, `${FLOATPLAY_RPC_HTTP_URL}/v1/prefetch`);
+    assert.equal(requests[0]!.method, 'POST');
+    assert.deepEqual(JSON.parse(requests[0]!.body!), {
+      url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      headers: { 'User-Agent': 'TestUA' },
+    });
+
+    // Non-HTTP(S) URLs are ignored without issuing fetch
+    assert.equal(await okClient.prefetch('file:///C:/video.mp4'), null);
+    assert.equal(requests.length, 1);
+
+    // Timeout / failure resolves to null without throwing
+    const timeoutClient = new FloatPlayClient({
+      fetch: async (_input, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('Aborted')));
+        }),
+    });
+    assert.equal(
+      await timeoutClient.prefetch('https://www.youtube.com/watch?v=dQw4w9WgXcQ', { timeoutMs: 20 }),
+      null,
+    );
+  });
 });

@@ -186,6 +186,27 @@ function initVideoDetector(): void {
   let hideTimer: ReturnType<typeof setTimeout> | null = null;
   let rafScheduled = false;
   let pointerInsidePill = false;
+  let lastPrewarmUrl = '';
+  let lastPrewarmAt = 0;
+
+  const prewarmCurrentVideo = (): void => {
+    const href = window.location.href;
+    const nowMs = Date.now();
+    if (href === lastPrewarmUrl && nowMs - lastPrewarmAt < 10_000) {
+      return;
+    }
+    lastPrewarmUrl = href;
+    lastPrewarmAt = nowMs;
+    try {
+      const msg: ExtensionRuntimeMessage = {
+        type: 'floatplay:prewarm',
+        pageUrl: href,
+      };
+      void chrome.runtime?.sendMessage(msg)?.catch?.(() => undefined);
+    } catch {
+      // Ignore runtime messaging errors in detached frames.
+    }
+  };
 
   const pill = createShadowPill();
 
@@ -381,6 +402,7 @@ function initVideoDetector(): void {
   pill.button.addEventListener('mouseenter', () => {
     pointerInsidePill = true;
     clearHideTimer();
+    prewarmCurrentVideo();
   });
 
   pill.button.addEventListener('mouseleave', () => {
@@ -421,6 +443,9 @@ function initVideoDetector(): void {
         const hit = hitTestVideoAtPoint(lastPointerX, lastPointerY);
         if (hit) {
           clearHideTimer();
+          if (hit !== hoveredVideo) {
+            prewarmCurrentVideo();
+          }
           hoveredVideo = hit;
           positionPillOverVideo(hit);
         } else if (hoveredVideo && !pointerInsidePill) {
@@ -449,10 +474,19 @@ function initVideoDetector(): void {
       if (e.target instanceof HTMLVideoElement) {
         trackedVideos.add(e.target);
         syncPipOnVideo(e.target);
+        if (!document.hidden) {
+          prewarmCurrentVideo();
+        }
       }
     },
     true,
   );
+
+  document.addEventListener('yt-navigate-finish', () => {
+    if (!document.hidden) {
+      prewarmCurrentVideo();
+    }
+  });
 
   const observer = new MutationObserver((mutations) => {
     for (const mutation of mutations) {

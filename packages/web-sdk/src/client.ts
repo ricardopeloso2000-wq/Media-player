@@ -176,6 +176,19 @@ export interface OpenMediaOptions {
   sendOpenAfterPlayUri?: boolean;
 }
 
+export interface PrefetchOptions {
+  /** Optional HTTP headers (e.g. Cookie, User-Agent, Referer) to forward to `local-rpc`. */
+  headers?: Record<string, string>;
+  /** Request timeout in milliseconds (defaults to `500`). */
+  timeoutMs?: number;
+}
+
+export interface PrefetchResult {
+  ok: boolean;
+  cached?: boolean;
+  direct?: boolean;
+}
+
 /** Typed RPC error thrown by {@link FloatPlayClient}. */
 export class FloatPlayError extends Error {
   readonly code: string;
@@ -297,6 +310,63 @@ export class FloatPlayClient {
   /** Probes `GET http://127.0.0.1:21470/v1/health` to check whether FloatPlay is running. */
   async isAvailable(timeoutMs = DEFAULT_AVAILABILITY_TIMEOUT_MS): Promise<boolean> {
     return (await this.probeHealth(timeoutMs)) === 'up';
+  }
+
+  /**
+   * Proactively asks a running FloatPlay `local-rpc` instance (`POST /v1/prefetch`) to
+   * resolve and cache stream metadata for `url` in the background. Never wakes the desktop app
+   * and returns `null` if FloatPlay is unreachable or the request fails.
+   */
+  async prefetch(url: string, options: PrefetchOptions = {}): Promise<PrefetchResult | null> {
+    const fetchImpl = this.fetchImpl;
+    if (!fetchImpl || !/^https?:\/\//i.test(url)) {
+      return null;
+    }
+
+    const timeoutMs = options.timeoutMs ?? 500;
+    const controller = typeof AbortController === 'function' ? new AbortController() : undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        controller?.abort();
+        resolve(null);
+      }, Math.max(0, timeoutMs));
+    });
+
+    const request = (async (): Promise<PrefetchResult | null> => {
+      try {
+        const body: { url: string; headers?: Record<string, string> } = { url };
+        if (options.headers && Object.keys(options.headers).length > 0) {
+          body.headers = options.headers;
+        }
+        const response = await fetchImpl(`${this.httpUrl}/v1/prefetch`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+        if (!response.ok) {
+          return null;
+        }
+        const json = (await response.json().catch(() => null)) as Partial<PrefetchResult> | null;
+        if (!json || typeof json !== 'object' || typeof json.ok !== 'boolean') {
+          return { ok: true };
+        }
+        return {
+          ok: json.ok,
+          ...(typeof json.cached === 'boolean' ? { cached: json.cached } : {}),
+          ...(typeof json.direct === 'boolean' ? { direct: json.direct } : {}),
+        };
+      } catch {
+        return null;
+      }
+    })();
+
+    try {
+      return await Promise.race([request, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**
@@ -538,6 +608,22 @@ export class FloatPlayClient {
     if (this.isConnected()) {
       await this.sendOpenMedia(payload, options.resolveWithYtdlp);
       return;
+    }
+
+    // If a background warm/connect handshake is already in flight, join it instead of
+    // paying an extra /v1/health probe.
+    if (this.connectPromise) {
+      try {
+        await this.connectPromise;
+        if (this.isConnected()) {
+          await this.sendOpenMedia(payload, options.resolveWithYtdlp);
+          return;
+        }
+      } catch (connectErr) {
+        if (wakeFallback === 'none') {
+          throw connectErr;
+        }
+      }
     }
 
     // Fast health probe: when nothing is listening on 127.0.0.1:21470 (Windows loopback keeps
