@@ -19,7 +19,7 @@ use crate::ffi::{
 };
 use crate::filters::{
     build_crop_filter_command, build_cropdetect_attach_command, build_cropdetect_remove_command,
-    build_init_options, build_modifier_ops, escape_mpv_list_item, parse_cropdetect_metadata_json,
+    build_init_options, build_modifier_ops, parse_cropdetect_metadata_json,
     translate_payload_headers, MpvOp,
 };
 use crate::types::{
@@ -397,6 +397,9 @@ impl MediaEngine for LibMpvEngine {
 
         // Attach external audio via `audio-files` before `loadfile` so libmpv opens video and
         // audio streams concurrently instead of waiting for `FileLoaded` -> `audio-add`.
+        // Note: `audio-files` is a path list (`;` separator on Windows) and must NOT use `%len%`
+        // escaping (which breaks `%`-encoded YouTube URLs). Fall back to `pending_audio` (`audio-add`)
+        // only if the URL contains a literal `;`.
         let ext_audio = payload
             .audio_url
             .as_deref()
@@ -404,14 +407,27 @@ impl MediaEngine for LibMpvEngine {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         if let Some(ref audio_url) = ext_audio {
-            let escaped = escape_mpv_list_item(audio_url);
-            self.ctx.set_property_string("audio-files", &escaped)?;
-            self.had_external_audio.store(true, Ordering::Release);
-        } else if self.had_external_audio.swap(false, Ordering::AcqRel) {
-            self.ctx.set_property_string("audio-files", "")?;
-        }
-        if let Ok(mut pending) = self.pending_audio.lock() {
-            *pending = None;
+            if !audio_url.contains(';') {
+                self.ctx.set_property_string("audio-files", audio_url)?;
+                self.had_external_audio.store(true, Ordering::Release);
+                if let Ok(mut pending) = self.pending_audio.lock() {
+                    *pending = None;
+                }
+            } else {
+                if self.had_external_audio.swap(false, Ordering::AcqRel) {
+                    self.ctx.set_property_string("audio-files", "")?;
+                }
+                if let Ok(mut pending) = self.pending_audio.lock() {
+                    *pending = Some(audio_url.clone());
+                }
+            }
+        } else {
+            if self.had_external_audio.swap(false, Ordering::AcqRel) {
+                self.ctx.set_property_string("audio-files", "")?;
+            }
+            if let Ok(mut pending) = self.pending_audio.lock() {
+                *pending = None;
+            }
         }
 
         match payload.start_time_sec {
