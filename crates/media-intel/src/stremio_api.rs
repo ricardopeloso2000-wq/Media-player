@@ -16,7 +16,7 @@ pub const STREMIO_API_BASE_URL: &str = "https://api.strem.io";
 /// Default Stremio Desktop local streaming server base URL.
 pub const STREMIO_LOCAL_BASE_URL: &str = "http://127.0.0.1:11470";
 
-const ADDON_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+const ADDON_QUERY_TIMEOUT: Duration = Duration::from_secs(25);
 
 const VIDEO_EXTENSIONS: &[&str] = &[".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts"];
 
@@ -720,10 +720,20 @@ impl StremioApiClient {
                 let fut = async {
                     let resp = http
                         .get(&url)
+                        .timeout(ADDON_QUERY_TIMEOUT)
                         .header(reqwest::header::ACCEPT, "application/json")
                         .send()
                         .await
-                        .map_err(|e| format!("{addon_name}: {e}"))?;
+                        .map_err(|e| {
+                            if e.is_timeout() {
+                                format!(
+                                    "{addon_name}: timed out after {}s",
+                                    ADDON_QUERY_TIMEOUT.as_secs()
+                                )
+                            } else {
+                                format!("{addon_name}: {e}")
+                            }
+                        })?;
                     let status = resp.status();
                     if !status.is_success() {
                         return Err(format!("{addon_name}: HTTP {}", status.as_u16()));

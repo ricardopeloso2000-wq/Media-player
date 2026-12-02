@@ -346,7 +346,7 @@ impl AppState {
         fallback_error: Option<String>,
     ) -> anyhow::Result<Self> {
         let http_client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(12))
+            .timeout(std::time::Duration::from_secs(30))
             .user_agent(format!("FloatPlay/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
         let (rpc_events_tx, _) = broadcast::channel(256);

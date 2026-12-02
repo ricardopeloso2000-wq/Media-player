@@ -224,7 +224,7 @@ export function EdgeGestureZone({
         },
       });
 
-      if (action) {
+      if (action && action.type !== 'speed') {
         event.preventDefault();
         callbacksRef.current.onActivity?.();
         callbacksRef.current.onAction(action);
@@ -327,15 +327,15 @@ export function EdgeGestureZone({
     >
       {children}
 
-      {/* Subtle edge-zone hover indicators */}
-      {showZoneGuides && hoveredZone === 'left' && (
-        <div className="pointer-events-none absolute inset-y-4 left-1.5 w-1 rounded-full bg-cyan-400/50 shadow-[0_0_12px_rgba(34,211,238,0.5)] transition-opacity" />
-      )}
-      {showZoneGuides && hoveredZone === 'right' && (
-        <div className="pointer-events-none absolute inset-y-4 right-1.5 w-1 rounded-full bg-emerald-400/50 shadow-[0_0_12px_rgba(52,211,153,0.5)] transition-opacity" />
-      )}
+      {/* Top orange window drag bar */}
       {showZoneGuides && hoveredZone === 'top' && (
-        <div className="pointer-events-none absolute inset-x-16 top-1.5 h-1 rounded-full bg-amber-400/50 shadow-[0_0_12px_rgba(251,191,36,0.5)] transition-opacity" />
+        <div
+          data-tauri-drag-region
+          title="Drag to move window"
+          className="absolute inset-x-16 top-0 z-40 flex h-4 cursor-grab items-center justify-center active:cursor-grabbing"
+        >
+          <div className="pointer-events-none h-1 w-full rounded-full bg-amber-400/50 shadow-[0_0_12px_rgba(251,191,36,0.5)] transition-opacity" />
+        </div>
       )}
 
       {/* Floating gesture OSD readout */}
