@@ -2,6 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   Command,
   Film,
+  FolderOpen,
   Gamepad2,
   Layers,
   ListVideo,
@@ -700,6 +701,23 @@ export function PlayerOverlay({
             </button>
 
             <div className="mx-0.5 h-3.5 w-px bg-white/12" />
+
+            {!state.idle && (
+              <button
+                type="button"
+                title="Unload video & load another"
+                aria-label="Unload video and load another"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  setNextEpisodeError(null);
+                  void bridge.closeMedia();
+                }}
+                className="flex items-center gap-1 rounded-full px-2 py-1 text-[10px] font-medium text-zinc-300 transition-colors hover:bg-white/10 hover:text-cyan-200"
+              >
+                <FolderOpen className="h-3 w-3" />
+                <span className="hidden sm:inline">Unload</span>
+              </button>
+            )}
 
             <button
               type="button"
