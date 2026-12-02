@@ -795,7 +795,19 @@ impl StremioApiClient {
 #[derive(Debug, Deserialize)]
 struct LocalStatsResponse {
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
     files: Vec<LocalStatsFile>,
+}
+
+/// Top-level torrent metadata plus parsed video files from Stremio's `/<info_hash>/stats.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StremioTorrentStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub files: Vec<StremioTorrentFile>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -854,12 +866,12 @@ impl StremioLocalServerClient {
         &self.base_url
     }
 
-    /// Queries `GET /<info_hash>/stats.json`, filters to video files, and maps each file
-    /// to its parsed `(season, episode)` via [`parse_release_info`].
-    pub async fn fetch_torrent_files(&self, info_hash: &str) -> Result<Vec<StremioTorrentFile>> {
+    /// Queries `GET /<info_hash>/stats.json`, returning the torrent's top-level name and
+    /// all video files mapped to `(season, episode)` via [`parse_release_info`].
+    pub async fn fetch_torrent_stats(&self, info_hash: &str) -> Result<StremioTorrentStats> {
         let hash = info_hash.trim();
         if hash.is_empty() {
-            return Ok(Vec::new());
+            return Ok(StremioTorrentStats::default());
         }
 
         let url = format!("{}/{hash}/stats.json", self.base_url);
@@ -875,13 +887,29 @@ impl StremioLocalServerClient {
         }
 
         let stats: LocalStatsResponse = resp.json().await?;
+        let torrent_name = stats
+            .name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty());
+
         let mut files = Vec::new();
         for (pos, entry) in stats.files.into_iter().enumerate() {
             let lower = entry.name.to_ascii_lowercase();
             if !VIDEO_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
                 continue;
             }
-            let info = parse_release_info(&entry.name);
+            let mut info = parse_release_info(&entry.name);
+            if info.season.is_none() || info.episode.is_none() {
+                if let Some(ref t_name) = torrent_name {
+                    let combined = parse_release_info(&format!("{t_name}/{}", entry.name));
+                    if info.season.is_none() {
+                        info.season = combined.season;
+                    }
+                    if info.episode.is_none() {
+                        info.episode = combined.episode;
+                    }
+                }
+            }
             files.push(StremioTorrentFile {
                 index: entry.index.unwrap_or(pos as u32),
                 name: entry.name,
@@ -890,7 +918,16 @@ impl StremioLocalServerClient {
                 episode: info.episode,
             });
         }
-        Ok(files)
+        Ok(StremioTorrentStats {
+            name: torrent_name,
+            files,
+        })
+    }
+
+    /// Queries `GET /<info_hash>/stats.json`, filters to video files, and maps each file
+    /// to its parsed `(season, episode)` via [`parse_release_info`].
+    pub async fn fetch_torrent_files(&self, info_hash: &str) -> Result<Vec<StremioTorrentFile>> {
+        Ok(self.fetch_torrent_stats(info_hash).await?.files)
     }
 
     /// Ensures the torrent is registered on the local server (`POST /<info_hash>/create`)

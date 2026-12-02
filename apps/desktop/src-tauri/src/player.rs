@@ -376,28 +376,6 @@ async fn enrich_loaded_media(
         let mut resolved_imdb = payload.imdb_id.clone();
         let mut season = payload.season;
         let mut episode = payload.episode;
-        let release_hint = payload
-            .title
-            .clone()
-            .or_else(|| payload.url.rsplit(['/', '\\']).next().map(str::to_string));
-
-        if let Some(ref hint) = release_hint {
-            let rel = parse_release_info(hint);
-            if season.is_none() {
-                season = rel.season;
-            }
-            if episode.is_none() {
-                episode = rel.episode;
-            }
-            if resolved_imdb.is_none() {
-                resolved_imdb = rel.imdb_id.clone();
-            }
-            if resolved_imdb.is_none() && !rel.title.trim().is_empty() {
-                if let Ok(Some(meta)) = state.cinemeta.resolve_imdb_id(&rel).await {
-                    resolved_imdb = Some(meta.id);
-                }
-            }
-        }
 
         let (is_stremio_local, info_hash, active_file_index) =
             parse_stremio_local_url(&payload.url);
@@ -415,45 +393,127 @@ async fn enrich_loaded_media(
             .map(|s| !s.is_empty())
             .unwrap_or(false);
 
-        let torrent_files = match info_hash {
-            Some(ref hash) => match state.stremio_local.fetch_torrent_files(hash).await {
-                Ok(files) => files,
+        // Fetch Stremio local torrent metadata BEFORE resolving Cinemeta IMDb ID so numeric URL
+        // segments like `/11470/<hash>/64` never get mistaken for a movie title (e.g. "Journal 64").
+        let torrent_stats = match info_hash {
+            Some(ref hash) => match state.stremio_local.fetch_torrent_stats(hash).await {
+                Ok(stats) => stats,
                 Err(err) => {
                     debug!(info_hash = %hash, error = %err, "Stremio local stats.json lookup failed");
-                    Vec::new()
+                    media_intel::StremioTorrentStats::default()
                 }
             },
-            None => Vec::new(),
+            None => media_intel::StremioTorrentStats::default(),
+        };
+        let torrent_files = torrent_stats.files;
+
+        let is_usable_hint = |raw: &str| -> bool {
+            let trimmed = raw.trim();
+            !trimmed.is_empty()
+                && !trimmed.starts_with("http://")
+                && !trimmed.starts_with("https://")
+                && trimmed.chars().any(|c| c.is_alphabetic())
         };
 
-        if (resolved_imdb.is_none() || season.is_none() || episode.is_none())
-            && !torrent_files.is_empty()
-        {
-            let active_file = active_file_index
-                .and_then(|idx| torrent_files.iter().find(|f| f.index == idx))
-                .or_else(|| torrent_files.first());
-            if let Some(file) = active_file {
-                if season.is_none() {
-                    season = file.season;
+        let active_torrent_file = active_file_index
+            .and_then(|idx| torrent_files.iter().find(|f| f.index == idx))
+            .or_else(|| torrent_files.first());
+
+        let is_multi_episode_torrent = torrent_files.len() > 1
+            || torrent_files
+                .iter()
+                .any(|f| f.season.is_some() || f.episode.is_some());
+
+        if let Some(file) = active_torrent_file {
+            if season.is_none() {
+                season = file.season;
+            }
+            if episode.is_none() {
+                episode = file.episode;
+            }
+        }
+
+        let explicit_title_hint = payload
+            .title
+            .as_deref()
+            .filter(|t| is_usable_hint(t))
+            .map(str::to_string);
+
+        let torrent_file_hint = active_torrent_file.map(|f| {
+            let parsed_file = parse_release_info(&f.name);
+            if parsed_file.title.chars().any(|c| c.is_alphabetic()) {
+                f.name.clone()
+            } else if let Some(ref t_name) = torrent_stats.name {
+                format!("{t_name}/{}", f.name)
+            } else {
+                f.name.clone()
+            }
+        });
+
+        let url_tail_hint = if is_stremio_local {
+            None
+        } else {
+            payload
+                .url
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|seg| is_usable_hint(seg))
+                .map(str::to_string)
+        };
+
+        let release_hint = explicit_title_hint
+            .clone()
+            .or_else(|| torrent_file_hint.clone())
+            .or_else(|| torrent_stats.name.clone())
+            .or(url_tail_hint);
+
+        let mut hint_candidates = Vec::new();
+        if let Some(ref h) = explicit_title_hint {
+            hint_candidates.push(h.clone());
+        }
+        if let Some(ref h) = torrent_file_hint {
+            if !hint_candidates.iter().any(|existing| existing == h) {
+                hint_candidates.push(h.clone());
+            }
+        }
+        if let Some(ref h) = torrent_stats.name {
+            if is_usable_hint(h) && !hint_candidates.iter().any(|existing| existing == h) {
+                hint_candidates.push(h.clone());
+            }
+        }
+        if hint_candidates.is_empty() {
+            if let Some(ref h) = release_hint {
+                hint_candidates.push(h.clone());
+            }
+        }
+
+        for hint in &hint_candidates {
+            let mut rel = parse_release_info(hint);
+            if season.is_none() {
+                season = rel.season;
+            }
+            if episode.is_none() {
+                episode = rel.episode;
+            }
+            if resolved_imdb.is_none() {
+                resolved_imdb = rel.imdb_id.clone();
+            }
+            if resolved_imdb.is_none() && rel.title.chars().any(|c| c.is_alphabetic()) {
+                if rel.season.is_none() {
+                    rel.season = season;
                 }
-                if episode.is_none() {
-                    episode = file.episode;
+                if rel.episode.is_none() {
+                    rel.episode = episode;
                 }
-                let file_rel = parse_release_info(&file.name);
-                if season.is_none() {
-                    season = file_rel.season;
+                if rel.season.is_none() && rel.episode.is_none() && is_multi_episode_torrent {
+                    rel.season = Some(1);
                 }
-                if episode.is_none() {
-                    episode = file_rel.episode;
+                if let Ok(Some(meta)) = state.cinemeta.resolve_imdb_id(&rel).await {
+                    resolved_imdb = Some(meta.id);
                 }
-                if resolved_imdb.is_none() {
-                    resolved_imdb = file_rel.imdb_id.clone();
-                }
-                if resolved_imdb.is_none() && !file_rel.title.trim().is_empty() {
-                    if let Ok(Some(meta)) = state.cinemeta.resolve_imdb_id(&file_rel).await {
-                        resolved_imdb = Some(meta.id);
-                    }
-                }
+            }
+            if resolved_imdb.is_some() {
+                break;
             }
         }
 

@@ -608,7 +608,7 @@ pub fn parse_release_info(input: &str) -> ReleaseInfo {
 
     // Season & episode extraction.
     let sxxexx_re = SXXEXX_RE.get_or_init(|| {
-        Regex::new(r"(?i)S(\d{1,2})[\s._-]*E(\d{1,3})(?:(?:[\s._-]*E|-)(\d{1,3}))?")
+        Regex::new(r"(?i)[ST](\d{1,2})[\s._-]*E(\d{1,3})(?:(?:[\s._-]*E|-)(\d{1,3}))?")
             .expect("valid SxxExx regex")
     });
     let nxnn_re =
@@ -723,7 +723,69 @@ pub fn parse_release_info(input: &str) -> ReleaseInfo {
     let bracket_tag_re = BRACKET_TAG_RE
         .get_or_init(|| Regex::new(r"\[[^\]]*\]|\([^\)]*\)").expect("valid bracket tag regex"));
     let raw_title_slice = bracket_tag_re.replace_all(&work[..title_cutoff], " ");
-    let cleaned_title = clean_release_title(&raw_title_slice);
+    let mut cleaned_title = clean_release_title(&raw_title_slice);
+
+    // Inspect parent directory segments when a path like `Show Name/Season 4/12.mkv` was supplied.
+    if !raw.contains('\n') && (raw.contains('/') || raw.contains('\\')) {
+        static DIR_SEASON_RE: OnceLock<Regex> = OnceLock::new();
+        static LEADING_EP_NUM_RE: OnceLock<Regex> = OnceLock::new();
+        let dir_season_re = DIR_SEASON_RE.get_or_init(|| {
+            Regex::new(r"(?i)(?:^|[\s._\-\(\[])(?:Season|Temporada|Series|S|T)[\s._-]*(\d{1,2})(?:$|[\s._\-\)\]])")
+                .expect("valid dir season regex")
+        });
+        let leading_ep_re = LEADING_EP_NUM_RE.get_or_init(|| {
+            Regex::new(r"^(?:Episode|Ep\.?|E)?[\s._-]*(\d{1,3})(?:$|[\s._\-])")
+                .expect("valid leading ep regex")
+        });
+
+        let segments: Vec<&str> = raw
+            .split(['/', '\\'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segments.len() >= 2 {
+            let parent_dirs = &segments[..segments.len() - 1];
+            let mut dir_season: Option<u32> = None;
+            let mut dir_title_candidate: Option<String> = None;
+
+            for dir_seg in parent_dirs.iter().rev() {
+                let decoded_dir =
+                    percent_decode_path(dir_seg).unwrap_or_else(|| (*dir_seg).to_string());
+                if dir_season.is_none() {
+                    if let Some(caps) = dir_season_re.captures(&decoded_dir) {
+                        dir_season = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok());
+                    }
+                }
+                let stripped = strip_series_pack_noise(&decoded_dir);
+                if dir_title_candidate.is_none()
+                    && stripped.chars().any(|c| c.is_alphabetic())
+                    && !is_generic_folder_name(&stripped)
+                {
+                    dir_title_candidate = Some(stripped);
+                }
+            }
+
+            if season.is_none() {
+                if let Some(ds) = dir_season {
+                    season = Some(ds);
+                }
+            }
+            if episode.is_none() && season.is_some() {
+                if let Some(caps) = leading_ep_re.captures(work.trim()) {
+                    if let Some(ep_num) = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
+                        if (1..=999).contains(&ep_num) {
+                            episode = Some(ep_num);
+                        }
+                    }
+                }
+            }
+            if !cleaned_title.chars().any(|c| c.is_alphabetic()) {
+                if let Some(fallback_title) = dir_title_candidate {
+                    cleaned_title = fallback_title;
+                }
+            }
+        }
+    }
 
     ReleaseInfo {
         raw,
@@ -741,6 +803,37 @@ pub fn parse_release_info(input: &str) -> ReleaseInfo {
         imdb_id,
         is_anime,
     }
+}
+
+fn is_generic_folder_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "season"
+            | "seasons"
+            | "temporada"
+            | "temporadas"
+            | "series"
+            | "episodes"
+            | "extras"
+            | "specials"
+            | "videos"
+            | "movies"
+            | "downloads"
+            | "video"
+    )
+}
+
+fn strip_series_pack_noise(raw: &str) -> String {
+    static PACK_NOISE_RE: OnceLock<Regex> = OnceLock::new();
+    let re = PACK_NOISE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\b(?:Complete(?:\s+Series)?|Full\s+Series|Season\s*\d+(?:\s*[-–to]+\s*\d+)?|Temporada\s*\d+|S\d{1,2}(?:\s*[-–]\s*S?\d{1,2})?|T\d{1,2}(?:\s*[-–]\s*T?\d{1,2})?|Dublado|Legendado|Dual\s*Audio|Dual|PT[\s._-]*BR|Multi|2160p|1080p|720p|480p|4K|WEB[\s._-]*DL|WEBRip|Blu[\s._-]*Ray|HDTV|x264|x265|HEVC|H\.?264|H\.?265)\b).*$",
+        )
+        .expect("valid pack noise regex")
+    });
+    let trimmed = re.replace(raw, "");
+    clean_release_title(&trimmed)
 }
 
 fn is_release_delim(b: u8) -> bool {
@@ -1158,14 +1251,24 @@ impl CinemetaClient {
             }
         }
 
-        if info.title.trim().is_empty() {
+        let search_title = info.title.trim();
+        if search_title.is_empty() || !search_title.chars().any(|c| c.is_alphabetic()) {
             return Ok(None);
         }
 
-        let mut candidates = self.search_catalog(primary_type, &info.title).await?;
+        let mut candidates = self.search_catalog(primary_type, search_title).await?;
+        if candidates.is_empty() {
+            let cleaned = strip_series_pack_noise(search_title);
+            if !cleaned.is_empty()
+                && cleaned.chars().any(|c| c.is_alphabetic())
+                && !cleaned.eq_ignore_ascii_case(search_title)
+            {
+                candidates = self.search_catalog(primary_type, &cleaned).await?;
+            }
+        }
         if candidates.is_empty() && info.season.is_none() && info.episode.is_none() {
             candidates = self
-                .search_catalog(CinemetaMediaType::Series, &info.title)
+                .search_catalog(CinemetaMediaType::Series, search_title)
                 .await?;
         }
 
@@ -1471,5 +1574,23 @@ https://download.real-debrid.com/d/XYZ/Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.At
         assert_eq!(pack_info.season, Some(1));
         assert_eq!(pack_info.episode, Some(1));
         assert!(pack_info.title.contains("Game Of Thrones"));
+
+        let folder_ep = parse_release_info("Breaking Bad Complete/Season 4/12.mkv");
+        assert_eq!(folder_ep.title, "Breaking Bad");
+        assert_eq!(folder_ep.season, Some(4));
+        assert_eq!(folder_ep.episode, Some(12));
+
+        let pt_ep = parse_release_info("Game.of.Thrones.T04E12.1080p.Dublado.mkv");
+        assert_eq!(pt_ep.title, "Game of Thrones");
+        assert_eq!(pt_ep.season, Some(4));
+        assert_eq!(pt_ep.episode, Some(12));
+    }
+
+    #[tokio::test]
+    async fn cinemeta_ignores_numeric_only_file_index_hints() {
+        let client = CinemetaClient::with_base_url("http://127.0.0.1:9").unwrap();
+        let numeric = parse_release_info("64");
+        let resolved = client.resolve_imdb_id(&numeric).await.unwrap();
+        assert!(resolved.is_none());
     }
 }

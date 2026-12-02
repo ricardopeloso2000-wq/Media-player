@@ -35,8 +35,8 @@ pub use stremio::{
 pub use stremio_api::{
     StremioAddonDescriptor, StremioAddonManifest, StremioAddonQueryReport, StremioAddonResource,
     StremioAddonStream, StremioApiClient, StremioLibraryItem, StremioLibraryItemState,
-    StremioLocalServerClient, StremioSession, StremioTorrentFile, STREMIO_API_BASE_URL,
-    STREMIO_LOCAL_BASE_URL,
+    StremioLocalServerClient, StremioSession, StremioTorrentFile, StremioTorrentStats,
+    STREMIO_API_BASE_URL, STREMIO_LOCAL_BASE_URL,
 };
 pub use subtitles::{
     compute_opensubtitles_hash, compute_opensubtitles_hash_file,
