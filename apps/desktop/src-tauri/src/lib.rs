@@ -21,11 +21,99 @@ pub struct GlobalShortcutRegistry(pub std::sync::RwLock<(Shortcut, Shortcut)>);
 use tracing::{info, warn};
 
 use crate::player::{
-    handle_cli_args, handle_game_cursor_hotkey, reposition_inspector_if_open, resolve_shader_dir,
-    spawn_auth_prompt_forwarder, spawn_engine_event_loop, spawn_lazy_media_engine,
-    toggle_main_visibility, HostRpcBridge,
+    enumerate_tauri_monitors, handle_cli_args, handle_game_cursor_hotkey,
+    reposition_inspector_if_open, resolve_shader_dir, spawn_auth_prompt_forwarder,
+    spawn_engine_event_loop, spawn_lazy_media_engine, toggle_main_visibility, HostRpcBridge,
 };
-use crate::state::{AppState, InspectorChangedPayload, StartupTimer};
+use crate::state::{to_overlay_window_mode, AppState, InspectorChangedPayload, StartupTimer};
+
+/// Clamps persisted window bounds inside the best-matching monitor's work area (physical px).
+pub fn clamp_window_bounds_to_monitors(
+    bounds: media_intel::WindowBounds,
+    monitors: &[overlay_win32::MonitorWorkArea],
+) -> media_intel::WindowBounds {
+    let raw_w = i32::try_from(bounds.width).unwrap_or(480);
+    let raw_h = i32::try_from(bounds.height).unwrap_or(270);
+    if monitors.is_empty() {
+        return media_intel::WindowBounds {
+            x: bounds.x,
+            y: bounds.y,
+            width: bounds.width.max(200),
+            height: bounds.height.max(120),
+        };
+    }
+
+    let rect = overlay_win32::Rect::new(bounds.x, bounds.y, raw_w, raw_h);
+    let monitor = overlay_win32::select_target_monitor(rect, monitors)
+        .map(|(_, m)| m)
+        .unwrap_or(&monitors[0]);
+    let work = monitor.work_area;
+    let max_w = work.width.max(1);
+    let max_h = work.height.max(1);
+    let min_w = 200.min(max_w);
+    let min_h = 120.min(max_h);
+
+    let width = rect.width.clamp(min_w, max_w);
+    let height = rect.height.clamp(min_h, max_h);
+    let max_x = (work.right() - width).max(work.left());
+    let max_y = (work.bottom() - height).max(work.top());
+    let x = rect.x.clamp(work.left(), max_x);
+    let y = rect.y.clamp(work.top(), max_y);
+
+    media_intel::WindowBounds {
+        x,
+        y,
+        width: u32::try_from(width).unwrap_or(480),
+        height: u32::try_from(height).unwrap_or(270),
+    }
+}
+
+fn record_non_fullscreen_window_bounds(
+    window: &tauri::Window,
+    state: &AppState,
+    size_override: Option<tauri::PhysicalSize<u32>>,
+) {
+    if window.is_fullscreen().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let Ok(pos) = window.outer_position() else {
+        return;
+    };
+    if pos.x <= -30_000 || pos.y <= -30_000 {
+        return;
+    }
+    let size = match size_override {
+        Some(sz) => sz,
+        None => match window.inner_size() {
+            Ok(sz) => sz,
+            Err(_) => return,
+        },
+    };
+    if size.width < 200 || size.height < 120 {
+        return;
+    }
+    let bounds = media_intel::WindowBounds {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+    };
+    let changed = if let Ok(mut ov) = state.overlay.write() {
+        if matches!(ov.window_mode, mpv_bridge::WindowMode::Fullscreen) {
+            false
+        } else if ov.last_non_fullscreen_bounds != Some(bounds) {
+            ov.last_non_fullscreen_bounds = Some(bounds);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if changed {
+        state.mark_preferences_dirty();
+    }
+}
 
 /// Extracts the executable path from a Windows shell `open\command` string.
 pub fn extract_command_executable(reg_cmd: &str) -> &str {
@@ -209,6 +297,11 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 }
             }
             "quit" => {
+                if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                    if let Err(err) = state.save_preferences_now() {
+                        warn!(error = %err, "failed to flush user preferences on tray quit");
+                    }
+                }
                 app_handle.exit(0);
             }
             _ => {}
@@ -298,20 +391,6 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             let resource_dir = app.path().resource_dir().ok();
             let shader_dir = resolve_shader_dir(resource_dir.as_deref(), &app_data_dir);
 
-            let overlay_host = create_platform_overlay_host(app);
-            let wid = overlay_host.child_hwnd().map(|h| h as i64);
-            startup_timer.mark("t_overlay_host_ms");
-            let game_hook = create_platform_game_hook();
-
-            let engine: Arc<dyn mpv_bridge::MediaEngine> = spawn_lazy_media_engine(
-                wid,
-                resource_dir.as_deref(),
-                &app_data_dir,
-                &shader_dir,
-            );
-            let fallback_error = None;
-            startup_timer.mark("t_engine_ready_ms");
-
             let (profile_store, auth_store) = std::thread::scope(|s| {
                 let app_data_for_prof = &app_data_dir;
                 let profile_handle = s.spawn(move || {
@@ -340,7 +419,25 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             });
             startup_timer.mark("t_stores_ms");
 
+            let saved_prefs = profile_store.preferences().sanitized_for_restore();
             let saved_keybinds = profile_store.keybinds().clone();
+
+            let overlay_host = create_platform_overlay_host(app);
+            let wid = overlay_host.child_hwnd().map(|h| h as i64);
+            startup_timer.mark("t_overlay_host_ms");
+            let game_hook = create_platform_game_hook();
+
+            let engine: Arc<dyn mpv_bridge::MediaEngine> = spawn_lazy_media_engine(
+                wid,
+                resource_dir.as_deref(),
+                &app_data_dir,
+                &shader_dir,
+                saved_prefs.modifiers.clone(),
+                saved_prefs.buffer_preset,
+            );
+            let fallback_error = None;
+            startup_timer.mark("t_engine_ready_ms");
+
             let ytdlp_resource_dirs = resource_dir.iter().cloned().collect();
             let ytdlp = Arc::new(
                 YtDlpManager::new(&app_data_dir).with_resource_dirs(ytdlp_resource_dirs),
@@ -369,6 +466,74 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             startup_timer.mark("t_app_state_ms");
 
             app.manage(Arc::clone(&app_state));
+
+            // Restore persisted window geometry, mode, always-on-top, and opacity onto main + overlay_host.
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.set_fullscreen(false);
+                let _ = main_win.set_decorations(matches!(
+                    saved_prefs.window_mode,
+                    mpv_bridge::WindowMode::Standard
+                ));
+                let _ = main_win.set_always_on_top(saved_prefs.always_on_top);
+
+                if let Some(bounds) = saved_prefs.window_bounds {
+                    let monitors = enumerate_tauri_monitors(app.handle());
+                    let clamped = clamp_window_bounds_to_monitors(bounds, &monitors);
+                    if let Ok(mut ov) = app_state.overlay.write() {
+                        ov.last_non_fullscreen_bounds = Some(clamped);
+                    }
+                    // Position first so DPI changes on the target monitor precede physical sizing.
+                    let _ = main_win.set_position(tauri::Position::Physical(
+                        tauri::PhysicalPosition::new(clamped.x, clamped.y),
+                    ));
+                    let _ = main_win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                        clamped.width,
+                        clamped.height,
+                    )));
+                    let _ = main_win.set_position(tauri::Position::Physical(
+                        tauri::PhysicalPosition::new(clamped.x, clamped.y),
+                    ));
+                }
+
+                let (sync_w, sync_h) = main_win
+                    .inner_size()
+                    .map(|s| {
+                        (
+                            i32::try_from(s.width).unwrap_or(480),
+                            i32::try_from(s.height).unwrap_or(270),
+                        )
+                    })
+                    .unwrap_or((480, 270));
+                if let Ok(mut host) = app_state.overlay_host.lock() {
+                    let _ = host.set_window_mode(to_overlay_window_mode(saved_prefs.window_mode));
+                    let _ = host.set_always_on_top(saved_prefs.always_on_top);
+                    let _ = host.set_opacity(saved_prefs.opacity as f32);
+                    let _ = host.sync_bounds(sync_w, sync_h);
+                }
+            }
+
+            // Spawn debounced (~400ms) async preference persistence loop.
+            {
+                let mut prefs_save_rx = app_state.subscribe_prefs_save();
+                let prefs_save_state = Arc::clone(&app_state);
+                tauri::async_runtime::spawn(async move {
+                    while prefs_save_rx.changed().await.is_ok() {
+                        loop {
+                            tokio::select! {
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => break,
+                                res = prefs_save_rx.changed() => {
+                                    if res.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        if let Err(err) = prefs_save_state.save_preferences_async().await {
+                            warn!(error = %err, "failed to persist debounced user preferences");
+                        }
+                    }
+                });
+            }
 
             let initial_excluded = app_state
                 .overlay
@@ -501,9 +666,33 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
                             }
                             reposition_inspector_if_open(window.app_handle(), state.inner());
                             web_player::sync_web_player_bounds(window.app_handle(), state.inner());
+                            record_non_fullscreen_window_bounds(
+                                window,
+                                state.inner(),
+                                Some(*size),
+                            );
                         }
                     }
-                    WindowEvent::Moved(_) | WindowEvent::Focused(true) => {
+                    WindowEvent::Moved(_) => {
+                        if let Some(state) = window.app_handle().try_state::<Arc<AppState>>() {
+                            let (w, h) = window
+                                .outer_size()
+                                .map(|s| {
+                                    (
+                                        i32::try_from(s.width).unwrap_or(480),
+                                        i32::try_from(s.height).unwrap_or(270),
+                                    )
+                                })
+                                .unwrap_or((480, 270));
+                            if let Ok(mut host) = state.overlay_host.lock() {
+                                let _ = host.sync_bounds(w, h);
+                            }
+                            reposition_inspector_if_open(window.app_handle(), state.inner());
+                            web_player::sync_web_player_bounds(window.app_handle(), state.inner());
+                            record_non_fullscreen_window_bounds(window, state.inner(), None);
+                        }
+                    }
+                    WindowEvent::Focused(true) => {
                         if let Some(state) = window.app_handle().try_state::<Arc<AppState>>() {
                             let (w, h) = window
                                 .outer_size()
@@ -522,6 +711,11 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
                         }
                     }
                     WindowEvent::CloseRequested { .. } => {
+                        if let Some(state) = window.app_handle().try_state::<Arc<AppState>>() {
+                            if let Err(err) = state.save_preferences_now() {
+                                warn!(error = %err, "failed to flush user preferences on close");
+                            }
+                        }
                         if let Some(inspector) = window.app_handle().get_webview_window("inspector")
                         {
                             let _ = inspector.destroy();
@@ -555,6 +749,7 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_playback_state,
+            commands::get_user_preferences,
             commands::mark_ui_ready,
             commands::open_media,
             commands::close_media,
@@ -568,6 +763,8 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             commands::set_opacity,
             commands::set_always_on_top,
             commands::set_hold_boost,
+            commands::set_hold_boost_multiplier,
+            commands::set_buffer_preset,
             commands::auto_blackbar_crop,
             commands::select_track,
             commands::add_subtitle,
@@ -1351,5 +1548,337 @@ mod tests {
             "expected both video & audio tracks loaded, got {:?}",
             final_state.tracks
         );
+    }
+
+    #[test]
+    fn skip_preferences_default_disables_auto_skip_and_converts_cleanly() {
+        let defaults = crate::state::SkipPreferences::default();
+        assert!(!defaults.auto_skip_enabled);
+        assert!(defaults.sponsor_block_enabled);
+        assert!(defaults.ani_skip_enabled);
+        assert!(!defaults.chapter_auto_skip_enabled);
+
+        let persisted: media_intel::PersistedSkipPreferences = defaults.clone().into();
+        assert!(!persisted.auto_skip_enabled);
+        assert_eq!(persisted, media_intel::PersistedSkipPreferences::default());
+
+        let roundtrip: crate::state::SkipPreferences = persisted.into();
+        assert_eq!(roundtrip, defaults);
+
+        // Omitting autoSkipEnabled in JSON falls back to false.
+        let legacy_json = r#"{"sponsorBlockEnabled":true,"aniSkipEnabled":false,"chapterAutoSkipEnabled":true,"autoSkipCategories":["sponsor"]}"#;
+        let decoded: crate::state::SkipPreferences =
+            serde_json::from_str(legacy_json).expect("decode SkipPreferences");
+        assert!(!decoded.auto_skip_enabled);
+        assert!(!decoded.ani_skip_enabled);
+        assert!(decoded.chapter_auto_skip_enabled);
+    }
+
+    #[tokio::test]
+    async fn user_preferences_startup_restore_and_sanitization_populates_app_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "floatplay_prefs_restore_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store_path = media_intel::store_path_in_app_data(&dir);
+
+        {
+            let mut store = ProfileStore::load_or_init(&store_path).unwrap();
+            let modifiers = mpv_bridge::VideoModifiers {
+                speed: 1.75,
+                zoom: 2.0,                   // transient -> cleared on restore
+                pan_x: 0.75,                 // transient -> cleared on restore
+                crop: Some(mpv_bridge::CropSetting::Auto), // transient -> cleared on restore
+                rotate_deg: 90.0,            // transient -> cleared on restore
+                flip_h: true,                // transient -> cleared on restore
+                ..mpv_bridge::VideoModifiers::default()
+            };
+
+            store.set_preferences(media_intel::UserPreferences {
+                window_bounds: Some(media_intel::WindowBounds {
+                    x: 120,
+                    y: 90,
+                    width: 800,
+                    height: 450,
+                }),
+                window_mode: WindowMode::Fullscreen, // transient -> Overlay
+                always_on_top: false,
+                opacity: 0.02, // below OPACITY_MIN -> clamped
+                modifiers,
+                hold_boost_multiplier: 12.0, // above HOLD_BOOST_MAX -> clamped
+                skip_prefs: media_intel::PersistedSkipPreferences {
+                    sponsor_block_enabled: false,
+                    ani_skip_enabled: true,
+                    chapter_auto_skip_enabled: true,
+                    auto_skip_enabled: true,
+                    auto_skip_categories: vec![mpv_bridge::SkipSegmentCategory::Op],
+                },
+                buffer_preset: mpv_bridge::BufferPreset::LowInternet,
+            });
+            store.save().unwrap();
+        }
+
+        let store = ProfileStore::load_or_init(&store_path).unwrap();
+        let saved_prefs = store.preferences().sanitized_for_restore();
+        assert_eq!(saved_prefs.window_mode, WindowMode::Overlay);
+        assert!((saved_prefs.opacity - mpv_bridge::OPACITY_MIN).abs() < 1e-6);
+        assert!(
+            (saved_prefs.hold_boost_multiplier - media_intel::profiles::HOLD_BOOST_MAX).abs()
+                < 1e-6
+        );
+        assert!(saved_prefs.modifiers.zoom.abs() < 1e-6);
+        assert!(saved_prefs.modifiers.crop.is_none());
+        assert!(!saved_prefs.modifiers.flip_h);
+
+        let engine: Arc<dyn MediaEngine> = Arc::new(
+            MockMpvEngine::new()
+                .with_initial_modifiers(saved_prefs.modifiers.clone())
+                .with_buffer_preset(saved_prefs.buffer_preset),
+        );
+        let state = Arc::new(
+            AppState::new(
+                engine,
+                dir.clone(),
+                dir.join("shaders"),
+                Box::new(NoopOverlayHost::default()),
+                Box::new(MockGameHookBackend::new(Vec::new(), Vec::new())),
+                store,
+                OriginAuthStore::in_memory(AuthConfig::default()),
+                Arc::new(YtDlpManager::system_only()),
+                None,
+            )
+            .expect("AppState::new"),
+        );
+
+        let dto = state.user_preferences_dto();
+        assert!(!dto.always_on_top);
+        assert!(
+            (dto.hold_boost_multiplier - media_intel::profiles::HOLD_BOOST_MAX).abs() < 1e-6
+        );
+        assert_eq!(dto.buffer_preset, mpv_bridge::BufferPreset::LowInternet);
+        assert!(dto.skip_prefs.auto_skip_enabled);
+        assert!(!dto.skip_prefs.sponsor_block_enabled);
+
+        let playback = state.compose_playback_state().await;
+        assert_eq!(playback.window_mode, WindowMode::Overlay);
+        assert!((playback.opacity - mpv_bridge::OPACITY_MIN).abs() < 1e-6);
+        assert!((playback.modifiers.speed - 1.75).abs() < 1e-6);
+        assert!(playback.modifiers.zoom.abs() < 1e-6);
+
+        {
+            let skipper = state.silence_skipper.lock().unwrap();
+            assert!((skipper.base_speed() - 1.75).abs() < 1e-6);
+            assert!(
+                (skipper.hold_boost_multiplier() - media_intel::profiles::HOLD_BOOST_MAX).abs()
+                    < 1e-6
+            );
+        }
+
+        // Verify monitor clamping clamps off-screen bounds safely inside work area.
+        let monitor = overlay_win32::MonitorWorkArea::default_primary();
+        let clamped = super::clamp_window_bounds_to_monitors(
+            media_intel::WindowBounds {
+                x: -500,
+                y: 2500,
+                width: 3000,
+                height: 2000,
+            },
+            &[monitor],
+        );
+        assert_eq!(clamped.x, 0);
+        assert_eq!(clamped.y, 0);
+        assert_eq!(clamped.width, 1920);
+        assert_eq!(clamped.height, 1040);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_stream_open_suppresses_resume_and_clears_start_time() {
+        let state = test_app_state(Vec::new(), Vec::new(), None);
+        let live_url = "https://cdn.example.com/live/channel.m3u8";
+        let media_key = media_intel::compute_media_key(None, None, None, live_url);
+        {
+            let mut store = state.profile_store.lock().await;
+            store.upsert_resume(media_intel::ResumeEntry {
+                media_key,
+                url: live_url.to_string(),
+                title: Some("Live Stream".to_string()),
+                imdb_id: None,
+                season: None,
+                episode: None,
+                time_pos_sec: 140.0,
+                duration_sec: 600.0,
+                updated_at: String::new(),
+            });
+        }
+
+        let res = open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: live_url.to_string(),
+                title: Some("Live Channel".to_string()),
+                start_time_sec: Some(42.0),
+                is_live: true,
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("live open_media_unified");
+
+        assert!(res.is_live);
+        assert!(!res.loading);
+        assert!((res.time_pos_sec - 0.0).abs() < 1e-6);
+        assert_eq!(res.media.as_ref().and_then(|m| m.start_time_sec), None);
+
+        // HostRpcBridge::open_ytdlp_media must also propagate resolved.is_live and drop start_time_sec.
+        let bridge = HostRpcBridge::new(Arc::clone(&state), None);
+        bridge
+            .open_ytdlp_media(
+                OpenMediaPayload {
+                    url: "https://www.twitch.tv/demo".to_string(),
+                    start_time_sec: Some(88.0),
+                    ..Default::default()
+                },
+                local_rpc::YtDlpMediaInfo {
+                    video_url: "https://video-weaver.example.com/live.m3u8".to_string(),
+                    audio_url: None,
+                    http_headers: Default::default(),
+                    chapters: Vec::new(),
+                    subtitles: Vec::new(),
+                    youtube_id: None,
+                    title: Some("Twitch Live".to_string()),
+                    duration_sec: None,
+                    webpage_url: Some("https://www.twitch.tv/demo".to_string()),
+                    extractor_key: Some("TwitchStream".to_string()),
+                    is_live: true,
+                },
+            )
+            .await
+            .expect("open_ytdlp_media live");
+
+        let after = bridge.state().await.unwrap();
+        assert!(after.is_live);
+        assert!((after.time_pos_sec - 0.0).abs() < 1e-6);
+        assert_eq!(after.media.as_ref().and_then(|m| m.start_time_sec), None);
+
+        // Also verify merge_host_fields exposes loading=true and placeholder media when loading_media_label is set.
+        if let Ok(mut ov) = state.overlay.write() {
+            ov.loading_media_label = Some("Loading Live Channel".to_string());
+        }
+        let loading_state = state.merge_host_fields(mpv_bridge::PlaybackState::default());
+        assert!(loading_state.loading);
+        assert_eq!(
+            loading_state.media.as_ref().and_then(|m| m.title.as_deref()),
+            Some("Loading Live Channel")
+        );
+    }
+
+    #[tokio::test]
+    async fn set_buffer_preset_updates_engine_and_persists_preferences() {
+        let dir = std::env::temp_dir().join(format!(
+            "floatplay_buffer_preset_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store_path = media_intel::store_path_in_app_data(&dir);
+        let store = ProfileStore::load_or_init(&store_path).unwrap();
+
+        let state = Arc::new(
+            AppState::new(
+                Arc::new(MockMpvEngine::new()),
+                dir.clone(),
+                dir.join("shaders"),
+                Box::new(NoopOverlayHost::default()),
+                Box::new(MockGameHookBackend::new(Vec::new(), Vec::new())),
+                store,
+                OriginAuthStore::in_memory(AuthConfig::default()),
+                Arc::new(YtDlpManager::system_only()),
+                None,
+            )
+            .expect("AppState::new"),
+        );
+
+        let prefs_rx = state.subscribe_prefs_save();
+
+        crate::player::apply_buffer_preset(None, &state, mpv_bridge::BufferPreset::FastStart)
+            .await
+            .expect("apply FastStart");
+        assert_eq!(
+            state.user_preferences_dto().buffer_preset,
+            mpv_bridge::BufferPreset::FastStart
+        );
+        assert!(prefs_rx.has_changed().unwrap());
+
+        crate::player::apply_buffer_preset(None, &state, mpv_bridge::BufferPreset::LowInternet)
+            .await
+            .expect("apply LowInternet");
+        assert_eq!(
+            state.snapshot_user_preferences().buffer_preset,
+            mpv_bridge::BufferPreset::LowInternet
+        );
+
+        state.save_preferences_now().expect("flush preferences");
+        let reloaded = ProfileStore::load_or_init(&store_path).unwrap();
+        assert_eq!(
+            reloaded.preferences().buffer_preset,
+            mpv_bridge::BufferPreset::LowInternet
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_skip_is_gated_behind_auto_skip_enabled_and_dtos_match_ipc() {
+        let state = test_app_state(Vec::new(), Vec::new(), None);
+        {
+            let mut tracker = state.segment_tracker.lock().unwrap();
+            tracker.reset(vec![mpv_bridge::SkipSegment {
+                id: "sb:seg1".to_string(),
+                start_sec: 10.0,
+                end_sec: 25.0,
+                category: mpv_bridge::SkipSegmentCategory::Sponsor,
+                source: mpv_bridge::SkipSegmentSource::Sponsorblock,
+                label: Some("Sponsor".to_string()),
+                auto_skip: Some(true),
+                action_type: Some(mpv_bridge::SkipSegmentActionType::Skip),
+            }]);
+        }
+
+        // Default auto_skip_enabled == false must suppress automatic seeking.
+        assert!(crate::player::evaluate_auto_skip_if_enabled(&state, 12.0).is_none());
+
+        // Enabling auto_skip_enabled triggers the segment skip once.
+        let mut prefs = state.user_preferences_dto().skip_prefs;
+        prefs.auto_skip_enabled = true;
+        crate::player::apply_skip_preferences(None, &state, prefs);
+        let action = crate::player::evaluate_auto_skip_if_enabled(&state, 12.0)
+            .expect("auto skip should trigger when enabled");
+        assert!((action.seek_to_sec - 25.0).abs() < 1e-6);
+
+        // Hold-to-boost multiplier clamps and updates runtime state + skipper.
+        let clamped = crate::player::apply_hold_boost_multiplier(None, &state, 3.25)
+            .await
+            .expect("apply_hold_boost_multiplier");
+        assert!((clamped - 3.25).abs() < 1e-6);
+        assert!((state.user_preferences_dto().hold_boost_multiplier - 3.25).abs() < 1e-6);
+
+        let tp = serde_json::to_value(crate::state::TimePosEventPayload {
+            time_pos_sec: 15.0,
+            duration_sec: Some(120.0),
+            buffered_sec: Some(64.5),
+        })
+        .unwrap();
+        assert_eq!(tp["timePosSec"], 15.0);
+        assert_eq!(tp["durationSec"], 120.0);
+        assert_eq!(tp["bufferedSec"], 64.5);
     }
 }

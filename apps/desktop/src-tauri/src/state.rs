@@ -5,29 +5,39 @@ use std::time::Instant;
 use local_rpc::{OriginAuthStore, RpcEvent, RpcServerHandle, YtDlpManager};
 use media_intel::{
     compute_media_key, AniSkipClient, Bookmark, CinemetaClient, OpenSubtitlesRestClient,
-    OpenSubtitlesRestConfig, ProfileStore, SegmentSkipTracker, SilenceSkipper, SponsorBlockClient,
-    StremioAddonStream, StremioApiClient, StremioLocalServerClient, StremioOpenSubtitlesClient,
-    TraktClient, TraktConfig, TraktToken,
+    OpenSubtitlesRestConfig, PersistedSkipPreferences, ProfileStore, SegmentSkipTracker,
+    SilenceSkipper, SponsorBlockClient, StremioAddonStream, StremioApiClient,
+    StremioLocalServerClient, StremioOpenSubtitlesClient, TraktClient, TraktConfig, TraktToken,
+    UserPreferences, WindowBounds, DEFAULT_HOLD_BOOST_MULTIPLIER,
 };
 use mpv_bridge::{
-    AbLoopState, GameProcessInfo, GraphicsApi as MpvGraphicsApi, MediaEngine, OpenMediaPayload,
-    PlaybackBackend, PlaybackState, SilenceSkipConfig, SkipSegment, SkipSegmentCategory,
-    WindowMode,
+    AbLoopState, BufferPreset, GameProcessInfo, GraphicsApi as MpvGraphicsApi, MediaEngine,
+    OpenMediaPayload, PlaybackBackend, PlaybackState, SkipSegment, SkipSegmentCategory,
+    VideoModifiers, WindowMode,
 };
 use overlay_win32::{
     GameCandidate, GameHookBackend, GameHookConfig, GraphicsApi as OverlayGraphicsApi,
     NoopOverlayHost, OverlayHost, WindowMode as OverlayWindowMode,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
+
+fn default_true() -> bool {
+    true
+}
 
 /// Frontend-synchronized skip preferences matching `SkipPreferences` in `apps/desktop/src/lib/ipc.ts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkipPreferences {
+    #[serde(default = "default_true")]
     pub sponsor_block_enabled: bool,
+    #[serde(default = "default_true")]
     pub ani_skip_enabled: bool,
+    #[serde(default)]
     pub chapter_auto_skip_enabled: bool,
+    #[serde(default)]
+    pub auto_skip_enabled: bool,
     pub auto_skip_categories: Vec<SkipSegmentCategory>,
 }
 
@@ -37,6 +47,7 @@ impl Default for SkipPreferences {
             sponsor_block_enabled: true,
             ani_skip_enabled: true,
             chapter_auto_skip_enabled: false,
+            auto_skip_enabled: false,
             auto_skip_categories: vec![
                 SkipSegmentCategory::Sponsor,
                 SkipSegmentCategory::Op,
@@ -44,6 +55,52 @@ impl Default for SkipPreferences {
             ],
         }
     }
+}
+
+impl From<&PersistedSkipPreferences> for SkipPreferences {
+    fn from(prefs: &PersistedSkipPreferences) -> Self {
+        Self {
+            sponsor_block_enabled: prefs.sponsor_block_enabled,
+            ani_skip_enabled: prefs.ani_skip_enabled,
+            chapter_auto_skip_enabled: prefs.chapter_auto_skip_enabled,
+            auto_skip_enabled: prefs.auto_skip_enabled,
+            auto_skip_categories: prefs.auto_skip_categories.clone(),
+        }
+    }
+}
+
+impl From<PersistedSkipPreferences> for SkipPreferences {
+    fn from(prefs: PersistedSkipPreferences) -> Self {
+        Self::from(&prefs)
+    }
+}
+
+impl From<&SkipPreferences> for PersistedSkipPreferences {
+    fn from(prefs: &SkipPreferences) -> Self {
+        Self {
+            sponsor_block_enabled: prefs.sponsor_block_enabled,
+            ani_skip_enabled: prefs.ani_skip_enabled,
+            chapter_auto_skip_enabled: prefs.chapter_auto_skip_enabled,
+            auto_skip_enabled: prefs.auto_skip_enabled,
+            auto_skip_categories: prefs.auto_skip_categories.clone(),
+        }
+    }
+}
+
+impl From<SkipPreferences> for PersistedSkipPreferences {
+    fn from(prefs: SkipPreferences) -> Self {
+        Self::from(&prefs)
+    }
+}
+
+/// Frontend-synchronized user preferences DTO matching `UserPreferencesDto` in `apps/desktop/src/lib/ipc.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserPreferencesDto {
+    pub always_on_top: bool,
+    pub hold_boost_multiplier: f64,
+    pub skip_prefs: SkipPreferences,
+    pub buffer_preset: BufferPreset,
 }
 
 /// Payload emitted on `floatplay://auth-required`.
@@ -71,6 +128,8 @@ pub struct TimePosEventPayload {
     pub time_pos_sec: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buffered_sec: Option<f64>,
 }
 
 /// Payload emitted on `floatplay://inspector-changed`.
@@ -181,6 +240,12 @@ pub struct OverlayRuntimeState {
     pub window_mode: WindowMode,
     pub opacity: f64,
     pub always_on_top: bool,
+    pub hold_boost_multiplier: f64,
+    pub buffer_preset: BufferPreset,
+    pub modifiers: VideoModifiers,
+    pub loading_media_label: Option<String>,
+    pub active_media_is_live: bool,
+    pub last_non_fullscreen_bounds: Option<WindowBounds>,
     pub inspector_open: bool,
     pub inspector_tab: String,
     pub ab_loop: AbLoopState,
@@ -204,6 +269,12 @@ impl Default for OverlayRuntimeState {
             window_mode: WindowMode::Overlay,
             opacity: 1.0,
             always_on_top: true,
+            hold_boost_multiplier: DEFAULT_HOLD_BOOST_MULTIPLIER,
+            buffer_preset: BufferPreset::default(),
+            modifiers: VideoModifiers::default(),
+            loading_media_label: None,
+            active_media_is_live: false,
+            last_non_fullscreen_bounds: None,
             inspector_open: false,
             inspector_tab: "speed".to_string(),
             ab_loop: AbLoopState::default(),
@@ -326,6 +397,7 @@ pub struct AppState {
     pub aniskip: AniSkipClient,
     pub cinemeta: CinemetaClient,
     pub overlay: RwLock<OverlayRuntimeState>,
+    pub prefs_save_tx: watch::Sender<u64>,
     pub rpc_events_tx: broadcast::Sender<RpcEvent>,
     pub rpc_server: AsyncMutex<Option<RpcServerHandle>>,
     pub last_resume_saved_sec: Mutex<f64>,
@@ -375,9 +447,14 @@ impl AppState {
         let aniskip = AniSkipClient::with_client(http_client.clone());
         let cinemeta = CinemetaClient::with_client(http_client.clone());
 
-        let skip_prefs = SkipPreferences::default();
+        let saved_prefs = profile_store.preferences().sanitized_for_restore();
+        let skip_prefs = SkipPreferences::from(&saved_prefs.skip_prefs);
         let mut tracker = SegmentSkipTracker::default();
         tracker.set_auto_skip_categories(skip_prefs.auto_skip_categories.iter().copied());
+
+        let mut silence_skipper = SilenceSkipper::new(saved_prefs.modifiers.silence_skip);
+        silence_skipper.set_base_speed(saved_prefs.modifiers.speed);
+        silence_skipper.set_hold_boost_multiplier(saved_prefs.hold_boost_multiplier);
 
         let mut dll_search_paths = vec![app_data_dir.join("bin")];
         if let Ok(exe) = std::env::current_exe() {
@@ -388,10 +465,18 @@ impl AppState {
         }
 
         let overlay = OverlayRuntimeState {
+            window_mode: saved_prefs.window_mode,
+            opacity: saved_prefs.opacity,
+            always_on_top: saved_prefs.always_on_top,
+            hold_boost_multiplier: saved_prefs.hold_boost_multiplier,
+            buffer_preset: saved_prefs.buffer_preset,
+            modifiers: saved_prefs.modifiers.clone(),
+            last_non_fullscreen_bounds: saved_prefs.window_bounds,
             fallback_error,
             exclude_from_capture: profile_store.exclude_from_capture(),
             ..OverlayRuntimeState::default()
         };
+        let (prefs_save_tx, _) = watch::channel(0u64);
 
         Ok(Self {
             engine,
@@ -405,7 +490,7 @@ impl AppState {
                 dll_search_paths,
                 ..GameHookConfig::default()
             },
-            silence_skipper: Mutex::new(SilenceSkipper::new(SilenceSkipConfig::default())),
+            silence_skipper: Mutex::new(silence_skipper),
             segment_tracker: Mutex::new(tracker),
             skip_prefs: RwLock::new(skip_prefs),
             profile_store: AsyncMutex::new(profile_store),
@@ -422,6 +507,7 @@ impl AppState {
             aniskip,
             cinemeta,
             overlay: RwLock::new(overlay),
+            prefs_save_tx,
             rpc_events_tx,
             rpc_server: AsyncMutex::new(None),
             last_resume_saved_sec: Mutex::new(0.0),
@@ -451,6 +537,16 @@ impl AppState {
             state.playback_backend = ov.playback_backend;
             state.exclude_from_capture = ov.exclude_from_capture;
             state.screen_share_mode = ov.screen_share_mode;
+            if let Some(ref label) = ov.loading_media_label {
+                state.loading = true;
+                if state.media.is_none() {
+                    state.media = Some(OpenMediaPayload {
+                        url: label.clone(),
+                        title: Some(label.clone()),
+                        ..Default::default()
+                    });
+                }
+            }
             if ov.playback_backend == PlaybackBackend::Webview {
                 state.idle = false;
                 if let Some(ref web_payload) = ov.web_player_payload {
@@ -465,6 +561,95 @@ impl AppState {
             state.skip_segments = tracker.segments().to_vec();
         }
         state
+    }
+
+    /// Subscribes to debounced preference save notifications.
+    pub fn subscribe_prefs_save(&self) -> watch::Receiver<u64> {
+        self.prefs_save_tx.subscribe()
+    }
+
+    /// Captures a consistent snapshot of persistent user preferences from runtime state.
+    pub fn snapshot_user_preferences(&self) -> UserPreferences {
+        let skip_prefs = self
+            .skip_prefs
+            .read()
+            .map(|s| PersistedSkipPreferences::from(&*s))
+            .unwrap_or_default();
+
+        if let Ok(ov) = self.overlay.read() {
+            UserPreferences {
+                window_bounds: ov.last_non_fullscreen_bounds,
+                window_mode: ov.window_mode,
+                always_on_top: ov.always_on_top,
+                opacity: ov.opacity,
+                modifiers: ov.modifiers.clone(),
+                hold_boost_multiplier: ov.hold_boost_multiplier,
+                skip_prefs,
+                buffer_preset: ov.buffer_preset,
+            }
+        } else {
+            UserPreferences {
+                skip_prefs,
+                ..UserPreferences::default()
+            }
+        }
+    }
+
+    /// Builds the frontend [`UserPreferencesDto`] from current runtime state.
+    pub fn user_preferences_dto(&self) -> UserPreferencesDto {
+        let (always_on_top, hold_boost_multiplier, buffer_preset) = self
+            .overlay
+            .read()
+            .map(|ov| (ov.always_on_top, ov.hold_boost_multiplier, ov.buffer_preset))
+            .unwrap_or((true, DEFAULT_HOLD_BOOST_MULTIPLIER, BufferPreset::Balanced));
+        let skip_prefs = self
+            .skip_prefs
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        UserPreferencesDto {
+            always_on_top,
+            hold_boost_multiplier,
+            skip_prefs,
+            buffer_preset,
+        }
+    }
+
+    /// Marks user preferences dirty so the background persistence loop writes them after debounce.
+    pub fn mark_preferences_dirty(&self) {
+        self.prefs_save_tx.send_modify(|seq| {
+            *seq = seq.wrapping_add(1);
+        });
+    }
+
+    /// Asynchronously persists the latest [`UserPreferences`] snapshot via `profile_store`.
+    pub async fn save_preferences_async(&self) -> anyhow::Result<()> {
+        let prefs = self.snapshot_user_preferences();
+        let (save_path, save_bytes) = {
+            let mut store = self.profile_store.lock().await;
+            store.set_preferences(prefs);
+            store.prepare_save_bytes()?
+        };
+        media_intel::write_snapshot_bytes_async(save_path, save_bytes).await?;
+        Ok(())
+    }
+
+    /// Synchronously flushes the latest [`UserPreferences`] snapshot to disk.
+    pub fn save_preferences_now(&self) -> anyhow::Result<()> {
+        let prefs = self.snapshot_user_preferences();
+        let mut store = match self.profile_store.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    tokio::task::block_in_place(|| handle.block_on(self.profile_store.lock()))
+                } else {
+                    self.profile_store.blocking_lock()
+                }
+            }
+        };
+        store.set_preferences(prefs);
+        store.save()?;
+        Ok(())
     }
 
     /// Computes canonical `mediaKey` for the currently loaded media, if any.

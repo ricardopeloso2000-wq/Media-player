@@ -10,6 +10,7 @@ use local_rpc::{
     validate_open_media_payload, CliTarget, LocalRpcError, ParsedFloatPlayUri, PlayerControlBridge,
     RpcEvent, YtDlpMediaInfo,
 };
+use media_intel::profiles::{HOLD_BOOST_MAX, HOLD_BOOST_MIN};
 use media_intel::{
     chapters_to_skip_segments, compute_media_key, compute_opensubtitles_hash_file,
     compute_opensubtitles_hash_http, extract_domain_from_url, merge_and_sort_segments,
@@ -18,9 +19,9 @@ use media_intel::{
     StremioLibraryItem, StremioLibraryItemState, StremioSubtitleQuery, StremioTorrentFile,
 };
 use mpv_bridge::{
-    ChapterInfo, EngineEvent, FrameStepDirection, LazyMpvEngine, LibMpvConfig, OpenMediaPayload,
-    PartialVideoModifiers, PlaybackBackend, PlaybackState, SubtitleInput, TrackType,
-    VideoModifiers, WindowMode, OPACITY_MAX, OPACITY_MIN,
+    BufferPreset, ChapterInfo, EngineEvent, FrameStepDirection, LazyMpvEngine, LibMpvConfig,
+    OpenMediaPayload, PartialVideoModifiers, PlaybackBackend, PlaybackState, SkipSegment,
+    SubtitleInput, TrackType, VideoModifiers, WindowMode, OPACITY_MAX, OPACITY_MIN,
 };
 use overlay_win32::{compute_inspector_bounds, MonitorWorkArea, Rect, SnapConfig};
 use tauri::{
@@ -32,7 +33,8 @@ use tracing::{debug, info, warn};
 
 use crate::state::{
     to_overlay_window_mode, AppState, InspectorChangedPayload, RpcAuthPromptPayload,
-    SkipUndoToastPayload, StremioEpisodeItemDto, StremioSeriesContextDto, TimePosEventPayload,
+    SkipPreferences, SkipUndoToastPayload, StremioEpisodeItemDto, StremioSeriesContextDto,
+    TimePosEventPayload,
 };
 
 /// Resolves the GLSL shader directory across installed bundle resources, exe dir, app data, and dev paths.
@@ -71,6 +73,8 @@ pub fn spawn_lazy_media_engine(
     resource_dir: Option<&Path>,
     app_data_dir: &Path,
     shader_dir: &Path,
+    initial_modifiers: VideoModifiers,
+    buffer_preset: BufferPreset,
 ) -> Arc<LazyMpvEngine> {
     let mut search_dirs = Vec::new();
     if let Some(res) = resource_dir {
@@ -89,6 +93,8 @@ pub fn spawn_lazy_media_engine(
         wid,
         shader_dir: shader_dir.to_path_buf(),
         search_dirs,
+        initial_modifiers,
+        buffer_preset,
         ..LibMpvConfig::default()
     };
     LazyMpvEngine::spawn_warmup(cfg, shader_dir.to_path_buf())
@@ -102,6 +108,14 @@ pub async fn emit_state_and_rpc(app: Option<&AppHandle>, state: &Arc<AppState>) 
         let _ = app_handle.emit("floatplay://state", &snapshot);
     }
     state.broadcast_rpc(RpcEvent::State { state: snapshot });
+}
+
+/// Emits the current [`UserPreferencesDto`] to all Tauri windows (`floatplay://prefs-changed`).
+pub fn emit_prefs_changed(app: Option<&AppHandle>, state: &Arc<AppState>) {
+    if let Some(app_handle) = app {
+        let dto = state.user_preferences_dto();
+        let _ = app_handle.emit("floatplay://prefs-changed", &dto);
+    }
 }
 
 /// Emits active media bookmarks to all Tauri windows (`floatplay://bookmarks-changed`).
@@ -141,6 +155,8 @@ pub async fn open_media_unified(
             ov.web_player_payload = Some(payload.clone());
             ov.ab_loop = Default::default();
             ov.last_error = None;
+            ov.loading_media_label = None;
+            ov.active_media_is_live = payload.is_live;
             ov.active_youtube_id = None;
         }
         if let Ok(mut tracker) = state.segment_tracker.lock() {
@@ -183,6 +199,19 @@ pub async fn open_media_unified(
         }
     }
 
+    let loading_label = payload
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| payload.url.clone());
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.loading_media_label = Some(loading_label);
+        ov.last_error = None;
+    }
+    emit_state_and_rpc(app, state).await;
+
     let mut yt_id = youtube_id_hint.or_else(|| extract_youtube_id_from_url(&payload.url));
     let mut chapters = preloaded_chapters;
 
@@ -205,6 +234,7 @@ pub async fn open_media_unified(
                 let orig_imdb = payload.imdb_id.clone();
                 let orig_season = payload.season;
                 let orig_episode = payload.episode;
+                let orig_is_live = payload.is_live;
 
                 payload = resolved.to_open_media_payload(
                     payload.headers.as_ref(),
@@ -222,11 +252,16 @@ pub async fn open_media_unified(
                 payload.imdb_id = orig_imdb;
                 payload.season = orig_season;
                 payload.episode = orig_episode;
+                payload.is_live = resolved.is_live || orig_is_live;
+                if payload.is_live {
+                    payload.start_time_sec = None;
+                }
             }
             Err(err) => {
                 let msg = format!("yt-dlp extraction failed for {}: {err}", payload.url);
                 warn!(url = %payload.url, error = %err, "yt-dlp extraction failed");
                 if let Ok(mut ov) = state.overlay.write() {
+                    ov.loading_media_label = None;
                     ov.last_error = Some(msg.clone());
                 }
                 emit_state_and_rpc(app, state).await;
@@ -235,13 +270,17 @@ pub async fn open_media_unified(
         }
     }
 
+    if payload.is_live {
+        payload.start_time_sec = None;
+    }
+
     let ytdlp_ms = ytdlp_started.elapsed().as_millis();
     let explicit_start_time_provided = payload.start_time_sec.is_some();
 
     // Sync previous Stremio playback progress in the background without blocking media open.
     let prev_state = state.engine.state().await;
     if let Some(ref prev_media) = prev_state.media {
-        if prev_state.time_pos_sec > 5.0 {
+        if !prev_state.is_live && prev_state.time_pos_sec > 5.0 {
             let sync_state = Arc::clone(state);
             let imdb_id = prev_media.imdb_id.clone();
             let season = prev_media.season;
@@ -264,7 +303,7 @@ pub async fn open_media_unified(
         }
     }
 
-    // Apply Smart Context Profile & local resume position if available.
+    // Apply Smart Context Profile & local resume position if available (suppressed for live streams).
     let domain = extract_domain_from_url(&payload.url);
     let media_key = compute_media_key(
         payload.imdb_id.as_deref(),
@@ -275,7 +314,7 @@ pub async fn open_media_unified(
 
     let profile_patch = {
         let store = state.profile_store.lock().await;
-        if payload.start_time_sec.is_none() {
+        if !payload.is_live && payload.start_time_sec.is_none() {
             if let Some(resume) = store.get_resume(&media_key) {
                 let near_end =
                     resume.duration_sec > 0.0 && resume.time_pos_sec >= resume.duration_sec * 0.95;
@@ -302,6 +341,7 @@ pub async fn open_media_unified(
         if let Ok(mut ov) = state.overlay.write() {
             ov.ab_loop = Default::default();
             ov.last_error = None;
+            ov.active_media_is_live = payload.is_live;
             ov.active_youtube_id = yt_id.clone();
             ov.stremio_context = None;
             if payload.source_origin.as_deref() != Some("stremio-addon") {
@@ -317,7 +357,7 @@ pub async fn open_media_unified(
     }
     emit_stremio_context(app, None);
 
-    let initial_segments = if !chapters.is_empty() {
+    let initial_segments = if !payload.is_live && !chapters.is_empty() {
         chapters_to_skip_segments(&chapters, None)
     } else {
         Vec::new()
@@ -330,10 +370,15 @@ pub async fn open_media_unified(
     if let Err(err) = state.engine.load_media(payload.clone()).await {
         let msg = err.to_string();
         if let Ok(mut ov) = state.overlay.write() {
+            ov.loading_media_label = None;
+            ov.active_media_is_live = false;
             ov.last_error = Some(msg.clone());
         }
         emit_state_and_rpc(app, state).await;
         return Err(msg);
+    }
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.loading_media_label = None;
     }
     let load_media_ms = load_started.elapsed().as_millis();
 
@@ -384,14 +429,18 @@ async fn enrich_loaded_media(
     youtube_id: Option<String>,
     explicit_start_time_provided: bool,
 ) {
-    let sponsor_enabled = state
+    if payload.is_live {
+        return;
+    }
+
+    let (sponsor_enabled, ani_skip_enabled) = state
         .skip_prefs
         .read()
-        .map(|p| p.sponsor_block_enabled)
-        .unwrap_or(true);
+        .map(|p| (p.sponsor_block_enabled, p.ani_skip_enabled))
+        .unwrap_or((true, true));
 
     let sponsor_fut = async {
-        if !sponsor_enabled {
+        if !sponsor_enabled || payload.is_live {
             return Vec::new();
         }
         let Some(vid) = youtube_id.as_deref() else {
@@ -598,7 +647,7 @@ async fn enrich_loaded_media(
                 episode,
                 video_hash,
                 video_size,
-                filename: release_hint,
+                filename: release_hint.clone(),
             };
             if let Ok(mut candidates) = state.stremio_subs.fetch_subtitles(&query).await {
                 let prefs = vec!["en".to_string()];
@@ -619,21 +668,23 @@ async fn enrich_loaded_media(
             tokio::join!(series_meta_fut, library_item_fut, subs_fut);
 
         if let (Some(ref imdb_id), Some(ref item)) = (&resolved_imdb, &library_item) {
-            let current_pos_sec = state.engine.state().await.time_pos_sec;
-            if let Some(seek_sec) = resolve_stremio_resume_sec(
-                if explicit_start_time_provided {
-                    Some(payload.start_time_sec.unwrap_or(0.0))
-                } else {
-                    None
-                },
-                Some(item),
-                imdb_id,
-                season,
-                episode,
-                current_pos_sec,
-            ) {
-                if let Err(err) = state.engine.seek(seek_sec, false).await {
-                    debug!(error = %err, seek_sec, "failed to auto-seek to Stremio timeOffset");
+            if !payload.is_live {
+                let current_pos_sec = state.engine.state().await.time_pos_sec;
+                if let Some(seek_sec) = resolve_stremio_resume_sec(
+                    if explicit_start_time_provided {
+                        Some(payload.start_time_sec.unwrap_or(0.0))
+                    } else {
+                        None
+                    },
+                    Some(item),
+                    imdb_id,
+                    season,
+                    episode,
+                    current_pos_sec,
+                ) {
+                    if let Err(err) = state.engine.seek(seek_sec, false).await {
+                        debug!(error = %err, seek_sec, "failed to auto-seek to Stremio timeOffset");
+                    }
                 }
             }
         }
@@ -642,6 +693,11 @@ async fn enrich_loaded_media(
             .as_ref()
             .and_then(|item| item.state.video_id.as_deref());
         let addon_streams_available = stremio_session.is_some() || has_custom_addons;
+
+        let series_title = series_meta
+            .as_ref()
+            .map(|m| m.name.trim().to_string())
+            .filter(|t| !t.is_empty());
 
         if let Some(ref imdb_id) = resolved_imdb {
             if let Some(mut ctx) = build_stremio_series_context(
@@ -662,9 +718,61 @@ async fn enrich_loaded_media(
                 emit_stremio_context(app, Some(&ctx));
             }
         }
+
+        let aniskip_segments = if ani_skip_enabled && !payload.is_live {
+            if let Some(ep) = episode {
+                let mut mal_id = state
+                    .aniskip
+                    .resolve_mal_id(resolved_imdb.as_deref(), release_hint.as_deref())
+                    .await;
+                if mal_id.is_none() {
+                    if let Some(st) = series_title.as_deref() {
+                        if release_hint.as_deref() != Some(st) {
+                            mal_id = state.aniskip.resolve_mal_id(None, Some(st)).await;
+                        }
+                    }
+                }
+                if mal_id.is_none() {
+                    if let Some(ref hint) = release_hint {
+                        let parsed = parse_release_info(hint);
+                        let clean_title = parsed.title.trim();
+                        if !clean_title.is_empty()
+                            && Some(clean_title) != release_hint.as_deref()
+                            && Some(clean_title) != series_title.as_deref()
+                        {
+                            mal_id = state.aniskip.resolve_mal_id(None, Some(clean_title)).await;
+                        }
+                    }
+                }
+
+                if let Some(mal_id) = mal_id {
+                    let eng_dur = state.engine.state().await.duration_sec;
+                    let duration = (eng_dur.is_finite() && eng_dur > 0.0).then_some(eng_dur);
+                    match state.aniskip.fetch_skip_times(mal_id, ep, duration).await {
+                        Ok(segs) => segs,
+                        Err(err) => {
+                            debug!(mal_id, episode = ep, error = %err, "AniSkip lookup failed");
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        aniskip_segments
     };
 
-    let (discovered_segments, ()) = tokio::join!(sponsor_fut, subs_and_stremio_fut);
+    let (sponsor_segments, aniskip_segments) = tokio::join!(sponsor_fut, subs_and_stremio_fut);
+    let mut discovered_segments: Vec<SkipSegment> =
+        Vec::with_capacity(sponsor_segments.len() + aniskip_segments.len());
+    discovered_segments.extend(sponsor_segments);
+    discovered_segments.extend(aniskip_segments);
 
     if !discovered_segments.is_empty() {
         let merged = {
@@ -745,6 +853,8 @@ pub async fn apply_window_mode(
 
     state.broadcast_rpc(RpcEvent::WindowModeChanged { mode });
     emit_state_and_rpc(app, state).await;
+    state.mark_preferences_dirty();
+    emit_prefs_changed(app, state);
     Ok(())
 }
 
@@ -774,6 +884,8 @@ pub async fn apply_opacity(
     }
 
     emit_state_and_rpc(app, state).await;
+    state.mark_preferences_dirty();
+    emit_prefs_changed(app, state);
     Ok(())
 }
 
@@ -802,7 +914,87 @@ pub async fn apply_always_on_top(
             let _ = web_win.set_always_on_top(always_on_top);
         }
     }
+    state.mark_preferences_dirty();
+    emit_prefs_changed(app, state);
     Ok(())
+}
+
+/// Updates and persists the Hold-to-Boost speed multiplier.
+pub async fn apply_hold_boost_multiplier(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    multiplier: f64,
+) -> Result<f64, String> {
+    if !multiplier.is_finite() {
+        return Err("hold boost multiplier must be finite".to_string());
+    }
+    let clamped = multiplier.clamp(HOLD_BOOST_MIN, HOLD_BOOST_MAX);
+    let tr = {
+        let mut skipper = state
+            .silence_skipper
+            .lock()
+            .map_err(|_| "silence skipper lock poisoned".to_string())?;
+        skipper.set_hold_boost_multiplier(clamped)
+    };
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.hold_boost_multiplier = clamped;
+    }
+    if tr.speed_changed {
+        state
+            .engine
+            .set_effective_speed(
+                tr.new_effective_speed,
+                tr.state.silence_active,
+                tr.state.hold_boost_active,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        state.broadcast_rpc(RpcEvent::Speed {
+            speed: tr.state.base_speed,
+            effective_speed: tr.new_effective_speed,
+            silence_active: Some(tr.state.silence_active),
+            hold_boost_active: Some(tr.state.hold_boost_active),
+        });
+        emit_state_and_rpc(app, state).await;
+    }
+    state.mark_preferences_dirty();
+    emit_prefs_changed(app, state);
+    Ok(clamped)
+}
+
+/// Updates the `MediaEngine` buffering preset and persists user preferences.
+pub async fn apply_buffer_preset(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    preset: BufferPreset,
+) -> Result<(), String> {
+    state
+        .engine
+        .set_buffer_preset(preset)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.buffer_preset = preset;
+    }
+    state.mark_preferences_dirty();
+    emit_prefs_changed(app, state);
+    Ok(())
+}
+
+/// Updates segment auto-skip preferences and marks preferences dirty.
+pub fn apply_skip_preferences(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    prefs: SkipPreferences,
+) {
+    if let Ok(mut guard) = state.skip_prefs.write() {
+        *guard = prefs.clone();
+    }
+    if let Ok(mut tracker) = state.segment_tracker.lock() {
+        tracker.set_auto_skip_categories(prefs.auto_skip_categories.iter().copied());
+    }
+    state.mark_preferences_dirty();
+    emit_prefs_changed(app, state);
 }
 
 /// Converts raw Tauri monitor geometry into a cross-platform [`MonitorWorkArea`].
@@ -1141,6 +1333,10 @@ impl PlayerControlBridge for HostRpcBridge {
         merged.imdb_id = original.imdb_id;
         merged.season = original.season;
         merged.episode = original.episode;
+        merged.is_live = resolved.is_live || original.is_live;
+        if merged.is_live {
+            merged.start_time_sec = None;
+        }
 
         open_media_unified(
             self.app.as_ref(),
@@ -1208,7 +1404,12 @@ impl PlayerControlBridge for HostRpcBridge {
                 .set_effective_speed(eff, s_act, h_act)
                 .await;
         }
+        if let Ok(mut ov) = self.state.overlay.write() {
+            ov.modifiers = updated.clone();
+        }
         emit_state_and_rpc(self.app.as_ref(), &self.state).await;
+        self.state.mark_preferences_dirty();
+        emit_prefs_changed(self.app.as_ref(), &self.state);
         Ok(updated)
     }
 
@@ -1219,7 +1420,12 @@ impl PlayerControlBridge for HostRpcBridge {
             skipper.set_config(updated.silence_skip);
             skipper.set_hold_boost(false);
         }
+        if let Ok(mut ov) = self.state.overlay.write() {
+            ov.modifiers = updated.clone();
+        }
         emit_state_and_rpc(self.app.as_ref(), &self.state).await;
+        self.state.mark_preferences_dirty();
+        emit_prefs_changed(self.app.as_ref(), &self.state);
         Ok(updated)
     }
 
@@ -1256,6 +1462,8 @@ impl PlayerControlBridge for HostRpcBridge {
         if let Ok(mut ov) = self.state.overlay.write() {
             ov.ab_loop = Default::default();
             ov.active_youtube_id = None;
+            ov.loading_media_label = None;
+            ov.active_media_is_live = false;
             ov.stremio_context = None;
             ov.active_binge_group = None;
         }
@@ -1325,22 +1533,49 @@ pub fn spawn_engine_event_loop(app: AppHandle, state: Arc<AppState>) {
     });
 }
 
+/// Evaluates pending timeline skip segments only when `auto_skip_enabled` is explicitly `true`.
+pub fn evaluate_auto_skip_if_enabled(
+    state: &AppState,
+    time_pos_sec: f64,
+) -> Option<media_intel::SkipAction> {
+    let prefs = state
+        .skip_prefs
+        .read()
+        .map(|p| p.clone())
+        .unwrap_or_default();
+    if !prefs.auto_skip_enabled {
+        return None;
+    }
+    let mut tracker = state.segment_tracker.lock().ok()?;
+    tracker
+        .evaluate(time_pos_sec)
+        .filter(|act| match act.segment.source {
+            mpv_bridge::SkipSegmentSource::Sponsorblock => prefs.sponsor_block_enabled,
+            mpv_bridge::SkipSegmentSource::Aniskip => prefs.ani_skip_enabled,
+            mpv_bridge::SkipSegmentSource::Chapter => prefs.chapter_auto_skip_enabled,
+            mpv_bridge::SkipSegmentSource::Manual => true,
+        })
+}
+
 async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: EngineEvent) {
     match event {
         EngineEvent::TimePos {
             time_pos_sec,
             duration_sec,
+            buffered_sec,
         } => {
             let _ = app.emit(
                 "floatplay://time-pos",
                 TimePosEventPayload {
                     time_pos_sec,
                     duration_sec,
+                    buffered_sec,
                 },
             );
             state.broadcast_rpc(RpcEvent::TimePos {
                 time_pos_sec,
                 duration_sec,
+                buffered_sec,
             });
 
             // Enforce A-B loop.
@@ -1355,30 +1590,8 @@ async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: Engi
                 return;
             }
 
-            // Evaluate auto-skip segments according to user preferences.
-            let prefs = state
-                .skip_prefs
-                .read()
-                .map(|p| p.clone())
-                .unwrap_or_default();
-            let skip_action = {
-                if let Ok(mut tracker) = state.segment_tracker.lock() {
-                    tracker
-                        .evaluate(time_pos_sec)
-                        .filter(|act| match act.segment.source {
-                            mpv_bridge::SkipSegmentSource::Sponsorblock => {
-                                prefs.sponsor_block_enabled
-                            }
-                            mpv_bridge::SkipSegmentSource::Aniskip => prefs.ani_skip_enabled,
-                            mpv_bridge::SkipSegmentSource::Chapter => {
-                                prefs.chapter_auto_skip_enabled
-                            }
-                            mpv_bridge::SkipSegmentSource::Manual => true,
-                        })
-                } else {
-                    None
-                }
-            };
+            // Evaluate auto-skip segments strictly when auto-skip is explicitly enabled.
+            let skip_action = evaluate_auto_skip_if_enabled(state, time_pos_sec);
 
             if let Some(action) = skip_action {
                 let _ = state.engine.seek(action.seek_to_sec, false).await;
@@ -1392,6 +1605,15 @@ async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: Engi
                         expires_at_ms,
                     },
                 );
+            }
+
+            let active_is_live = state
+                .overlay
+                .read()
+                .map(|ov| ov.active_media_is_live)
+                .unwrap_or(false);
+            if active_is_live {
+                return;
             }
 
             // Periodically persist local resume timestamp (every ~5s delta).
@@ -1410,30 +1632,32 @@ async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: Engi
 
             if should_save_resume {
                 let snap = state.engine.state().await;
-                if let Some(media) = snap.media {
-                    let media_key = compute_media_key(
-                        media.imdb_id.as_deref(),
-                        media.season,
-                        media.episode,
-                        &media.url,
-                    );
-                    let prepared = {
-                        let mut store = state.profile_store.lock().await;
-                        store.upsert_resume(ResumeEntry {
-                            media_key,
-                            url: media.url,
-                            title: media.title,
-                            imdb_id: media.imdb_id,
-                            season: media.season,
-                            episode: media.episode,
-                            time_pos_sec,
-                            duration_sec: duration_sec.unwrap_or(snap.duration_sec),
-                            updated_at: String::new(),
-                        });
-                        store.prepare_save_bytes()
-                    };
-                    if let Ok((save_path, save_bytes)) = prepared {
-                        let _ = write_snapshot_bytes_async(save_path, save_bytes).await;
+                if !snap.is_live {
+                    if let Some(media) = snap.media {
+                        let media_key = compute_media_key(
+                            media.imdb_id.as_deref(),
+                            media.season,
+                            media.episode,
+                            &media.url,
+                        );
+                        let prepared = {
+                            let mut store = state.profile_store.lock().await;
+                            store.upsert_resume(ResumeEntry {
+                                media_key,
+                                url: media.url,
+                                title: media.title,
+                                imdb_id: media.imdb_id,
+                                season: media.season,
+                                episode: media.episode,
+                                time_pos_sec,
+                                duration_sec: duration_sec.unwrap_or(snap.duration_sec),
+                                updated_at: String::new(),
+                            });
+                            store.prepare_save_bytes()
+                        };
+                        if let Ok((save_path, save_bytes)) = prepared {
+                            let _ = write_snapshot_bytes_async(save_path, save_bytes).await;
+                        }
                     }
                 }
             }
@@ -1461,7 +1685,7 @@ async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: Engi
         EngineEvent::Paused { paused } => {
             if paused {
                 let snap = state.engine.state().await;
-                if snap.time_pos_sec > 5.0 {
+                if !snap.is_live && snap.time_pos_sec > 5.0 {
                     spawn_stremio_progress_sync(state, snap.time_pos_sec, snap.duration_sec).await;
                 }
             }
@@ -1545,7 +1769,17 @@ async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: Engi
             last_time_pos_sec,
             url,
         } => {
-            if last_time_pos_sec > 5.0 {
+            let was_live = state
+                .overlay
+                .write()
+                .map(|mut ov| {
+                    let prev = ov.active_media_is_live;
+                    ov.active_media_is_live = false;
+                    ov.loading_media_label = None;
+                    prev
+                })
+                .unwrap_or(false);
+            if !was_live && last_time_pos_sec > 5.0 {
                 let ctx_info = state.overlay.read().ok().and_then(|ov| {
                     ov.stremio_context.as_ref().map(|c| {
                         (
@@ -1943,6 +2177,9 @@ pub async fn spawn_stremio_progress_sync(
     duration_sec: f64,
 ) {
     let snap = state.engine.state().await;
+    if snap.is_live {
+        return;
+    }
     let (mut imdb_id, mut season, mut episode, mut title) = match snap.media {
         Some(m) => (m.imdb_id, m.season, m.episode, m.title),
         None => (None, None, None, None),

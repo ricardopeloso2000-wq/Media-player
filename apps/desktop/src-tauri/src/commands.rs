@@ -2,28 +2,30 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use local_rpc::{AuthDecisionRequest, RpcEvent};
+use media_intel::profiles::{HOLD_BOOST_MAX, HOLD_BOOST_MIN};
 use media_intel::{
     compute_media_key, generate_id, normalize_lang_code, parse_release_info, rank_subtitles,
     Bookmark, OpenSubtitlesSearchQuery, StremioSubtitleQuery, TraktDevicePollOutcome,
 };
 use mpv_bridge::{
-    AbLoopState, FrameStepDirection, GameProcessInfo, OpenMediaPayload, PartialVideoModifiers,
-    PlatformCapabilities, PlaybackBackend, PlaybackState, SubtitleInput, TrackType, VideoModifiers,
-    WindowMode,
+    AbLoopState, BufferPreset, FrameStepDirection, GameProcessInfo, OpenMediaPayload,
+    PartialVideoModifiers, PlatformCapabilities, PlaybackBackend, PlaybackState, SubtitleInput,
+    TrackType, VideoModifiers, WindowMode,
 };
 use overlay_win32::WindowMode as OverlayWindowMode;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 use crate::player::{
-    apply_always_on_top, apply_opacity, apply_window_mode, emit_bookmarks_changed,
+    apply_always_on_top, apply_buffer_preset, apply_hold_boost_multiplier, apply_opacity,
+    apply_skip_preferences, apply_window_mode, emit_bookmarks_changed, emit_prefs_changed,
     emit_state_and_rpc, emit_stremio_context, open_media_unified, spawn_stremio_progress_sync,
     sync_inspector_window,
 };
 use crate::state::{
     candidate_to_game_info, AppState, OpenSubtitlesCandidateDto, SkipPreferences,
     StremioAddonStreamDto, StremioAuthStateDto, StremioSeriesContextDto, TraktAuthStateDto,
-    TraktDeviceCodeInfoDto,
+    TraktDeviceCodeInfoDto, UserPreferencesDto,
 };
 use crate::web_player::{
     apply_capture_affinity_to_tauri_windows, close_web_player as close_web_player_window,
@@ -41,6 +43,13 @@ fn is_webview_backend(state: &AppState) -> bool {
 #[tauri::command]
 pub async fn get_playback_state(state: State<'_, Arc<AppState>>) -> Result<PlaybackState, String> {
     Ok(state.compose_playback_state().await)
+}
+
+#[tauri::command]
+pub async fn get_user_preferences(
+    state: State<'_, Arc<AppState>>,
+) -> Result<UserPreferencesDto, String> {
+    Ok(state.user_preferences_dto())
 }
 
 #[tauri::command]
@@ -78,7 +87,7 @@ pub async fn close_media(app: AppHandle, state: State<'_, Arc<AppState>>) -> Res
         }
     } else {
         let snap = state.engine.state().await;
-        if snap.media.is_some() && snap.time_pos_sec > 5.0 {
+        if snap.media.is_some() && !snap.is_live && snap.time_pos_sec > 5.0 {
             spawn_stremio_progress_sync(&state, snap.time_pos_sec, snap.duration_sec).await;
         }
     }
@@ -91,6 +100,8 @@ pub async fn close_media(app: AppHandle, state: State<'_, Arc<AppState>>) -> Res
         ov.ab_loop = AbLoopState::default();
         ov.active_youtube_id = None;
         ov.last_error = None;
+        ov.loading_media_label = None;
+        ov.active_media_is_live = false;
         ov.stremio_context = None;
         ov.active_binge_group = None;
     }
@@ -218,7 +229,13 @@ pub async fn set_modifiers(
             .await;
     }
 
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.modifiers = updated.clone();
+    }
+
     emit_state_and_rpc(Some(&app), &state).await;
+    state.mark_preferences_dirty();
+    emit_prefs_changed(Some(&app), &state);
     Ok(updated)
 }
 
@@ -238,8 +255,13 @@ pub async fn reset_modifiers(
         skipper.set_config(updated.silence_skip);
         skipper.set_hold_boost(false);
     }
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.modifiers = updated.clone();
+    }
 
     emit_state_and_rpc(Some(&app), &state).await;
+    state.mark_preferences_dirty();
+    emit_prefs_changed(Some(&app), &state);
     Ok(updated)
 }
 
@@ -277,12 +299,30 @@ pub async fn set_hold_boost(
     active: bool,
     multiplier: Option<f64>,
 ) -> Result<(), String> {
+    let mut multiplier_updated = false;
+    let clamped_multiplier = match multiplier {
+        Some(mult) => {
+            if !mult.is_finite() {
+                return Err("hold boost multiplier must be finite".to_string());
+            }
+            let clamped = mult.clamp(HOLD_BOOST_MIN, HOLD_BOOST_MAX);
+            if let Ok(mut ov) = state.overlay.write() {
+                if (ov.hold_boost_multiplier - clamped).abs() > 1e-6 {
+                    ov.hold_boost_multiplier = clamped;
+                    multiplier_updated = true;
+                }
+            }
+            Some(clamped)
+        }
+        None => None,
+    };
+
     let tr = {
         let mut skipper = state
             .silence_skipper
             .lock()
             .map_err(|_| "silence skipper lock poisoned".to_string())?;
-        if let Some(mult) = multiplier {
+        if let Some(mult) = clamped_multiplier {
             skipper.set_hold_boost_multiplier(mult);
         }
         skipper.set_hold_boost(active)
@@ -305,7 +345,29 @@ pub async fn set_hold_boost(
         hold_boost_active: Some(tr.state.hold_boost_active),
     });
     emit_state_and_rpc(Some(&app), &state).await;
+    if multiplier_updated {
+        state.mark_preferences_dirty();
+        emit_prefs_changed(Some(&app), &state);
+    }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn set_hold_boost_multiplier(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    multiplier: f64,
+) -> Result<f64, String> {
+    apply_hold_boost_multiplier(Some(&app), &state, multiplier).await
+}
+
+#[tauri::command]
+pub async fn set_buffer_preset(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    preset: BufferPreset,
+) -> Result<(), String> {
+    apply_buffer_preset(Some(&app), &state, preset).await
 }
 
 #[tauri::command]
@@ -540,15 +602,11 @@ pub async fn undo_last_skip(app: AppHandle, state: State<'_, Arc<AppState>>) -> 
 
 #[tauri::command]
 pub async fn set_skip_preferences(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     prefs: SkipPreferences,
 ) -> Result<(), String> {
-    if let Ok(mut guard) = state.skip_prefs.write() {
-        *guard = prefs.clone();
-    }
-    if let Ok(mut tracker) = state.segment_tracker.lock() {
-        tracker.set_auto_skip_categories(prefs.auto_skip_categories.iter().copied());
-    }
+    apply_skip_preferences(Some(&app), &state, prefs);
     Ok(())
 }
 
