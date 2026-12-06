@@ -11,6 +11,7 @@ export interface HudVisibilityInputs {
   inspectorOpen: boolean;
   hasApprovalToast: boolean;
   hasUndoToast: boolean;
+  hasPlayerFallbackToast?: boolean;
 }
 
 /**
@@ -31,7 +32,7 @@ export function shouldKeepHudVisible(inputs: HudVisibilityInputs): boolean {
   if (inputs.paused && (inputs.menuOpen || inputs.inspectorOpen)) {
     return true;
   }
-  if (inputs.hasApprovalToast || inputs.hasUndoToast) {
+  if (inputs.hasApprovalToast || inputs.hasUndoToast || inputs.hasPlayerFallbackToast) {
     return true;
   }
   return false;

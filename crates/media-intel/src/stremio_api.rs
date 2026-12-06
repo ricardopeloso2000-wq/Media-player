@@ -2,12 +2,14 @@
 //! local streaming server (`127.0.0.1:11470`).
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use std::time::Duration;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::stremio::parse_release_info;
+use crate::stremio::{parse_release_info, CinemetaSeriesMeta};
 use crate::{MediaIntelError, Result};
 
 /// Default Stremio cloud API base URL.
@@ -110,14 +112,20 @@ pub enum StremioAddonResource {
     Unknown(serde_json::Value),
 }
 
-/// Subset of a Stremio addon manifest needed to route stream queries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Subset of a Stremio addon manifest needed to route stream and metadata queries.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StremioAddonManifest {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub resources: Vec<StremioAddonResource>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -136,80 +144,274 @@ pub struct StremioAddonDescriptor {
     pub manifest: StremioAddonManifest,
 }
 
+fn id_matches_prefixes(prefixes: Option<&[String]>, target_id: &str) -> bool {
+    match prefixes {
+        Some(list) if !list.is_empty() => list.iter().any(|p| {
+            !p.is_empty()
+                && target_id.len() >= p.len()
+                && target_id[..p.len()].eq_ignore_ascii_case(p)
+        }),
+        _ => true,
+    }
+}
+
+fn resource_name_is_stream(name: &str) -> bool {
+    name.eq_ignore_ascii_case("stream") || name.eq_ignore_ascii_case("streams")
+}
+
+fn resource_name_is_meta(name: &str) -> bool {
+    name.eq_ignore_ascii_case("meta")
+}
+
 impl StremioAddonDescriptor {
+    /// Returns the normalized lowercase canonical identifier derived from [`Self::base_url`].
+    #[must_use]
+    pub fn canonical_id(&self) -> String {
+        let base = self.base_url().to_ascii_lowercase();
+        if !base.is_empty() {
+            base
+        } else {
+            self.manifest.id.trim().to_ascii_lowercase()
+        }
+    }
+
+    /// Returns the human-friendly addon display name (`manifest.name` -> `transport_name` -> URL host).
+    #[must_use]
+    pub fn display_name(&self) -> String {
+        let manifest_name = self.manifest.name.trim();
+        if !manifest_name.is_empty() {
+            return manifest_name.to_string();
+        }
+        if let Some(tn) = self
+            .transport_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return tn.to_string();
+        }
+        let base = self.base_url();
+        if let Ok(parsed) = url::Url::parse(&base) {
+            if let Some(host) = parsed.host_str() {
+                return host.to_string();
+            }
+        }
+        if !base.is_empty() {
+            return base;
+        }
+        self.manifest.id.trim().to_string()
+    }
+
+    /// Returns `true` when this addon declares `"stream"`/`"streams"` support for `"series"` or `"anime"`.
+    #[must_use]
+    pub fn supports_any_series_stream(&self) -> bool {
+        let is_series_or_anime =
+            |t: &str| t.eq_ignore_ascii_case("series") || t.eq_ignore_ascii_case("anime");
+
+        for resource in &self.manifest.resources {
+            match resource {
+                StremioAddonResource::Name(name) if resource_name_is_stream(name) => {
+                    if self.manifest.types.iter().any(|t| is_series_or_anime(t)) {
+                        return true;
+                    }
+                }
+                StremioAddonResource::Detailed { name, types, .. }
+                    if resource_name_is_stream(name) =>
+                {
+                    let effective_types = if types.is_empty() {
+                        &self.manifest.types
+                    } else {
+                        types
+                    };
+                    if effective_types.iter().any(|t| is_series_or_anime(t)) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Returns `true` when this addon declares support for `"stream"` on `"series"`
     /// (or `"anime"` for `kitsu:` IDs) and its `idPrefixes` (if specified) match `imdb_id`.
     #[must_use]
     pub fn supports_series_stream(&self, imdb_id: &str) -> bool {
-        let is_kitsu = imdb_id.trim().to_ascii_lowercase().starts_with("kitsu:");
+        let trimmed = imdb_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let is_kitsu = trimmed.to_ascii_lowercase().starts_with("kitsu:");
         let matches_type = |t: &str| {
             t.eq_ignore_ascii_case("series") || (is_kitsu && t.eq_ignore_ascii_case("anime"))
         };
 
-        let mut resource_match = false;
-        let mut resource_prefixes: Option<&Vec<String>> = None;
-
         for resource in &self.manifest.resources {
             match resource {
-                StremioAddonResource::Name(name)
-                    if name.eq_ignore_ascii_case("stream")
-                        || name.eq_ignore_ascii_case("streams") =>
-                {
-                    if self.manifest.types.iter().any(|t| matches_type(t)) {
-                        resource_match = true;
-                        break;
+                StremioAddonResource::Name(name) if resource_name_is_stream(name) => {
+                    if self.manifest.types.iter().any(|t| matches_type(t))
+                        && id_matches_prefixes(self.manifest.id_prefixes.as_deref(), trimmed)
+                    {
+                        return true;
                     }
                 }
                 StremioAddonResource::Detailed {
                     name,
                     types,
                     id_prefixes,
-                } if name.eq_ignore_ascii_case("stream")
-                    || name.eq_ignore_ascii_case("streams") =>
-                {
-                    let type_ok = if types.is_empty() {
-                        self.manifest.types.iter().any(|t| matches_type(t))
+                } if resource_name_is_stream(name) => {
+                    let effective_types = if types.is_empty() {
+                        &self.manifest.types
                     } else {
-                        types.iter().any(|t| matches_type(t))
+                        types
                     };
-                    if type_ok {
-                        resource_match = true;
-                        resource_prefixes = id_prefixes.as_ref();
-                        break;
+                    let prefixes = id_prefixes
+                        .as_deref()
+                        .or(self.manifest.id_prefixes.as_deref());
+                    if effective_types.iter().any(|t| matches_type(t))
+                        && id_matches_prefixes(prefixes, trimmed)
+                    {
+                        return true;
                     }
                 }
                 _ => {}
             }
         }
 
-        if !resource_match {
+        false
+    }
+
+    /// Returns `true` when this addon declares `"meta"` support for `"series"`
+    /// (or `"anime"` for `kitsu:` IDs) and its `idPrefixes` match `series_id`.
+    #[must_use]
+    pub fn supports_series_meta(&self, series_id: &str) -> bool {
+        let trimmed = series_id.trim();
+        if trimmed.is_empty() {
             return false;
         }
+        let is_kitsu = trimmed.to_ascii_lowercase().starts_with("kitsu:");
+        let matches_type = |t: &str| {
+            t.eq_ignore_ascii_case("series") || (is_kitsu && t.eq_ignore_ascii_case("anime"))
+        };
 
-        let prefixes = resource_prefixes.or(self.manifest.id_prefixes.as_ref());
-        match prefixes {
-            Some(list) if !list.is_empty() => list.iter().any(|p| imdb_id.starts_with(p)),
-            _ => true,
+        for resource in &self.manifest.resources {
+            match resource {
+                StremioAddonResource::Name(name) if resource_name_is_meta(name) => {
+                    if self.manifest.types.iter().any(|t| matches_type(t))
+                        && id_matches_prefixes(self.manifest.id_prefixes.as_deref(), trimmed)
+                    {
+                        return true;
+                    }
+                }
+                StremioAddonResource::Detailed {
+                    name,
+                    types,
+                    id_prefixes,
+                } if resource_name_is_meta(name) => {
+                    let effective_types = if types.is_empty() {
+                        &self.manifest.types
+                    } else {
+                        types
+                    };
+                    let prefixes = id_prefixes
+                        .as_deref()
+                        .or(self.manifest.id_prefixes.as_deref());
+                    if effective_types.iter().any(|t| matches_type(t))
+                        && id_matches_prefixes(prefixes, trimmed)
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
         }
+
+        false
+    }
+
+    fn declared_series_and_anime_for_resource(
+        &self,
+        matches_resource: fn(&str) -> bool,
+        target_id: &str,
+    ) -> (bool, bool) {
+        let mut has_series = false;
+        let mut has_anime = false;
+
+        for resource in &self.manifest.resources {
+            match resource {
+                StremioAddonResource::Name(name) if matches_resource(name) => {
+                    if id_matches_prefixes(self.manifest.id_prefixes.as_deref(), target_id) {
+                        if self
+                            .manifest
+                            .types
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case("series"))
+                        {
+                            has_series = true;
+                        }
+                        if self
+                            .manifest
+                            .types
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case("anime"))
+                        {
+                            has_anime = true;
+                        }
+                    }
+                }
+                StremioAddonResource::Detailed {
+                    name,
+                    types,
+                    id_prefixes,
+                } if matches_resource(name) => {
+                    let prefixes = id_prefixes
+                        .as_deref()
+                        .or(self.manifest.id_prefixes.as_deref());
+                    if id_matches_prefixes(prefixes, target_id) {
+                        let effective_types = if types.is_empty() {
+                            &self.manifest.types
+                        } else {
+                            types
+                        };
+                        if effective_types
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case("series"))
+                        {
+                            has_series = true;
+                        }
+                        if effective_types
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case("anime"))
+                        {
+                            has_anime = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        (has_series, has_anime)
     }
 
     /// Base URL for addon HTTP requests (normalizes `stremio://` -> `https://` and strips `/manifest.json`).
     #[must_use]
     pub fn base_url(&self) -> String {
         let trimmed = self.transport_url.trim().trim_end_matches('/');
-        let normalized = if let Some(rest) = trimmed
-            .strip_prefix("stremio://")
-            .or_else(|| trimmed.strip_prefix("STREMIO://"))
+        let normalized = if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("stremio://")
         {
-            format!("https://{rest}")
+            format!("https://{}", &trimmed[10..])
         } else {
             trimmed.to_string()
         };
-        normalized
-            .strip_suffix("/manifest.json")
-            .unwrap_or(&normalized)
-            .trim_end_matches('/')
-            .to_string()
+        let without_manifest = if normalized.len() >= 14
+            && normalized[normalized.len() - 14..].eq_ignore_ascii_case("/manifest.json")
+        {
+            &normalized[..normalized.len() - 14]
+        } else {
+            normalized.as_str()
+        };
+        without_manifest.trim_end_matches('/').to_string()
     }
 }
 
@@ -217,6 +419,8 @@ impl StremioAddonDescriptor {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StremioAddonStream {
+    #[serde(default)]
+    pub addon_id: String,
     pub addon_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -232,10 +436,426 @@ pub struct StremioAddonStream {
     pub file_idx: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binge_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub stream_key: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_headers: Option<BTreeMap<String, String>>,
+}
+
+/// Persisted/active addon player path preference used to preserve the exact addon player
+/// across consecutive episodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StremioPlayerPreference {
+    pub addon_id: String,
+    pub addon_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binge_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_group: Option<String>,
+    pub prefer_direct_http: bool,
+}
+
+impl StremioPlayerPreference {
+    /// Captures the active addon player path profile from a chosen [`StremioAddonStream`].
+    #[must_use]
+    pub fn from_stream(stream: &StremioAddonStream) -> Self {
+        let (resolution, release_group) = extract_stream_release_profile(stream);
+        let player_signature = effective_player_signature(stream);
+
+        Self {
+            addon_id: stream.addon_id.trim().to_ascii_lowercase(),
+            addon_name: stream.addon_name.clone(),
+            binge_group: stream
+                .binge_group
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            stream_name: stream
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            player_signature,
+            resolution,
+            release_group,
+            prefer_direct_http: is_direct_http_stream(stream),
+        }
+    }
+}
+
+/// Computes an episode-agnostic player signature from a stream's `name` (or the first non-empty
+/// line of `title`), lowercasing, stripping episode markers (`S01E02`, `1x02`, `Ep 02`, `Episode 2`,
+/// `Season 1 Episode 2`), and collapsing whitespace.
+#[must_use]
+pub fn compute_player_signature(name: Option<&str>, title: Option<&str>) -> Option<String> {
+    let from_name = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(normalize_player_signature_text);
+    if from_name.is_some() {
+        return from_name;
+    }
+
+    title
+        .and_then(|t| t.lines().map(str::trim).find(|line| !line.is_empty()))
+        .and_then(normalize_player_signature_text)
+}
+
+fn normalize_player_signature_text(raw: &str) -> Option<String> {
+    static SEASON_EP_RE: OnceLock<Regex> = OnceLock::new();
+    static SXXEXX_RE: OnceLock<Regex> = OnceLock::new();
+    static NXNN_RE: OnceLock<Regex> = OnceLock::new();
+    static EP_WORD_RE: OnceLock<Regex> = OnceLock::new();
+    static STANDALONE_E_RE: OnceLock<Regex> = OnceLock::new();
+    static EMPTY_BRACKETS_RE: OnceLock<Regex> = OnceLock::new();
+
+    let flattened = raw.replace(['\r', '\n', '\t'], " ").to_ascii_lowercase();
+
+    let season_ep_re = SEASON_EP_RE.get_or_init(|| {
+        Regex::new(r"(?i)\bseason[\s._-]*\d{1,2}[\s._-]*(?:episode|ep\.?)[\s._-]*\d{1,3}\b")
+            .expect("valid season episode sig regex")
+    });
+    let sxxexx_re = SXXEXX_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b[st]\d{1,2}[\s._-]*e\d{1,3}(?:(?:[\s._-]*e|-)\d{1,3})?\b")
+            .expect("valid sxxexx sig regex")
+    });
+    let nxnn_re =
+        NXNN_RE.get_or_init(|| Regex::new(r"(?i)\b\d{1,2}x\d{2,3}\b").expect("valid nxnn regex"));
+    let ep_word_re = EP_WORD_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:episode|episodio|episódio|ep)\.?\s*[-_.]?\s*\d{1,4}\b")
+            .expect("valid ep word sig regex")
+    });
+    let standalone_e_re = STANDALONE_E_RE
+        .get_or_init(|| Regex::new(r"(?i)\be\d{2,3}\b").expect("valid standalone E regex"));
+    let empty_brackets_re = EMPTY_BRACKETS_RE
+        .get_or_init(|| Regex::new(r"\(\s*\)|\[\s*\]").expect("valid empty brackets regex"));
+
+    let step1 = season_ep_re.replace_all(&flattened, " ");
+    let step2 = sxxexx_re.replace_all(&step1, " ");
+    let step3 = nxnn_re.replace_all(&step2, " ");
+    let step4 = ep_word_re.replace_all(&step3, " ");
+    let step5 = standalone_e_re.replace_all(&step4, " ");
+    let step6 = empty_brackets_re.replace_all(&step5, " ");
+
+    let collapsed = step6.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = collapsed
+        .trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '-' | '|' | ':' | '/' | '·' | '•' | ',')
+        })
+        .trim();
+
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+/// Computes a deterministic stream identity key from `addon_id`, `url` / `info_hash:file_idx`,
+/// `name`, and `title`.
+#[must_use]
+pub fn compute_stream_key(stream: &StremioAddonStream) -> String {
+    let addon_part = {
+        let id = stream.addon_id.trim();
+        if !id.is_empty() {
+            id.to_ascii_lowercase()
+        } else {
+            stream.addon_name.trim().to_ascii_lowercase()
+        }
+    };
+
+    let locator = if let Some(url) = stream
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        format!("url:{url}")
+    } else if let Some(hash) = stream
+        .info_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        match stream.file_idx {
+            Some(idx) => format!("bt:{}:{idx}", hash.to_ascii_lowercase()),
+            None => format!("bt:{}", hash.to_ascii_lowercase()),
+        }
+    } else {
+        "none".to_string()
+    };
+
+    let name_part = stream.name.as_deref().unwrap_or("").trim();
+    let title_part = stream.title.as_deref().unwrap_or("").trim();
+    format!("{addon_part}|{locator}|{name_part}|{title_part}")
+}
+
+fn is_direct_http_stream(stream: &StremioAddonStream) -> bool {
+    stream
+        .url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|u| !u.is_empty())
+}
+
+fn effective_player_signature(stream: &StremioAddonStream) -> Option<String> {
+    stream
+        .player_signature
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| compute_player_signature(stream.name.as_deref(), stream.title.as_deref()))
+}
+
+fn effective_stream_key(stream: &StremioAddonStream) -> String {
+    let trimmed = stream.stream_key.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else {
+        compute_stream_key(stream)
+    }
+}
+
+fn extract_stream_release_profile(stream: &StremioAddonStream) -> (Option<String>, Option<String>) {
+    let mut resolution: Option<String> = None;
+    let mut release_group: Option<String> = None;
+
+    for source_text in [
+        stream.filename.as_deref(),
+        stream.title.as_deref(),
+        stream.description.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let info = parse_release_info(source_text);
+        if resolution.is_none() {
+            resolution = info.resolution;
+        }
+        if release_group.is_none() {
+            release_group = info.release_group;
+        }
+        if resolution.is_some() && release_group.is_some() {
+            break;
+        }
+    }
+
+    if resolution.is_none() {
+        if let Some(name) = stream.name.as_deref() {
+            resolution = parse_release_info(name).resolution;
+        }
+    }
+
+    (resolution, release_group)
+}
+
+fn is_stream_in_failed_keys(stream: &StremioAddonStream, failed_keys: &[String]) -> bool {
+    if failed_keys.is_empty() {
+        return false;
+    }
+    let eff_key = effective_stream_key(stream);
+    let raw_key = stream.stream_key.trim();
+    failed_keys
+        .iter()
+        .any(|fk| fk == &eff_key || (!raw_key.is_empty() && fk == raw_key))
+}
+
+fn pick_best_tiebreak<'a>(
+    matches: &[&'a StremioAddonStream],
+    pref: &StremioPlayerPreference,
+    active_info_hash: Option<&str>,
+) -> Option<&'a StremioAddonStream> {
+    use std::cmp::Reverse;
+
+    let norm_hash = active_info_hash.map(str::trim).filter(|h| !h.is_empty());
+    let pref_group = pref
+        .release_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|g| !g.is_empty());
+
+    matches
+        .iter()
+        .enumerate()
+        .max_by_key(|(idx, s)| {
+            let hash_match = norm_hash.is_some_and(|h| {
+                s.info_hash
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|sh| sh.eq_ignore_ascii_case(h))
+            });
+            let group_match = pref_group.is_some_and(|g| {
+                let (_, cand_grp) = extract_stream_release_profile(s);
+                cand_grp
+                    .as_deref()
+                    .is_some_and(|cg| cg.eq_ignore_ascii_case(g))
+            });
+            let transport_match = is_direct_http_stream(s) == pref.prefer_direct_http;
+            (hash_match, group_match, transport_match, Reverse(*idx))
+        })
+        .map(|(_, s)| *s)
+}
+
+/// Strictly matches a stream from the same addon as `pref` (never crossing addons and skipping
+/// `failed_keys`) in priority order:
+/// 1. exact `binge_group`
+/// 2. exact `player_signature`
+/// 3. same `info_hash` (`active_info_hash`)
+/// 4. unambiguous matching `(resolution, release_group, prefer_direct_http)`
+///
+/// Returns `None` when no same-addon player path matches so callers can surface fallback options.
+#[must_use]
+pub fn match_stream_for_player_path(
+    streams: &[StremioAddonStream],
+    pref: &StremioPlayerPreference,
+    active_info_hash: Option<&str>,
+    failed_keys: &[String],
+) -> Option<StremioAddonStream> {
+    let target_addon_id = pref.addon_id.trim();
+    if target_addon_id.is_empty() {
+        return None;
+    }
+
+    let candidates: Vec<&StremioAddonStream> = streams
+        .iter()
+        .filter(|s| {
+            s.addon_id.trim().eq_ignore_ascii_case(target_addon_id)
+                && !is_stream_in_failed_keys(s, failed_keys)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // 1. Exact binge_group match.
+    if let Some(target_bg) = pref
+        .binge_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let bg_matches: Vec<&StremioAddonStream> = candidates
+            .iter()
+            .copied()
+            .filter(|s| s.binge_group.as_deref().map(str::trim) == Some(target_bg))
+            .collect();
+        if let Some(best) = pick_best_tiebreak(&bg_matches, pref, active_info_hash) {
+            return Some(best.clone());
+        }
+    }
+
+    // 2. Exact player_signature match.
+    if let Some(target_sig) = pref
+        .player_signature
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let sig_matches: Vec<&StremioAddonStream> = candidates
+            .iter()
+            .copied()
+            .filter(|s| {
+                effective_player_signature(s)
+                    .as_deref()
+                    .is_some_and(|sig| sig.eq_ignore_ascii_case(target_sig))
+            })
+            .collect();
+        if let Some(best) = pick_best_tiebreak(&sig_matches, pref, active_info_hash) {
+            return Some(best.clone());
+        }
+    }
+
+    // 3. Same info_hash (season pack continuity).
+    if let Some(target_hash) = active_info_hash.map(str::trim).filter(|h| !h.is_empty()) {
+        let hash_matches: Vec<&StremioAddonStream> = candidates
+            .iter()
+            .copied()
+            .filter(|s| {
+                s.info_hash
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|h| h.eq_ignore_ascii_case(target_hash))
+            })
+            .collect();
+        if let Some(best) = pick_best_tiebreak(&hash_matches, pref, Some(target_hash)) {
+            return Some(best.clone());
+        }
+    }
+
+    // 4. Unambiguous (resolution, release_group, prefer_direct_http) release profile match.
+    let pref_res = pref
+        .resolution
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pref_grp = pref
+        .release_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if pref_res.is_some() || pref_grp.is_some() {
+        let pref_sig = pref
+            .player_signature
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let profile_matches: Vec<&StremioAddonStream> = candidates
+            .iter()
+            .copied()
+            .filter(|s| {
+                if is_direct_http_stream(s) != pref.prefer_direct_http {
+                    return false;
+                }
+                let (cand_res, cand_grp) = extract_stream_release_profile(s);
+                if let Some(target_res) = pref_res {
+                    if !cand_res
+                        .as_deref()
+                        .is_some_and(|r| r.eq_ignore_ascii_case(target_res))
+                    {
+                        return false;
+                    }
+                }
+                if let Some(target_grp) = pref_grp {
+                    if !cand_grp
+                        .as_deref()
+                        .is_some_and(|g| g.eq_ignore_ascii_case(target_grp))
+                    {
+                        return false;
+                    }
+                } else if let (Some(p_sig), Some(c_sig)) = (pref_sig, effective_player_signature(s))
+                {
+                    if !c_sig.eq_ignore_ascii_case(p_sig) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        if profile_matches.len() == 1 {
+            return Some(profile_matches[0].clone());
+        }
+    }
+
+    None
 }
 
 /// Aggregated result and non-fatal per-addon errors returned by [`StremioApiClient::fetch_episode_streams_with_report`].
@@ -330,7 +950,15 @@ struct RawStreamBehaviorHints {
     #[serde(default)]
     binge_group: Option<String>,
     #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
     proxy_headers: Option<RawStreamProxyHeaders>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAddonSeriesMetaResponse {
+    #[serde(default)]
+    meta: Option<CinemetaSeriesMeta>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -382,6 +1010,7 @@ fn parse_magnet_btih(magnet_url: &str) -> Option<(String, Vec<String>)> {
 }
 
 fn normalize_raw_stream(
+    addon_id: &str,
     addon_name: &str,
     raw_val: serde_json::Value,
 ) -> Option<StremioAddonStream> {
@@ -417,18 +1046,29 @@ fn normalize_raw_stream(
         return None;
     }
 
-    let (binge_group, proxy_headers) = match s.behavior_hints {
+    let (binge_group, filename, proxy_headers) = match s.behavior_hints {
         Some(bh) => {
+            let bg = bh
+                .binge_group
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            let fname = bh
+                .filename
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
             let headers = bh
                 .proxy_headers
                 .and_then(|ph| ph.request)
                 .filter(|map| !map.is_empty());
-            (bh.binge_group, headers)
+            (bg, fname, headers)
         }
-        None => (None, None),
+        None => (None, None, None),
     };
 
-    Some(StremioAddonStream {
+    let player_signature = compute_player_signature(s.name.as_deref(), s.title.as_deref());
+
+    let mut stream = StremioAddonStream {
+        addon_id: addon_id.trim().to_ascii_lowercase(),
         addon_name: addon_name.to_string(),
         name: s.name,
         title: s.title,
@@ -437,9 +1077,14 @@ fn normalize_raw_stream(
         info_hash,
         file_idx: s.file_idx,
         binge_group,
+        player_signature,
+        filename,
+        stream_key: String::new(),
         sources,
         proxy_headers,
-    })
+    };
+    stream.stream_key = compute_stream_key(&stream);
+    Some(stream)
 }
 
 /// Async client for `https://api.strem.io` cloud sync and addon collection endpoints.
@@ -599,6 +1244,34 @@ impl StremioApiClient {
         Ok(items.into_iter().find(|item| !item.removed))
     }
 
+    /// Fetches all non-removed `libraryItem` entries for the user's Stremio account
+    /// (`POST /api/datastoreGet`, `collection: "libraryItem"`, `all: true`), resiliently
+    /// skipping malformed entries.
+    pub async fn get_library_items(&self, auth_key: &str) -> Result<Vec<StremioLibraryItem>> {
+        let trimmed_auth = auth_key.trim();
+        if trimmed_auth.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let raw_items: Vec<serde_json::Value> = self
+            .post_api(
+                "datastoreGet",
+                &json!({
+                    "authKey": trimmed_auth,
+                    "collection": "libraryItem",
+                    "ids": [],
+                    "all": true,
+                }),
+            )
+            .await?;
+
+        Ok(raw_items
+            .into_iter()
+            .filter_map(|val| serde_json::from_value::<StremioLibraryItem>(val).ok())
+            .filter(|item| !item.removed)
+            .collect())
+    }
+
     /// Writes updated playback progress back to Stremio (`POST /api/datastorePut`).
     pub async fn put_library_progress(
         &self,
@@ -685,7 +1358,81 @@ impl StremioApiClient {
         })
     }
 
-    /// Queries all installed series-stream addons concurrently (with a 15s per-addon timeout)
+    /// Queries installed meta addons supporting `series_id` (`GET {base}/meta/{type}/{series_id}.json`),
+    /// handling both `"series"` and `"anime"` media types for `kitsu:` IDs.
+    pub async fn fetch_addon_series_meta(
+        &self,
+        addons: &[StremioAddonDescriptor],
+        series_id: &str,
+    ) -> Option<CinemetaSeriesMeta> {
+        let trimmed = series_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+
+        let is_kitsu = trimmed.to_ascii_lowercase().starts_with("kitsu:");
+        let mut fallback_empty_videos: Option<CinemetaSeriesMeta> = None;
+
+        for addon in addons {
+            if !addon.supports_series_meta(trimmed) {
+                continue;
+            }
+            let base = addon.base_url();
+            if base.is_empty() {
+                continue;
+            }
+
+            let (has_series, has_anime) =
+                addon.declared_series_and_anime_for_resource(resource_name_is_meta, trimmed);
+            let mut media_types: Vec<&str> = Vec::with_capacity(2);
+            if is_kitsu {
+                if has_anime {
+                    media_types.push("anime");
+                }
+                if has_series {
+                    media_types.push("series");
+                }
+            } else if has_series {
+                media_types.push("series");
+            }
+            if media_types.is_empty() {
+                media_types.push("series");
+            }
+
+            for media_type in media_types {
+                let url = format!("{base}/meta/{media_type}/{trimmed}.json");
+                let req_fut = async {
+                    let resp = self
+                        .http
+                        .get(&url)
+                        .timeout(ADDON_QUERY_TIMEOUT)
+                        .header(reqwest::header::ACCEPT, "application/json")
+                        .send()
+                        .await
+                        .ok()?;
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    let text = resp.text().await.ok()?;
+                    let parsed: RawAddonSeriesMetaResponse = serde_json::from_str(&text).ok()?;
+                    parsed.meta
+                };
+
+                if let Ok(Some(meta)) = tokio::time::timeout(ADDON_QUERY_TIMEOUT, req_fut).await {
+                    if !meta.videos.is_empty() {
+                        return Some(meta);
+                    }
+                    if fallback_empty_videos.is_none() {
+                        fallback_empty_videos = Some(meta);
+                    }
+                }
+            }
+        }
+
+        fallback_empty_videos
+    }
+
+    /// Queries all installed series-stream addons concurrently (with a per-addon timeout)
     /// and returns normalized [`StremioAddonStream`] results plus per-addon diagnostic errors.
     pub async fn fetch_episode_streams_with_report(
         &self,
@@ -698,6 +1445,7 @@ impl StremioApiClient {
         if trimmed_imdb.is_empty() {
             return StremioAddonQueryReport::default();
         }
+        let is_kitsu = trimmed_imdb.to_ascii_lowercase().starts_with("kitsu:");
 
         let mut handles = Vec::new();
         for addon in addons {
@@ -708,12 +1456,16 @@ impl StremioApiClient {
             if base.is_empty() {
                 continue;
             }
-            let addon_name = if addon.manifest.name.trim().is_empty() {
-                addon.transport_name.clone().unwrap_or_else(|| base.clone())
+            let addon_id = addon.canonical_id();
+            let addon_name = addon.display_name();
+            let (has_series, has_anime) =
+                addon.declared_series_and_anime_for_resource(resource_name_is_stream, trimmed_imdb);
+            let stream_type = if is_kitsu && has_anime && !has_series {
+                "anime"
             } else {
-                addon.manifest.name.clone()
+                "series"
             };
-            let url = format!("{base}/stream/series/{trimmed_imdb}:{season}:{episode}.json");
+            let url = format!("{base}/stream/{stream_type}/{trimmed_imdb}:{season}:{episode}.json");
             let http = self.http.clone();
 
             handles.push(tokio::spawn(async move {
@@ -747,7 +1499,7 @@ impl StremioApiClient {
                     Ok(parsed
                         .streams
                         .into_iter()
-                        .filter_map(|raw_val| normalize_raw_stream(&addon_name, raw_val))
+                        .filter_map(|raw_val| normalize_raw_stream(&addon_id, &addon_name, raw_val))
                         .collect::<Vec<_>>())
                 };
 
@@ -1126,6 +1878,7 @@ mod tests {
                     resources: vec![StremioAddonResource::Name("stream".to_string())],
                     types: vec!["series".to_string()],
                     id_prefixes: Some(vec!["tt".to_string()]),
+                    ..Default::default()
                 },
             },
             StremioAddonDescriptor {
@@ -1137,6 +1890,7 @@ mod tests {
                     resources: vec![StremioAddonResource::Name("stream".to_string())],
                     types: vec!["series".to_string()],
                     id_prefixes: None,
+                    ..Default::default()
                 },
             },
         ];
@@ -1264,6 +2018,405 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(url, format!("http://{addr}/deadbeef/3"));
+    }
+
+    #[test]
+    fn addon_descriptor_helpers_cover_canonical_id_display_name_and_meta_routing() {
+        let desc = StremioAddonDescriptor {
+            transport_url: "STREMIO://Kitsu.Example.COM/manifest.json/".to_string(),
+            transport_name: Some("Fallback Name".to_string()),
+            manifest: StremioAddonManifest {
+                id: "com.example.kitsu".to_string(),
+                name: String::new(),
+                version: Some("1.2.3".to_string()),
+                description: Some("Anime catalog & meta".to_string()),
+                logo: Some("https://kitsu.example.com/logo.png".to_string()),
+                resources: vec![
+                    StremioAddonResource::Detailed {
+                        name: "meta".to_string(),
+                        types: vec!["anime".to_string()],
+                        id_prefixes: Some(vec!["kitsu:".to_string()]),
+                    },
+                    StremioAddonResource::Detailed {
+                        name: "stream".to_string(),
+                        types: vec!["anime".to_string()],
+                        id_prefixes: Some(vec!["kitsu:".to_string()]),
+                    },
+                ],
+                types: vec!["anime".to_string()],
+                id_prefixes: None,
+            },
+        };
+
+        assert_eq!(desc.canonical_id(), "https://kitsu.example.com");
+        assert_eq!(desc.display_name(), "Fallback Name");
+        assert!(desc.supports_any_series_stream());
+        assert!(desc.supports_series_stream("kitsu:12345"));
+        assert!(!desc.supports_series_stream("tt0903747"));
+        assert!(desc.supports_series_meta("kitsu:12345"));
+        assert!(!desc.supports_series_meta("tt0903747"));
+
+        let host_fallback = StremioAddonDescriptor {
+            transport_url: "https://mediafusion.elfhosted.com/manifest.json".to_string(),
+            transport_name: None,
+            manifest: StremioAddonManifest::default(),
+        };
+        assert_eq!(host_fallback.display_name(), "mediafusion.elfhosted.com");
+        assert!(!host_fallback.supports_any_series_stream());
+    }
+
+    #[test]
+    fn compute_player_signature_and_stream_key_normalize_across_episodes() {
+        let ep1_sig = compute_player_signature(Some("SuperFlix\nS01E01 | 1080p"), None);
+        let ep2_sig = compute_player_signature(Some("SuperFlix\nS01E02 | 1080p"), None);
+        assert_eq!(ep1_sig, Some("superflix | 1080p".to_string()));
+        assert_eq!(ep1_sig, ep2_sig);
+
+        assert_eq!(
+            compute_player_signature(Some("Player 1 - Ep 02"), None),
+            Some("player 1".to_string())
+        );
+        assert_eq!(
+            compute_player_signature(Some("Player 2 - Episode 03"), None),
+            Some("player 2".to_string())
+        );
+        assert_eq!(
+            compute_player_signature(Some("Addon 1x05 HD"), None),
+            Some("addon hd".to_string())
+        );
+        assert_eq!(
+            compute_player_signature(None, Some("FastCDN [1080p] S01E04\nDirect Link")),
+            Some("fastcdn [1080p]".to_string())
+        );
+        assert_eq!(compute_player_signature(Some("S01E02"), None), None);
+
+        let s1 = StremioAddonStream {
+            addon_id: "https://torrentio.example".to_string(),
+            addon_name: "Torrentio".to_string(),
+            name: Some("Torrentio 1080p".to_string()),
+            title: Some("Show.S01E02.1080p.mkv".to_string()),
+            url: Some("https://cdn.example/ep2.mkv".to_string()),
+            ..Default::default()
+        };
+        let s2 = StremioAddonStream {
+            url: Some("https://cdn.example/ep2-alt.mkv".to_string()),
+            ..s1.clone()
+        };
+        assert_eq!(compute_stream_key(&s1), compute_stream_key(&s1));
+        assert_ne!(compute_stream_key(&s1), compute_stream_key(&s2));
+    }
+
+    #[test]
+    fn match_stream_for_player_path_enforces_priority_same_addon_and_failed_keys() {
+        let make_stream = |addon_id: &str,
+                           addon_name: &str,
+                           name: Option<&str>,
+                           title: Option<&str>,
+                           filename: Option<&str>,
+                           binge: Option<&str>,
+                           url: Option<&str>,
+                           info_hash: Option<&str>| {
+            let mut s = StremioAddonStream {
+                addon_id: addon_id.to_string(),
+                addon_name: addon_name.to_string(),
+                name: name.map(ToString::to_string),
+                title: title.map(ToString::to_string),
+                filename: filename.map(ToString::to_string),
+                binge_group: binge.map(ToString::to_string),
+                url: url.map(ToString::to_string),
+                info_hash: info_hash.map(ToString::to_string),
+                player_signature: compute_player_signature(name, title),
+                ..Default::default()
+            };
+            s.stream_key = compute_stream_key(&s);
+            s
+        };
+
+        let picked = make_stream(
+            "https://addon-a.example",
+            "AddonA",
+            Some("Player 1 S01E01 1080p"),
+            Some("Show.S01E01.1080p.WEB-DL.x264-FLUX.mkv"),
+            Some("Show.S01E01.1080p.WEB-DL.x264-FLUX.mkv"),
+            Some("bg-flux-1080p"),
+            Some("https://cdn.a/ep1.mkv"),
+            None,
+        );
+        let pref = StremioPlayerPreference::from_stream(&picked);
+        assert_eq!(pref.addon_id, "https://addon-a.example");
+        assert_eq!(pref.binge_group.as_deref(), Some("bg-flux-1080p"));
+        assert_eq!(pref.player_signature.as_deref(), Some("player 1 1080p"));
+        assert_eq!(pref.resolution.as_deref(), Some("1080p"));
+        assert_eq!(pref.release_group.as_deref(), Some("FLUX"));
+        assert!(pref.prefer_direct_http);
+
+        // 1. Exact binge_group wins over player_signature and same info_hash.
+        let s_sig = make_stream(
+            "https://addon-a.example",
+            "AddonA",
+            Some("Player 1 S01E02 1080p"),
+            Some("Show.S01E02.1080p-NTb.mkv"),
+            None,
+            Some("bg-other"),
+            Some("https://cdn.a/ep2-sig.mkv"),
+            None,
+        );
+        let s_bg = make_stream(
+            "https://addon-a.example",
+            "AddonA",
+            Some("Player 9 S01E02 1080p"),
+            Some("Show.S01E02.1080p-FLUX.mkv"),
+            None,
+            Some("bg-flux-1080p"),
+            Some("https://cdn.a/ep2-bg.mkv"),
+            None,
+        );
+        let matched = match_stream_for_player_path(
+            &[s_sig.clone(), s_bg.clone()],
+            &pref,
+            Some("packhash"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(matched.url.as_deref(), Some("https://cdn.a/ep2-bg.mkv"));
+
+        // 2. When binge_group stream is in failed_keys, falls back to exact player_signature.
+        let matched_after_fail = match_stream_for_player_path(
+            &[s_sig.clone(), s_bg.clone()],
+            &pref,
+            Some("packhash"),
+            std::slice::from_ref(&s_bg.stream_key),
+        )
+        .unwrap();
+        assert_eq!(
+            matched_after_fail.url.as_deref(),
+            Some("https://cdn.a/ep2-sig.mkv")
+        );
+
+        // 3. Same info_hash matches when binge_group & player_signature do not.
+        let s_pack = make_stream(
+            "https://addon-a.example",
+            "AddonA",
+            Some("Different Name"),
+            Some("Show.S01E02.720p-OTHER.mkv"),
+            None,
+            None,
+            None,
+            Some("packhash"),
+        );
+        let matched_pack = match_stream_for_player_path(
+            std::slice::from_ref(&s_pack),
+            &pref,
+            Some("PACKHASH"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(matched_pack.info_hash.as_deref(), Some("packhash"));
+
+        // 4. Unambiguous (resolution, release_group, prefer_direct_http) matches.
+        let s_profile = make_stream(
+            "https://addon-a.example",
+            "AddonA",
+            Some("Renamed Mirror"),
+            Some("Show.S01E02.1080p.WEB-DL-FLUX.mkv"),
+            None,
+            None,
+            Some("https://cdn.a/ep2-flux.mkv"),
+            None,
+        );
+        let s_other_group = make_stream(
+            "https://addon-a.example",
+            "AddonA",
+            Some("Other Mirror"),
+            Some("Show.S01E02.1080p.WEB-DL-NTb.mkv"),
+            None,
+            None,
+            Some("https://cdn.a/ep2-ntb.mkv"),
+            None,
+        );
+        let matched_profile = match_stream_for_player_path(
+            &[s_other_group.clone(), s_profile.clone()],
+            &pref,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            matched_profile.url.as_deref(),
+            Some("https://cdn.a/ep2-flux.mkv")
+        );
+
+        // Ambiguous profile (two streams with same resolution & release_group) -> None.
+        let s_profile_dup = make_stream(
+            "https://addon-a.example",
+            "AddonA",
+            Some("Renamed Mirror 2"),
+            Some("Show.S01E02.1080p.WEB-DL-FLUX.mkv"),
+            None,
+            None,
+            Some("https://cdn.a/ep2-flux-2.mkv"),
+            None,
+        );
+        assert!(
+            match_stream_for_player_path(&[s_profile, s_profile_dup], &pref, None, &[]).is_none()
+        );
+
+        // 5. Strict same-addon check: never jumps to a different addon even with identical binge_group!
+        let other_addon_stream = make_stream(
+            "https://addon-b.example",
+            "AddonB",
+            Some("Player 1 S01E02 1080p"),
+            Some("Show.S01E02.1080p.WEB-DL-FLUX.mkv"),
+            None,
+            Some("bg-flux-1080p"),
+            Some("https://cdn.b/ep2.mkv"),
+            None,
+        );
+        assert!(match_stream_for_player_path(&[other_addon_stream], &pref, None, &[]).is_none());
+
+        // 6. Without release_group, a failed named player does NOT silently switch to a different named player.
+        let named_p1 = make_stream(
+            "https://addon-a.example",
+            "AddonA",
+            Some("Player 1 1080p"),
+            None,
+            None,
+            None,
+            Some("https://cdn.a/p1-ep1.mp4"),
+            None,
+        );
+        let named_pref = StremioPlayerPreference::from_stream(&named_p1);
+        let named_p2 = make_stream(
+            "https://addon-a.example",
+            "AddonA",
+            Some("Player 2 1080p"),
+            None,
+            None,
+            None,
+            Some("https://cdn.a/p2-ep2.mp4"),
+            None,
+        );
+        assert!(match_stream_for_player_path(&[named_p2], &named_pref, None, &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn get_library_items_filters_removed_and_tolerates_malformed_entries() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.contains("POST /api/datastoreGet"));
+            assert!(req.contains("\"collection\":\"libraryItem\""));
+            assert!(req.contains("\"all\":true"));
+
+            let body = r#"{"result":[
+                {"_id":"tt0903747","name":"Breaking Bad","type":"series","removed":false,"state":{"video_id":"tt0903747:1:2","timeOffset":120000}},
+                {"_id":"tt0944947","name":"Game of Thrones","type":"series","removed":true,"state":{"video_id":"tt0944947:1:1"}},
+                {"_id":"kitsu:12345","name":"Frieren","type":"anime","removed":false,"state":{"video_id":"kitsu:12345:5"}},
+                {"corruptWithoutId":true}
+            ]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let api = StremioApiClient::with_base_url(format!("http://{addr}")).unwrap();
+        let items = api.get_library_items("auth-key-1").await.unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "tt0903747");
+        assert_eq!(items[0].state.video_id.as_deref(), Some("tt0903747:1:2"));
+        assert_eq!(items[1].id, "kitsu:12345");
+        assert_eq!(items[1].state.video_id.as_deref(), Some("kitsu:12345:5"));
+    }
+
+    #[tokio::test]
+    async fn fetch_addon_series_meta_and_kitsu_anime_stream_routing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+
+                let body = if req.contains("GET /anime-addon/meta/anime/kitsu:12345.json") {
+                    r#"{"meta":{"id":"kitsu:12345","name":"Sousou no Frieren","videos":[{"id":"kitsu:12345:1","season":1,"episode":1,"number":1,"title":"The Journey's End","name":"Alt Title"},{"id":"kitsu:12345:2","number":2,"name":"It Didn't Have to Be Magic"}]}}"#
+                } else if req.contains("GET /anime-addon/stream/anime/kitsu:12345:1:2.json") {
+                    r#"{"streams":[{"name":"AnimeAddon S01E02\n1080p","title":"[SubsPlease] Frieren - 02.mkv","url":"https://anime.cdn/ep2.mkv","behaviorHints":{"bingeGroup":"anime-sp-1080p","filename":"Frieren.S01E02.1080p.mkv"}}]}"#
+                } else {
+                    "{}"
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let addon = StremioAddonDescriptor {
+            transport_url: format!("http://{addr}/anime-addon/manifest.json"),
+            transport_name: None,
+            manifest: StremioAddonManifest {
+                id: "com.example.anime".to_string(),
+                name: "AnimeAddon".to_string(),
+                resources: vec![
+                    StremioAddonResource::Detailed {
+                        name: "meta".to_string(),
+                        types: vec!["anime".to_string()],
+                        id_prefixes: Some(vec!["kitsu:".to_string()]),
+                    },
+                    StremioAddonResource::Detailed {
+                        name: "stream".to_string(),
+                        types: vec!["anime".to_string()],
+                        id_prefixes: Some(vec!["kitsu:".to_string()]),
+                    },
+                ],
+                types: vec!["anime".to_string()],
+                id_prefixes: Some(vec!["kitsu:".to_string()]),
+                ..Default::default()
+            },
+        };
+
+        let api = StremioApiClient::new().unwrap();
+        let meta = api
+            .fetch_addon_series_meta(std::slice::from_ref(&addon), "kitsu:12345")
+            .await
+            .unwrap();
+        assert_eq!(meta.id, "kitsu:12345");
+        assert_eq!(meta.videos.len(), 2);
+        assert_eq!(meta.videos[0].season, 1);
+        assert_eq!(meta.videos[0].episode, 1);
+        assert_eq!(meta.videos[0].title.as_deref(), Some("The Journey's End"));
+        assert_eq!(meta.videos[1].season, 1);
+        assert_eq!(meta.videos[1].episode, 2);
+
+        let report = api
+            .fetch_episode_streams_with_report(&[addon], "kitsu:12345", 1, 2)
+            .await;
+        assert_eq!(report.queried_addons, 1);
+        assert!(report.errors.is_empty());
+        assert_eq!(report.streams.len(), 1);
+        let s = &report.streams[0];
+        assert_eq!(s.addon_id, format!("http://{addr}/anime-addon"));
+        assert_eq!(s.addon_name, "AnimeAddon");
+        assert_eq!(s.player_signature.as_deref(), Some("animeaddon 1080p"));
+        assert_eq!(s.filename.as_deref(), Some("Frieren.S01E02.1080p.mkv"));
+        assert!(!s.stream_key.is_empty());
+        assert_eq!(s.stream_key, compute_stream_key(s));
     }
 
     #[ignore = "requires network access to torrentio.strem.fun"]

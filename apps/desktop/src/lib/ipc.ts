@@ -116,6 +116,29 @@ export interface StremioEpisodeItem {
   watched: boolean;
 }
 
+export interface StremioUserAddon {
+  id: string;
+  manifestId: string;
+  name: string;
+  description?: string | null;
+  logo?: string | null;
+  transportUrl: string;
+  source: 'account' | 'custom';
+  enabled: boolean;
+  supportsSeriesStreams: boolean;
+}
+
+export interface StremioPlayerPreference {
+  addonId: string;
+  addonName: string;
+  bingeGroup?: string | null;
+  streamName?: string | null;
+  playerSignature?: string | null;
+  resolution?: string | null;
+  releaseGroup?: string | null;
+  preferDirectHttp: boolean;
+}
+
 export interface StremioSeriesContext {
   imdbId: string;
   seriesTitle: string;
@@ -127,9 +150,11 @@ export interface StremioSeriesContext {
   episodes: StremioEpisodeItem[];
   addonStreamsAvailable: boolean;
   activeBingeGroup?: string | null;
+  activePlayer?: StremioPlayerPreference | null;
 }
 
 export interface StremioAddonStream {
+  addonId: string;
   addonName: string;
   name?: string | null;
   title?: string | null;
@@ -138,8 +163,49 @@ export interface StremioAddonStream {
   infoHash?: string | null;
   fileIdx?: number | null;
   bingeGroup?: string | null;
+  playerSignature?: string | null;
+  filename?: string | null;
+  streamKey: string;
   sources?: string[];
   proxyHeaders?: Record<string, string> | null;
+}
+
+export interface StremioEpisodeStreamsResponse {
+  imdbId: string;
+  season: number;
+  episode: number;
+  streams: StremioAddonStream[];
+  queriedAddons: number;
+  errors: string[];
+}
+
+export type StremioPlayerFallbackReason =
+  | 'path_not_found'
+  | 'addon_disabled'
+  | 'stream_launch_failed'
+  | 'playback_error'
+  | 'no_streams_found';
+
+export interface StremioPlayerFallback {
+  imdbId: string;
+  season: number;
+  episode: number;
+  episodeTitle: string;
+  reasonKind: StremioPlayerFallbackReason;
+  message: string;
+  failedAddonId?: string | null;
+  failedAddonName?: string | null;
+  failedPlayerLabel?: string | null;
+  sameAddonStreams: StremioAddonStream[];
+  otherAddonStreams: StremioAddonStream[];
+  hasDisabledAddons: boolean;
+}
+
+export interface NextStremioEpisodeResult {
+  switched: boolean;
+  nextEpisode: StremioEpisodeItem | null;
+  fallback?: StremioPlayerFallback | null;
+  message?: string | null;
 }
 
 export interface DesktopBridgeSnapshot {
@@ -160,7 +226,9 @@ export interface DesktopBridgeSnapshot {
   openSubtitlesLoading: boolean;
   trakt: TraktAuthState;
   stremioAuth: StremioAuthState;
+  stremioAddons: StremioUserAddon[];
   stremioContext: StremioSeriesContext | null;
+  stremioPlayerFallback: StremioPlayerFallback | null;
   contextProfiles: ContextProfile[];
   keybinds: Record<KeybindActionId, string>;
   platformCapabilities: PlatformCapabilities;
@@ -216,6 +284,14 @@ export function isTauriRuntime(): boolean {
   return Boolean(win.__TAURI_INTERNALS__ || win.__TAURI__);
 }
 
+const VALID_INSPECTOR_TABS: readonly InspectorTabId[] = [
+  'speed',
+  'transform',
+  'sync',
+  'keys',
+  'episodes',
+];
+
 export function detectInitialWindowLabel(): WindowLabel {
   if (typeof window === 'undefined') {
     return 'main';
@@ -228,6 +304,17 @@ export function detectInitialWindowLabel(): WindowLabel {
     return 'inspector';
   }
   return 'main';
+}
+
+export function detectInitialInspectorTab(): InspectorTabId {
+  if (typeof window === 'undefined') {
+    return 'speed';
+  }
+  const tab = new URLSearchParams(window.location.search).get('tab');
+  if (tab && (VALID_INSPECTOR_TABS as readonly string[]).includes(tab)) {
+    return tab as InspectorTabId;
+  }
+  return 'speed';
 }
 
 export async function resolveWindowLabel(): Promise<WindowLabel> {
@@ -405,18 +492,208 @@ export function findNextStremioEpisode(
     return null;
   }
 
-  let currentIndex = ordered.findIndex(
-    (ep) =>
-      ep.isCurrent ||
-      (ctx.activeSeason != null &&
-        ctx.activeEpisode != null &&
-        ep.season === ctx.activeSeason &&
-        ep.episode === ctx.activeEpisode),
-  );
+  let currentIndex = -1;
+  if (ctx.activeSeason != null && ctx.activeEpisode != null) {
+    currentIndex = ordered.findIndex(
+      (ep) => ep.season === ctx.activeSeason && ep.episode === ctx.activeEpisode,
+    );
+  } else {
+    currentIndex = ordered.findIndex((ep) => ep.isCurrent);
+  }
   if (currentIndex < 0) {
     return null;
   }
   return currentIndex + 1 < ordered.length ? ordered[currentIndex + 1]! : null;
+}
+
+export function normalizeStremioAddonId(urlOrId: string): string {
+  return urlOrId
+    .trim()
+    .toLowerCase()
+    .replace(/\/manifest\.json$/i, '')
+    .replace(/\/+$/, '');
+}
+
+export function computeStremioPlayerSignature(
+  name?: string | null,
+  title?: string | null,
+): string | null {
+  const firstLine = (title ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  const raw = (name && name.trim().length > 0 ? name.trim() : firstLine) ?? '';
+  if (!raw) {
+    return null;
+  }
+  const normalized = raw
+    .toLowerCase()
+    .replace(/\bs\d{1,2}\s*e\d{1,3}\b/gi, ' ')
+    .replace(/\b\d{1,2}x\d{1,3}\b/gi, ' ')
+    .replace(/\b(?:ep(?:isode)?\.?\s*\d{1,3})\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return normalized.length > 0 ? normalized : null;
+}
+
+export function computeStremioStreamKey(
+  stream: Pick<
+    StremioAddonStream,
+    'addonId' | 'url' | 'infoHash' | 'fileIdx' | 'name' | 'title'
+  >,
+): string {
+  const addonPart = normalizeStremioAddonId(stream.addonId);
+  const targetPart = stream.url?.trim()
+    ? `url:${stream.url.trim()}`
+    : stream.infoHash?.trim()
+      ? `hash:${stream.infoHash.trim().toLowerCase()}:${stream.fileIdx ?? 0}`
+      : 'unknown';
+  const namePart = (stream.name ?? '').trim().toLowerCase();
+  const titlePart = (stream.title ?? '').split(/\r?\n/)[0]?.trim().toLowerCase() ?? '';
+  return `${addonPart}|${targetPart}|${namePart}|${titlePart}`;
+}
+
+function extractStreamResolution(text: string): string | null {
+  const match = text.match(/\b(2160p|4k|uhd|1080p|720p|480p)\b/i);
+  if (!match) return null;
+  const raw = match[1]!.toLowerCase();
+  if (raw === '4k' || raw === 'uhd') return '2160p';
+  return raw;
+}
+
+function extractStreamReleaseGroup(text: string): string | null {
+  const firstLine = text.split(/\r?\n/)[0]?.trim() ?? '';
+  if (!firstLine) return null;
+  const bracketed = firstLine.match(/^\[([A-Za-z0-9._-]{2,24})\]/);
+  if (bracketed) {
+    return bracketed[1]!.toLowerCase();
+  }
+  const cleaned = firstLine.replace(/\.[a-z0-9]{2,4}$/i, '');
+  const dashed = cleaned.match(/-([A-Za-z0-9]{2,20})(?:\s|$|\[)/);
+  if (dashed) {
+    const candidate = dashed[1]!.toLowerCase();
+    if (!/^(dl|rip|hd|web|x264|x265|hevc|av1|aac|ddp|hdr|10bit)$/i.test(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export function createStremioPlayerPreference(
+  stream: StremioAddonStream,
+): StremioPlayerPreference {
+  const combined = [
+    stream.name,
+    stream.title,
+    stream.description,
+    stream.filename,
+  ]
+    .filter((v): v is string => Boolean(v && v.trim()))
+    .join(' ');
+  const releaseSource = stream.filename ?? stream.title ?? stream.name ?? '';
+  return {
+    addonId: normalizeStremioAddonId(stream.addonId),
+    addonName: stream.addonName,
+    bingeGroup: stream.bingeGroup ?? null,
+    streamName: stream.name ?? null,
+    playerSignature:
+      stream.playerSignature ??
+      computeStremioPlayerSignature(stream.name, stream.title),
+    resolution: extractStreamResolution(combined),
+    releaseGroup: extractStreamReleaseGroup(releaseSource),
+    preferDirectHttp: Boolean(stream.url && stream.url.trim()),
+  };
+}
+
+export function matchStremioPlayerPath(
+  streams: StremioAddonStream[],
+  pref: StremioPlayerPreference,
+  activeInfoHash?: string | null,
+  failedKeys: readonly string[] = [],
+): StremioAddonStream | null {
+  const targetAddonId = normalizeStremioAddonId(pref.addonId);
+  const failedSet = new Set(failedKeys);
+  const sameAddon = streams.filter((s) => {
+    if (normalizeStremioAddonId(s.addonId) !== targetAddonId) {
+      return false;
+    }
+    const key = s.streamKey || computeStremioStreamKey(s);
+    return !failedSet.has(key);
+  });
+
+  if (sameAddon.length === 0) {
+    return null;
+  }
+
+  // 1. Exact bingeGroup match
+  if (pref.bingeGroup) {
+    const exactBinge = sameAddon.find(
+      (s) => s.bingeGroup && s.bingeGroup === pref.bingeGroup,
+    );
+    if (exactBinge) {
+      return exactBinge;
+    }
+  }
+
+  // 2. Exact playerSignature match
+  if (pref.playerSignature) {
+    const exactSig = sameAddon.find((s) => {
+      const sig = s.playerSignature ?? computeStremioPlayerSignature(s.name, s.title);
+      return sig === pref.playerSignature;
+    });
+    if (exactSig) {
+      return exactSig;
+    }
+  }
+
+  // 3. Same torrent infoHash (season pack)
+  if (activeInfoHash) {
+    const targetHash = activeInfoHash.toLowerCase();
+    const exactHash = sameAddon.find(
+      (s) => s.infoHash && s.infoHash.toLowerCase() === targetHash,
+    );
+    if (exactHash) {
+      return exactHash;
+    }
+  }
+
+  // 4. Matching (resolution, releaseGroup, preferDirectHttp) when unambiguous
+  if (pref.resolution || pref.releaseGroup) {
+    const profileMatches = sameAddon.filter((s) => {
+      if (pref.bingeGroup && s.bingeGroup && s.bingeGroup !== pref.bingeGroup) {
+        return false;
+      }
+      const isDirect = Boolean(s.url && s.url.trim());
+      if (isDirect !== pref.preferDirectHttp) {
+        return false;
+      }
+      const combined = [s.name, s.title, s.description, s.filename]
+        .filter((v): v is string => Boolean(v && v.trim()))
+        .join(' ');
+      if (pref.resolution) {
+        const res = extractStreamResolution(combined);
+        if (res !== pref.resolution) {
+          return false;
+        }
+      }
+      if (pref.releaseGroup) {
+        const group = extractStreamReleaseGroup(s.filename ?? s.title ?? s.name ?? '');
+        if (group !== pref.releaseGroup) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    if (profileMatches.length === 1) {
+      return profileMatches[0]!;
+    }
+    if (profileMatches.length > 1 && pref.resolution && pref.releaseGroup) {
+      return profileMatches[0]!;
+    }
+  }
+
+  return null;
 }
 
 export function pickBestStremioAddonStream(
@@ -441,6 +718,44 @@ export function pickBestStremioAddonStream(
   return streams.find((s) => Boolean(s.infoHash && s.infoHash.trim())) ?? streams[0] ?? null;
 }
 
+export function createDemoStremioAddons(): StremioUserAddon[] {
+  return [
+    {
+      id: 'https://torrentio.strem.fun',
+      manifestId: 'com.stremio.torrentio.addon',
+      name: 'Torrentio',
+      description: 'Provides torrent streams from scraped torrent providers',
+      logo: null,
+      transportUrl: 'https://torrentio.strem.fun/manifest.json',
+      source: 'account',
+      enabled: true,
+      supportsSeriesStreams: true,
+    },
+    {
+      id: 'https://mediafusion.elfhosted.com',
+      manifestId: 'elfhosted.mediafusion',
+      name: 'MediaFusion',
+      description: 'Universal Stremio addon for direct HTTP & P2P streams',
+      logo: null,
+      transportUrl: 'https://mediafusion.elfhosted.com/manifest.json',
+      source: 'account',
+      enabled: true,
+      supportsSeriesStreams: true,
+    },
+    {
+      id: 'https://v3-cinemeta.strem.io',
+      manifestId: 'com.linvo.cinemeta',
+      name: 'Cinemeta',
+      description: 'Official Stremio metadata and catalog addon',
+      logo: null,
+      transportUrl: 'https://v3-cinemeta.strem.io/manifest.json',
+      source: 'account',
+      enabled: true,
+      supportsSeriesStreams: false,
+    },
+  ];
+}
+
 export function createDemoStremioContext(): StremioSeriesContext {
   return {
     imdbId: 'tt12590266',
@@ -451,6 +766,8 @@ export function createDemoStremioContext(): StremioSeriesContext {
     activeEpisode: 1,
     seasons: [1],
     addonStreamsAvailable: true,
+    activeBingeGroup: null,
+    activePlayer: null,
     episodes: [
       {
         id: 'tt12590266:1:1',
@@ -496,6 +813,17 @@ export function createDemoStremioContext(): StremioSeriesContext {
         isCurrent: false,
         watched: false,
       },
+      {
+        id: 'tt12590266:1:5',
+        season: 1,
+        episode: 5,
+        title: 'All Eyez On Me',
+        thumbnail: null,
+        released: '2022-09-13',
+        localFileIndex: null,
+        isCurrent: false,
+        watched: false,
+      },
     ],
   };
 }
@@ -524,6 +852,7 @@ export class FloatPlayDesktopBridge {
   private gameRefreshInFlight: Promise<GameProcessInfo[]> | null = null;
   private preMuteVolume = 100;
   private skippedSegmentIds = new Set<string>();
+  private disabledDemoAddonIds = new Set<string>();
   private readonly options: Omit<Required<BridgeOptions>, 'tauriApi'> & {
     tauriApi?: TauriApiAdapter;
   };
@@ -550,7 +879,7 @@ export class FloatPlayDesktopBridge {
       games: tauriActive ? [] : createDemoGames(),
       alwaysOnTop: true,
       inspectorOpen: false,
-      inspectorTab: 'speed',
+      inspectorTab: detectInitialInspectorTab(),
       holdBoostMultiplier: DEFAULT_HOLD_BOOST_MULTIPLIER,
       skipPrefs: {
         sponsorBlockEnabled: true,
@@ -572,9 +901,9 @@ export class FloatPlayDesktopBridge {
         statusMessage: null,
         customAddons: [],
       },
-      stremioContext: this.options.seedDemoMedia && !tauriActive
-        ? createDemoStremioContext()
-        : null,
+      stremioAddons: [],
+      stremioContext: null,
+      stremioPlayerFallback: null,
       contextProfiles: [],
       keybinds: { ...DEFAULT_KEYBINDS },
       platformCapabilities: createDefaultPlatformCapabilities(),
@@ -629,7 +958,9 @@ export class FloatPlayDesktopBridge {
               bufferPreset: msg.snapshot.bufferPreset ?? this.snapshot.bufferPreset,
               trakt: msg.snapshot.trakt,
               stremioAuth: msg.snapshot.stremioAuth,
+              stremioAddons: msg.snapshot.stremioAddons,
               stremioContext: msg.snapshot.stremioContext,
+              stremioPlayerFallback: msg.snapshot.stremioPlayerFallback,
             };
             this.emit(false);
           }
@@ -743,7 +1074,9 @@ export class FloatPlayDesktopBridge {
         savedKeybinds,
         platformCaps,
         stremioAuth,
+        stremioAddons,
         stremioContext,
+        stremioPlayerFallback,
       ] = await Promise.all([
         Promise.all([
           listen<PlaybackState>('floatplay://state', (ev) => {
@@ -829,12 +1162,52 @@ export class FloatPlayDesktopBridge {
               keybinds: mergeKeybinds(ev.payload),
             }), false);
           }),
+          listen<StremioAuthState>('floatplay://stremio-auth', (ev) => {
+            this.updateSnapshot(
+              (prev) => ({
+                ...prev,
+                stremioAuth: ev.payload,
+                ...(ev.payload.connected
+                  ? {}
+                  : {
+                      stremioContext: null,
+                      stremioPlayerFallback: null,
+                    }),
+              }),
+              false,
+            );
+          }),
+          listen<StremioUserAddon[]>('floatplay://stremio-addons', (ev) => {
+            const addons = Array.isArray(ev.payload) ? ev.payload : [];
+            const hasStreamAddon = addons.some(
+              (a) => a.enabled && a.supportsSeriesStreams,
+            );
+            this.updateSnapshot(
+              (prev) => ({
+                ...prev,
+                stremioAddons: addons,
+                stremioContext: prev.stremioContext
+                  ? { ...prev.stremioContext, addonStreamsAvailable: hasStreamAddon }
+                  : null,
+              }),
+              false,
+            );
+          }),
           listen<StremioSeriesContext | null>('floatplay://stremio-context', (ev) => {
             this.updateSnapshot((prev) => ({
               ...prev,
               stremioContext: ev.payload,
             }), false);
           }),
+          listen<StremioPlayerFallback | null>(
+            'floatplay://stremio-player-fallback',
+            (ev) => {
+              this.updateSnapshot((prev) => ({
+                ...prev,
+                stremioPlayerFallback: ev.payload,
+              }), false);
+            },
+          ),
         ]),
         this.invokeTauri<PlaybackState>('get_playback_state'),
         this.invokeTauri<UserPreferencesDto>('get_user_preferences'),
@@ -842,7 +1215,9 @@ export class FloatPlayDesktopBridge {
         this.invokeTauri<Record<string, string>>('get_keybinds'),
         this.invokeTauri<PlatformCapabilities>('get_platform_capabilities'),
         this.invokeTauri<StremioAuthState>('get_stremio_auth_state'),
+        this.invokeTauri<StremioUserAddon[]>('list_stremio_addons', { refresh: false }),
         this.invokeTauri<StremioSeriesContext | null>('get_stremio_series_context'),
+        this.invokeTauri<StremioPlayerFallback | null>('get_stremio_player_fallback'),
       ]);
 
       if (this.disposed) {
@@ -865,7 +1240,9 @@ export class FloatPlayDesktopBridge {
         savedKeybinds ||
         platformCaps ||
         stremioAuth ||
-        stremioContext !== null
+        stremioAddons ||
+        stremioContext !== null ||
+        stremioPlayerFallback !== null
       ) {
         this.updateSnapshot(
           (prev) => {
@@ -884,6 +1261,8 @@ export class FloatPlayDesktopBridge {
                   autoSkipEnabled: Boolean(userPrefs.skipPrefs.autoSkipEnabled),
                 }
               : prev.skipPrefs;
+            const resolvedAuth = stremioAuth ?? prev.stremioAuth;
+            const connected = resolvedAuth.connected;
             return {
               ...prev,
               mode: 'tauri',
@@ -895,8 +1274,16 @@ export class FloatPlayDesktopBridge {
               bookmarks: bookmarks ?? prev.bookmarks,
               keybinds: savedKeybinds ? mergeKeybinds(savedKeybinds) : prev.keybinds,
               platformCapabilities: platformCaps ?? prev.platformCapabilities,
-              stremioAuth: stremioAuth ?? prev.stremioAuth,
-              stremioContext: stremioContext !== null ? stremioContext : prev.stremioContext,
+              stremioAuth: resolvedAuth,
+              stremioAddons: stremioAddons ?? prev.stremioAddons,
+              stremioContext: connected
+                ? (stremioContext !== null ? stremioContext : prev.stremioContext)
+                : null,
+              stremioPlayerFallback: connected
+                ? (stremioPlayerFallback !== null
+                    ? stremioPlayerFallback
+                    : prev.stremioPlayerFallback)
+                : null,
             };
           },
           false,
@@ -1210,6 +1597,7 @@ export class FloatPlayDesktopBridge {
     this.updateSnapshot((prev) => ({
       ...prev,
       undoSkipToast: null,
+      stremioPlayerFallback: null,
       state: {
         ...prev.state,
         idle: true,
@@ -1903,6 +2291,127 @@ export class FloatPlayDesktopBridge {
     }));
   }
 
+  private buildDemoStremioAddons(customAddonUrls: readonly string[]): StremioUserAddon[] {
+    const base = createDemoStremioAddons();
+    const seen = new Set(base.map((a) => normalizeStremioAddonId(a.id)));
+    const merged: StremioUserAddon[] = base.map((addon) => {
+      const id = normalizeStremioAddonId(addon.id);
+      return {
+        ...addon,
+        id,
+        enabled: !this.disabledDemoAddonIds.has(id),
+      };
+    });
+
+    for (const rawUrl of customAddonUrls) {
+      const trimmed = rawUrl.trim();
+      if (!trimmed) continue;
+      const id = normalizeStremioAddonId(trimmed);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      let displayName = trimmed;
+      try {
+        displayName = new URL(trimmed).hostname;
+      } catch {
+        displayName = id;
+      }
+      merged.push({
+        id,
+        manifestId: `custom.${displayName}`,
+        name: displayName,
+        description: 'Custom Stremio addon',
+        logo: null,
+        transportUrl: trimmed,
+        source: 'custom',
+        enabled: !this.disabledDemoAddonIds.has(id),
+        supportsSeriesStreams: true,
+      });
+    }
+    return merged;
+  }
+
+  private buildDemoStreamsForAddon(
+    addon: StremioUserAddon,
+    imdbId: string,
+    season: number,
+    episode: number,
+  ): StremioAddonStream[] {
+    const sPad = String(season).padStart(2, '0');
+    const ePad = String(episode).padStart(2, '0');
+    const makeStream = (
+      raw: Omit<StremioAddonStream, 'addonId' | 'addonName' | 'playerSignature' | 'streamKey'> & {
+        playerSignature?: string | null;
+      },
+    ): StremioAddonStream => {
+      const base = {
+        ...raw,
+        addonId: addon.id,
+        addonName: addon.name,
+        playerSignature:
+          raw.playerSignature ??
+          computeStremioPlayerSignature(raw.name, raw.title),
+      };
+      return {
+        ...base,
+        streamKey: computeStremioStreamKey(base),
+      };
+    };
+
+    if (addon.id === 'https://torrentio.strem.fun') {
+      return [
+        makeStream({
+          name: 'Torrentio 1080p',
+          title: `${imdbId} S${sPad}E${ePad} 1080p WEB-DL x265-NTb\n👤 142 · 💾 840 MB`,
+          infoHash: 'demo-addon-hash-1080p',
+          fileIdx: 0,
+          bingeGroup: `torrentio-${imdbId}-1080p`,
+          filename: `${imdbId}.S${sPad}E${ePad}.1080p.WEB-DL.x265-NTb.mkv`,
+        }),
+        makeStream({
+          name: 'Torrentio 720p',
+          title: `${imdbId} S${sPad}E${ePad} 720p WEB-DL x264-FLUX\n👤 88 · 💾 420 MB`,
+          infoHash: 'demo-addon-hash-720p',
+          fileIdx: 0,
+          bingeGroup: `torrentio-${imdbId}-720p`,
+          filename: `${imdbId}.S${sPad}E${ePad}.720p.WEB-DL.x264-FLUX.mkv`,
+        }),
+      ];
+    }
+
+    if (addon.id === 'https://mediafusion.elfhosted.com') {
+      const list: StremioAddonStream[] = [
+        makeStream({
+          name: 'MediaFusion Direct',
+          title: `Direct HTTP Stream · S${sPad}E${ePad} 1080p`,
+          url: `https://streams.example.org/stremio/${imdbId}/${season}/${episode}/1080p.mp4`,
+          bingeGroup: `mediafusion-${imdbId}-direct`,
+          filename: `${imdbId}.S${sPad}E${ePad}.1080p.mp4`,
+        }),
+      ];
+      if (episode <= 4) {
+        list.push(
+          makeStream({
+            name: 'MediaFusion 4K HDR',
+            title: `Direct HTTP 4K · S${sPad}E${ePad} 2160p HDR`,
+            url: `https://streams.example.org/stremio/${imdbId}/${season}/${episode}/2160p.mp4`,
+            bingeGroup: `mediafusion-${imdbId}-4k`,
+            filename: `${imdbId}.S${sPad}E${ePad}.2160p.HDR.mp4`,
+          }),
+        );
+      }
+      return list;
+    }
+
+    return [
+      makeStream({
+        name: `${addon.name} 1080p`,
+        title: `${addon.name} Stream · S${sPad}E${ePad} 1080p`,
+        url: `${addon.id}/stream/${imdbId}/${season}/${episode}.mp4`,
+        bingeGroup: `${addon.id}-${imdbId}-1080p`,
+      }),
+    ];
+  }
+
   async getStremioAuthState(): Promise<StremioAuthState> {
     if (this.isTauriActive()) {
       const auth = await this.invokeTauri<StremioAuthState>('get_stremio_auth_state');
@@ -1935,7 +2444,24 @@ export class FloatPlayDesktopBridge {
       syncProgressEnabled: true,
       statusMessage: 'Connected to Stremio Cloud',
     };
-    this.updateSnapshot((prev) => ({ ...prev, stremioAuth: nextAuth }));
+    const nextAddons = this.buildDemoStremioAddons(nextAuth.customAddons ?? []);
+    const hasStreamAddon = nextAddons.some((a) => a.enabled && a.supportsSeriesStreams);
+    const shouldSeedContext =
+      this.options.seedDemoMedia ||
+      Boolean(!this.snapshot.state.idle && this.snapshot.state.media?.imdbId);
+    const nextContext =
+      this.snapshot.stremioContext ??
+      (shouldSeedContext
+        ? { ...createDemoStremioContext(), addonStreamsAvailable: hasStreamAddon }
+        : null);
+
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      stremioAuth: nextAuth,
+      stremioAddons: nextAddons,
+      stremioContext: nextContext,
+      stremioPlayerFallback: null,
+    }));
     return nextAuth;
   }
 
@@ -1959,7 +2485,24 @@ export class FloatPlayDesktopBridge {
       syncProgressEnabled: true,
       statusMessage: 'Connected via Auth Key',
     };
-    this.updateSnapshot((prev) => ({ ...prev, stremioAuth: nextAuth }));
+    const nextAddons = this.buildDemoStremioAddons(nextAuth.customAddons ?? []);
+    const hasStreamAddon = nextAddons.some((a) => a.enabled && a.supportsSeriesStreams);
+    const shouldSeedContext =
+      this.options.seedDemoMedia ||
+      Boolean(!this.snapshot.state.idle && this.snapshot.state.media?.imdbId);
+    const nextContext =
+      this.snapshot.stremioContext ??
+      (shouldSeedContext
+        ? { ...createDemoStremioContext(), addonStreamsAvailable: hasStreamAddon }
+        : null);
+
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      stremioAuth: nextAuth,
+      stremioAddons: nextAddons,
+      stremioContext: nextContext,
+      stremioPlayerFallback: null,
+    }));
     return nextAuth;
   }
 
@@ -1984,7 +2527,13 @@ export class FloatPlayDesktopBridge {
     if (this.isTauriActive()) {
       const auth = await this.invokeTauri<StremioAuthState>('disconnect_stremio');
       if (auth) {
-        this.updateSnapshot((prev) => ({ ...prev, stremioAuth: auth }));
+        this.updateSnapshot((prev) => ({
+          ...prev,
+          stremioAuth: auth,
+          stremioAddons: [],
+          stremioContext: null,
+          stremioPlayerFallback: null,
+        }));
         return auth;
       }
     }
@@ -1996,8 +2545,93 @@ export class FloatPlayDesktopBridge {
       syncProgressEnabled: true,
       statusMessage: null,
     };
-    this.updateSnapshot((prev) => ({ ...prev, stremioAuth: nextAuth }));
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      stremioAuth: nextAuth,
+      stremioAddons: [],
+      stremioContext: null,
+      stremioPlayerFallback: null,
+    }));
     return nextAuth;
+  }
+
+  async listStremioAddons(refresh = false): Promise<StremioUserAddon[]> {
+    if (this.isTauriActive()) {
+      const addons = await this.invokeTauriStrict<StremioUserAddon[]>(
+        'list_stremio_addons',
+        { refresh },
+      );
+      const hasStreamAddon = addons.some((a) => a.enabled && a.supportsSeriesStreams);
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        stremioAddons: addons,
+        stremioContext: prev.stremioContext
+          ? { ...prev.stremioContext, addonStreamsAvailable: hasStreamAddon }
+          : null,
+      }));
+      return addons;
+    }
+
+    if (!this.snapshot.stremioAuth.connected) {
+      this.updateSnapshot((prev) => ({ ...prev, stremioAddons: [] }));
+      return [];
+    }
+
+    const addons = this.buildDemoStremioAddons(
+      this.snapshot.stremioAuth.customAddons ?? [],
+    );
+    const hasStreamAddon = addons.some((a) => a.enabled && a.supportsSeriesStreams);
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      stremioAddons: addons,
+      stremioContext: prev.stremioContext
+        ? { ...prev.stremioContext, addonStreamsAvailable: hasStreamAddon }
+        : null,
+    }));
+    return addons;
+  }
+
+  async setStremioAddonEnabled(
+    addonId: string,
+    enabled: boolean,
+  ): Promise<StremioUserAddon[]> {
+    if (this.isTauriActive()) {
+      const addons = await this.invokeTauriStrict<StremioUserAddon[]>(
+        'set_stremio_addon_enabled',
+        { addonId, enabled },
+      );
+      const hasStreamAddon = addons.some((a) => a.enabled && a.supportsSeriesStreams);
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        stremioAddons: addons,
+        stremioContext: prev.stremioContext
+          ? { ...prev.stremioContext, addonStreamsAvailable: hasStreamAddon }
+          : null,
+      }));
+      return addons;
+    }
+
+    const canonicalId = normalizeStremioAddonId(addonId);
+    if (enabled) {
+      this.disabledDemoAddonIds.delete(canonicalId);
+    } else {
+      this.disabledDemoAddonIds.add(canonicalId);
+    }
+
+    const nextAddons = this.snapshot.stremioAddons.map((addon) =>
+      normalizeStremioAddonId(addon.id) === canonicalId
+        ? { ...addon, enabled }
+        : addon,
+    );
+    const hasStreamAddon = nextAddons.some((a) => a.enabled && a.supportsSeriesStreams);
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      stremioAddons: nextAddons,
+      stremioContext: prev.stremioContext
+        ? { ...prev.stremioContext, addonStreamsAvailable: hasStreamAddon }
+        : null,
+    }));
+    return nextAddons;
   }
 
   async addStremioAddon(manifestUrl: string): Promise<StremioAuthState> {
@@ -2026,11 +2660,16 @@ export class FloatPlayDesktopBridge {
       customAddons,
       statusMessage: 'Added Stremio addon',
     };
+    const nextAddons = nextAuth.connected
+      ? this.buildDemoStremioAddons(customAddons)
+      : [];
+    const hasStreamAddon = nextAddons.some((a) => a.enabled && a.supportsSeriesStreams);
     this.updateSnapshot((prev) => ({
       ...prev,
       stremioAuth: nextAuth,
+      stremioAddons: nextAddons,
       stremioContext: prev.stremioContext
-        ? { ...prev.stremioContext, addonStreamsAvailable: true }
+        ? { ...prev.stremioContext, addonStreamsAvailable: hasStreamAddon }
         : null,
     }));
     return nextAuth;
@@ -2053,7 +2692,18 @@ export class FloatPlayDesktopBridge {
       customAddons,
       statusMessage: 'Removed Stremio addon',
     };
-    this.updateSnapshot((prev) => ({ ...prev, stremioAuth: nextAuth }));
+    const nextAddons = nextAuth.connected
+      ? this.buildDemoStremioAddons(customAddons)
+      : [];
+    const hasStreamAddon = nextAddons.some((a) => a.enabled && a.supportsSeriesStreams);
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      stremioAuth: nextAuth,
+      stremioAddons: nextAddons,
+      stremioContext: prev.stremioContext
+        ? { ...prev.stremioContext, addonStreamsAvailable: hasStreamAddon }
+        : null,
+    }));
     return nextAuth;
   }
 
@@ -2067,6 +2717,58 @@ export class FloatPlayDesktopBridge {
         return ctx;
       }
     }
+    return this.snapshot.stremioContext;
+  }
+
+  async getStremioPlayerFallback(): Promise<StremioPlayerFallback | null> {
+    if (this.isTauriActive()) {
+      const fallback = await this.invokeTauri<StremioPlayerFallback | null>(
+        'get_stremio_player_fallback',
+      );
+      this.updateSnapshot((prev) => ({ ...prev, stremioPlayerFallback: fallback }));
+      return fallback;
+    }
+    return this.snapshot.stremioPlayerFallback;
+  }
+
+  async dismissStremioPlayerFallback(): Promise<void> {
+    if (this.isTauriActive()) {
+      await this.invokeTauri('dismiss_stremio_player_fallback');
+    }
+    this.updateSnapshot((prev) => ({ ...prev, stremioPlayerFallback: null }));
+  }
+
+  async clearStremioActivePlayer(): Promise<StremioSeriesContext | null> {
+    if (this.isTauriActive()) {
+      const ctx = await this.invokeTauri<StremioSeriesContext | null>(
+        'clear_stremio_active_player',
+      );
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        stremioContext:
+          ctx !== null
+            ? ctx
+            : prev.stremioContext
+              ? {
+                  ...prev.stremioContext,
+                  activePlayer: null,
+                  activeBingeGroup: null,
+                }
+              : null,
+      }));
+      return this.snapshot.stremioContext;
+    }
+
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      stremioContext: prev.stremioContext
+        ? {
+            ...prev.stremioContext,
+            activePlayer: null,
+            activeBingeGroup: null,
+          }
+        : null,
+    }));
     return this.snapshot.stremioContext;
   }
 
@@ -2090,6 +2792,8 @@ export class FloatPlayDesktopBridge {
       this.updateSnapshot((prev) => ({
         ...prev,
         state: next,
+        undoSkipToast: null,
+        stremioPlayerFallback: null,
         stremioContext: prev.stremioContext
           ? {
               ...prev.stremioContext,
@@ -2097,6 +2801,7 @@ export class FloatPlayDesktopBridge {
               activeFileIndex: fileIndex,
               activeSeason: season,
               activeEpisode: episode,
+              activePlayer: null,
               episodes: prev.stremioContext.episodes.map((ep) => ({
                 ...ep,
                 isCurrent: ep.season === season && ep.episode === episode,
@@ -2111,6 +2816,10 @@ export class FloatPlayDesktopBridge {
     const nextState: PlaybackState = {
       ...this.snapshot.state,
       idle: false,
+      loading: false,
+      buffering: false,
+      bufferingPercent: undefined,
+      isLive: false,
       paused: false,
       eofReached: false,
       timePosSec: 0,
@@ -2128,6 +2837,8 @@ export class FloatPlayDesktopBridge {
     this.updateSnapshot((prev) => ({
       ...prev,
       state: nextState,
+      undoSkipToast: null,
+      stremioPlayerFallback: null,
       stremioContext: prev.stremioContext
         ? {
             ...prev.stremioContext,
@@ -2135,6 +2846,7 @@ export class FloatPlayDesktopBridge {
             activeFileIndex: fileIndex,
             activeSeason: season,
             activeEpisode: episode,
+            activePlayer: null,
             episodes: prev.stremioContext.episodes.map((ep) => ({
               ...ep,
               isCurrent: ep.season === season && ep.episode === episode,
@@ -2149,32 +2861,48 @@ export class FloatPlayDesktopBridge {
     imdbId: string,
     season: number,
     episode: number,
-  ): Promise<StremioAddonStream[]> {
+    addonIds?: string[],
+  ): Promise<StremioEpisodeStreamsResponse> {
     if (this.isTauriActive()) {
-      return await this.invokeTauriStrict<StremioAddonStream[]>(
+      const args: Record<string, unknown> = { imdbId, season, episode };
+      if (addonIds && addonIds.length > 0) {
+        args.addonIds = addonIds;
+      }
+      return await this.invokeTauriStrict<StremioEpisodeStreamsResponse>(
         'fetch_stremio_episode_streams',
-        { imdbId, season, episode },
+        args,
       );
     }
 
-    const sPad = String(season).padStart(2, '0');
-    const ePad = String(episode).padStart(2, '0');
-    return [
-      {
-        addonName: 'Torrentio',
-        name: 'Torrentio 1080p',
-        title: `${imdbId} S${sPad}E${ePad} 1080p WEB-DL x265 · 👤 142 · 840 MB`,
-        infoHash: 'demo-addon-hash-1080p',
-        fileIdx: 0,
-        bingeGroup: `torrentio-${imdbId}-1080p`,
-      },
-      {
-        addonName: 'MediaFusion',
-        name: 'MediaFusion Direct',
-        title: `Direct HTTP Stream · S${sPad}E${ePad} 1080p`,
-        url: `https://streams.example.org/stremio/${imdbId}/${season}/${episode}.mp4`,
-      },
-    ];
+    if (!this.snapshot.stremioAuth.connected) {
+      throw new Error('Sign in to Stremio to load episode streams.');
+    }
+
+    const requestedIds =
+      addonIds && addonIds.length > 0
+        ? new Set(addonIds.map((id) => normalizeStremioAddonId(id)))
+        : null;
+    const targetAddons = this.snapshot.stremioAddons.filter((addon) => {
+      if (!addon.supportsSeriesStreams) return false;
+      if (requestedIds) {
+        return requestedIds.has(normalizeStremioAddonId(addon.id));
+      }
+      return addon.enabled;
+    });
+
+    const streams: StremioAddonStream[] = [];
+    for (const addon of targetAddons) {
+      streams.push(...this.buildDemoStreamsForAddon(addon, imdbId, season, episode));
+    }
+
+    return {
+      imdbId,
+      season,
+      episode,
+      streams,
+      queriedAddons: targetAddons.length,
+      errors: [],
+    };
   }
 
   async playStremioAddonStream(
@@ -2184,6 +2912,7 @@ export class FloatPlayDesktopBridge {
     episode: number,
     title: string,
   ): Promise<PlaybackState> {
+    const activePlayer = createStremioPlayerPreference(stream);
     if (this.isTauriActive()) {
       const next = await this.invokeTauriStrict<PlaybackState>('play_stremio_addon_stream', {
         stream,
@@ -2195,6 +2924,8 @@ export class FloatPlayDesktopBridge {
       this.updateSnapshot((prev) => ({
         ...prev,
         state: next,
+        undoSkipToast: null,
+        stremioPlayerFallback: null,
         stremioContext: prev.stremioContext
           ? {
               ...prev.stremioContext,
@@ -2203,6 +2934,7 @@ export class FloatPlayDesktopBridge {
               activeSeason: season,
               activeEpisode: episode,
               activeBingeGroup: stream.bingeGroup ?? null,
+              activePlayer,
               episodes: prev.stremioContext.episodes.map((ep) => ({
                 ...ep,
                 isCurrent: ep.season === season && ep.episode === episode,
@@ -2221,6 +2953,10 @@ export class FloatPlayDesktopBridge {
     const nextState: PlaybackState = {
       ...this.snapshot.state,
       idle: false,
+      loading: false,
+      buffering: false,
+      bufferingPercent: undefined,
+      isLive: false,
       paused: false,
       eofReached: false,
       timePosSec: 0,
@@ -2232,12 +2968,14 @@ export class FloatPlayDesktopBridge {
         imdbId,
         season,
         episode,
-        sourceOrigin: 'stremio-m3u',
+        sourceOrigin: 'stremio-addon',
       },
     };
     this.updateSnapshot((prev) => ({
       ...prev,
       state: nextState,
+      undoSkipToast: null,
+      stremioPlayerFallback: null,
       stremioContext: prev.stremioContext
         ? {
             ...prev.stremioContext,
@@ -2246,6 +2984,7 @@ export class FloatPlayDesktopBridge {
             activeSeason: season,
             activeEpisode: episode,
             activeBingeGroup: stream.bingeGroup ?? null,
+            activePlayer,
             episodes: prev.stremioContext.episodes.map((ep) => ({
               ...ep,
               isCurrent: ep.season === season && ep.episode === episode,
@@ -2256,18 +2995,41 @@ export class FloatPlayDesktopBridge {
     return nextState;
   }
 
-  async playNextStremioEpisode(): Promise<{
-    switched: boolean;
-    nextEpisode: StremioEpisodeItem | null;
-    needsAddonSetup?: boolean;
-    message?: string;
-  }> {
-    const ctx = this.snapshot.stremioContext;
-    const nextEp = findNextStremioEpisode(ctx);
-    if (!ctx || !nextEp) {
+  async playNextStremioEpisode(): Promise<NextStremioEpisodeResult> {
+    if (this.isTauriActive()) {
+      const res = await this.invokeTauriStrict<NextStremioEpisodeResult>(
+        'play_next_stremio_episode',
+      );
+      if (res.fallback !== undefined) {
+        this.updateSnapshot((prev) => ({
+          ...prev,
+          stremioPlayerFallback: res.fallback ?? null,
+        }));
+      } else if (res.switched) {
+        this.updateSnapshot((prev) => ({
+          ...prev,
+          stremioPlayerFallback: null,
+        }));
+      }
+      return res;
+    }
+
+    if (!this.snapshot.stremioAuth.connected || !this.snapshot.stremioContext) {
       return {
         switched: false,
         nextEpisode: null,
+        fallback: null,
+        message: 'Sign in to Stremio with an active series to play the next episode.',
+      };
+    }
+
+    const ctx = this.snapshot.stremioContext;
+    const nextEp = findNextStremioEpisode(ctx);
+    if (!nextEp) {
+      return {
+        switched: false,
+        nextEpisode: null,
+        fallback: null,
         message: 'No next episode available in series.',
       };
     }
@@ -2275,7 +3037,117 @@ export class FloatPlayDesktopBridge {
     const sPad = String(nextEp.season).padStart(2, '0');
     const ePad = String(nextEp.episode).padStart(2, '0');
     const epTitle = `${ctx.seriesTitle} · S${sPad}E${ePad} — ${nextEp.title}`;
+    const hasDisabledAddons = this.snapshot.stremioAddons.some(
+      (a) => a.supportsSeriesStreams && !a.enabled,
+    );
 
+    const activePlayer = ctx.activePlayer ?? null;
+
+    if (activePlayer) {
+      const lockedAddonId = normalizeStremioAddonId(activePlayer.addonId);
+      const lockedAddon = this.snapshot.stremioAddons.find(
+        (a) => normalizeStremioAddonId(a.id) === lockedAddonId,
+      );
+      const failedPlayerLabel =
+        activePlayer.streamName ??
+        activePlayer.playerSignature ??
+        activePlayer.addonName;
+
+      const streamsResp = await this.fetchStremioEpisodeStreams(
+        ctx.imdbId,
+        nextEp.season,
+        nextEp.episode,
+      );
+
+      if (!lockedAddon || !lockedAddon.enabled) {
+        const fallback: StremioPlayerFallback = {
+          imdbId: ctx.imdbId,
+          season: nextEp.season,
+          episode: nextEp.episode,
+          episodeTitle: nextEp.title,
+          reasonKind: 'addon_disabled',
+          message: `${activePlayer.addonName} is currently disabled for S${sPad}E${ePad}. Re-enable ${activePlayer.addonName} or choose a player from another addon.`,
+          failedAddonId: activePlayer.addonId,
+          failedAddonName: activePlayer.addonName,
+          failedPlayerLabel,
+          sameAddonStreams: [],
+          otherAddonStreams: streamsResp.streams,
+          hasDisabledAddons: true,
+        };
+        this.updateSnapshot((prev) => ({
+          ...prev,
+          stremioPlayerFallback: fallback,
+        }));
+        return {
+          switched: false,
+          nextEpisode: nextEp,
+          fallback,
+          message: fallback.message,
+        };
+      }
+
+      const matched = matchStremioPlayerPath(
+        streamsResp.streams,
+        activePlayer,
+        ctx.activeInfoHash,
+      );
+      if (matched) {
+        await this.playStremioAddonStream(
+          matched,
+          ctx.imdbId,
+          nextEp.season,
+          nextEp.episode,
+          epTitle,
+        );
+        return {
+          switched: true,
+          nextEpisode: nextEp,
+          fallback: null,
+          message: null,
+        };
+      }
+
+      const sameAddonStreams = streamsResp.streams.filter(
+        (s) => normalizeStremioAddonId(s.addonId) === lockedAddonId,
+      );
+      const otherAddonStreams = streamsResp.streams.filter(
+        (s) => normalizeStremioAddonId(s.addonId) !== lockedAddonId,
+      );
+      const reasonKind: StremioPlayerFallbackReason =
+        streamsResp.streams.length === 0 ? 'no_streams_found' : 'path_not_found';
+      const message =
+        sameAddonStreams.length > 0
+          ? `"${failedPlayerLabel}" from ${activePlayer.addonName} isn't available for S${sPad}E${ePad}. Try another player from ${activePlayer.addonName} or switch addons.`
+          : otherAddonStreams.length > 0
+            ? `${activePlayer.addonName} has no matching player for S${sPad}E${ePad}. Switch to a different addon.`
+            : `No streams found from enabled addons for S${sPad}E${ePad}.`;
+      const fallback: StremioPlayerFallback = {
+        imdbId: ctx.imdbId,
+        season: nextEp.season,
+        episode: nextEp.episode,
+        episodeTitle: nextEp.title,
+        reasonKind,
+        message,
+        failedAddonId: activePlayer.addonId,
+        failedAddonName: activePlayer.addonName,
+        failedPlayerLabel,
+        sameAddonStreams,
+        otherAddonStreams,
+        hasDisabledAddons,
+      };
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        stremioPlayerFallback: fallback,
+      }));
+      return {
+        switched: false,
+        nextEpisode: nextEp,
+        fallback,
+        message: fallback.message,
+      };
+    }
+
+    // No locked player yet: use local torrent file if available, otherwise auto-pick best from enabled addons & lock.
     if (nextEp.localFileIndex != null && ctx.activeInfoHash) {
       await this.playStremioLocalEpisode(
         ctx.activeInfoHash,
@@ -2285,22 +3157,48 @@ export class FloatPlayDesktopBridge {
         nextEp.season,
         nextEp.episode,
       );
-      return { switched: true, nextEpisode: nextEp };
+      return {
+        switched: true,
+        nextEpisode: nextEp,
+        fallback: null,
+        message: null,
+      };
     }
 
     try {
-      const streams = await this.fetchStremioEpisodeStreams(
+      const streamsResp = await this.fetchStremioEpisodeStreams(
         ctx.imdbId,
         nextEp.season,
         nextEp.episode,
       );
-      const best = pickBestStremioAddonStream(streams, ctx.activeBingeGroup);
+      const best = pickBestStremioAddonStream(
+        streamsResp.streams,
+        ctx.activeBingeGroup,
+      );
       if (!best) {
+        const fallback: StremioPlayerFallback = {
+          imdbId: ctx.imdbId,
+          season: nextEp.season,
+          episode: nextEp.episode,
+          episodeTitle: nextEp.title,
+          reasonKind: 'no_streams_found',
+          message: `No streams found from enabled addons for S${sPad}E${ePad}.`,
+          failedAddonId: null,
+          failedAddonName: null,
+          failedPlayerLabel: null,
+          sameAddonStreams: [],
+          otherAddonStreams: [],
+          hasDisabledAddons,
+        };
+        this.updateSnapshot((prev) => ({
+          ...prev,
+          stremioPlayerFallback: fallback,
+        }));
         return {
           switched: false,
           nextEpisode: nextEp,
-          needsAddonSetup: true,
-          message: `No streams found for S${sPad}E${ePad}. Pick a stream in Episodes.`,
+          fallback,
+          message: fallback.message,
         };
       }
       await this.playStremioAddonStream(
@@ -2310,12 +3208,17 @@ export class FloatPlayDesktopBridge {
         nextEp.episode,
         epTitle,
       );
-      return { switched: true, nextEpisode: nextEp };
+      return {
+        switched: true,
+        nextEpisode: nextEp,
+        fallback: null,
+        message: null,
+      };
     } catch (err) {
       return {
         switched: false,
         nextEpisode: nextEp,
-        needsAddonSetup: true,
+        fallback: null,
         message: err instanceof Error ? err.message : String(err),
       };
     }
