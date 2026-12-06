@@ -166,6 +166,44 @@ export function isYtdlpPreferredSite(rawUrl: string): boolean {
 
 const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{6,32}$/;
 
+const TWITCH_NON_LIVE_SEGMENTS = new Set([
+  'videos',
+  'video',
+  'clip',
+  'clips',
+  'directory',
+  'settings',
+  'u',
+  'search',
+  'downloads',
+  'jobs',
+  'turbo',
+  'wallet',
+  'inventory',
+  'drops',
+  'subscriptions',
+  'friends',
+  'messages',
+  'activity',
+  'p',
+  'store',
+  'team',
+  'squad',
+  'collections',
+  'popout',
+  'embed',
+  'moderator',
+]);
+
+function isYouTubeHost(host: string): boolean {
+  return (
+    host === 'youtube.com' ||
+    host.endsWith('.youtube.com') ||
+    host === 'youtube-nocookie.com' ||
+    host.endsWith('.youtube-nocookie.com')
+  );
+}
+
 /**
  * Extracts the YouTube video ID from watch, shorts, live, embed, or `youtu.be` URLs,
  * or returns `null` for non-video pages (feeds, search, channels, non-YouTube URLs).
@@ -189,12 +227,7 @@ export function extractYouTubeVideoId(rawUrl: string): string | null {
     return YOUTUBE_VIDEO_ID_RE.test(id) ? id : null;
   }
 
-  const isYouTubeHost =
-    host === 'youtube.com' ||
-    host.endsWith('.youtube.com') ||
-    host === 'youtube-nocookie.com' ||
-    host.endsWith('.youtube-nocookie.com');
-  if (!isYouTubeHost) {
+  if (!isYouTubeHost(host)) {
     return null;
   }
 
@@ -212,8 +245,80 @@ export function extractYouTubeVideoId(rawUrl: string): string | null {
   return null;
 }
 
-/** Returns `true` when the URL is a specific YouTube video/short/live URL suitable for prefetching. */
+/**
+ * Returns `true` when the URL points to a Twitch live channel page (`twitch.tv/<channel>`),
+ * excluding VODs, clips, directory, settings, user pages, and search routes.
+ */
+export function isTwitchLiveUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    return false;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (host !== 'twitch.tv' && host !== 'www.twitch.tv' && host !== 'm.twitch.tv') {
+    return false;
+  }
+
+  const segments = parsed.pathname
+    .split('/')
+    .filter(Boolean)
+    .map((segment) => segment.toLowerCase());
+  if (segments.length !== 1) {
+    return false;
+  }
+
+  return !TWITCH_NON_LIVE_SEGMENTS.has(segments[0]!);
+}
+
+/**
+ * Returns `true` when the URL represents a known live stream page (Twitch live channel
+ * or YouTube `/live` route such as `/live/<id>`, `/@handle/live`, `/channel/.../live`, `/c/.../live`).
+ */
+export function isLiveStreamPageUrl(rawUrl: string): boolean {
+  if (isTwitchLiveUrl(rawUrl)) {
+    return true;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    return false;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (!isYouTubeHost(host)) {
+    return false;
+  }
+
+  const path = parsed.pathname.toLowerCase();
+  return (
+    /^\/live(?:\/[^/?#]+)?\/?$/.test(path) ||
+    /^\/@[^/?#]+\/live\/?$/.test(path) ||
+    /^\/channel\/[^/?#]+\/live\/?$/.test(path) ||
+    /^\/c\/[^/?#]+\/live\/?$/.test(path) ||
+    /^\/user\/[^/?#]+\/live\/?$/.test(path)
+  );
+}
+
+/** Returns `true` when the URL is a specific YouTube VOD/short URL suitable for prefetching. */
 export function isPrefetchableYouTubeUrl(rawUrl: string): boolean {
+  if (isLiveStreamPageUrl(rawUrl)) {
+    return false;
+  }
   return extractYouTubeVideoId(rawUrl) !== null;
 }
 

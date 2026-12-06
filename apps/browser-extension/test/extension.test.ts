@@ -14,7 +14,9 @@ import {
   extractPlaybackHeaders,
   extractYouTubeVideoId,
   isDrmStreamingSite,
+  isLiveStreamPageUrl,
   isPrefetchableYouTubeUrl,
+  isTwitchLiveUrl,
   isYtdlpPreferredSite,
 } from '../src/lib/sniffer.ts';
 import {
@@ -25,7 +27,10 @@ import {
 import { resolvePopOutPayload } from '../src/lib/popoutResolver.ts';
 import {
   disableNativePictureInPicture,
+  extractBestPageTitle,
   isEligibleVideoSize,
+  isLiveVideoElement,
+  isYouTubeLiveBadgeActive,
   restoreNativePictureInPicture,
 } from '../src/lib/videoUtils.ts';
 import type {
@@ -158,6 +163,35 @@ describe('@floatplay/browser-extension stream sniffer & header extraction', () =
 
     buffer.clearTab(7);
     assert.deepEqual(buffer.getStreams(7), []);
+  });
+
+  it('classifies Twitch live channel URLs vs VOD/clip/directory pages and YouTube live routes', () => {
+    assert.equal(isTwitchLiveUrl('https://www.twitch.tv/shroud'), true);
+    assert.equal(isTwitchLiveUrl('https://twitch.tv/tarik/'), true);
+    assert.equal(isTwitchLiveUrl('https://m.twitch.tv/xqc?referrer=raid'), true);
+
+    assert.equal(isTwitchLiveUrl('https://www.twitch.tv/'), false);
+    assert.equal(isTwitchLiveUrl('https://www.twitch.tv/videos/123456'), false);
+    assert.equal(isTwitchLiveUrl('https://www.twitch.tv/shroud/videos'), false);
+    assert.equal(isTwitchLiveUrl('https://www.twitch.tv/shroud/clip/NicePlay'), false);
+    assert.equal(isTwitchLiveUrl('https://clips.twitch.tv/NicePlay'), false);
+    assert.equal(isTwitchLiveUrl('https://www.twitch.tv/directory/category/just-chatting'), false);
+    assert.equal(isTwitchLiveUrl('https://www.twitch.tv/settings/profile'), false);
+    assert.equal(isTwitchLiveUrl('https://www.twitch.tv/u/someone'), false);
+    assert.equal(isTwitchLiveUrl('https://www.twitch.tv/search?term=valorant'), false);
+
+    assert.equal(isLiveStreamPageUrl('https://www.twitch.tv/shroud'), true);
+    assert.equal(isLiveStreamPageUrl('https://www.youtube.com/live/jfKfPfyJRdk'), true);
+    assert.equal(isLiveStreamPageUrl('https://www.youtube.com/@LofiGirl/live'), true);
+    assert.equal(isLiveStreamPageUrl('https://www.youtube.com/channel/UC12345/live'), true);
+    assert.equal(isLiveStreamPageUrl('https://www.youtube.com/c/ChannelName/live'), true);
+    assert.equal(isLiveStreamPageUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), false);
+    assert.equal(isLiveStreamPageUrl('https://www.twitch.tv/videos/123456'), false);
+
+    // Live URLs are excluded from long-lived YouTube VOD prefetching
+    assert.equal(isPrefetchableYouTubeUrl('https://www.youtube.com/live/jfKfPfyJRdk'), false);
+    assert.equal(isPrefetchableYouTubeUrl('https://www.youtube.com/@LofiGirl/live'), false);
+    assert.equal(isPrefetchableYouTubeUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), true);
   });
 });
 
@@ -413,6 +447,118 @@ describe('@floatplay/browser-extension pop-out resolver & video threshold', () =
     });
     assert.equal(manualOverride?.payload.url, 'https://occ-0.nflxvideo.net/preview.mp4');
     assert.equal(manualOverride?.payload.playbackBackend, undefined);
+  });
+
+  it('omits startTimeSec and sets isLive: true for Twitch/YouTube live URLs and live video states', () => {
+    const ringBuffer = new TabStreamRingBuffer(10);
+
+    const twitchLive = resolvePopOutPayload({
+      tabId: 1,
+      pageUrl: 'https://www.twitch.tv/shroud',
+      pageTitle: 'shroud — Ranked',
+      startTimeSec: 512.4,
+      ringBuffer,
+    });
+    assert.ok(twitchLive);
+    assert.equal(twitchLive!.resolveWithYtdlp, true);
+    assert.equal(twitchLive!.payload.isLive, true);
+    assert.equal(twitchLive!.payload.startTimeSec, undefined);
+
+    const ytLiveRoute = resolvePopOutPayload({
+      tabId: 2,
+      pageUrl: 'https://www.youtube.com/@LofiGirl/live',
+      pageTitle: 'lofi hip hop radio',
+      startTimeSec: 1200,
+      ringBuffer,
+    });
+    assert.ok(ytLiveRoute);
+    assert.equal(ytLiveRoute!.resolveWithYtdlp, true);
+    assert.equal(ytLiveRoute!.payload.isLive, true);
+    assert.equal(ytLiveRoute!.payload.startTimeSec, undefined);
+
+    // Watch URL flagged live by DOM badge / duration=Infinity
+    const ytWatchLive = resolvePopOutPayload({
+      tabId: 3,
+      pageUrl: 'https://www.youtube.com/watch?v=jfKfPfyJRdk',
+      pageTitle: 'Live Radio',
+      startTimeSec: 890,
+      isLive: true,
+      ringBuffer,
+    });
+    assert.ok(ytWatchLive);
+    assert.equal(ytWatchLive!.payload.isLive, true);
+    assert.equal(ytWatchLive!.payload.startTimeSec, undefined);
+
+    // Twitch VOD keeps startTimeSec and does not mark isLive
+    const twitchVod = resolvePopOutPayload({
+      tabId: 4,
+      pageUrl: 'https://www.twitch.tv/videos/123456',
+      pageTitle: 'VOD Replay',
+      startTimeSec: 345,
+      ringBuffer,
+    });
+    assert.ok(twitchVod);
+    assert.equal(twitchVod!.payload.isLive, undefined);
+    assert.equal(twitchVod!.payload.startTimeSec, 345);
+  });
+
+  it('detects live video elements via Infinity duration, YouTube live badge, or Twitch URL and extracts Twitch titles', () => {
+    assert.equal(isLiveVideoElement({ duration: Infinity }, 'https://example.com/stream'), true);
+    assert.equal(isLiveVideoElement({ duration: 120 }, 'https://www.twitch.tv/shroud'), true);
+    assert.equal(isLiveVideoElement({ duration: 120 }, 'https://www.twitch.tv/videos/9876'), false);
+
+    const activeBadgeDoc = {
+      querySelectorAll: () => [
+        {
+          disabled: false,
+          hasAttribute: () => false,
+          classList: { contains: (cls: string) => cls === 'ytp-live-badge-is-live' },
+          style: { display: 'inline-block' },
+          getBoundingClientRect: () => ({ width: 44, height: 20 }),
+        },
+      ],
+    };
+    assert.equal(isYouTubeLiveBadgeActive(activeBadgeDoc), true);
+    assert.equal(
+      isLiveVideoElement({ duration: 600 }, 'https://www.youtube.com/watch?v=live123', activeBadgeDoc),
+      true,
+    );
+
+    const disabledBadgeDoc = {
+      querySelectorAll: () => [
+        {
+          disabled: true,
+          hasAttribute: (attr: string) => attr === 'disabled',
+          style: { display: 'none' },
+          getBoundingClientRect: () => ({ width: 0, height: 0 }),
+        },
+      ],
+    };
+    assert.equal(isYouTubeLiveBadgeActive(disabledBadgeDoc), false);
+    assert.equal(
+      isLiveVideoElement({ duration: 600 }, 'https://www.youtube.com/watch?v=vod123', disabledBadgeDoc),
+      false,
+    );
+
+    const twitchTitleDoc = {
+      title: 'shroud - Twitch',
+      querySelector: (selector: string) => {
+        if (selector === '[data-a-target="stream-title"]') {
+          return { textContent: 'Valorant Ranked Grind' };
+        }
+        if (selector === 'h1.tw-title, [data-a-target="stream-host-name"]') {
+          return { textContent: 'shroud' };
+        }
+        return null;
+      },
+    };
+    assert.equal(extractBestPageTitle(twitchTitleDoc, 'www.twitch.tv'), 'shroud — Valorant Ranked Grind');
+
+    const twitchFallbackDoc = {
+      title: 'tarik - Twitch',
+      querySelector: () => null,
+    };
+    assert.equal(extractBestPageTitle(twitchFallbackDoc, 'www.twitch.tv'), 'tarik');
   });
 });
 
@@ -823,5 +969,450 @@ describe('@floatplay/browser-extension background warming & parallel RPC', () =>
     );
     assert.equal(popRes.ok, true);
     assert.equal(isAvailableCalls, 0);
+  });
+
+  it('supports extension Power ON/OFF toggle: gates sniffing/shortcuts/prefetch, updates badge, and broadcasts to tabs', async () => {
+    const storageData: Record<string, unknown> = { extensionEnabled: false };
+    const badgeUpdates: Array<{ text?: string; color?: unknown }> = [];
+    const prefetched: string[] = [];
+
+    let beforeSendListener:
+      | ((details: chrome.webRequest.WebRequestHeadersDetails) => unknown)
+      | undefined;
+    let headersReceivedListener:
+      | ((details: chrome.webRequest.WebResponseHeadersDetails) => unknown)
+      | undefined;
+    let onUpdatedListener:
+      | ((tabId: number, changeInfo: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void)
+      | undefined;
+    let onActivatedListener: ((activeInfo: { tabId: number }) => void) | undefined;
+    let onMessageListener:
+      | ((
+          msg: unknown,
+          sender: chrome.runtime.MessageSender,
+          sendResponse: (res?: unknown) => void,
+        ) => boolean)
+      | undefined;
+    let onCommandListener: ((command: string) => void) | undefined;
+
+    const base = createMockChromeApi({
+      tabUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      tabTitle: 'Video',
+    });
+
+    const chromeApi: ChromeApiSubset = {
+      ...base.chromeApi,
+      runtime: {
+        ...base.chromeApi.runtime,
+        onMessage: {
+          addListener: (fn: typeof onMessageListener) => {
+            onMessageListener = fn;
+          },
+        } as unknown as ChromeApiSubset['runtime']['onMessage'],
+      },
+      tabs: {
+        ...base.chromeApi.tabs,
+        onUpdated: {
+          addListener: (fn: typeof onUpdatedListener) => {
+            onUpdatedListener = fn;
+          },
+        } as unknown as ChromeApiSubset['tabs']['onUpdated'],
+        onActivated: {
+          addListener: (fn: typeof onActivatedListener) => {
+            onActivatedListener = fn;
+          },
+        } as unknown as ChromeApiSubset['tabs']['onActivated'],
+      },
+      webRequest: {
+        ...base.chromeApi.webRequest,
+        onBeforeSendHeaders: {
+          addListener: (fn: typeof beforeSendListener) => {
+            beforeSendListener = fn;
+          },
+        } as unknown as ChromeApiSubset['webRequest']['onBeforeSendHeaders'],
+        onHeadersReceived: {
+          addListener: (fn: typeof headersReceivedListener) => {
+            headersReceivedListener = fn;
+          },
+        } as unknown as ChromeApiSubset['webRequest']['onHeadersReceived'],
+      },
+      commands: {
+        onCommand: {
+          addListener: (fn: typeof onCommandListener) => {
+            onCommandListener = fn;
+          },
+        } as unknown as NonNullable<ChromeApiSubset['commands']>['onCommand'],
+      },
+      storage: {
+        local: {
+          get: (key, cb) => {
+            const result = { [key]: storageData[key] };
+            cb?.(result);
+            return Promise.resolve(result);
+          },
+          set: (items) => {
+            Object.assign(storageData, items);
+            return Promise.resolve();
+          },
+        },
+        onChanged: {
+          addListener: () => {},
+        },
+      },
+      action: {
+        setBadgeText: (details) => {
+          badgeUpdates.push({ text: details.text });
+        },
+        setBadgeBackgroundColor: (details) => {
+          badgeUpdates.push({ color: details.color });
+        },
+      },
+    };
+
+    const rpc = createMockBackgroundRpc({ available: true });
+    const rpcClient: BackgroundRpcClient = {
+      ...rpc.rpcClient,
+      prefetch: async (url) => {
+        prefetched.push(url);
+        return { ok: true, cached: false, direct: false };
+      },
+    };
+
+    const controller = createBackgroundController({
+      chromeApi,
+      rpcClient,
+    });
+    controller.registerListeners();
+
+    // Hydrated as OFF from storage.local -> handleGetTabInfo reports extensionEnabled: false and skips prefetch
+    const initialInfo = await controller.handleGetTabInfo();
+    assert.equal(initialInfo.extensionEnabled, false);
+    assert.equal(controller.isExtensionEnabled(), false);
+    assert.ok(badgeUpdates.some((u) => u.text === 'OFF'));
+    assert.equal(prefetched.length, 0);
+
+    // While OFF: webRequest sniffing, prewarm, stremioState, tab events, and shortcut are all ignored
+    beforeSendListener?.({
+      requestId: 'req-1',
+      tabId: 42,
+      url: 'https://cdn.example.com/master.m3u8',
+      type: 'xmlhttprequest',
+      timeStamp: 1000,
+      requestHeaders: [{ name: 'Referer', value: 'https://example.com/' }],
+    } as chrome.webRequest.WebRequestHeadersDetails);
+    headersReceivedListener?.({
+      requestId: 'req-1',
+      tabId: 42,
+      url: 'https://cdn.example.com/master.m3u8',
+      responseHeaders: [{ name: 'content-type', value: 'application/vnd.apple.mpegurl' }],
+      timeStamp: 1005,
+    } as chrome.webRequest.WebResponseHeadersDetails);
+    assert.equal(controller.ringBuffer.getStreams(42).length, 0);
+
+    onUpdatedListener?.(
+      42,
+      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' },
+      { id: 42, active: true, url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' } as chrome.tabs.Tab,
+    );
+    onActivatedListener?.({ tabId: 42 });
+    let prewarmRes: unknown;
+    onMessageListener?.(
+      { type: 'floatplay:prewarm', pageUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' },
+      { tab: { id: 42 } as chrome.tabs.Tab },
+      (res) => {
+        prewarmRes = res;
+      },
+    );
+    assert.deepEqual(prewarmRes, { ok: false, disabled: true });
+
+    let stremioRes: unknown;
+    onMessageListener?.(
+      {
+        type: 'floatplay:stremioState',
+        stremio: { isStremioWeb: true, route: 'player', subtitles: [] },
+        payload: null,
+      },
+      { tab: { id: 42 } as chrome.tabs.Tab },
+      (res) => {
+        stremioRes = res;
+      },
+    );
+    assert.deepEqual(stremioRes, { ok: false, disabled: true });
+    assert.equal(controller.stremioCache.size, 0);
+
+    onCommandListener?.('popout-floatplay');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(prefetched.length, 0);
+    assert.equal(rpc.opened.length, 0);
+
+    // Toggle Power ON via runtime message -> persists, clears badge, broadcasts to tabs, and re-enables features
+    const enablePromise = new Promise<unknown>((resolve) => {
+      onMessageListener?.(
+        { type: 'floatplay:setExtensionEnabled', enabled: true },
+        {},
+        resolve,
+      );
+    });
+    const enableRes = await enablePromise;
+    assert.deepEqual(enableRes, { ok: true, extensionEnabled: true });
+    assert.equal(storageData.extensionEnabled, true);
+    assert.equal(badgeUpdates.at(-1)?.text, '');
+    assert.ok(
+      base.sentToTab.some(
+        (call) =>
+          call.tabId === 42 &&
+          (call.message as { type?: string; enabled?: boolean }).type ===
+            'floatplay:setExtensionEnabled' &&
+          (call.message as { enabled?: boolean }).enabled === true,
+      ),
+    );
+
+    // Now webRequest sniffing works again
+    beforeSendListener?.({
+      requestId: 'req-2',
+      tabId: 42,
+      url: 'https://cdn.example.com/master.m3u8',
+      type: 'xmlhttprequest',
+      timeStamp: 2000,
+      requestHeaders: [{ name: 'Referer', value: 'https://example.com/' }],
+    } as chrome.webRequest.WebRequestHeadersDetails);
+    assert.equal(controller.ringBuffer.getStreams(42).length, 1);
+
+    // Toggle Power OFF via runtime message -> persists false, sets OFF badge, broadcasts enabled: false to tabs
+    const disablePromise = new Promise<unknown>((resolve) => {
+      onMessageListener?.(
+        { type: 'floatplay:setExtensionEnabled', enabled: false },
+        {},
+        resolve,
+      );
+    });
+    const disableRes = await disablePromise;
+    assert.deepEqual(disableRes, { ok: true, extensionEnabled: false });
+    assert.equal(storageData.extensionEnabled, false);
+    assert.ok(badgeUpdates.some((u) => u.text === 'OFF'));
+    assert.ok(
+      base.sentToTab.some(
+        (call) =>
+          call.tabId === 42 &&
+          (call.message as { type?: string; enabled?: boolean }).type ===
+            'floatplay:setExtensionEnabled' &&
+          (call.message as { enabled?: boolean }).enabled === false,
+      ),
+    );
+  });
+
+  it('skips floatplay:syncTime on closed event when activeSession is a live stream', async () => {
+    const { chromeApi, sentToTab } = createMockChromeApi({
+      tabUrl: 'https://www.twitch.tv/shroud',
+      tabTitle: 'shroud — Live',
+    });
+    const rpc = createMockBackgroundRpc({ available: true });
+    const controller = createBackgroundController({
+      chromeApi,
+      rpcClient: rpc.rpcClient,
+    });
+
+    const popRes = await controller.handlePopOut({
+      type: 'floatplay:popOut',
+    });
+    assert.equal(popRes.ok, true);
+    assert.equal(rpc.opened.length, 1);
+    assert.equal(rpc.opened[0]?.payload.url, 'https://www.twitch.tv/shroud');
+    assert.equal(rpc.opened[0]?.payload.isLive, true);
+    assert.equal(rpc.opened[0]?.payload.startTimeSec, undefined);
+
+    rpc.emitClosed(412.5, 'https://www.twitch.tv/shroud');
+    assert.equal(
+      sentToTab.some((call) => (call.message as { type?: string }).type === 'floatplay:syncTime'),
+      false,
+    );
+  });
+
+  it('videoDetector keeps native PiP disabled when ON, restores PiP and hides pill when OFF, and flags live videos', async () => {
+    const attrs = new Map<string, string>();
+    const mockVideo = {
+      isConnected: true,
+      paused: false,
+      currentTime: 321,
+      duration: Infinity,
+      currentSrc: 'https://cdn.example.com/live.m3u8',
+      disablePictureInPicture: false,
+      hasAttribute: (name: string) => attrs.has(name),
+      setAttribute: (name: string, value: string) => {
+        attrs.set(name, value);
+      },
+      removeAttribute: (name: string) => {
+        attrs.delete(name);
+      },
+      getAttribute: (name: string) => (name === 'src' ? null : attrs.get(name) ?? null),
+      querySelectorAll: () => [],
+      getBoundingClientRect: () => ({ top: 0, left: 0, right: 640, bottom: 360, width: 640, height: 360 }),
+      pause: () => {
+        mockVideo.paused = true;
+      },
+      ownerDocument: { URL: 'https://www.youtube.com/watch?v=liveStream1' },
+    };
+
+    class MockHTMLVideoElement {}
+    Object.setPrototypeOf(mockVideo, MockHTMLVideoElement.prototype);
+    class MockElement {}
+    class MockMutationObserver {
+      observe() {}
+      disconnect() {}
+    }
+
+    const docListeners = new Map<string, Array<(ev: unknown) => void>>();
+    const runtimeMessageListeners: Array<
+      (msg: unknown, sender: unknown, sendResponse: (res?: unknown) => void) => boolean
+    > = [];
+    const sentRuntimeMessages: unknown[] = [];
+
+    const pillHost = {
+      style: { cssText: '', display: 'none', top: '0px', left: '0px' },
+      parentElement: null as unknown,
+      setAttribute: () => {},
+      attachShadow: () => ({ append: () => {} }),
+    };
+
+    const prevGlobals = {
+      window: globalThis.window,
+      document: globalThis.document,
+      chrome: (globalThis as { chrome?: unknown }).chrome,
+      HTMLVideoElement: (globalThis as { HTMLVideoElement?: unknown }).HTMLVideoElement,
+      Element: (globalThis as { Element?: unknown }).Element,
+      MutationObserver: (globalThis as { MutationObserver?: unknown }).MutationObserver,
+    };
+
+    try {
+      (globalThis as Record<string, unknown>).HTMLVideoElement = MockHTMLVideoElement;
+      (globalThis as Record<string, unknown>).Element = MockElement;
+      (globalThis as Record<string, unknown>).MutationObserver = MockMutationObserver;
+      (globalThis as Record<string, unknown>).window = {
+        location: {
+          hostname: 'www.youtube.com',
+          href: 'https://www.youtube.com/watch?v=liveStream1',
+        },
+        innerWidth: 1280,
+        innerHeight: 720,
+        addEventListener: () => {},
+        getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      };
+      (globalThis as Record<string, unknown>).document = {
+        hidden: false,
+        title: 'Live Stream - YouTube',
+        URL: 'https://www.youtube.com/watch?v=liveStream1',
+        body: { appendChild: () => {} },
+        documentElement: { appendChild: () => {} },
+        createElement: (tag: string) => {
+          if (tag === 'div') return pillHost;
+          return {
+            type: '',
+            className: '',
+            textContent: '',
+            dataset: {},
+            style: {},
+            setAttribute: () => {},
+            addEventListener: () => {},
+            append: () => {},
+            offsetWidth: 168,
+          };
+        },
+        createElementNS: () => ({ setAttribute: () => {}, append: () => {} }),
+        querySelector: () => null,
+        querySelectorAll: (sel: string) => (sel === 'video' ? [mockVideo] : []),
+        addEventListener: (name: string, fn: (ev: unknown) => void) => {
+          const arr = docListeners.get(name) ?? [];
+          arr.push(fn);
+          docListeners.set(name, arr);
+        },
+      };
+      (globalThis as Record<string, unknown>).chrome = {
+        storage: {
+          local: {
+            get: (_key: string, cb?: (res: Record<string, unknown>) => void) => {
+              cb?.({});
+            },
+          },
+          onChanged: {
+            addListener: () => {},
+          },
+        },
+        runtime: {
+          onMessage: {
+            addListener: (
+              fn: (msg: unknown, sender: unknown, sendResponse: (res?: unknown) => void) => boolean,
+            ) => {
+              runtimeMessageListeners.push(fn);
+            },
+          },
+          sendMessage: (msg: unknown) => {
+            sentRuntimeMessages.push(msg);
+            return Promise.resolve({ ok: true });
+          },
+        },
+      };
+
+      await import(`../src/content/videoDetector.ts?test=${Date.now()}`);
+
+      // Extension starts ON -> native PiP is disabled automatically
+      assert.equal(mockVideo.disablePictureInPicture, true);
+      assert.equal(attrs.get('disablepictureinpicture'), '');
+
+      const onMessage = runtimeMessageListeners[0]!;
+      assert.ok(onMessage);
+
+      // getVideoState when ON detects duration===Infinity as live and resets currentTime to 0
+      let videoStateRes: unknown;
+      onMessage({ type: 'floatplay:getVideoState' }, {}, (res) => {
+        videoStateRes = res;
+      });
+      assert.equal((videoStateRes as { isLive?: boolean }).isLive, true);
+      assert.equal((videoStateRes as { currentTime?: number }).currentTime, 0);
+
+      // Simulate visible pill then power OFF via floatplay:setExtensionEnabled(false)
+      pillHost.style.display = 'block';
+      let setEnabledRes: unknown;
+      onMessage({ type: 'floatplay:setExtensionEnabled', enabled: false }, {}, (res) => {
+        setEnabledRes = res;
+      });
+      assert.deepEqual(setEnabledRes, { ok: true, enabled: false });
+      assert.equal(mockVideo.disablePictureInPicture, false);
+      assert.equal(attrs.has('disablepictureinpicture'), false);
+      assert.equal(pillHost.style.display, 'none');
+
+      // While OFF: getVideoState and enterpictureinpicture are ignored
+      let ignoredState: unknown = 'UNSET';
+      const asyncFlag = onMessage({ type: 'floatplay:getVideoState' }, {}, (res) => {
+        ignoredState = res;
+      });
+      assert.equal(asyncFlag, false);
+      assert.equal(ignoredState, 'UNSET');
+
+      const pipCountBefore = sentRuntimeMessages.length;
+      for (const fn of docListeners.get('enterpictureinpicture') ?? []) {
+        fn({ target: mockVideo });
+      }
+      assert.equal(sentRuntimeMessages.length, pipCountBefore);
+
+      // Power back ON -> native PiP disabled again, enterpictureinpicture redirects with isLive: true and no startTimeSec
+      onMessage({ type: 'floatplay:setExtensionEnabled', enabled: true }, {}, () => {});
+      assert.equal(mockVideo.disablePictureInPicture, true);
+      for (const fn of docListeners.get('enterpictureinpicture') ?? []) {
+        fn({ target: mockVideo });
+      }
+      const popMsg = sentRuntimeMessages.find(
+        (m) => (m as { type?: string }).type === 'floatplay:popOut',
+      ) as { isLive?: boolean; startTimeSec?: number } | undefined;
+      assert.ok(popMsg);
+      assert.equal(popMsg!.isLive, true);
+      assert.equal(popMsg!.startTimeSec, undefined);
+    } finally {
+      (globalThis as Record<string, unknown>).window = prevGlobals.window;
+      (globalThis as Record<string, unknown>).document = prevGlobals.document;
+      (globalThis as Record<string, unknown>).chrome = prevGlobals.chrome;
+      (globalThis as Record<string, unknown>).HTMLVideoElement = prevGlobals.HTMLVideoElement;
+      (globalThis as Record<string, unknown>).Element = prevGlobals.Element;
+      (globalThis as Record<string, unknown>).MutationObserver = prevGlobals.MutationObserver;
+    }
   });
 });

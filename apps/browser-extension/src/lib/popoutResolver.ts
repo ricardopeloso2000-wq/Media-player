@@ -1,6 +1,7 @@
 import type { OpenMediaPayload, SubtitleInput } from '@floatplay/protocol';
 import {
   isDrmStreamingSite,
+  isLiveStreamPageUrl,
   isYtdlpPreferredSite,
   type SniffedStream,
   type TabStreamRingBuffer,
@@ -19,6 +20,7 @@ export interface PopOutResolveInput {
   pageTitle?: string;
   videoSrc?: string;
   startTimeSec?: number;
+  isLive?: boolean;
   subtitles?: SubtitleInput[];
   preferredStreamUrl?: string;
   explicitPayload?: Partial<OpenMediaPayload> & { url?: string };
@@ -58,6 +60,20 @@ function mergeSubtitles(
   return merged.length > 0 ? merged : undefined;
 }
 
+function applyLiveSemantics(
+  payload: OpenMediaPayload,
+  effectiveIsLive: boolean,
+): OpenMediaPayload {
+  if (!effectiveIsLive) {
+    return payload;
+  }
+  const { startTimeSec: _omittedStart, ...rest } = payload;
+  return {
+    ...rest,
+    isLive: true,
+  };
+}
+
 /**
  * Resolves the optimal `OpenMediaPayload` (stream URL vs `yt-dlp` page URL, HTTP headers,
  * Stremio IMDb/episode metadata, subtitles, and `startTimeSec`) for a tab pop-out request.
@@ -75,6 +91,10 @@ export function resolvePopOutPayload(input: PopOutResolveInput): ResolvedPopOutM
     ringBuffer,
     stremioState,
   } = input;
+
+  const effectiveIsLive = Boolean(
+    input.isLive || explicitPayload?.isLive || (pageUrl && isLiveStreamPageUrl(pageUrl)),
+  );
 
   const tabStreams = ringBuffer.getStreams(tabId);
   const findStream = (targetUrl?: string): SniffedStream | undefined =>
@@ -97,23 +117,26 @@ export function resolvePopOutPayload(input: PopOutResolveInput): ResolvedPopOutM
       explicitPayload?.sourceOrigin ?? (isStremio ? 'stremio-web' : deriveSourceOrigin(pageUrl));
 
     return {
-      payload: {
-        url: preferredStreamUrl,
-        ...(explicitPayload?.title ?? pageTitle
-          ? { title: explicitPayload?.title ?? pageTitle }
-          : {}),
-        ...(Object.keys(headers).length > 0 ? { headers } : {}),
-        ...(mergedSubs ? { subtitles: mergedSubs } : {}),
-        ...(stremioState?.stremio.imdbId ? { imdbId: stremioState.stremio.imdbId } : {}),
-        ...(stremioState?.stremio.season !== undefined
-          ? { season: stremioState.stremio.season }
-          : {}),
-        ...(stremioState?.stremio.episode !== undefined
-          ? { episode: stremioState.stremio.episode }
-          : {}),
-        ...(startTimeSec !== undefined && startTimeSec >= 0 ? { startTimeSec } : {}),
-        ...(sourceOrigin ? { sourceOrigin } : {}),
-      },
+      payload: applyLiveSemantics(
+        {
+          url: preferredStreamUrl,
+          ...(explicitPayload?.title ?? pageTitle
+            ? { title: explicitPayload?.title ?? pageTitle }
+            : {}),
+          ...(Object.keys(headers).length > 0 ? { headers } : {}),
+          ...(mergedSubs ? { subtitles: mergedSubs } : {}),
+          ...(stremioState?.stremio.imdbId ? { imdbId: stremioState.stremio.imdbId } : {}),
+          ...(stremioState?.stremio.season !== undefined
+            ? { season: stremioState.stremio.season }
+            : {}),
+          ...(stremioState?.stremio.episode !== undefined
+            ? { episode: stremioState.stremio.episode }
+            : {}),
+          ...(startTimeSec !== undefined && startTimeSec >= 0 ? { startTimeSec } : {}),
+          ...(sourceOrigin ? { sourceOrigin } : {}),
+        },
+        effectiveIsLive,
+      ),
       resolveWithYtdlp: input.resolveWithYtdlp ?? false,
     };
   }
@@ -147,17 +170,20 @@ export function resolvePopOutPayload(input: PopOutResolveInput): ResolvedPopOutM
           : basePayload?.startTimeSec;
 
       return {
-        payload: {
-          url: resolvedUrl,
-          ...(title ? { title } : {}),
-          ...(Object.keys(headers).length > 0 ? { headers } : {}),
-          ...(mergedSubs ? { subtitles: mergedSubs } : {}),
-          ...(imdbId ? { imdbId } : {}),
-          ...(season !== undefined ? { season } : {}),
-          ...(episode !== undefined ? { episode } : {}),
-          ...(finalStart !== undefined && finalStart >= 0 ? { startTimeSec: finalStart } : {}),
-          sourceOrigin: 'stremio-web',
-        },
+        payload: applyLiveSemantics(
+          {
+            url: resolvedUrl,
+            ...(title ? { title } : {}),
+            ...(Object.keys(headers).length > 0 ? { headers } : {}),
+            ...(mergedSubs ? { subtitles: mergedSubs } : {}),
+            ...(imdbId ? { imdbId } : {}),
+            ...(season !== undefined ? { season } : {}),
+            ...(episode !== undefined ? { episode } : {}),
+            ...(finalStart !== undefined && finalStart >= 0 ? { startTimeSec: finalStart } : {}),
+            sourceOrigin: 'stremio-web',
+          },
+          effectiveIsLive,
+        ),
         resolveWithYtdlp: false,
       };
     }
@@ -167,15 +193,18 @@ export function resolvePopOutPayload(input: PopOutResolveInput): ResolvedPopOutM
   if (pageUrl && /^https?:\/\//i.test(pageUrl) && isDrmStreamingSite(pageUrl)) {
     const sourceOrigin = explicitPayload?.sourceOrigin ?? deriveSourceOrigin(pageUrl);
     return {
-      payload: {
-        url: pageUrl,
-        ...(explicitPayload?.title ?? pageTitle
-          ? { title: explicitPayload?.title ?? pageTitle }
-          : {}),
-        ...(startTimeSec !== undefined && startTimeSec >= 0 ? { startTimeSec } : {}),
-        ...(sourceOrigin ? { sourceOrigin } : {}),
-        playbackBackend: 'webview',
-      },
+      payload: applyLiveSemantics(
+        {
+          url: pageUrl,
+          ...(explicitPayload?.title ?? pageTitle
+            ? { title: explicitPayload?.title ?? pageTitle }
+            : {}),
+          ...(startTimeSec !== undefined && startTimeSec >= 0 ? { startTimeSec } : {}),
+          ...(sourceOrigin ? { sourceOrigin } : {}),
+          playbackBackend: 'webview',
+        },
+        effectiveIsLive,
+      ),
       resolveWithYtdlp: false,
     };
   }
@@ -185,16 +214,19 @@ export function resolvePopOutPayload(input: PopOutResolveInput): ResolvedPopOutM
     const mergedSubs = mergeSubtitles(explicitPayload?.subtitles, subtitles);
     const sourceOrigin = explicitPayload?.sourceOrigin ?? deriveSourceOrigin(pageUrl);
     return {
-      payload: {
-        url: pageUrl,
-        ...(explicitPayload?.title ?? pageTitle
-          ? { title: explicitPayload?.title ?? pageTitle }
-          : {}),
-        ...(explicitPayload?.headers ? { headers: explicitPayload.headers } : {}),
-        ...(mergedSubs ? { subtitles: mergedSubs } : {}),
-        ...(startTimeSec !== undefined && startTimeSec >= 0 ? { startTimeSec } : {}),
-        ...(sourceOrigin ? { sourceOrigin } : {}),
-      },
+      payload: applyLiveSemantics(
+        {
+          url: pageUrl,
+          ...(explicitPayload?.title ?? pageTitle
+            ? { title: explicitPayload?.title ?? pageTitle }
+            : {}),
+          ...(explicitPayload?.headers ? { headers: explicitPayload.headers } : {}),
+          ...(mergedSubs ? { subtitles: mergedSubs } : {}),
+          ...(startTimeSec !== undefined && startTimeSec >= 0 ? { startTimeSec } : {}),
+          ...(sourceOrigin ? { sourceOrigin } : {}),
+        },
+        effectiveIsLive,
+      ),
       resolveWithYtdlp: input.resolveWithYtdlp ?? true,
     };
   }
@@ -221,16 +253,19 @@ export function resolvePopOutPayload(input: PopOutResolveInput): ResolvedPopOutM
     const sourceOrigin = explicitPayload?.sourceOrigin ?? deriveSourceOrigin(pageUrl);
 
     return {
-      payload: {
-        url: chosenUrl,
-        ...(explicitPayload?.title ?? pageTitle
-          ? { title: explicitPayload?.title ?? pageTitle }
-          : {}),
-        ...(Object.keys(headers).length > 0 ? { headers } : {}),
-        ...(mergedSubs ? { subtitles: mergedSubs } : {}),
-        ...(startTimeSec !== undefined && startTimeSec >= 0 ? { startTimeSec } : {}),
-        ...(sourceOrigin ? { sourceOrigin } : {}),
-      },
+      payload: applyLiveSemantics(
+        {
+          url: chosenUrl,
+          ...(explicitPayload?.title ?? pageTitle
+            ? { title: explicitPayload?.title ?? pageTitle }
+            : {}),
+          ...(Object.keys(headers).length > 0 ? { headers } : {}),
+          ...(mergedSubs ? { subtitles: mergedSubs } : {}),
+          ...(startTimeSec !== undefined && startTimeSec >= 0 ? { startTimeSec } : {}),
+          ...(sourceOrigin ? { sourceOrigin } : {}),
+        },
+        effectiveIsLive,
+      ),
       resolveWithYtdlp: input.resolveWithYtdlp ?? false,
     };
   }
@@ -240,15 +275,18 @@ export function resolvePopOutPayload(input: PopOutResolveInput): ResolvedPopOutM
     const mergedSubs = mergeSubtitles(explicitPayload?.subtitles, subtitles);
     const sourceOrigin = explicitPayload?.sourceOrigin ?? deriveSourceOrigin(pageUrl);
     return {
-      payload: {
-        url: pageUrl,
-        ...(explicitPayload?.title ?? pageTitle
-          ? { title: explicitPayload?.title ?? pageTitle }
-          : {}),
-        ...(mergedSubs ? { subtitles: mergedSubs } : {}),
-        ...(startTimeSec !== undefined && startTimeSec >= 0 ? { startTimeSec } : {}),
-        ...(sourceOrigin ? { sourceOrigin } : {}),
-      },
+      payload: applyLiveSemantics(
+        {
+          url: pageUrl,
+          ...(explicitPayload?.title ?? pageTitle
+            ? { title: explicitPayload?.title ?? pageTitle }
+            : {}),
+          ...(mergedSubs ? { subtitles: mergedSubs } : {}),
+          ...(startTimeSec !== undefined && startTimeSec >= 0 ? { startTimeSec } : {}),
+          ...(sourceOrigin ? { sourceOrigin } : {}),
+        },
+        effectiveIsLive,
+      ),
       resolveWithYtdlp: input.resolveWithYtdlp ?? true,
     };
   }

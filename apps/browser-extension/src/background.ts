@@ -27,6 +27,7 @@ import {
   extractPlaybackHeaders,
   extractYouTubeVideoId,
   isDrmStreamingSite,
+  isLiveStreamPageUrl,
   isPrefetchableYouTubeUrl,
   isYtdlpPreferredSite,
 } from './lib/sniffer.ts';
@@ -44,6 +45,7 @@ interface ActivePopOutSession {
   tabId: number;
   mediaUrl: string;
   pageUrl?: string;
+  isLive?: boolean;
 }
 
 export interface BackgroundRpcClient {
@@ -84,6 +86,30 @@ export interface ChromeApiSubset {
     'onBeforeSendHeaders' | 'onHeadersReceived' | 'onCompleted' | 'onErrorOccurred'
   >;
   commands?: Pick<typeof chrome.commands, 'onCommand'>;
+  storage?: {
+    local?: {
+      get: (
+        keys: string,
+        callback?: (items: Record<string, unknown>) => void,
+      ) => unknown;
+      set: (items: Record<string, unknown>) => unknown;
+    };
+    onChanged?: {
+      addListener: (
+        callback: (
+          changes: { [key: string]: { oldValue?: unknown; newValue?: unknown } },
+          areaName: string,
+        ) => void,
+      ) => void;
+    };
+  };
+  action?: {
+    setBadgeText?: (details: { text: string; tabId?: number }) => unknown;
+    setBadgeBackgroundColor?: (details: {
+      color: string | [number, number, number, number];
+      tabId?: number;
+    }) => unknown;
+  };
 }
 
 export interface BackgroundControllerOptions {
@@ -131,6 +157,73 @@ export function createBackgroundController(options: BackgroundControllerOptions)
   let lastWakeTargetTabId: number | undefined;
   let warmPromise: Promise<boolean> | null = null;
   let lastWarmFailureAt = -Infinity;
+  let extensionEnabled = true;
+  let hasExplicitEnabledUpdate = false;
+
+  const updateActionBadge = (enabled: boolean): void => {
+    try {
+      void Promise.resolve(
+        chromeApi.action?.setBadgeText?.({ text: enabled ? '' : 'OFF' }),
+      ).catch(() => undefined);
+      if (!enabled) {
+        void Promise.resolve(
+          chromeApi.action?.setBadgeBackgroundColor?.({ color: '#e11d48' }),
+        ).catch(() => undefined);
+      }
+    } catch {
+      // Ignore action badge errors outside browser environments.
+    }
+  };
+
+  const applyHydratedExtensionEnabled = (enabled: boolean): void => {
+    if (hasExplicitEnabledUpdate) {
+      return;
+    }
+    extensionEnabled = enabled;
+    updateActionBadge(extensionEnabled);
+  };
+
+  const hydrateExtensionEnabled = (): Promise<void> => {
+    const storageLocal = chromeApi.storage?.local;
+    if (!storageLocal?.get) {
+      return Promise.resolve();
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (items?: Record<string, unknown>): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (items && typeof items.extensionEnabled === 'boolean') {
+          applyHydratedExtensionEnabled(items.extensionEnabled);
+        }
+        resolve();
+      };
+
+      try {
+        const maybePromise = storageLocal.get('extensionEnabled', (items) => {
+          finish(items);
+        });
+        if (
+          maybePromise &&
+          typeof (maybePromise as Promise<Record<string, unknown>>).then === 'function'
+        ) {
+          void (maybePromise as Promise<Record<string, unknown>>)
+            .then((items) => finish(items))
+            .catch(() => finish());
+        } else if (maybePromise === undefined) {
+          // Callback-only implementations call finish() synchronously or shortly after.
+          setTimeout(() => finish(), 0);
+        }
+      } catch {
+        finish();
+      }
+    });
+  };
+
+  const initialHydrationPromise = hydrateExtensionEnabled();
 
   const launchFloatPlayUri = async (uri: string, preferredTabId?: number): Promise<void> => {
     if (preferredTabId !== undefined && preferredTabId >= 0) {
@@ -186,14 +279,17 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     if (!activeSession) {
       return;
     }
-    const targetTabId = activeSession.tabId;
+    const session = activeSession;
+    activeSession = null;
+    if (session.isLive) {
+      return;
+    }
     const syncMsg: TabInboundMessage = {
       type: 'floatplay:syncTime',
       timePosSec: ev.lastTimePosSec,
-      ...(ev.url ?? activeSession.mediaUrl ? { url: ev.url ?? activeSession.mediaUrl } : {}),
+      ...(ev.url ?? session.mediaUrl ? { url: ev.url ?? session.mediaUrl } : {}),
     };
-    activeSession = null;
-    void chromeApi.tabs.sendMessage(targetTabId, syncMsg).catch(() => {
+    void chromeApi.tabs.sendMessage(session.tabId, syncMsg).catch(() => {
       // Originating tab may have been closed or navigated away.
     });
   });
@@ -204,6 +300,9 @@ export function createBackgroundController(options: BackgroundControllerOptions)
    * Coalesces concurrent calls and throttles failed probes via `warmCooldownMs`.
    */
   const warmRpcConnection = async (opts?: { force?: boolean }): Promise<boolean> => {
+    if (!opts?.force && !extensionEnabled) {
+      return false;
+    }
     if (rpcClient.isConnected()) {
       return true;
     }
@@ -242,6 +341,9 @@ export function createBackgroundController(options: BackgroundControllerOptions)
    * wakes a closed desktop app.
    */
   const prefetchYouTubeUrl = async (rawUrl: string): Promise<boolean> => {
+    if (!extensionEnabled || isLiveStreamPageUrl(rawUrl)) {
+      return false;
+    }
     const videoId = extractYouTubeVideoId(rawUrl);
     if (!videoId || !rpcClient.prefetch) {
       return false;
@@ -343,7 +445,45 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     return null;
   };
 
+  const setExtensionEnabled = async (
+    enabled: boolean,
+  ): Promise<{ ok: true; extensionEnabled: boolean }> => {
+    hasExplicitEnabledUpdate = true;
+    extensionEnabled = Boolean(enabled);
+    updateActionBadge(extensionEnabled);
+
+    try {
+      await Promise.resolve(chromeApi.storage?.local?.set?.({ extensionEnabled }));
+    } catch {
+      // Ignore storage write errors in restricted contexts.
+    }
+
+    try {
+      const tabs = await chromeApi.tabs.query({});
+      await Promise.allSettled(
+        tabs
+          .filter((t): t is chrome.tabs.Tab & { id: number } => typeof t.id === 'number')
+          .map((t) =>
+            chromeApi.tabs.sendMessage(t.id, {
+              type: 'floatplay:setExtensionEnabled',
+              enabled: extensionEnabled,
+            } satisfies TabInboundMessage),
+          ),
+      );
+    } catch {
+      // Ignore tab broadcast errors.
+    }
+
+    if (extensionEnabled) {
+      void warmRpcConnection();
+    }
+
+    return { ok: true, extensionEnabled };
+  };
+
   const handleGetTabInfo = async (explicitTabId?: number): Promise<TabInspectionResponse> => {
+    await initialHydrationPromise;
+
     // Run RPC health/state hydration concurrently with active-tab lookup + content script query.
     const rpcInfoPromise = (async () => {
       const available = rpcClient.isConnected()
@@ -375,12 +515,13 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     const bestStream = tabId !== null ? ringBuffer.getBestStream(tabId) : null;
     const stremio = tabId !== null ? stremioCache.get(tabId) ?? null : null;
 
-    if (rpcInfo.available && tabUrl && isPrefetchableYouTubeUrl(tabUrl)) {
+    if (extensionEnabled && rpcInfo.available && tabUrl && isPrefetchableYouTubeUrl(tabUrl)) {
       void prefetchYouTubeUrl(tabUrl);
     }
 
     return {
       ok: true,
+      extensionEnabled,
       available: rpcInfo.available,
       connected: rpcClient.isConnected(),
       ...(authRequiredOrigin ? { authRequiredOrigin } : {}),
@@ -422,6 +563,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
 
     let videoSrc = msg.videoSrc;
     let startTimeSec = msg.startTimeSec;
+    let isLive = msg.isLive;
     let subtitles = msg.subtitles;
     let pausePromise: Promise<unknown> | null = null;
 
@@ -434,7 +576,10 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       ]);
       if (videoState?.hasVideo) {
         videoSrc = videoSrc ?? videoState.src;
-        startTimeSec = startTimeSec ?? videoState.currentTime;
+        isLive = isLive ?? videoState.isLive;
+        if (!isLive) {
+          startTimeSec = startTimeSec ?? videoState.currentTime;
+        }
         subtitles = subtitles ?? videoState.subtitles;
         pausePromise = chromeApi.tabs
           .sendMessage(tabId, { type: 'floatplay:pauseVideo' } satisfies TabInboundMessage)
@@ -448,6 +593,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       pageTitle,
       videoSrc,
       startTimeSec,
+      isLive,
       subtitles,
       preferredStreamUrl: msg.preferredStreamUrl,
       explicitPayload: msg.payload,
@@ -469,6 +615,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       tabId,
       mediaUrl: resolved.payload.url,
       pageUrl,
+      isLive: Boolean(resolved.payload.isLive),
     };
 
     try {
@@ -550,7 +697,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     const beforeSendHandler = (
       details: chrome.webRequest.WebRequestHeadersDetails,
     ): chrome.webRequest.BlockingResponse | undefined => {
-      if (details.tabId < 0) {
+      if (!extensionEnabled || details.tabId < 0) {
         return undefined;
       }
 
@@ -592,7 +739,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       (details) => {
         const pending = pendingRequests.get(details.requestId);
         pendingRequests.delete(details.requestId);
-        if (!pending || details.tabId < 0) {
+        if (!extensionEnabled || !pending || details.tabId < 0) {
           return undefined;
         }
 
@@ -646,6 +793,9 @@ export function createBackgroundController(options: BackgroundControllerOptions)
           stremioCache.delete(tabId);
         }
         tabLastOrigin.set(tabId, nextOrigin);
+        if (!extensionEnabled) {
+          return;
+        }
         if (isYtdlpPreferredSite(changeInfo.url) || isDrmStreamingSite(changeInfo.url)) {
           void warmRpcConnection();
         }
@@ -658,10 +808,13 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     });
 
     chromeApi.tabs.onActivated?.addListener((activeInfo) => {
+      if (!extensionEnabled) {
+        return;
+      }
       void (async () => {
         const tab = await chromeApi.tabs.get(activeInfo.tabId).catch(() => null);
         const url = tab?.url;
-        if (!url) {
+        if (!url || !extensionEnabled) {
           return;
         }
         if (isYtdlpPreferredSite(url) || isDrmStreamingSite(url)) {
@@ -671,6 +824,15 @@ export function createBackgroundController(options: BackgroundControllerOptions)
           void prefetchYouTubeUrl(url);
         }
       })();
+    });
+
+    chromeApi.storage?.onChanged?.addListener((changes, areaName) => {
+      if (areaName === 'local' && changes.extensionEnabled) {
+        const nextVal = changes.extensionEnabled.newValue;
+        hasExplicitEnabledUpdate = true;
+        extensionEnabled = typeof nextVal === 'boolean' ? nextVal : true;
+        updateActionBadge(extensionEnabled);
+      }
     });
 
     chromeApi.runtime.onMessage.addListener(
@@ -692,7 +854,15 @@ export function createBackgroundController(options: BackgroundControllerOptions)
             void handlePopOut(message, sender.tab).then(sendResponse);
             return true;
 
+          case 'floatplay:setExtensionEnabled':
+            void setExtensionEnabled(Boolean(message.enabled)).then(sendResponse);
+            return true;
+
           case 'floatplay:stremioState': {
+            if (!extensionEnabled) {
+              sendResponse({ ok: false, disabled: true });
+              return false;
+            }
             const tabId = sender.tab?.id;
             if (tabId !== undefined) {
               stremioCache.set(tabId, {
@@ -711,6 +881,10 @@ export function createBackgroundController(options: BackgroundControllerOptions)
             return true;
 
           case 'floatplay:prewarm': {
+            if (!extensionEnabled) {
+              sendResponse({ ok: false, disabled: true });
+              return false;
+            }
             const pageUrl = message.pageUrl ?? sender.tab?.url;
             void warmRpcConnection();
             if (pageUrl && isPrefetchableYouTubeUrl(pageUrl)) {
@@ -727,7 +901,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     );
 
     chromeApi.commands?.onCommand.addListener((command) => {
-      if (command !== 'popout-floatplay') return;
+      if (command !== 'popout-floatplay' || !extensionEnabled) return;
       void (async () => {
         const [tab] = await chromeApi.tabs.query({ active: true, currentWindow: true });
         if (!tab?.id || !tab.url) return;
@@ -750,9 +924,10 @@ export function createBackgroundController(options: BackgroundControllerOptions)
             pageUrl: tab.url,
             pageTitle: videoState?.title ?? tab.title,
             ...(videoState?.src ? { videoSrc: videoState.src } : {}),
-            ...(videoState && Number.isFinite(videoState.currentTime)
+            ...(!videoState?.isLive && videoState && Number.isFinite(videoState.currentTime)
               ? { startTimeSec: videoState.currentTime }
               : {}),
+            ...(videoState?.isLive ? { isLive: true } : {}),
             ...(videoState?.subtitles?.length ? { subtitles: videoState.subtitles } : {}),
           },
           tab,
@@ -761,16 +936,29 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     });
 
     chromeApi.runtime.onStartup?.addListener(() => {
-      void warmRpcConnection();
+      void initialHydrationPromise.then(() => {
+        updateActionBadge(extensionEnabled);
+        if (extensionEnabled) {
+          void warmRpcConnection();
+        }
+      });
     });
     chromeApi.runtime.onInstalled?.addListener(() => {
-      void warmRpcConnection();
+      void initialHydrationPromise.then(() => {
+        updateActionBadge(extensionEnabled);
+        if (extensionEnabled) {
+          void warmRpcConnection();
+        }
+      });
     });
   };
 
   return {
     ringBuffer,
     stremioCache,
+    isExtensionEnabled: () => extensionEnabled,
+    setExtensionEnabled,
+    ready: initialHydrationPromise,
     warmRpcConnection,
     prefetchYouTubeUrl,
     handleGetTabInfo,
@@ -788,5 +976,9 @@ if (
 ) {
   const controller = createBackgroundController({ chromeApi: chrome });
   controller.registerListeners();
-  void controller.warmRpcConnection();
+  void controller.ready.then(() => {
+    if (controller.isExtensionEnabled()) {
+      void controller.warmRpcConnection();
+    }
+  });
 }
