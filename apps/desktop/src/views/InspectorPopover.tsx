@@ -24,7 +24,9 @@ import {
   ASPECT_RATIO_PRESETS,
   SPEED_MAX,
   SPEED_MIN,
+  type BufferPreset,
 } from '@floatplay/protocol';
+import { formatTimestamp, getSkipCategoryVisual } from '../lib/timeline.ts';
 import {
   formatDelayMs,
   formatZoomMultiplier,
@@ -60,6 +62,16 @@ const TABS: Array<{ id: InspectorTabId; label: string; icon: typeof Zap }> = [
   { id: 'transform', label: 'Crop', icon: Crop },
   { id: 'sync', label: 'Sync', icon: Tv },
   { id: 'keys', label: 'Keys', icon: Keyboard },
+];
+
+const BUFFER_PRESET_OPTIONS: ReadonlyArray<{
+  id: BufferPreset;
+  label: string;
+  detail: string;
+}> = [
+  { id: 'fast_start', label: 'Fast Start', detail: '20s · 128 MB' },
+  { id: 'balanced', label: 'Balanced', detail: '60s · 256 MB' },
+  { id: 'low_internet', label: 'Low Internet', detail: '120s · 512 MB' },
 ];
 
 function normalizeVisibleTab(tab?: InspectorTabId): InspectorTabId {
@@ -350,7 +362,7 @@ export function InspectorPopover({
                     step={0.25}
                     value={snapshot.holdBoostMultiplier}
                     onChange={(e) =>
-                      bridge.setHoldBoostMultiplier(Number(e.target.value))
+                      void bridge.setHoldBoostMultiplier(Number(e.target.value))
                     }
                     className="fp-slider w-16"
                   />
@@ -457,10 +469,12 @@ export function InspectorPopover({
               </div>
             </section>
 
-            {/* SponsorBlock / AniSkip toggles */}
+            {/* SponsorBlock & AniSkip Sections + Auto-Skip Toggle */}
             <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
-              <div className="mb-1.5 font-medium text-zinc-200">
-                Segment Auto-Skip
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <span className="font-medium text-zinc-200">
+                  SponsorBlock &amp; AniSkip Sections
+                </span>
               </div>
               <div className="grid grid-cols-3 gap-1.5 text-[10px]">
                 <button
@@ -509,6 +523,116 @@ export function InspectorPopover({
                   Chapters
                 </button>
               </div>
+
+              <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-white/10 pt-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-zinc-200">
+                    Auto-Skip Segments
+                  </div>
+                  <div className="text-[10px] text-zinc-400">
+                    When off, sections appear on the timeline with a manual Skip button.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Auto-Skip Segments"
+                  aria-checked={skipPrefs.autoSkipEnabled}
+                  onClick={() =>
+                    void bridge.setSkipPreferences({
+                      autoSkipEnabled: !skipPrefs.autoSkipEnabled,
+                    })
+                  }
+                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                    skipPrefs.autoSkipEnabled
+                      ? 'border border-emerald-400/40 bg-emerald-500/25 text-emerald-200'
+                      : 'border border-white/10 bg-white/10 text-zinc-400'
+                  }`}
+                >
+                  {skipPrefs.autoSkipEnabled ? 'On' : 'Off'}
+                </button>
+              </div>
+
+              {state.skipSegments.length > 0 && (
+                <div className="mt-2.5 space-y-1 border-t border-white/10 pt-2">
+                  <div className="text-[10px] font-medium text-zinc-400">
+                    Detected Sections ({state.skipSegments.length})
+                  </div>
+                  <div className="fp-scroll max-h-28 space-y-1 overflow-y-auto pr-0.5">
+                    {state.skipSegments.map((seg) => {
+                      const visual = getSkipCategoryVisual(seg.category);
+                      const label = seg.label ?? visual.label;
+                      return (
+                        <div
+                          key={seg.id}
+                          className="flex items-center justify-between gap-1.5 rounded-lg border border-white/8 bg-black/30 px-2 py-1 text-[10px]"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => void bridge.seek(seg.startSec, false)}
+                            title={`Jump to ${label} (${formatTimestamp(seg.startSec)})`}
+                            className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-white"
+                          >
+                            <span
+                              className="h-2 w-2 shrink-0 rounded-full"
+                              style={{ backgroundColor: visual.hexColor }}
+                            />
+                            <span className="truncate font-medium text-zinc-200">
+                              {label}
+                            </span>
+                            <span className="shrink-0 font-mono text-[9px] text-zinc-400">
+                              {formatTimestamp(seg.startSec)} – {formatTimestamp(seg.endSec)}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void bridge.triggerSkipSegment(seg)}
+                            title={`Skip past ${label} (${formatTimestamp(seg.endSec)})`}
+                            className="shrink-0 rounded border border-cyan-400/35 bg-cyan-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-cyan-200 hover:bg-cyan-500/25"
+                          >
+                            Skip
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Network Buffer Preset */}
+            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="font-medium text-zinc-200">Network Buffer</span>
+                <span className="text-[10px] text-zinc-400">
+                  {BUFFER_PRESET_OPTIONS.find((p) => p.id === snapshot.bufferPreset)?.label ??
+                    'Balanced'}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+                {BUFFER_PRESET_OPTIONS.map((opt) => {
+                  const active = snapshot.bufferPreset === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => void bridge.setBufferPreset(opt.id)}
+                      className={`flex flex-col items-center rounded-lg border px-1.5 py-1.5 text-center transition-colors ${
+                        active
+                          ? 'border-cyan-400/50 bg-cyan-400/20 text-cyan-100'
+                          : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10'
+                      }`}
+                    >
+                      <span className="font-semibold">{opt.label}</span>
+                      <span className="text-[9px] text-zinc-400">{opt.detail}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="mt-1.5 text-[10px] text-zinc-400">
+                Higher readahead buffers more video ahead to prevent stalls on slow internet.
+              </p>
             </section>
           </div>
         )}

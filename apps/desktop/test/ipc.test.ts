@@ -25,6 +25,7 @@ import {
   type StremioAuthState,
   type StremioSeriesContext,
   type TauriApiAdapter,
+  type UserPreferencesDto,
 } from '../src/lib/ipc.ts';
 
 describe('IPC Bridge, state helpers & HUD visibility', () => {
@@ -178,6 +179,18 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
         createdAt: '2026-12-01T00:00:00Z',
       },
     ];
+    const hydratedPrefs: UserPreferencesDto = {
+      alwaysOnTop: false,
+      holdBoostMultiplier: 3.25,
+      skipPrefs: {
+        sponsorBlockEnabled: true,
+        aniSkipEnabled: false,
+        chapterAutoSkipEnabled: false,
+        autoSkipEnabled: true,
+        autoSkipCategories: ['sponsor', 'op'],
+      },
+      bufferPreset: 'low_internet',
+    };
     const gameList: GameProcessInfo[] = createDemoGames();
 
     const mockTauriApi: TauriApiAdapter = {
@@ -187,6 +200,8 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
           deferredResolvers.push(() => {
             if (command === 'get_playback_state') {
               resolve(hydratedState as unknown as T);
+            } else if (command === 'get_user_preferences') {
+              resolve(hydratedPrefs as unknown as T);
             } else if (command === 'get_bookmarks') {
               resolve(hydratedBookmarks as unknown as T);
             } else if (command === 'list_game_processes') {
@@ -216,15 +231,19 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     });
 
     assert.deepEqual(bridge.getSnapshot().games, []);
+    assert.equal(bridge.getSnapshot().skipPrefs.autoSkipEnabled, false);
+    assert.equal(bridge.getSnapshot().bufferPreset, 'balanced');
 
     const startPromise = bridge.start();
     // Yield a microtask tick so all parallel calls inside initTauri() have started
     await Promise.resolve();
 
-    // All 8 listeners + initial state/settings/stremio fetches must be dispatched in parallel before any resolve
-    assert.equal(listenedEvents.length, 8);
+    // All 9 listeners + initial state/prefs/settings/stremio fetches must be dispatched in parallel before any resolve
+    assert.equal(listenedEvents.length, 9);
+    assert.ok(listenedEvents.includes('floatplay://prefs-changed'));
     assert.deepEqual(invokedCommands, [
       'get_playback_state',
+      'get_user_preferences',
       'get_bookmarks',
       'get_keybinds',
       'get_platform_capabilities',
@@ -242,6 +261,11 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     assert.equal(invokedCommands.includes('list_game_processes'), false);
     assert.equal(bridge.getSnapshot().mode, 'tauri');
     assert.equal(bridge.getSnapshot().state.timePosSec, 42);
+    assert.equal(bridge.getSnapshot().alwaysOnTop, false);
+    assert.equal(bridge.getSnapshot().holdBoostMultiplier, 3.25);
+    assert.equal(bridge.getSnapshot().skipPrefs.autoSkipEnabled, true);
+    assert.equal(bridge.getSnapshot().skipPrefs.aniSkipEnabled, false);
+    assert.equal(bridge.getSnapshot().bufferPreset, 'low_internet');
     assert.equal(bridge.getSnapshot().bookmarks.length, 1);
     assert.equal(bridge.getSnapshot().games.length, 0);
 
@@ -250,6 +274,7 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     const p2 = bridge.refreshGameProcesses();
     assert.deepEqual(invokedCommands, [
       'get_playback_state',
+      'get_user_preferences',
       'get_bookmarks',
       'get_keybinds',
       'get_platform_capabilities',
@@ -712,5 +737,123 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     assert.deepEqual(demoBridge.getSnapshot().stremioAuth.customAddons, []);
 
     demoBridge.dispose();
+  });
+
+  it('defaults autoSkipEnabled to false and bufferPreset to balanced, sets optimistic loading on openMedia, and syncs preferences via Tauri IPC', async () => {
+    const tauriCalls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+    const eventHandlers = new Map<string, (ev: { payload: unknown }) => void>();
+    const openDeferred: { resolve?: (state: PlaybackState) => void } = {};
+
+    const mockTauriApi: TauriApiAdapter = {
+      invoke: <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+        tauriCalls.push({ command, args });
+        if (command === 'get_playback_state') {
+          return Promise.resolve(createInitialPlaybackState() as unknown as T);
+        }
+        if (command === 'open_media') {
+          return new Promise<T>((resolve) => {
+            openDeferred.resolve = (st) => resolve(st as unknown as T);
+          });
+        }
+        return Promise.resolve(undefined as unknown as T);
+      },
+      listen: async <T>(event: string, handler: (ev: { payload: T }) => void) => {
+        eventHandlers.set(event, handler as (ev: { payload: unknown }) => void);
+        return () => undefined;
+      },
+    };
+
+    const bridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: mockTauriApi,
+    });
+
+    assert.equal(bridge.getSnapshot().skipPrefs.autoSkipEnabled, false);
+    assert.equal(bridge.getSnapshot().bufferPreset, 'balanced');
+
+    await bridge.start();
+
+    // Optimistic loading state before open_media resolves
+    const openPromise = bridge.openMedia(
+      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', title: 'Test Stream' },
+      true,
+    );
+    assert.equal(bridge.getSnapshot().state.idle, false);
+    assert.equal(bridge.getSnapshot().state.loading, true);
+    assert.equal(bridge.getSnapshot().state.buffering, true);
+    assert.equal(bridge.getSnapshot().state.error, null);
+
+    openDeferred.resolve?.({
+      ...createInitialPlaybackState(),
+      idle: false,
+      loading: false,
+      buffering: false,
+      durationSec: 212,
+      media: { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', title: 'Test Stream' },
+    });
+    await openPromise;
+    assert.equal(bridge.getSnapshot().state.loading, false);
+    assert.equal(bridge.getSnapshot().state.durationSec, 212);
+
+    // time-pos event merges bufferedSec
+    eventHandlers.get('floatplay://time-pos')?.({
+      payload: { timePosSec: 15, durationSec: 212, bufferedSec: 75 },
+    });
+    assert.equal(bridge.getSnapshot().state.timePosSec, 15);
+    assert.equal(bridge.getSnapshot().state.bufferedSec, 75);
+
+    // Setters invoke exact Tauri IPC commands
+    await bridge.setHoldBoostMultiplier(3.5);
+    await bridge.setBufferPreset('fast_start');
+    await bridge.setSkipPreferences({ autoSkipEnabled: true });
+
+    assert.equal(bridge.getSnapshot().holdBoostMultiplier, 3.5);
+    assert.equal(bridge.getSnapshot().bufferPreset, 'fast_start');
+    assert.equal(bridge.getSnapshot().skipPrefs.autoSkipEnabled, true);
+
+    assert.ok(
+      tauriCalls.some(
+        (c) =>
+          c.command === 'set_hold_boost_multiplier' &&
+          c.args?.multiplier === 3.5,
+      ),
+    );
+    assert.ok(
+      tauriCalls.some(
+        (c) => c.command === 'set_buffer_preset' && c.args?.preset === 'fast_start',
+      ),
+    );
+    assert.ok(
+      tauriCalls.some(
+        (c) =>
+          c.command === 'set_skip_preferences' &&
+          (c.args?.prefs as { autoSkipEnabled?: boolean } | undefined)?.autoSkipEnabled === true,
+      ),
+    );
+
+    // prefs-changed event syncs snapshot across windows
+    eventHandlers.get('floatplay://prefs-changed')?.({
+      payload: {
+        alwaysOnTop: false,
+        holdBoostMultiplier: 2.0,
+        skipPrefs: {
+          sponsorBlockEnabled: false,
+          aniSkipEnabled: true,
+          chapterAutoSkipEnabled: false,
+          autoSkipEnabled: false,
+          autoSkipCategories: ['op'],
+        },
+        bufferPreset: 'low_internet',
+      } satisfies UserPreferencesDto,
+    });
+    assert.equal(bridge.getSnapshot().alwaysOnTop, false);
+    assert.equal(bridge.getSnapshot().holdBoostMultiplier, 2.0);
+    assert.equal(bridge.getSnapshot().skipPrefs.autoSkipEnabled, false);
+    assert.equal(bridge.getSnapshot().skipPrefs.sponsorBlockEnabled, false);
+    assert.equal(bridge.getSnapshot().bufferPreset, 'low_internet');
+
+    bridge.dispose();
   });
 });

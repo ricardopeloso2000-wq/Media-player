@@ -8,8 +8,12 @@ import {
   computeChapterDividers,
   computeSegmentRects,
   describeTimelineHover,
+  findActiveSkipSegment,
   findChapterAtTime,
+  formatSegmentDuration,
+  formatSegmentSource,
   formatTimestamp,
+  getSkipCategoryVisual,
   percentToTime,
   timeToPercent,
 } from '../src/lib/timeline.ts';
@@ -103,5 +107,47 @@ describe('TimelineScrubber math helpers', () => {
 
     const hoverNearBm = describeTimelineHover(0.502, 1000, CHAPTERS, SEGMENTS, BOOKMARKS);
     assert.equal(hoverNearBm.bookmark?.id, 'bm-1');
+  });
+
+  it('finds active skip segments, formats segment durations/sources, and provides border/pill visuals', () => {
+    const withPoi: SkipSegment[] = [
+      {
+        id: 'seg-poi',
+        startSec: 50,
+        endSec: 50,
+        category: 'interaction',
+        source: 'sponsorblock',
+        actionType: 'poi',
+      },
+      ...SEGMENTS,
+    ];
+
+    assert.equal(findActiveSkipSegment(withPoi, 50), null);
+    assert.equal(findActiveSkipSegment(withPoi, 99.9), null);
+    assert.equal(findActiveSkipSegment(withPoi, 100)?.id, 'seg-op');
+    assert.equal(findActiveSkipSegment(withPoi, 189.9)?.id, 'seg-op');
+    assert.equal(findActiveSkipSegment(withPoi, 190), null);
+    assert.equal(findActiveSkipSegment(withPoi, 400)?.id, 'seg-sp');
+    assert.equal(findActiveSkipSegment(withPoi, 460), null);
+    assert.equal(findActiveSkipSegment(withPoi, Number.NaN), null);
+
+    assert.equal(formatSegmentDuration(0, 45), '45s');
+    assert.equal(formatSegmentDuration(90, 180), '1m 30s');
+    assert.equal(formatSegmentDuration(60, 120), '1m');
+    assert.equal(formatSegmentDuration(0, 3665), '1h 1m 5s');
+    assert.equal(formatSegmentDuration(50, 20), '0s');
+    assert.equal(formatSegmentDuration(Number.NaN, 10), '0s');
+
+    assert.equal(formatSegmentSource('sponsorblock'), 'SponsorBlock');
+    assert.equal(formatSegmentSource('aniskip'), 'AniSkip');
+    assert.equal(formatSegmentSource('chapter'), 'Chapter');
+    assert.equal(formatSegmentSource('manual'), 'Manual');
+
+    for (const cat of ['sponsor', 'op', 'intro', 'ed', 'outro', 'selfpromo', 'recap', 'filler', 'interaction'] as const) {
+      const visual = getSkipCategoryVisual(cat);
+      assert.ok(visual.borderClass.length > 0);
+      assert.ok(visual.pillClass.length > 0);
+      assert.ok(visual.barClass.length > 0);
+    }
   });
 });

@@ -11,6 +11,8 @@ export interface SkipCategoryVisual {
   hexColor: string;
   barClass: string;
   badgeClass: string;
+  borderClass: string;
+  pillClass: string;
 }
 
 export interface TimelineSegmentRect {
@@ -59,88 +61,116 @@ export interface TimelineHoverInfo {
 const DEFAULT_VISUAL: SkipCategoryVisual = {
   label: 'Segment',
   hexColor: '#38bdf8',
-  barClass: 'bg-sky-400/80',
-  badgeClass: 'bg-sky-500/20 text-sky-200 border-sky-400/30',
+  barClass: 'bg-sky-400',
+  badgeClass: 'bg-sky-500/25 text-sky-100 border-sky-400/45',
+  borderClass: 'border-x border-zinc-950/90 ring-1 ring-sky-200/70',
+  pillClass: 'border-sky-400/50 bg-sky-950/92 text-sky-100',
 };
 
 const CATEGORY_VISUALS: Record<SkipSegmentCategory, SkipCategoryVisual> = {
   sponsor: {
     label: 'Sponsor',
     hexColor: '#22c55e',
-    barClass: 'bg-emerald-400/85',
-    badgeClass: 'bg-emerald-500/20 text-emerald-200 border-emerald-400/35',
+    barClass: 'bg-emerald-400',
+    badgeClass: 'bg-emerald-500/25 text-emerald-100 border-emerald-400/45',
+    borderClass: 'border-x border-zinc-950/90 ring-1 ring-emerald-200/70',
+    pillClass: 'border-emerald-400/50 bg-emerald-950/92 text-emerald-100',
   },
   selfpromo: {
     label: 'Self-Promo',
     hexColor: '#eab308',
-    barClass: 'bg-yellow-400/85',
-    badgeClass: 'bg-yellow-500/20 text-yellow-200 border-yellow-400/35',
+    barClass: 'bg-yellow-400',
+    badgeClass: 'bg-yellow-500/25 text-yellow-100 border-yellow-400/45',
+    borderClass: 'border-x border-zinc-950/90 ring-1 ring-yellow-200/70',
+    pillClass: 'border-yellow-400/50 bg-yellow-950/92 text-yellow-100',
   },
   interaction: {
     label: 'Interaction',
     hexColor: '#a855f7',
-    barClass: 'bg-purple-400/85',
-    badgeClass: 'bg-purple-500/20 text-purple-200 border-purple-400/35',
+    barClass: 'bg-purple-400',
+    badgeClass: 'bg-purple-500/25 text-purple-100 border-purple-400/45',
+    borderClass: 'border-x border-zinc-950/90 ring-1 ring-purple-200/70',
+    pillClass: 'border-purple-400/50 bg-purple-950/92 text-purple-100',
   },
   intro: {
     label: 'Intro',
     hexColor: '#06b6d4',
-    barClass: 'bg-cyan-400/85',
-    badgeClass: 'bg-cyan-500/20 text-cyan-200 border-cyan-400/35',
+    barClass: 'bg-teal-300',
+    badgeClass: 'bg-cyan-500/25 text-cyan-100 border-amber-300/60',
+    borderClass: 'border-x border-amber-300 ring-1 ring-amber-300/80',
+    pillClass: 'border-cyan-400/55 bg-cyan-950/92 text-cyan-100',
   },
   op: {
     label: 'Opening',
     hexColor: '#06b6d4',
-    barClass: 'bg-cyan-400/85',
-    badgeClass: 'bg-cyan-500/20 text-cyan-200 border-cyan-400/35',
+    barClass: 'bg-teal-300',
+    badgeClass: 'bg-cyan-500/25 text-cyan-100 border-amber-300/60',
+    borderClass: 'border-x border-amber-300 ring-1 ring-amber-300/80',
+    pillClass: 'border-cyan-400/55 bg-cyan-950/92 text-cyan-100',
   },
   ed: {
     label: 'Ending',
     hexColor: '#6366f1',
-    barClass: 'bg-indigo-400/85',
-    badgeClass: 'bg-indigo-500/20 text-indigo-200 border-indigo-400/35',
+    barClass: 'bg-indigo-400',
+    badgeClass: 'bg-indigo-500/25 text-indigo-100 border-indigo-400/45',
+    borderClass: 'border-x border-zinc-950/90 ring-1 ring-indigo-200/70',
+    pillClass: 'border-indigo-400/50 bg-indigo-950/92 text-indigo-100',
   },
   outro: {
     label: 'Outro',
     hexColor: '#6366f1',
-    barClass: 'bg-indigo-400/85',
-    badgeClass: 'bg-indigo-500/20 text-indigo-200 border-indigo-400/35',
+    barClass: 'bg-indigo-400',
+    badgeClass: 'bg-indigo-500/25 text-indigo-100 border-indigo-400/45',
+    borderClass: 'border-x border-zinc-950/90 ring-1 ring-indigo-200/70',
+    pillClass: 'border-indigo-400/50 bg-indigo-950/92 text-indigo-100',
   },
   credits: {
     label: 'Credits',
     hexColor: '#818cf8',
-    barClass: 'bg-indigo-300/80',
-    badgeClass: 'bg-indigo-500/20 text-indigo-200 border-indigo-400/35',
+    barClass: 'bg-indigo-300',
+    badgeClass: 'bg-indigo-500/25 text-indigo-100 border-indigo-300/45',
+    borderClass: 'border-x border-zinc-950/90 ring-1 ring-indigo-200/70',
+    pillClass: 'border-indigo-300/50 bg-indigo-950/92 text-indigo-100',
   },
   recap: {
     label: 'Recap',
     hexColor: '#f97316',
-    barClass: 'bg-orange-400/85',
-    badgeClass: 'bg-orange-500/20 text-orange-200 border-orange-400/35',
+    barClass: 'bg-orange-400',
+    badgeClass: 'bg-orange-500/25 text-orange-100 border-orange-400/45',
+    borderClass: 'border-x border-zinc-950/90 ring-1 ring-orange-200/70',
+    pillClass: 'border-orange-400/50 bg-orange-950/92 text-orange-100',
   },
   preview: {
     label: 'Preview',
     hexColor: '#fb923c',
-    barClass: 'bg-orange-300/85',
-    badgeClass: 'bg-orange-500/20 text-orange-200 border-orange-400/35',
+    barClass: 'bg-orange-300',
+    badgeClass: 'bg-orange-500/25 text-orange-100 border-orange-300/45',
+    borderClass: 'border-x border-zinc-950/90 ring-1 ring-orange-200/70',
+    pillClass: 'border-orange-300/50 bg-orange-950/92 text-orange-100',
   },
   filler: {
     label: 'Filler',
     hexColor: '#ec4899',
-    barClass: 'bg-pink-400/85',
-    badgeClass: 'bg-pink-500/20 text-pink-200 border-pink-400/35',
+    barClass: 'bg-pink-400',
+    badgeClass: 'bg-pink-500/25 text-pink-100 border-pink-400/45',
+    borderClass: 'border-x border-zinc-950/90 ring-1 ring-pink-200/70',
+    pillClass: 'border-pink-400/50 bg-pink-950/92 text-pink-100',
   },
   music_offtopic: {
     label: 'Off-Topic',
     hexColor: '#f43f5e',
-    barClass: 'bg-rose-400/85',
-    badgeClass: 'bg-rose-500/20 text-rose-200 border-rose-400/35',
+    barClass: 'bg-rose-400',
+    badgeClass: 'bg-rose-500/25 text-rose-100 border-rose-400/45',
+    borderClass: 'border-x border-zinc-950/90 ring-1 ring-rose-200/70',
+    pillClass: 'border-rose-400/50 bg-rose-950/92 text-rose-100',
   },
   chapter: {
     label: 'Chapter',
     hexColor: '#38bdf8',
-    barClass: 'bg-sky-400/80',
-    badgeClass: 'bg-sky-500/20 text-sky-200 border-sky-400/30',
+    barClass: 'bg-sky-400',
+    badgeClass: 'bg-sky-500/25 text-sky-100 border-sky-400/45',
+    borderClass: 'border-x border-zinc-950/90 ring-1 ring-sky-200/70',
+    pillClass: 'border-sky-400/50 bg-sky-950/92 text-sky-100',
   },
 };
 
@@ -186,6 +216,64 @@ export function formatTimestamp(seconds: number): string {
     return `${hrs}:${String(mins).padStart(2, '0')}:${secStr}`;
   }
   return `${mins}:${secStr}`;
+}
+
+export function formatSegmentDuration(startSec: number, endSec: number): string {
+  if (!Number.isFinite(startSec) || !Number.isFinite(endSec)) {
+    return '0s';
+  }
+  const totalSec = Math.max(0, Math.round(endSec - startSec));
+  if (totalSec < 60) {
+    return `${totalSec}s`;
+  }
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) {
+    return secs > 0
+      ? `${hrs}h ${mins}m ${secs}s`
+      : mins > 0
+        ? `${hrs}h ${mins}m`
+        : `${hrs}h`;
+  }
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+export function formatSegmentSource(source: SkipSegment['source']): string {
+  switch (source) {
+    case 'sponsorblock':
+      return 'SponsorBlock';
+    case 'aniskip':
+      return 'AniSkip';
+    case 'chapter':
+      return 'Chapter';
+    case 'manual':
+      return 'Manual';
+    default:
+      return source;
+  }
+}
+
+export function findActiveSkipSegment(
+  segments: readonly SkipSegment[],
+  timeSec: number,
+): SkipSegment | null {
+  if (!Number.isFinite(timeSec) || segments.length === 0) {
+    return null;
+  }
+  for (const seg of segments) {
+    if (
+      Number.isFinite(seg.startSec) &&
+      Number.isFinite(seg.endSec) &&
+      seg.endSec > seg.startSec &&
+      seg.actionType !== 'poi' &&
+      timeSec >= seg.startSec &&
+      timeSec < seg.endSec
+    ) {
+      return seg;
+    }
+  }
+  return null;
 }
 
 export function computeSegmentRects(

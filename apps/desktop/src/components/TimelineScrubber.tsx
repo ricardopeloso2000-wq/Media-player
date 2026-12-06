@@ -4,7 +4,10 @@ import {
   computeChapterDividers,
   computeSegmentRects,
   describeTimelineHover,
+  formatSegmentDuration,
+  formatSegmentSource,
   formatTimestamp,
+  getSkipCategoryVisual,
   percentToTime,
   timeToPercent,
 } from '../lib/timeline.ts';
@@ -12,6 +15,8 @@ import {
 export interface TimelineScrubberProps {
   timePosSec: number;
   durationSec: number;
+  bufferedSec?: number;
+  isLive?: boolean;
   chapters: readonly ChapterInfo[];
   skipSegments: readonly SkipSegment[];
   onSeek: (timeSec: number) => void;
@@ -21,6 +26,8 @@ export interface TimelineScrubberProps {
 export function TimelineScrubber({
   timePosSec,
   durationSec,
+  bufferedSec,
+  isLive = false,
   chapters,
   skipSegments,
   onSeek,
@@ -30,12 +37,18 @@ export function TimelineScrubber({
   const [dragging, setDragging] = useState(false);
   const [hoverRatio, setHoverRatio] = useState<number | null>(null);
 
-  const progressPct = timeToPercent(timePosSec, durationSec);
-  const segments = computeSegmentRects(skipSegments, durationSec);
-  const chapterDividers = computeChapterDividers(chapters, durationSec);
+  const isLiveUnbounded = isLive && durationSec <= 0;
+  const progressPct = isLiveUnbounded ? 100 : timeToPercent(timePosSec, durationSec);
+  const bufferedPct = isLiveUnbounded
+    ? 0
+    : timeToPercent(bufferedSec ?? 0, durationSec);
+  const segments = isLiveUnbounded ? [] : computeSegmentRects(skipSegments, durationSec);
+  const chapterDividers = isLiveUnbounded
+    ? []
+    : computeChapterDividers(chapters, durationSec);
 
   const hoverInfo =
-    hoverRatio !== null
+    hoverRatio !== null && !isLiveUnbounded
       ? describeTimelineHover(
           hoverRatio,
           durationSec,
@@ -54,6 +67,7 @@ export function TimelineScrubber({
   };
 
   const seekAtClientX = (clientX: number) => {
+    if (isLiveUnbounded) return;
     const ratio = getRatioFromClientX(clientX);
     setHoverRatio(ratio);
     onSeek(percentToTime(ratio, durationSec));
@@ -62,31 +76,44 @@ export function TimelineScrubber({
   return (
     <div className="relative flex w-full flex-col justify-center" data-hud-control="true">
       {/* Hover preview tooltip */}
-      {hoverInfo && durationSec > 0 && (
+      {hoverInfo && durationSec > 0 && !isLiveUnbounded && (
         <div
-          className="pointer-events-none absolute -top-9 z-30 -translate-x-1/2 whitespace-nowrap"
+          className="pointer-events-none absolute -top-10 z-30 -translate-x-1/2 whitespace-nowrap"
           style={{
-            left: `${Math.min(92, Math.max(8, hoverInfo.percent))}%`,
+            left: `${Math.min(90, Math.max(10, hoverInfo.percent))}%`,
           }}
         >
-          <div className="flex items-center gap-1.5 rounded-lg border border-white/15 bg-zinc-950/92 px-2 py-1 text-[11px] font-medium text-zinc-100 shadow-xl backdrop-blur-md">
+          <div className="flex items-center gap-1.5 rounded-lg border border-white/15 bg-zinc-950/95 px-2.5 py-1 text-[11px] font-medium text-zinc-100 shadow-xl backdrop-blur-md">
             <span className="font-mono text-cyan-300">{hoverInfo.formattedTime}</span>
             {hoverInfo.chapter && (
               <span className="max-w-[140px] truncate text-zinc-300">
                 · {hoverInfo.chapter.title}
               </span>
             )}
-            {hoverInfo.segment && (
-              <span
-                className="rounded px-1 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-zinc-950"
-                style={{
-                  backgroundColor: segments.find((s) => s.id === hoverInfo.segment?.id)
-                    ?.visual.hexColor ?? '#38bdf8',
-                }}
-              >
-                {hoverInfo.segment.label ?? hoverInfo.segment.category}
-              </span>
-            )}
+            {hoverInfo.segment && (() => {
+              const visual = getSkipCategoryVisual(hoverInfo.segment.category);
+              return (
+                <span className="flex items-center gap-1.5 border-l border-white/15 pl-1.5">
+                  <span
+                    className="rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-zinc-950"
+                    style={{ backgroundColor: visual.hexColor }}
+                  >
+                    {hoverInfo.segment.label ?? visual.label}
+                  </span>
+                  <span className="text-[10px] text-zinc-400">
+                    {formatSegmentSource(hoverInfo.segment.source)}
+                  </span>
+                  <span className="font-mono text-[10px] text-zinc-200">
+                    {formatTimestamp(hoverInfo.segment.startSec)} –{' '}
+                    {formatTimestamp(hoverInfo.segment.endSec)} ·{' '}
+                    {formatSegmentDuration(
+                      hoverInfo.segment.startSec,
+                      hoverInfo.segment.endSec,
+                    )}
+                  </span>
+                </span>
+              );
+            })()}
           </div>
         </div>
       )}
@@ -96,19 +123,23 @@ export function TimelineScrubber({
         ref={trackRef}
         role="slider"
         tabIndex={0}
-        aria-label="Seek timeline"
+        aria-label={isLiveUnbounded ? 'Live stream progress' : 'Seek timeline'}
         aria-valuemin={0}
-        aria-valuemax={Math.round(durationSec)}
-        aria-valuenow={Math.round(timePosSec)}
-        className="group relative flex h-5 w-full cursor-pointer items-center touch-none"
+        aria-valuemax={isLiveUnbounded ? 100 : Math.round(durationSec)}
+        aria-valuenow={isLiveUnbounded ? 100 : Math.round(timePosSec)}
+        aria-disabled={isLiveUnbounded}
+        className={`group relative flex h-5 w-full items-center touch-none ${
+          isLiveUnbounded ? 'cursor-default' : 'cursor-pointer'
+        }`}
         onPointerDown={(event) => {
-          if (event.button !== 0) return;
+          if (event.button !== 0 || isLiveUnbounded) return;
           event.stopPropagation();
           event.currentTarget.setPointerCapture(event.pointerId);
           setDragging(true);
           seekAtClientX(event.clientX);
         }}
         onPointerMove={(event) => {
+          if (isLiveUnbounded) return;
           const ratio = getRatioFromClientX(event.clientX);
           setHoverRatio(ratio);
           if (dragging) {
@@ -129,6 +160,7 @@ export function TimelineScrubber({
           }
         }}
         onKeyDown={(event) => {
+          if (isLiveUnbounded) return;
           if (event.key === 'ArrowLeft') {
             event.preventDefault();
             onSeek(Math.max(0, timePosSec - 5));
@@ -140,8 +172,16 @@ export function TimelineScrubber({
       >
         {/* Track base */}
         <div className="relative h-1.5 w-full overflow-visible rounded-full bg-white/15 transition-all group-hover:h-2">
+          {/* Translucent buffered progress bar */}
+          {!isLiveUnbounded && bufferedPct > 0 && (
+            <div
+              className="pointer-events-none absolute inset-y-0 left-0 rounded-full bg-white/25 transition-[width] duration-200"
+              style={{ width: `${bufferedPct}%` }}
+            />
+          )}
+
           {/* Hover fill preview */}
-          {hoverRatio !== null && (
+          {hoverRatio !== null && !isLiveUnbounded && (
             <div
               className="pointer-events-none absolute inset-y-0 left-0 rounded-full bg-white/20"
               style={{ width: `${hoverRatio * 100}%` }}
@@ -150,7 +190,11 @@ export function TimelineScrubber({
 
           {/* Active playback fill */}
           <div
-            className="pointer-events-none absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-cyan-400 to-sky-300"
+            className={`pointer-events-none absolute inset-y-0 left-0 rounded-full ${
+              isLiveUnbounded
+                ? 'bg-gradient-to-r from-rose-500/80 via-rose-400 to-rose-500'
+                : 'bg-gradient-to-r from-cyan-400 to-sky-300'
+            }`}
             style={{ width: `${progressPct}%` }}
           />
 
@@ -159,7 +203,7 @@ export function TimelineScrubber({
             <button
               key={seg.id}
               type="button"
-              title={`${seg.label} (${formatTimestamp(seg.startSec)} – ${formatTimestamp(seg.endSec)})`}
+              title={`${seg.label} · ${formatSegmentSource(seg.source)} (${formatTimestamp(seg.startSec)} – ${formatTimestamp(seg.endSec)} · ${formatSegmentDuration(seg.startSec, seg.endSec)})`}
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
@@ -174,10 +218,11 @@ export function TimelineScrubber({
                   },
                 );
               }}
-              className={`absolute inset-y-0 rounded-sm opacity-90 transition-opacity hover:opacity-100 ${seg.visual.barClass}`}
+              className={`absolute -inset-y-[2px] z-10 rounded-[3px] opacity-95 shadow-sm transition-all hover:brightness-110 ${seg.visual.borderClass} ${seg.visual.barClass}`}
               style={{
                 left: `${seg.leftPct}%`,
                 width: `${seg.widthPct}%`,
+                minWidth: '4px',
               }}
             />
           ))}
@@ -187,14 +232,18 @@ export function TimelineScrubber({
             <div
               key={`${ch.index}-${ch.startSec}`}
               title={ch.title}
-              className="pointer-events-none absolute -top-0.5 -bottom-0.5 w-0.5 bg-zinc-950/90"
+              className="pointer-events-none absolute -top-0.5 -bottom-0.5 z-10 w-0.5 bg-zinc-950/90"
               style={{ left: `${ch.leftPct}%` }}
             />
           ))}
 
           {/* Playhead thumb */}
           <div
-            className="pointer-events-none absolute top-1/2 z-20 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-zinc-950 bg-cyan-300 shadow-[0_0_10px_rgba(34,211,238,0.75)] transition-transform group-hover:scale-125"
+            className={`pointer-events-none absolute top-1/2 z-20 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-zinc-950 transition-transform group-hover:scale-125 ${
+              isLiveUnbounded
+                ? 'bg-rose-400 shadow-[0_0_10px_rgba(244,63,94,0.8)]'
+                : 'bg-cyan-300 shadow-[0_0_10px_rgba(34,211,238,0.75)]'
+            }`}
             style={{ left: `${progressPct}%` }}
           />
         </div>

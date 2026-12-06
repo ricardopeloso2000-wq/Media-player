@@ -14,6 +14,7 @@ import {
 import type {
   AbLoopState,
   Bookmark,
+  BufferPreset,
   ContextProfile,
   GameProcessInfo,
   OpenMediaPayload,
@@ -47,7 +48,15 @@ export interface SkipPreferences {
   sponsorBlockEnabled: boolean;
   aniSkipEnabled: boolean;
   chapterAutoSkipEnabled: boolean;
+  autoSkipEnabled: boolean;
   autoSkipCategories: SkipSegmentCategory[];
+}
+
+export interface UserPreferencesDto {
+  alwaysOnTop: boolean;
+  holdBoostMultiplier: number;
+  skipPrefs: SkipPreferences;
+  bufferPreset: BufferPreset;
 }
 
 export interface RpcAuthPrompt {
@@ -144,6 +153,7 @@ export interface DesktopBridgeSnapshot {
   inspectorTab: InspectorTabId;
   holdBoostMultiplier: number;
   skipPrefs: SkipPreferences;
+  bufferPreset: BufferPreset;
   authPrompt: RpcAuthPrompt | null;
   undoSkipToast: SkipUndoToast | null;
   openSubtitlesResults: OpenSubtitlesCandidate[];
@@ -297,6 +307,7 @@ export function createDemoPlaybackState(): PlaybackState {
     },
     timePosSec: 184,
     durationSec: 1480,
+    bufferedSec: 260,
     paused: false,
     buffering: false,
     eofReached: false,
@@ -545,8 +556,10 @@ export class FloatPlayDesktopBridge {
         sponsorBlockEnabled: true,
         aniSkipEnabled: true,
         chapterAutoSkipEnabled: false,
+        autoSkipEnabled: false,
         autoSkipCategories: ['sponsor', 'op', 'intro'],
       },
+      bufferPreset: 'balanced',
       authPrompt: null,
       undoSkipToast: null,
       openSubtitlesResults: [],
@@ -604,8 +617,16 @@ export class FloatPlayDesktopBridge {
               alwaysOnTop: msg.snapshot.alwaysOnTop,
               inspectorOpen: msg.snapshot.inspectorOpen,
               inspectorTab: msg.snapshot.inspectorTab,
-              holdBoostMultiplier: msg.snapshot.holdBoostMultiplier,
-              skipPrefs: msg.snapshot.skipPrefs,
+              holdBoostMultiplier:
+                msg.snapshot.holdBoostMultiplier ?? this.snapshot.holdBoostMultiplier,
+              skipPrefs: msg.snapshot.skipPrefs
+                ? {
+                    ...this.snapshot.skipPrefs,
+                    ...msg.snapshot.skipPrefs,
+                    autoSkipEnabled: Boolean(msg.snapshot.skipPrefs.autoSkipEnabled),
+                  }
+                : this.snapshot.skipPrefs,
+              bufferPreset: msg.snapshot.bufferPreset ?? this.snapshot.bufferPreset,
               trakt: msg.snapshot.trakt,
               stremioAuth: msg.snapshot.stremioAuth,
               stremioContext: msg.snapshot.stremioContext,
@@ -717,6 +738,7 @@ export class FloatPlayDesktopBridge {
       const [
         unlisteners,
         initial,
+        userPrefs,
         bookmarks,
         savedKeybinds,
         platformCaps,
@@ -731,7 +753,7 @@ export class FloatPlayDesktopBridge {
               state: ev.payload,
             }), false);
           }),
-          listen<{ timePosSec: number; durationSec?: number }>(
+          listen<{ timePosSec: number; durationSec?: number; bufferedSec?: number }>(
             'floatplay://time-pos',
             (ev) => {
               this.updateSnapshot((prev) => ({
@@ -740,10 +762,36 @@ export class FloatPlayDesktopBridge {
                   ...prev.state,
                   timePosSec: ev.payload.timePosSec,
                   durationSec: ev.payload.durationSec ?? prev.state.durationSec,
+                  bufferedSec:
+                    ev.payload.bufferedSec !== undefined
+                      ? ev.payload.bufferedSec
+                      : prev.state.bufferedSec,
                 },
               }), false);
             },
           ),
+          listen<UserPreferencesDto>('floatplay://prefs-changed', (ev) => {
+            this.updateSnapshot((prev) => {
+              const nextHold = clamp(roundTo(ev.payload.holdBoostMultiplier, 2), 1.1, 8.0);
+              const nextSkipPrefs: SkipPreferences = {
+                ...prev.skipPrefs,
+                ...ev.payload.skipPrefs,
+                autoSkipEnabled: Boolean(ev.payload.skipPrefs?.autoSkipEnabled),
+              };
+              const nextState = { ...prev.state };
+              if (nextState.holdBoostActive) {
+                nextState.effectiveSpeed = computeEffectiveSpeed(nextState, nextHold);
+              }
+              return {
+                ...prev,
+                alwaysOnTop: ev.payload.alwaysOnTop,
+                holdBoostMultiplier: nextHold,
+                skipPrefs: nextSkipPrefs,
+                bufferPreset: ev.payload.bufferPreset ?? prev.bufferPreset,
+                state: nextState,
+              };
+            }, false);
+          }),
           listen<RpcAuthPrompt>('floatplay://auth-required', (ev) => {
             this.updateSnapshot((prev) => ({
               ...prev,
@@ -789,6 +837,7 @@ export class FloatPlayDesktopBridge {
           }),
         ]),
         this.invokeTauri<PlaybackState>('get_playback_state'),
+        this.invokeTauri<UserPreferencesDto>('get_user_preferences'),
         this.invokeTauri<Bookmark[]>('get_bookmarks'),
         this.invokeTauri<Record<string, string>>('get_keybinds'),
         this.invokeTauri<PlatformCapabilities>('get_platform_capabilities'),
@@ -811,6 +860,7 @@ export class FloatPlayDesktopBridge {
 
       if (
         initial ||
+        userPrefs ||
         bookmarks ||
         savedKeybinds ||
         platformCaps ||
@@ -818,16 +868,37 @@ export class FloatPlayDesktopBridge {
         stremioContext !== null
       ) {
         this.updateSnapshot(
-          (prev) => ({
-            ...prev,
-            mode: 'tauri',
-            state: initial ?? prev.state,
-            bookmarks: bookmarks ?? prev.bookmarks,
-            keybinds: savedKeybinds ? mergeKeybinds(savedKeybinds) : prev.keybinds,
-            platformCapabilities: platformCaps ?? prev.platformCapabilities,
-            stremioAuth: stremioAuth ?? prev.stremioAuth,
-            stremioContext: stremioContext !== null ? stremioContext : prev.stremioContext,
-          }),
+          (prev) => {
+            const nextState = initial ? { ...initial } : { ...prev.state };
+            const nextHold =
+              userPrefs?.holdBoostMultiplier !== undefined
+                ? clamp(roundTo(userPrefs.holdBoostMultiplier, 2), 1.1, 8.0)
+                : prev.holdBoostMultiplier;
+            if (userPrefs?.holdBoostMultiplier !== undefined && nextState.holdBoostActive) {
+              nextState.effectiveSpeed = computeEffectiveSpeed(nextState, nextHold);
+            }
+            const nextSkipPrefs: SkipPreferences = userPrefs?.skipPrefs
+              ? {
+                  ...prev.skipPrefs,
+                  ...userPrefs.skipPrefs,
+                  autoSkipEnabled: Boolean(userPrefs.skipPrefs.autoSkipEnabled),
+                }
+              : prev.skipPrefs;
+            return {
+              ...prev,
+              mode: 'tauri',
+              state: nextState,
+              alwaysOnTop: userPrefs?.alwaysOnTop ?? prev.alwaysOnTop,
+              holdBoostMultiplier: nextHold,
+              skipPrefs: nextSkipPrefs,
+              bufferPreset: userPrefs?.bufferPreset ?? prev.bufferPreset,
+              bookmarks: bookmarks ?? prev.bookmarks,
+              keybinds: savedKeybinds ? mergeKeybinds(savedKeybinds) : prev.keybinds,
+              platformCapabilities: platformCaps ?? prev.platformCapabilities,
+              stremioAuth: stremioAuth ?? prev.stremioAuth,
+              stremioContext: stremioContext !== null ? stremioContext : prev.stremioContext,
+            };
+          },
           false,
         );
       }
@@ -915,6 +986,10 @@ export class FloatPlayDesktopBridge {
             ...prev.state,
             timePosSec: event.timePosSec,
             durationSec: event.durationSec ?? prev.state.durationSec,
+            bufferedSec:
+              event.bufferedSec !== undefined
+                ? event.bufferedSec
+                : prev.state.bufferedSec,
           },
         }), false);
         break;
@@ -990,6 +1065,21 @@ export class FloatPlayDesktopBridge {
       }
 
       const st = this.snapshot.state;
+      if (st.loading) {
+        this.updateSnapshot(
+          (prev) => ({
+            ...prev,
+            state: {
+              ...prev.state,
+              loading: false,
+              buffering: false,
+              bufferingPercent: undefined,
+            },
+          }),
+          false,
+        );
+        return;
+      }
       if (st.idle || st.paused || st.durationSec <= 0) {
         return;
       }
@@ -1010,29 +1100,35 @@ export class FloatPlayDesktopBridge {
         nextTime = st.durationSec;
       }
 
-      // Check auto-skip segments in demo mode
+      // Check auto-skip segments in demo mode (strictly opt-in via autoSkipEnabled)
       let skipToast: SkipUndoToast | null = null;
-      for (const seg of st.skipSegments) {
-        if (this.skippedSegmentIds.has(seg.id)) continue;
-        const sourceAllowed =
-          (seg.source === 'sponsorblock' && this.snapshot.skipPrefs.sponsorBlockEnabled) ||
-          (seg.source === 'aniskip' && this.snapshot.skipPrefs.aniSkipEnabled) ||
-          (seg.source === 'chapter' && this.snapshot.skipPrefs.chapterAutoSkipEnabled);
-        if (
-          sourceAllowed &&
-          seg.autoSkip &&
-          nextTime >= seg.startSec &&
-          nextTime < seg.endSec - 0.5
-        ) {
-          this.skippedSegmentIds.add(seg.id);
-          skipToast = {
-            segment: seg,
-            fromSec: nextTime,
-            toSec: seg.endSec,
-            expiresAtMs: nowMs + UNDO_TOAST_DURATION_MS,
-          };
-          nextTime = seg.endSec;
-          break;
+      if (this.snapshot.skipPrefs.autoSkipEnabled) {
+        for (const seg of st.skipSegments) {
+          if (this.skippedSegmentIds.has(seg.id)) continue;
+          const sourceAllowed =
+            (seg.source === 'sponsorblock' && this.snapshot.skipPrefs.sponsorBlockEnabled) ||
+            (seg.source === 'aniskip' && this.snapshot.skipPrefs.aniSkipEnabled) ||
+            (seg.source === 'chapter' && this.snapshot.skipPrefs.chapterAutoSkipEnabled);
+          const categoryAllowed =
+            seg.autoSkip === true ||
+            (seg.autoSkip !== false &&
+              this.snapshot.skipPrefs.autoSkipCategories.includes(seg.category));
+          if (
+            sourceAllowed &&
+            categoryAllowed &&
+            nextTime >= seg.startSec &&
+            nextTime < seg.endSec - 0.5
+          ) {
+            this.skippedSegmentIds.add(seg.id);
+            skipToast = {
+              segment: seg,
+              fromSec: nextTime,
+              toSec: seg.endSec,
+              expiresAtMs: nowMs + UNDO_TOAST_DURATION_MS,
+            };
+            nextTime = seg.endSec;
+            break;
+          }
         }
       }
 
@@ -1043,6 +1139,12 @@ export class FloatPlayDesktopBridge {
           state: {
             ...prev.state,
             timePosSec: roundTo(nextTime, 2),
+            bufferedSec: prev.state.isLive
+              ? prev.state.bufferedSec
+              : Math.min(
+                  prev.state.durationSec,
+                  Math.max(prev.state.bufferedSec ?? 0, nextTime + 60),
+                ),
             eofReached: nextTime >= prev.state.durationSec,
             paused: nextTime >= prev.state.durationSec ? true : prev.state.paused,
           },
@@ -1058,7 +1160,34 @@ export class FloatPlayDesktopBridge {
 
   async openMedia(payload: OpenMediaPayload, resolveWithYtdlp = false): Promise<void> {
     this.skippedSegmentIds.clear();
-    if (isTauriRuntime()) {
+    const tauriActive = this.isTauriActive();
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      undoSkipToast: null,
+      state: {
+        ...prev.state,
+        idle: false,
+        loading: true,
+        buffering: true,
+        bufferingPercent: undefined,
+        bufferedSec: 0,
+        isLive: Boolean(payload.isLive),
+        media: payload,
+        playbackBackend: payload.playbackBackend ?? 'mpv',
+        timePosSec: payload.isLive ? 0 : (payload.startTimeSec ?? 0),
+        durationSec:
+          tauriActive || payload.isLive
+            ? 0
+            : prev.state.durationSec > 0
+              ? prev.state.durationSec
+              : 1200,
+        paused: false,
+        eofReached: false,
+        error: null,
+      },
+    }));
+
+    if (tauriActive) {
       const next = await this.invokeTauri<PlaybackState>('open_media', {
         payload,
         resolveWithYtdlp,
@@ -1070,33 +1199,25 @@ export class FloatPlayDesktopBridge {
     }
 
     this.sendWs({ type: 'openMedia', payload, resolveWithYtdlp });
-    this.updateSnapshot((prev) => ({
-      ...prev,
-      state: {
-        ...prev.state,
-        idle: false,
-        media: payload,
-        playbackBackend: payload.playbackBackend ?? 'mpv',
-        timePosSec: payload.startTimeSec ?? 0,
-        durationSec: prev.state.durationSec > 0 ? prev.state.durationSec : 1200,
-        paused: false,
-        eofReached: false,
-        error: null,
-      },
-    }));
   }
 
   async closeMedia(): Promise<void> {
-    if (isTauriRuntime()) {
+    if (this.isTauriActive()) {
       await this.invokeTauri('close_media');
     } else {
       this.sendWs({ type: 'closeMedia' });
     }
     this.updateSnapshot((prev) => ({
       ...prev,
+      undoSkipToast: null,
       state: {
         ...prev.state,
         idle: true,
+        loading: false,
+        buffering: false,
+        bufferingPercent: undefined,
+        isLive: false,
+        bufferedSec: 0,
         paused: true,
         timePosSec: 0,
       },
@@ -1265,7 +1386,7 @@ export class FloatPlayDesktopBridge {
     });
   }
 
-  setHoldBoostMultiplier(multiplier: number): void {
+  async setHoldBoostMultiplier(multiplier: number): Promise<void> {
     const safeMultiplier = clamp(roundTo(multiplier, 2), 1.1, 8.0);
     this.updateSnapshot((prev) => {
       const nextState = { ...prev.state };
@@ -1276,6 +1397,18 @@ export class FloatPlayDesktopBridge {
         state: nextState,
       };
     });
+    if (this.isTauriActive()) {
+      await this.invokeTauri('set_hold_boost_multiplier', {
+        multiplier: safeMultiplier,
+      });
+    }
+  }
+
+  async setBufferPreset(preset: BufferPreset): Promise<void> {
+    this.updateSnapshot((prev) => ({ ...prev, bufferPreset: preset }));
+    if (this.isTauriActive()) {
+      await this.invokeTauri('set_buffer_preset', { preset });
+    }
   }
 
   setSilenceSimulatedActive(active: boolean): void {
@@ -1535,10 +1668,10 @@ export class FloatPlayDesktopBridge {
       ...this.snapshot.skipPrefs,
       ...patch,
     };
-    if (isTauriRuntime()) {
+    this.updateSnapshot((prev) => ({ ...prev, skipPrefs: nextPrefs }));
+    if (this.isTauriActive()) {
       await this.invokeTauri('set_skip_preferences', { prefs: nextPrefs });
     }
-    this.updateSnapshot((prev) => ({ ...prev, skipPrefs: nextPrefs }));
   }
 
   async setKeybinds(

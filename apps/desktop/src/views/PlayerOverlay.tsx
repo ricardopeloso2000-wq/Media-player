@@ -2,10 +2,11 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   Command,
   Film,
-  FolderOpen,
   Gamepad2,
   Layers,
+  Link2,
   ListVideo,
+  Loader2,
   Maximize2,
   Minimize2,
   Pause,
@@ -27,7 +28,6 @@ import {
   VOLUME_MAX,
   VOLUME_MIN,
   type SkipSegment,
-  type WindowMode,
 } from '@floatplay/protocol';
 import { EdgeGestureZone } from '../components/EdgeGestureZone.tsx';
 import { TimelineScrubber } from '../components/TimelineScrubber.tsx';
@@ -51,7 +51,11 @@ import {
   type DesktopBridgeSnapshot,
   type FloatPlayDesktopBridge,
 } from '../lib/ipc.ts';
-import { formatTimestamp } from '../lib/timeline.ts';
+import {
+  findActiveSkipSegment,
+  formatTimestamp,
+  getSkipCategoryVisual,
+} from '../lib/timeline.ts';
 
 export interface PlayerOverlayProps {
   bridge: FloatPlayDesktopBridge;
@@ -92,7 +96,34 @@ export function PlayerOverlay({
   const [openUrlDraft, setOpenUrlDraft] = useState('');
   const [nextEpisodeLoading, setNextEpisodeLoading] = useState(false);
   const [nextEpisodeError, setNextEpisodeError] = useState<string | null>(null);
+  const [dismissedSkipIds, setDismissedSkipIds] = useState<string[]>([]);
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastNonFullscreenModeRef = useRef<'overlay' | 'standard'>(
+    state.windowMode === 'standard' ? 'standard' : 'overlay',
+  );
+
+  useEffect(() => {
+    if (state.windowMode === 'overlay' || state.windowMode === 'standard') {
+      lastNonFullscreenModeRef.current = state.windowMode;
+    }
+  }, [state.windowMode]);
+
+  const mediaUrl = state.media?.url ?? null;
+  useEffect(() => {
+    setDismissedSkipIds([]);
+  }, [mediaUrl]);
+
+  const activeSkipSegment = useMemo(
+    () => findActiveSkipSegment(state.skipSegments, state.timePosSec),
+    [state.skipSegments, state.timePosSec],
+  );
+  const showManualSkipPill =
+    !state.idle &&
+    !state.loading &&
+    activeSkipSegment !== null &&
+    !dismissedSkipIds.includes(activeSkipSegment.id) &&
+    !undoSkipToast;
+  const isFullscreen = state.windowMode === 'fullscreen';
 
   const nextStremioEpisode = useMemo(
     () => findNextStremioEpisode(stremioContext),
@@ -238,7 +269,7 @@ export function PlayerOverlay({
         if (contextMenu) {
           setContextMenu(null);
         } else if (state.windowMode === 'fullscreen') {
-          void bridge.setWindowMode('overlay');
+          void bridge.setWindowMode(lastNonFullscreenModeRef.current);
         }
         return;
       }
@@ -314,7 +345,9 @@ export function PlayerOverlay({
         event.preventDefault();
         registerActivity();
         void bridge.setWindowMode(
-          state.windowMode === 'fullscreen' ? 'overlay' : 'fullscreen',
+          state.windowMode === 'fullscreen'
+            ? lastNonFullscreenModeRef.current
+            : 'fullscreen',
         );
       }
     };
@@ -357,16 +390,6 @@ export function PlayerOverlay({
         break;
     }
   };
-
-  const postureOptions: Array<{
-    mode: WindowMode;
-    label: string;
-    icon: typeof Layers;
-  }> = [
-    { mode: 'overlay', label: 'Overlay', icon: Layers },
-    { mode: 'standard', label: 'Standard', icon: Minimize2 },
-    { mode: 'fullscreen', label: 'Fullscreen', icon: Maximize2 },
-  ];
 
   // Visual CSS preview transform for standalone browser preview (never overlays real libmpv HWND in Tauri)
   const previewVideoStyle = !inTauri
@@ -491,7 +514,9 @@ export function PlayerOverlay({
           return;
         }
         void bridge.setWindowMode(
-          state.windowMode === 'fullscreen' ? 'overlay' : 'fullscreen',
+          state.windowMode === 'fullscreen'
+            ? lastNonFullscreenModeRef.current
+            : 'fullscreen',
         );
       }}
     >
@@ -557,7 +582,7 @@ export function PlayerOverlay({
         )}
 
         {/* Idle / Empty State Drop & Quick Open Card */}
-        {state.idle && (
+        {state.idle && !state.loading && (
           <div className="absolute inset-0 flex items-center justify-center p-4 bg-zinc-950/75 backdrop-blur-xl">
             <div
               data-hud-control="true"
@@ -616,6 +641,27 @@ export function PlayerOverlay({
           </div>
         )}
 
+        {/* Loading & Buffering Spinner Overlay (independent of HUD auto-hide) */}
+        {(state.loading || (state.buffering && !state.idle)) && !state.error && (
+          <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center p-4">
+            <div className="flex max-w-[260px] flex-col items-center gap-2 rounded-2xl border border-white/12 bg-zinc-950/85 px-5 py-3.5 text-center shadow-2xl backdrop-blur-xl">
+              <Loader2 className="h-6 w-6 animate-spin text-cyan-300" />
+              <div className="text-xs font-semibold text-zinc-100">
+                {state.loading
+                  ? 'Loading video…'
+                  : state.bufferingPercent !== undefined
+                    ? `Buffering… ${state.bufferingPercent}%`
+                    : 'Buffering…'}
+              </div>
+              {(state.media?.title || state.media?.url) && (
+                <div className="max-w-[220px] truncate text-[10px] text-zinc-400">
+                  {state.media?.title ?? state.media?.url}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Top Bar: Drag Region + Media Title + Top-Right Window Posture Pill */}
         <div
           className={`absolute inset-x-0 top-0 z-30 flex items-start justify-between gap-2 p-2.5 transition-opacity duration-300 ${
@@ -662,25 +708,43 @@ export function PlayerOverlay({
             onPointerLeave={() => setHoveringControls(false)}
             className="flex shrink-0 items-center gap-0.5 rounded-full border border-white/12 bg-zinc-950/78 p-1 shadow-xl backdrop-blur-xl"
           >
-            {postureOptions.map(({ mode, label, icon: Icon }) => {
-              const active = state.windowMode === mode;
-              return (
-                <button
-                  key={mode}
-                  type="button"
-                  title={label}
-                  onClick={() => void bridge.setWindowMode(mode)}
-                  className={`flex items-center gap-1 rounded-full px-2 py-1 text-[10px] font-medium transition-colors ${
-                    active
-                      ? 'bg-cyan-400/20 text-cyan-200'
-                      : 'text-zinc-300 hover:bg-white/10 hover:text-white'
-                  }`}
-                >
-                  <Icon className="h-3 w-3" />
-                  <span className="hidden sm:inline">{label}</span>
-                </button>
-              );
-            })}
+            <button
+              type="button"
+              title="Overlay"
+              aria-label="Floating Overlay Mode"
+              onClick={() => void bridge.setWindowMode('overlay')}
+              className={`flex items-center gap-1 rounded-full px-2 py-1 text-[10px] font-medium transition-colors ${
+                state.windowMode === 'overlay'
+                  ? 'bg-cyan-400/20 text-cyan-200'
+                  : 'text-zinc-300 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              <Layers className="h-3 w-3" />
+              <span className="hidden sm:inline">Overlay</span>
+            </button>
+
+            <button
+              type="button"
+              title={isFullscreen ? 'Switch to Standard Window' : 'Switch to Fullscreen'}
+              aria-label={isFullscreen ? 'Switch to Standard Window' : 'Switch to Fullscreen'}
+              onClick={() =>
+                void bridge.setWindowMode(isFullscreen ? 'standard' : 'fullscreen')
+              }
+              className={`flex items-center gap-1 rounded-full px-2 py-1 text-[10px] font-medium transition-colors ${
+                isFullscreen || state.windowMode === 'standard'
+                  ? 'bg-cyan-400/20 text-cyan-200'
+                  : 'text-zinc-300 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              {isFullscreen ? (
+                <Minimize2 className="h-3 w-3" />
+              ) : (
+                <Maximize2 className="h-3 w-3" />
+              )}
+              <span className="hidden sm:inline">
+                {isFullscreen ? 'Standard' : 'Fullscreen'}
+              </span>
+            </button>
 
             <button
               type="button"
@@ -714,7 +778,7 @@ export function PlayerOverlay({
                 }}
                 className="flex items-center gap-1 rounded-full px-2 py-1 text-[10px] font-medium text-zinc-300 transition-colors hover:bg-white/10 hover:text-cyan-200"
               >
-                <FolderOpen className="h-3 w-3" />
+                <Link2 className="h-3 w-3" />
                 <span className="hidden sm:inline">Unload</span>
               </button>
             )}
@@ -805,6 +869,55 @@ export function PlayerOverlay({
             </div>
           )}
 
+          {showManualSkipPill &&
+            activeSkipSegment &&
+            (() => {
+              const visual = getSkipCategoryVisual(activeSkipSegment.category);
+              const label = activeSkipSegment.label ?? visual.label;
+              return (
+                <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-white/15 bg-zinc-950/92 px-3 py-1.5 text-xs shadow-2xl backdrop-blur-xl">
+                  <span
+                    className="h-2.5 w-2.5 shrink-0 rounded-full"
+                    style={{ backgroundColor: visual.hexColor }}
+                  />
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] font-semibold text-zinc-100">
+                      {label}
+                    </span>
+                    <span className="font-mono text-[10px] text-zinc-400">
+                      {formatTimestamp(activeSkipSegment.startSec)} –{' '}
+                      {formatTimestamp(activeSkipSegment.endSec)}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      void bridge.triggerSkipSegment(activeSkipSegment);
+                    }}
+                    className="flex items-center gap-1 rounded-full bg-cyan-400 px-2.5 py-0.5 text-[11px] font-bold text-zinc-950 shadow hover:bg-cyan-300"
+                  >
+                    <SkipForward className="h-3 w-3 fill-current" />
+                    Skip {label}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Dismiss skip prompt"
+                    onClick={() =>
+                      setDismissedSkipIds((prev) =>
+                        prev.includes(activeSkipSegment.id)
+                          ? prev
+                          : [...prev, activeSkipSegment.id],
+                      )
+                    }
+                    className="rounded-full p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              );
+            })()}
+
           {undoSkipToast && (
             <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-cyan-400/30 bg-zinc-950/90 px-3 py-1.5 text-xs shadow-2xl backdrop-blur-xl">
               <span className="text-[11px] text-zinc-200">
@@ -890,6 +1003,8 @@ export function PlayerOverlay({
               <TimelineScrubber
                 timePosSec={state.timePosSec}
                 durationSec={state.durationSec}
+                bufferedSec={state.bufferedSec}
+                isLive={state.isLive}
                 chapters={state.chapters}
                 skipSegments={state.skipSegments}
                 onSeek={(sec) => void bridge.seek(sec, false)}
@@ -898,9 +1013,27 @@ export function PlayerOverlay({
                 }
               />
 
-              <span className="shrink-0 font-mono text-[10px] text-zinc-400">
-                {formatTimestamp(state.durationSec)}
-              </span>
+              {state.isLive ? (
+                <button
+                  type="button"
+                  title={
+                    state.durationSec > 0 ? 'Jump to live edge' : 'Live stream'
+                  }
+                  onClick={() => {
+                    if (state.durationSec > 0) {
+                      void bridge.seek(state.durationSec, false);
+                    }
+                  }}
+                  className="flex shrink-0 items-center gap-1 rounded-full border border-rose-500/45 bg-rose-500/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-rose-200"
+                >
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-rose-400" />
+                  LIVE
+                </button>
+              ) : (
+                <span className="shrink-0 font-mono text-[10px] text-zinc-400">
+                  {formatTimestamp(state.durationSec)}
+                </span>
+              )}
             </div>
 
             {/* Fine Speed Badge */}
