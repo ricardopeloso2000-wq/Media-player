@@ -688,10 +688,7 @@ mod tests {
             Some((500, 999))
         );
         assert_eq!(parse_http_byte_range("bytes=-200", 1000), Some((800, 999)));
-        assert_eq!(
-            parse_http_byte_range("bytes=-5000", 1000),
-            Some((0, 999))
-        );
+        assert_eq!(parse_http_byte_range("bytes=-5000", 1000), Some((0, 999)));
         assert_eq!(parse_http_byte_range("BYTES=10-20", 1000), Some((10, 20)));
 
         assert_eq!(parse_http_byte_range("bytes=1000-", 1000), None);
@@ -728,7 +725,11 @@ mod tests {
     async fn chunked_proxy_serves_full_get_partial_range_head_416_404_and_probed_clen() {
         // 5.5 MiB deterministic payload so full GET requires 1 MiB + 2 MiB + 2 MiB + 0.5 MiB chunks.
         let total_size: usize = 5 * 1024 * 1024 + 512 * 1024;
-        let payload = Arc::new((0..total_size).map(|i| (i % 251) as u8).collect::<Vec<u8>>());
+        let payload = Arc::new(
+            (0..total_size)
+                .map(|i| (i % 251) as u8)
+                .collect::<Vec<u8>>(),
+        );
         let recorded_ranges: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
         let mock_payload = Arc::clone(&payload);
@@ -882,8 +883,10 @@ mod tests {
         assert_eq!(r404.status(), reqwest::StatusCode::NOT_FOUND);
 
         // 6. Upstream URL without `&clen=` resolves length via probe chunk and streams intact.
-        let no_clen_tok =
-            proxy.register(format!("http://{upstream_addr}/videoplayback"), BTreeMap::new());
+        let no_clen_tok = proxy.register(
+            format!("http://{upstream_addr}/videoplayback"),
+            BTreeMap::new(),
+        );
         let no_clen_url = proxy.stream_url(&rpc.http_url(), &no_clen_tok);
         let probed_resp = client
             .get(&no_clen_url)

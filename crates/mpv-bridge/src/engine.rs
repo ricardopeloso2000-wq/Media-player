@@ -2398,7 +2398,9 @@ impl MediaEngine for MockMpvEngine {
             .write()
             .map_err(|_| EngineError::Other("mock lock poisoned".to_string()))?;
         inner.buffer_preset = preset;
-        inner.commands.push_back(MockCommand::SetBufferPreset(preset));
+        inner
+            .commands
+            .push_back(MockCommand::SetBufferPreset(preset));
         let is_live = inner.state.is_live;
         for (opt_name, opt_val) in build_buffer_options(preset, is_live) {
             inner.mpv_ops.push(MpvOp::SetPropertyString {

@@ -1279,10 +1279,7 @@ mod tests {
         );
 
         // 7. Malformed JSON returns None cleanly without failing.
-        assert_eq!(
-            client.resolve_mal_id(None, Some("BrokenJson")).await,
-            None
-        );
+        assert_eq!(client.resolve_mal_id(None, Some("BrokenJson")).await, None);
 
         // 8. Empty inputs and unreachable server return None cleanly.
         assert_eq!(client.resolve_mal_id(None, None).await, None);
