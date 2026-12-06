@@ -101,6 +101,7 @@ pub async fn close_media(app: AppHandle, state: State<'_, Arc<AppState>>) -> Res
         ov.active_youtube_id = None;
         ov.last_error = None;
         ov.loading_media_label = None;
+        ov.canonical_media_url = None;
         ov.active_media_is_live = false;
         ov.stremio_context = None;
         ov.active_binge_group = None;

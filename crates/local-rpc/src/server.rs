@@ -28,6 +28,7 @@ use crate::auth::{
     AuthDecisionRequest, AuthDecisionResult, CallerTrust, OriginAuthStore,
 };
 use crate::error::LocalRpcError;
+use crate::proxy::{proxy_stream_handler, StreamProxyRegistry};
 use crate::uri::{validate_open_media_payload, FLOATPLAY_RPC_HOST, FLOATPLAY_RPC_PORT};
 use crate::ytdlp::{is_direct_stream_url, PrefetchResult, YtDlpManager, YtDlpMediaInfo};
 
@@ -527,11 +528,13 @@ pub struct RpcAppState {
     pub bridge: Arc<dyn PlayerControlBridge>,
     pub auth_store: OriginAuthStore,
     pub ytdlp: Arc<YtDlpManager>,
+    pub stream_proxy: StreamProxyRegistry,
 }
 
 /// Running RPC server handle exposing the bound loopback address and graceful shutdown.
 pub struct RpcServerHandle {
     addr: SocketAddr,
+    stream_proxy: StreamProxyRegistry,
     shutdown_tx: Option<watch::Sender<bool>>,
     join_handle: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 }
@@ -540,6 +543,22 @@ impl RpcServerHandle {
     /// Bound `127.0.0.1:<port>` socket address.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Returns the shared chunked-range stream proxy registry for this RPC server.
+    pub fn stream_proxy(&self) -> StreamProxyRegistry {
+        self.stream_proxy.clone()
+    }
+
+    /// Creates an unbound handle for downstream host unit tests without opening a TCP socket.
+    #[doc(hidden)]
+    pub fn new_unbound_for_testing(port: u16) -> Self {
+        Self {
+            addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            stream_proxy: StreamProxyRegistry::new(),
+            shutdown_tx: None,
+            join_handle: None,
+        }
     }
 
     /// Bound TCP port.
@@ -611,6 +630,7 @@ pub fn build_rpc_router(state: RpcAppState) -> Router {
         .route("/v1/open", post(open_handler))
         .route("/v1/prefetch", post(prefetch_handler))
         .route("/v1/auth/decision", post(auth_decision_handler))
+        .route("/v1/proxy/stream/{token}", get(proxy_stream_handler))
         .route("/v1/ws", get(ws_handler))
         .with_state(state)
         .layer(cors)
@@ -625,12 +645,14 @@ pub async fn spawn_rpc_server(
 ) -> Result<RpcServerHandle, LocalRpcError> {
     let listener = TcpListener::bind(config.bind_addr()).await?;
     let addr = listener.local_addr()?;
+    let stream_proxy = StreamProxyRegistry::new();
     let state = RpcAppState {
         bound_port: addr.port(),
         config,
         bridge,
         auth_store,
         ytdlp,
+        stream_proxy: stream_proxy.clone(),
     };
 
     let app = build_rpc_router(state);
@@ -650,6 +672,7 @@ pub async fn spawn_rpc_server(
 
     Ok(RpcServerHandle {
         addr,
+        stream_proxy,
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
     })

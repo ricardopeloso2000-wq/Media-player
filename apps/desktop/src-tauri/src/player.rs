@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::Utc;
 use local_rpc::{
-    classify_cli_args, extract_youtube_id_from_url, is_direct_stream_url, path_to_file_url,
-    validate_open_media_payload, CliTarget, LocalRpcError, ParsedFloatPlayUri, PlayerControlBridge,
-    RpcEvent, YtDlpMediaInfo,
+    classify_cli_args, extract_youtube_id_from_url, is_direct_stream_url,
+    is_youtube_chunked_proxy_candidate, path_to_file_url, validate_open_media_payload, CliTarget,
+    LocalRpcError, ParsedFloatPlayUri, PlayerControlBridge, RpcEvent, YtDlpMediaInfo,
 };
 use media_intel::profiles::{HOLD_BOOST_MAX, HOLD_BOOST_MIN};
 use media_intel::{
@@ -156,6 +156,7 @@ pub async fn open_media_unified(
             ov.ab_loop = Default::default();
             ov.last_error = None;
             ov.loading_media_label = None;
+            ov.canonical_media_url = None;
             ov.active_media_is_live = payload.is_live;
             ov.active_youtube_id = None;
         }
@@ -341,6 +342,7 @@ pub async fn open_media_unified(
         if let Ok(mut ov) = state.overlay.write() {
             ov.ab_loop = Default::default();
             ov.last_error = None;
+            ov.canonical_media_url = Some(payload.url.clone());
             ov.active_media_is_live = payload.is_live;
             ov.active_youtube_id = yt_id.clone();
             ov.stremio_context = None;
@@ -366,11 +368,35 @@ pub async fn open_media_unified(
         tracker.reset(initial_segments.clone());
     }
 
+    let mut engine_payload = payload.clone();
+    if !payload.is_live {
+        let rpc_proxy = {
+            let guard = state.rpc_server.lock().await;
+            guard
+                .as_ref()
+                .map(|h| (h.http_url(), h.stream_proxy()))
+        };
+        if let Some((base_url, proxy)) = rpc_proxy {
+            let upstream_headers = payload.headers.clone().unwrap_or_default();
+            if is_youtube_chunked_proxy_candidate(&engine_payload.url) {
+                let token = proxy.register(engine_payload.url.clone(), upstream_headers.clone());
+                engine_payload.url = proxy.stream_url(&base_url, &token);
+            }
+            if let Some(ref audio_url) = engine_payload.audio_url {
+                if is_youtube_chunked_proxy_candidate(audio_url) {
+                    let token = proxy.register(audio_url.clone(), upstream_headers);
+                    engine_payload.audio_url = Some(proxy.stream_url(&base_url, &token));
+                }
+            }
+        }
+    }
+
     let load_started = Instant::now();
-    if let Err(err) = state.engine.load_media(payload.clone()).await {
+    if let Err(err) = state.engine.load_media(engine_payload).await {
         let msg = err.to_string();
         if let Ok(mut ov) = state.overlay.write() {
             ov.loading_media_label = None;
+            ov.canonical_media_url = None;
             ov.active_media_is_live = false;
             ov.last_error = Some(msg.clone());
         }
@@ -847,7 +873,7 @@ pub async fn apply_window_mode(
         if let Some(win) = app_handle.get_webview_window("main") {
             let _ = win.set_always_on_top(topmost);
             let _ = win.set_fullscreen(matches!(mode, WindowMode::Fullscreen));
-            let _ = win.set_decorations(matches!(mode, WindowMode::Standard));
+            let _ = win.set_decorations(false);
         }
     }
 
@@ -1463,6 +1489,7 @@ impl PlayerControlBridge for HostRpcBridge {
             ov.ab_loop = Default::default();
             ov.active_youtube_id = None;
             ov.loading_media_label = None;
+            ov.canonical_media_url = None;
             ov.active_media_is_live = false;
             ov.stremio_context = None;
             ov.active_binge_group = None;
@@ -1634,17 +1661,23 @@ async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: Engi
                 let snap = state.engine.state().await;
                 if !snap.is_live {
                     if let Some(media) = snap.media {
+                        let canonical_url = state
+                            .overlay
+                            .read()
+                            .ok()
+                            .and_then(|ov| ov.canonical_media_url.clone())
+                            .unwrap_or_else(|| media.url.clone());
                         let media_key = compute_media_key(
                             media.imdb_id.as_deref(),
                             media.season,
                             media.episode,
-                            &media.url,
+                            &canonical_url,
                         );
                         let prepared = {
                             let mut store = state.profile_store.lock().await;
                             store.upsert_resume(ResumeEntry {
                                 media_key,
-                                url: media.url,
+                                url: canonical_url,
                                 title: media.title,
                                 imdb_id: media.imdb_id,
                                 season: media.season,
@@ -1776,6 +1809,7 @@ async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: Engi
                     let prev = ov.active_media_is_live;
                     ov.active_media_is_live = false;
                     ov.loading_media_label = None;
+                    ov.canonical_media_url = None;
                     prev
                 })
                 .unwrap_or(false);

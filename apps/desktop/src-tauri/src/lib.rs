@@ -470,10 +470,7 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             // Restore persisted window geometry, mode, always-on-top, and opacity onto main + overlay_host.
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.set_fullscreen(false);
-                let _ = main_win.set_decorations(matches!(
-                    saved_prefs.window_mode,
-                    mpv_bridge::WindowMode::Standard
-                ));
+                let _ = main_win.set_decorations(false);
                 let _ = main_win.set_always_on_top(saved_prefs.always_on_top);
 
                 if let Some(bounds) = saved_prefs.window_bounds {
@@ -1584,6 +1581,100 @@ mod tests {
         );
     }
 
+    #[ignore = "requires dist/FloatPlay/libmpv-2.dll and network"]
+    #[tokio::test]
+    async fn live_youtube_chunked_proxy_playback_smoke_test() {
+        let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..");
+        let dist_dir = workspace_root.join("dist").join("FloatPlay");
+        let manager = YtDlpManager::system_only();
+        let test_url = std::env::var("FLOATPLAY_SMOKE_URL")
+            .unwrap_or_else(|_| "https://www.youtube.com/watch?v=YE7VzlLtp-4".to_string());
+        let extracted = manager
+            .extract(&test_url, None)
+            .await
+            .expect("yt-dlp/innertube extract");
+        let mut payload = extracted.to_open_media_payload(None, None, None);
+
+        let engine_arc: Arc<dyn MediaEngine> = Arc::new(mpv_bridge::MockMpvEngine::new());
+        let rpc = local_rpc::spawn_rpc_server(
+            local_rpc::RpcServerConfig::for_testing(),
+            Arc::new(local_rpc::EngineBridgeAdapter::new(engine_arc)),
+            local_rpc::OriginAuthStore::in_memory(local_rpc::AuthConfig::default()),
+            Arc::new(YtDlpManager::system_only()),
+        )
+        .await
+        .expect("spawn_rpc_server");
+
+        let proxy = rpc.stream_proxy();
+        let hdrs = payload.headers.clone().unwrap_or_default();
+        assert!(local_rpc::is_youtube_chunked_proxy_candidate(&payload.url));
+        let v_tok = proxy.register(payload.url.clone(), hdrs.clone());
+        payload.url = proxy.stream_url(&rpc.http_url(), &v_tok);
+        if let Some(ref au) = payload.audio_url {
+            if local_rpc::is_youtube_chunked_proxy_candidate(au) {
+                let a_tok = proxy.register(au.clone(), hdrs);
+                payload.audio_url = Some(proxy.stream_url(&rpc.http_url(), &a_tok));
+            }
+        }
+
+        let lib = mpv_bridge::MpvLibrary::discover_and_load(std::slice::from_ref(&dist_dir))
+            .expect("discover libmpv");
+        let engine = mpv_bridge::LibMpvEngine::from_library(
+            lib,
+            mpv_bridge::LibMpvConfig {
+                search_dirs: vec![dist_dir],
+                ..Default::default()
+            },
+        )
+        .expect("start LibMpvEngine");
+
+        let started = std::time::Instant::now();
+        engine.load_media(payload).await.expect("load_media");
+
+        let mut max_ahead_initial = 0.0_f64;
+        let mut sought = false;
+        let mut max_ahead_after_seek = 0.0_f64;
+
+        while started.elapsed() < std::time::Duration::from_secs(10) {
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            let st = engine.state().await;
+            let ahead = (st.buffered_sec - st.time_pos_sec).max(0.0);
+            if !sought {
+                max_ahead_initial = max_ahead_initial.max(ahead);
+            } else {
+                max_ahead_after_seek = max_ahead_after_seek.max(ahead);
+            }
+            eprintln!(
+                "[proxy-smoke t={:.1}s] pos={:.2}s buffered_end={:.2}s ahead={:.2}s buffering={} err={:?}",
+                started.elapsed().as_secs_f64(),
+                st.time_pos_sec,
+                st.buffered_sec,
+                ahead,
+                st.buffering,
+                st.error
+            );
+            assert!(st.error.is_none(), "unexpected error: {:?}", st.error);
+            if !sought && started.elapsed() >= std::time::Duration::from_secs(4) {
+                engine.seek(120.0, false).await.expect("seek 120s");
+                sought = true;
+            }
+        }
+
+        let _ = engine.close_media().await;
+        rpc.stop().await;
+        assert!(
+            max_ahead_initial >= 25.0,
+            "expected rapid >25s buffer ahead through chunked proxy, got {max_ahead_initial:.2}s"
+        );
+        assert!(
+            max_ahead_after_seek >= 20.0,
+            "expected rapid >20s buffer ahead after seek through chunked proxy, got {max_ahead_after_seek:.2}s"
+        );
+    }
+
     #[test]
     fn skip_preferences_default_disables_auto_skip_and_converts_cleanly() {
         let defaults = crate::state::SkipPreferences::default();
@@ -1915,5 +2006,108 @@ mod tests {
         assert_eq!(tp["timePosSec"], 15.0);
         assert_eq!(tp["durationSec"], 120.0);
         assert_eq!(tp["bufferedSec"], 64.5);
+    }
+
+    #[tokio::test]
+    async fn open_media_unified_proxies_youtube_vod_and_preserves_canonical_url() {
+        let state = test_app_state(Vec::new(), Vec::new(), None);
+        let handle = local_rpc::RpcServerHandle::new_unbound_for_testing(21479);
+        let proxy_registry = handle.stream_proxy();
+        {
+            let mut guard = state.rpc_server.lock().await;
+            *guard = Some(handle);
+        }
+
+        let video_src = "https://rr1---sn-test.googlevideo.com/videoplayback?itag=248&clen=999000";
+        let audio_src = "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140&clen=222000";
+        let mut hdrs = std::collections::BTreeMap::new();
+        hdrs.insert("User-Agent".to_string(), "FloatPlayTest/1.0".to_string());
+
+        let opened = open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: video_src.to_string(),
+                audio_url: Some(audio_src.to_string()),
+                headers: Some(hdrs),
+                title: Some("YouTube VOD".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("open_media_unified YouTube VOD");
+
+        let loaded_media = opened.media.expect("loaded media");
+        assert!(
+            loaded_media
+                .url
+                .starts_with("http://127.0.0.1:21479/v1/proxy/stream/"),
+            "expected proxied video URL, got {}",
+            loaded_media.url
+        );
+        let loaded_audio = loaded_media.audio_url.as_deref().expect("proxied audio");
+        assert!(
+            loaded_audio.starts_with("http://127.0.0.1:21479/v1/proxy/stream/"),
+            "expected proxied audio URL, got {loaded_audio}"
+        );
+        assert_ne!(loaded_media.url, loaded_audio);
+        assert_eq!(proxy_registry.len(), 2);
+
+        let canonical = state
+            .overlay
+            .read()
+            .unwrap()
+            .canonical_media_url
+            .clone();
+        assert_eq!(canonical.as_deref(), Some(video_src));
+
+        // Live streams must NOT be chunk-proxied even if host matches googlevideo.com.
+        let live_url = "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8";
+        let live_opened = open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: live_url.to_string(),
+                is_live: true,
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("open_media_unified live");
+        assert_eq!(
+            live_opened.media.as_ref().map(|m| m.url.as_str()),
+            Some(live_url)
+        );
+        assert_eq!(proxy_registry.len(), 2);
+
+        // Non-YouTube direct streams (e.g. Stremio local HTTP) must pass through untouched.
+        let stremio_url = "http://127.0.0.1:11470/hash/0";
+        let stremio_opened = open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: stremio_url.to_string(),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("open_media_unified Stremio");
+        assert_eq!(
+            stremio_opened.media.as_ref().map(|m| m.url.as_str()),
+            Some(stremio_url)
+        );
+        assert_eq!(proxy_registry.len(), 2);
     }
 }

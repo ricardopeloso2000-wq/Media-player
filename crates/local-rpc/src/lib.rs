@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod error;
+pub mod proxy;
 pub mod server;
 pub mod uri;
 pub mod ytdlp;
@@ -14,6 +15,7 @@ pub use auth::{
     ALLOWED_MEDIA_PROTOCOLS,
 };
 pub use error::LocalRpcError;
+pub use proxy::{is_youtube_chunked_proxy_candidate, ProxiedStreamEntry, StreamProxyRegistry};
 pub use server::{
     build_rpc_router, spawn_rpc_server, EngineBridgeAdapter, HealthResponse, PlayerControlBridge,
     RpcAppState, RpcEvent, RpcRequest, RpcServerConfig, RpcServerHandle, StateResponse,

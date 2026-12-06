@@ -2249,6 +2249,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "futures-core",
  "media-intel",
  "mpv-bridge",
  "reqwest 0.12.28",
