@@ -20,6 +20,15 @@ pub const SPONSORBLOCK_BASE_URL: &str = "https://sponsor.ajay.app";
 /// Default AniSkip API base URL.
 pub const ANISKIP_BASE_URL: &str = "https://api.aniskip.com";
 
+/// Default ARM IMDb-to-MAL ID mapping API base URL.
+pub const ARM_BASE_URL: &str = "https://arm.haglund.dev";
+
+/// Default Jikan v4 MyAnimeList search API base URL.
+pub const JIKAN_BASE_URL: &str = "https://api.jikan.moe";
+
+/// Timeout applied to background MAL ID resolution requests.
+const MAL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Default `"Undo Skip"` availability window (`5 seconds`).
 pub const DEFAULT_UNDO_WINDOW: Duration = Duration::from_secs(5);
 
@@ -152,7 +161,7 @@ impl SponsorBlockClient {
                     end_sec,
                     category,
                     source: SkipSegmentSource::Sponsorblock,
-                    label: Some(format!("SponsorBlock: {}", item.category)),
+                    label: Some(sponsorblock_label(&item.category)),
                     auto_skip: Some(action_type == SkipSegmentActionType::Skip),
                     action_type: Some(action_type),
                 })
@@ -160,6 +169,60 @@ impl SponsorBlockClient {
             .collect();
 
         Ok(merge_and_sort_segments(segments))
+    }
+}
+
+/// Converts a raw SponsorBlock category slug into a clean user-facing label.
+#[must_use]
+pub fn sponsorblock_label(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "sponsor" => "Sponsor".to_string(),
+        "intro" => "Intro".to_string(),
+        "outro" => "Outro".to_string(),
+        "selfpromo" => "Self-Promo".to_string(),
+        "interaction" => "Interaction".to_string(),
+        "music_offtopic" => "Off-Topic".to_string(),
+        "preview" => "Preview".to_string(),
+        "filler" => "Filler".to_string(),
+        _ => title_case_category(raw),
+    }
+}
+
+/// Converts a raw AniSkip `skipType` slug into a clean user-facing label.
+#[must_use]
+pub fn aniskip_label(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "op" | "mixed-op" => "Opening".to_string(),
+        "ed" | "mixed-ed" => "Ending".to_string(),
+        "recap" => "Recap".to_string(),
+        _ => title_case_category(raw),
+    }
+}
+
+fn title_case_category(raw: &str) -> String {
+    let words: Vec<String> = raw
+        .trim()
+        .split(|c: char| c == '_' || c == '-' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut out = String::new();
+                    for ch in first.to_uppercase() {
+                        out.push(ch);
+                    }
+                    out.push_str(&chars.as_str().to_lowercase());
+                    out
+                }
+                None => String::new(),
+            }
+        })
+        .collect();
+    if words.is_empty() {
+        "Segment".to_string()
+    } else {
+        words.join(" ")
     }
 }
 
@@ -200,10 +263,37 @@ struct AniSkipInterval {
     end_time: f64,
 }
 
+#[derive(Debug, Deserialize)]
+struct JikanSearchResponse {
+    #[serde(default)]
+    data: Vec<JikanAnimeEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JikanAnimeEntry {
+    mal_id: Option<u64>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    title_english: Option<String>,
+    #[serde(default)]
+    title_synonyms: Vec<String>,
+    #[serde(default)]
+    titles: Vec<JikanTitleEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JikanTitleEntry {
+    #[serde(default)]
+    title: String,
+}
+
 /// Async client for the AniSkip v2 API (`https://api.aniskip.com/v2/skip-time/...`).
 #[derive(Debug, Clone)]
 pub struct AniSkipClient {
     base_url: String,
+    arm_base_url: String,
+    jikan_base_url: String,
     http: reqwest::Client,
 }
 
@@ -221,6 +311,8 @@ impl AniSkipClient {
     pub fn with_client(client: reqwest::Client) -> Self {
         Self {
             base_url: ANISKIP_BASE_URL.to_string(),
+            arm_base_url: ARM_BASE_URL.to_string(),
+            jikan_base_url: JIKAN_BASE_URL.to_string(),
             http: client,
         }
     }
@@ -236,7 +328,91 @@ impl AniSkipClient {
     pub fn with_base_url_and_client(base_url: impl Into<String>, client: reqwest::Client) -> Self {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
+            arm_base_url: ARM_BASE_URL.to_string(),
+            jikan_base_url: JIKAN_BASE_URL.to_string(),
             http: client,
+        }
+    }
+
+    /// Overrides the ARM ID-mapping base URL (for tests or mirrors).
+    #[must_use]
+    pub fn with_arm_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.arm_base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Overrides the Jikan v4 base URL (for tests or mirrors).
+    #[must_use]
+    pub fn with_jikan_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.jikan_base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Resolves a MyAnimeList ID (`mal_id`) from an IMDb ID (via ARM) and/or anime title (via Jikan).
+    ///
+    /// Runs best-effort lookups with a 5-second per-request timeout and returns `None` on
+    /// network failures, non-2xx responses, parse errors, or non-matching titles.
+    pub async fn resolve_mal_id(&self, imdb_id: Option<&str>, title: Option<&str>) -> Option<u64> {
+        if let Some(trimmed_imdb) = imdb_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if trimmed_imdb.len() > 2 && trimmed_imdb[..2].eq_ignore_ascii_case("tt") {
+                let normalized_imdb = trimmed_imdb.to_ascii_lowercase();
+                if let Some(mal_id) = self.resolve_mal_id_via_arm(&normalized_imdb).await {
+                    return Some(mal_id);
+                }
+            }
+        }
+
+        if let Some(trimmed_title) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            if !normalize_anime_title(trimmed_title).is_empty() {
+                return self.resolve_mal_id_via_jikan(trimmed_title).await;
+            }
+        }
+
+        None
+    }
+
+    async fn resolve_mal_id_via_arm(&self, imdb_id: &str) -> Option<u64> {
+        let mut parsed = url::Url::parse(&format!("{}/api/v2/imdb", self.arm_base_url)).ok()?;
+        parsed.query_pairs_mut().append_pair("id", imdb_id);
+
+        let resp = self
+            .http
+            .get(parsed.as_str())
+            .timeout(MAL_LOOKUP_TIMEOUT)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let value: serde_json::Value = resp.json().await.ok()?;
+        extract_arm_mal_id(&value)
+    }
+
+    async fn resolve_mal_id_via_jikan(&self, title: &str) -> Option<u64> {
+        let mut parsed = url::Url::parse(&format!("{}/v4/anime", self.jikan_base_url)).ok()?;
+        parsed
+            .query_pairs_mut()
+            .append_pair("q", title)
+            .append_pair("limit", "1");
+
+        let resp = self
+            .http
+            .get(parsed.as_str())
+            .timeout(MAL_LOOKUP_TIMEOUT)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let payload: JikanSearchResponse = resp.json().await.ok()?;
+        let entry = payload.data.first()?;
+        let mal_id = entry.mal_id.filter(|&id| id > 0)?;
+        if jikan_title_matches(title, entry) {
+            Some(mal_id)
+        } else {
+            None
         }
     }
 
@@ -303,7 +479,7 @@ impl AniSkipClient {
                     end_sec: end,
                     category,
                     source: SkipSegmentSource::Aniskip,
-                    label: Some(format!("AniSkip: {}", item.skip_type.to_uppercase())),
+                    label: Some(aniskip_label(&item.skip_type)),
                     auto_skip: Some(true),
                     action_type: Some(SkipSegmentActionType::Skip),
                 })
@@ -312,6 +488,151 @@ impl AniSkipClient {
 
         Ok(merge_and_sort_segments(segments))
     }
+}
+
+fn extract_arm_mal_id(value: &serde_json::Value) -> Option<u64> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get("myanimelist")
+            .and_then(|v| v.as_u64())
+            .filter(|&id| id > 0),
+        serde_json::Value::Array(items) => items.iter().find_map(|item| {
+            item.as_object()
+                .and_then(|map| map.get("myanimelist"))
+                .and_then(|v| v.as_u64())
+                .filter(|&id| id > 0)
+        }),
+        _ => None,
+    }
+}
+
+fn normalize_anime_title(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch == '\'' || ch == '’' {
+            continue;
+        }
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn tokens_similar(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.len() >= 5 && b.len() >= 5 {
+        let prefix_len = a
+            .chars()
+            .zip(b.chars())
+            .take_while(|(ca, cb)| ca == cb)
+            .count();
+        if prefix_len >= 5 {
+            return true;
+        }
+    }
+    false
+}
+
+fn jikan_title_matches(query: &str, entry: &JikanAnimeEntry) -> bool {
+    let q_norm = normalize_anime_title(query);
+    if q_norm.is_empty() {
+        return false;
+    }
+
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(t) = entry
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        candidates.push(t);
+    }
+    if let Some(t) = entry
+        .title_english
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        candidates.push(t);
+    }
+    for syn in &entry.title_synonyms {
+        let t = syn.trim();
+        if !t.is_empty() {
+            candidates.push(t);
+        }
+    }
+    for item in &entry.titles {
+        let t = item.title.trim();
+        if !t.is_empty() {
+            candidates.push(t);
+        }
+    }
+    if candidates.is_empty() {
+        return true;
+    }
+
+    let q_compact: String = q_norm.chars().filter(|c| !c.is_whitespace()).collect();
+    let q_tokens: Vec<&str> = q_norm.split_whitespace().collect();
+
+    for cand in candidates {
+        let c_norm = normalize_anime_title(cand);
+        if c_norm.is_empty() {
+            continue;
+        }
+        let c_compact: String = c_norm.chars().filter(|c| !c.is_whitespace()).collect();
+
+        if q_norm == c_norm || q_compact == c_compact {
+            return true;
+        }
+
+        if q_compact.len() >= 4
+            && c_compact.len() >= 4
+            && (c_norm.contains(&q_norm)
+                || q_norm.contains(&c_norm)
+                || c_compact.contains(&q_compact)
+                || q_compact.contains(&c_compact))
+        {
+            return true;
+        }
+
+        let c_tokens: Vec<&str> = c_norm.split_whitespace().collect();
+        if !q_tokens.is_empty() && !c_tokens.is_empty() {
+            let matched_q = q_tokens
+                .iter()
+                .filter(|qt| c_tokens.iter().any(|ct| tokens_similar(qt, ct)))
+                .count();
+            let matched_c = c_tokens
+                .iter()
+                .filter(|ct| q_tokens.iter().any(|qt| tokens_similar(qt, ct)))
+                .count();
+
+            if matched_q == q_tokens.len() && (q_tokens.len() >= 2 || q_compact.len() >= 4) {
+                return true;
+            }
+            if matched_c == c_tokens.len() && (c_tokens.len() >= 2 || c_compact.len() >= 4) {
+                return true;
+            }
+            if matched_q * 100 >= q_tokens.len() * 60 && matched_c * 100 >= c_tokens.len() * 60 {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 /// Parses MKV/MP4 [`ChapterInfo`] titles into [`SkipSegment`] items using
@@ -792,18 +1113,189 @@ mod tests {
         assert_eq!(sb_segs.len(), 2);
         assert_eq!(sb_segs[0].category, SkipSegmentCategory::Sponsor);
         assert_eq!(sb_segs[0].source, SkipSegmentSource::Sponsorblock);
+        assert_eq!(sb_segs[0].label.as_deref(), Some("Sponsor"));
         assert_eq!(sb_segs[1].action_type, Some(SkipSegmentActionType::Poi));
+        assert_eq!(sb_segs[1].label.as_deref(), Some("Intro"));
 
         let ani = AniSkipClient::with_base_url(&base).unwrap();
         let ani_segs = ani.fetch_skip_times(52991, 28, Some(1420.0)).await.unwrap();
         assert_eq!(ani_segs.len(), 1);
         assert_eq!(ani_segs[0].category, SkipSegmentCategory::Op);
         assert_eq!(ani_segs[0].source, SkipSegmentSource::Aniskip);
+        assert_eq!(ani_segs[0].label.as_deref(), Some("Opening"));
         assert_eq!(ani_segs[0].start_sec, 85.0);
         assert_eq!(ani_segs[0].end_sec, 175.0);
 
         // 404 yields empty Vec cleanly.
         let empty = ani.fetch_skip_times(999_999, 1, None).await.unwrap();
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn sponsorblock_and_aniskip_labels_are_clean_and_user_friendly() {
+        assert_eq!(sponsorblock_label("sponsor"), "Sponsor");
+        assert_eq!(sponsorblock_label("intro"), "Intro");
+        assert_eq!(sponsorblock_label("outro"), "Outro");
+        assert_eq!(sponsorblock_label("selfpromo"), "Self-Promo");
+        assert_eq!(sponsorblock_label("interaction"), "Interaction");
+        assert_eq!(sponsorblock_label("music_offtopic"), "Off-Topic");
+        assert_eq!(sponsorblock_label("preview"), "Preview");
+        assert_eq!(sponsorblock_label("filler"), "Filler");
+        assert_eq!(sponsorblock_label("exclusive_access"), "Exclusive Access");
+        assert_eq!(sponsorblock_label(""), "Segment");
+
+        assert_eq!(aniskip_label("op"), "Opening");
+        assert_eq!(aniskip_label("mixed-op"), "Opening");
+        assert_eq!(aniskip_label("ed"), "Ending");
+        assert_eq!(aniskip_label("mixed-ed"), "Ending");
+        assert_eq!(aniskip_label("recap"), "Recap");
+        assert_eq!(aniskip_label("mixed-recap"), "Mixed Recap");
+    }
+
+    #[tokio::test]
+    async fn aniskip_resolve_mal_id_supports_arm_imdb_and_jikan_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+
+                    let (status, body) = if first_line.contains("/api/v2/imdb?id=tt22248376") {
+                        // Single JSON object response
+                        (
+                            "200 OK",
+                            r#"{"anilist":154587,"myanimelist":52991,"kitsu":46474}"#,
+                        )
+                    } else if first_line.contains("/api/v2/imdb?id=tt2560140") {
+                        // JSON array of objects response (first lacks myanimelist, second has it)
+                        (
+                            "200 OK",
+                            r#"[{"anilist":16498},{"myanimelist":16498,"anilist":16498}]"#,
+                        )
+                    } else if first_line.contains("/api/v2/imdb?id=tt0903747") {
+                        // IMDb with no anime mapping in ARM -> falls through to Jikan
+                        ("404 Not Found", r#"{"message":"not found"}"#)
+                    } else if first_line.contains("/api/v2/imdb?id=tt9999999") {
+                        // Empty array from ARM -> falls through to Jikan
+                        ("200 OK", r#"[]"#)
+                    } else if first_line.contains("/api/v2/imdb?id=tt5555555") {
+                        // Non-2xx server error -> falls through gracefully
+                        ("500 Internal Server Error", r#"error"#)
+                    } else if first_line.contains("/v4/anime?q=Frieren")
+                        && first_line.contains("limit=1")
+                    {
+                        (
+                            "200 OK",
+                            r#"{"data":[{"mal_id":52991,"title":"Sousou no Frieren","title_english":"Frieren: Beyond Journey's End"}]}"#,
+                        )
+                    } else if first_line.contains("/v4/anime?q=Breaking")
+                        && first_line.contains("limit=1")
+                    {
+                        // Non-anime query returning an unrelated anime title must be rejected
+                        (
+                            "200 OK",
+                            r#"{"data":[{"mal_id":999,"title":"Bad Apple Wars"}]}"#,
+                        )
+                    } else if first_line.contains("/v4/anime?q=Naruto") {
+                        (
+                            "200 OK",
+                            r#"{"data":[{"mal_id":1735,"title":"Naruto: Shippuuden"}]}"#,
+                        )
+                    } else if first_line.contains("/v4/anime?q=BrokenJson") {
+                        ("200 OK", r#"{not valid json"#)
+                    } else {
+                        ("404 Not Found", r#"{"data":[]}"#)
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let client = AniSkipClient::with_base_url(&base)
+            .unwrap()
+            .with_arm_base_url(&base)
+            .with_jikan_base_url(&base);
+
+        // 1. ARM IMDb mapping returning JSON object.
+        assert_eq!(
+            client
+                .resolve_mal_id(Some("tt22248376"), Some("Breaking Bad"))
+                .await,
+            Some(52991)
+        );
+
+        // 2. ARM IMDb mapping returning JSON array + uppercase TT normalization.
+        assert_eq!(
+            client.resolve_mal_id(Some(" TT2560140 "), None).await,
+            Some(16498)
+        );
+
+        // 3. ARM 200 empty array falls back to Jikan title match.
+        assert_eq!(
+            client
+                .resolve_mal_id(Some("tt9999999"), Some("Frieren: Beyond Journey's End"))
+                .await,
+            Some(52991)
+        );
+
+        // 4. ARM 404 falls back to Jikan, and unrelated non-anime title is rejected.
+        assert_eq!(
+            client
+                .resolve_mal_id(Some("tt0903747"), Some("Breaking Bad"))
+                .await,
+            None
+        );
+
+        // 5. ARM 500 falls back to Jikan cleanly with romanization tolerance.
+        assert_eq!(
+            client
+                .resolve_mal_id(Some("tt5555555"), Some("Naruto Shippuden"))
+                .await,
+            Some(1735)
+        );
+
+        // 6. Non-IMDb ID skips ARM and uses Jikan fallback.
+        assert_eq!(
+            client
+                .resolve_mal_id(Some("youtube:abc"), Some("Frieren"))
+                .await,
+            Some(52991)
+        );
+
+        // 7. Malformed JSON returns None cleanly without failing.
+        assert_eq!(
+            client.resolve_mal_id(None, Some("BrokenJson")).await,
+            None
+        );
+
+        // 8. Empty inputs and unreachable server return None cleanly.
+        assert_eq!(client.resolve_mal_id(None, None).await, None);
+        assert_eq!(client.resolve_mal_id(Some("   "), Some("   ")).await, None);
+        let offline = AniSkipClient::new()
+            .unwrap()
+            .with_arm_base_url("http://127.0.0.1:1")
+            .with_jikan_base_url("http://127.0.0.1:1");
+        assert_eq!(
+            offline
+                .resolve_mal_id(Some("tt22248376"), Some("Frieren"))
+                .await,
+            None
+        );
     }
 }
