@@ -13,6 +13,7 @@ export interface ActiveTabVideoState {
   currentTime: number;
   duration: number;
   paused: boolean;
+  isLive?: boolean;
   src?: string;
   title?: string;
   subtitles: SubtitleInput[];
@@ -20,6 +21,7 @@ export interface ActiveTabVideoState {
 
 export interface TabInspectionResponse {
   ok: true;
+  extensionEnabled: boolean;
   available: boolean;
   connected: boolean;
   authRequiredOrigin?: string;
@@ -57,6 +59,7 @@ export type ExtensionRuntimeMessage =
       pageTitle?: string;
       videoSrc?: string;
       startTimeSec?: number;
+      isLive?: boolean;
       subtitles?: SubtitleInput[];
       resolveWithYtdlp?: boolean;
       preferredStreamUrl?: string;
@@ -73,6 +76,10 @@ export type ExtensionRuntimeMessage =
   | {
       type: 'floatplay:prewarm';
       pageUrl?: string;
+    }
+  | {
+      type: 'floatplay:setExtensionEnabled';
+      enabled: boolean;
     };
 
 export type TabInboundMessage =
@@ -96,8 +103,8 @@ export type TabInboundMessage =
       startTimeSec?: number;
     }
   | {
-      type: 'floatplay:setDisableNativePip';
-      disabled: boolean;
+      type: 'floatplay:setExtensionEnabled';
+      enabled: boolean;
     };
 
 export interface PopOutResult {

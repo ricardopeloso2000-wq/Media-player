@@ -6,9 +6,11 @@ import type {
 } from '../lib/messages.ts';
 import {
   disableNativePictureInPicture,
+  extractBestPageTitle,
   extractDirectVideoSrc,
   extractVideoTrackSubtitles,
   isEligibleVideoSize,
+  isLiveVideoElement,
   restoreNativePictureInPicture,
 } from '../lib/videoUtils.ts';
 
@@ -19,25 +21,11 @@ declare global {
 }
 
 function getBestPageTitle(): string {
-  const host = window.location.hostname.toLowerCase();
-  if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
-    const ytTitle = document
-      .querySelector('h1.ytd-watch-metadata yt-formatted-string, ytd-watch-metadata h1')
-      ?.textContent
-      ?.trim();
-    if (ytTitle) {
-      return ytTitle;
-    }
-    const docTitle = document.title?.replace(/\s*-\s*YouTube$/i, '').trim();
-    if (docTitle && docTitle.toLowerCase() !== 'youtube') {
-      return docTitle;
-    }
-  }
-  const ogTitle = document
-    .querySelector('meta[property="og:title"]')
-    ?.getAttribute('content')
-    ?.trim();
-  return ogTitle || document.title?.trim() || window.location.hostname;
+  return extractBestPageTitle(document, window.location.hostname);
+}
+
+function detectIsLiveVideo(video: HTMLVideoElement): boolean {
+  return isLiveVideoElement(video, window.location.href, document, window);
 }
 
 function isVideoVisible(video: HTMLVideoElement): { visible: boolean; rect: DOMRect } {
@@ -190,6 +178,9 @@ function initVideoDetector(): void {
   let lastPrewarmAt = 0;
 
   const prewarmCurrentVideo = (): void => {
+    if (!extensionEnabled) {
+      return;
+    }
     const href = window.location.href;
     const nowMs = Date.now();
     if (href === lastPrewarmUrl && nowMs - lastPrewarmAt < 10_000) {
@@ -280,18 +271,24 @@ function initVideoDetector(): void {
     return best;
   };
 
-  let nativePipDisabled = true;
+  let extensionEnabled = true;
 
   const syncPipOnVideo = (video: HTMLVideoElement): void => {
-    if (nativePipDisabled) {
+    if (extensionEnabled) {
       disableNativePictureInPicture(video);
     } else {
       restoreNativePictureInPicture(video);
     }
   };
 
-  const applyNativePipModeToAll = (disabled: boolean): void => {
-    nativePipDisabled = disabled;
+  const applyExtensionEnabled = (enabled: boolean): void => {
+    extensionEnabled = enabled;
+    if (!extensionEnabled) {
+      clearHideTimer();
+      hoveredVideo = null;
+      pointerInsidePill = false;
+      pill.host.style.display = 'none';
+    }
     for (const video of document.querySelectorAll('video')) {
       trackedVideos.add(video);
       syncPipOnVideo(video);
@@ -299,20 +296,22 @@ function initVideoDetector(): void {
     for (const tracked of trackedVideos) {
       if (tracked.isConnected) {
         syncPipOnVideo(tracked);
+      } else {
+        trackedVideos.delete(tracked);
       }
     }
   };
 
   try {
-    chrome.storage?.local?.get('disableNativePip', (result) => {
-      if (typeof result?.disableNativePip === 'boolean') {
-        applyNativePipModeToAll(result.disableNativePip);
+    chrome.storage?.local?.get('extensionEnabled', (result) => {
+      if (typeof result?.extensionEnabled === 'boolean') {
+        applyExtensionEnabled(result.extensionEnabled);
       }
     });
     chrome.storage?.onChanged?.addListener((changes, area) => {
-      if (area === 'local' && changes.disableNativePip) {
-        const nextVal = changes.disableNativePip.newValue;
-        applyNativePipModeToAll(typeof nextVal === 'boolean' ? nextVal : true);
+      if (area === 'local' && changes.extensionEnabled) {
+        const nextVal = changes.extensionEnabled.newValue;
+        applyExtensionEnabled(typeof nextVal === 'boolean' ? nextVal : true);
       }
     });
   } catch {
@@ -361,8 +360,12 @@ function initVideoDetector(): void {
   };
 
   const triggerPopOut = async (video: HTMLVideoElement): Promise<void> => {
+    if (!extensionEnabled) {
+      return;
+    }
     lastPoppedVideo = video;
-    const currentTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    const isLive = detectIsLiveVideo(video);
+    const currentTime = !isLive && Number.isFinite(video.currentTime) ? video.currentTime : undefined;
     video.pause();
 
     pill.setStatus('Opening FloatPlay...', true);
@@ -374,7 +377,8 @@ function initVideoDetector(): void {
       pageUrl: window.location.href,
       pageTitle: getBestPageTitle(),
       ...(directSrc ? { videoSrc: directSrc } : {}),
-      startTimeSec: currentTime,
+      ...(currentTime !== undefined ? { startTimeSec: currentTime } : {}),
+      ...(isLive ? { isLive: true } : {}),
       ...(subtitles.length > 0 ? { subtitles } : {}),
     };
 
@@ -419,6 +423,9 @@ function initVideoDetector(): void {
   pill.button.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
+    if (!extensionEnabled) {
+      return;
+    }
     const target = hoveredVideo ?? findPrimaryVideo();
     if (target) {
       void triggerPopOut(target);
@@ -431,6 +438,9 @@ function initVideoDetector(): void {
   document.addEventListener(
     'mousemove',
     (e) => {
+      if (!extensionEnabled) {
+        return;
+      }
       lastPointerX = e.clientX;
       lastPointerY = e.clientY;
       if (rafScheduled) {
@@ -439,6 +449,9 @@ function initVideoDetector(): void {
       rafScheduled = true;
       requestAnimationFrame(() => {
         rafScheduled = false;
+        if (!extensionEnabled) {
+          return;
+        }
         scanVideos();
         const hit = hitTestVideoAtPoint(lastPointerX, lastPointerY);
         if (hit) {
@@ -474,7 +487,7 @@ function initVideoDetector(): void {
       if (e.target instanceof HTMLVideoElement) {
         trackedVideos.add(e.target);
         syncPipOnVideo(e.target);
-        if (!document.hidden) {
+        if (extensionEnabled && !document.hidden) {
           prewarmCurrentVideo();
         }
       }
@@ -483,7 +496,7 @@ function initVideoDetector(): void {
   );
 
   document.addEventListener('yt-navigate-finish', () => {
-    if (!document.hidden) {
+    if (extensionEnabled && !document.hidden) {
       prewarmCurrentVideo();
     }
   });
@@ -504,7 +517,7 @@ function initVideoDetector(): void {
         }
       } else if (mutation.target instanceof HTMLVideoElement) {
         trackedVideos.add(mutation.target);
-        if (nativePipDisabled) {
+        if (extensionEnabled) {
           disableNativePictureInPicture(mutation.target);
         }
       }
@@ -522,12 +535,12 @@ function initVideoDetector(): void {
 
   scanVideos();
 
-  // Redirect site/player Picture-in-Picture triggers into FloatPlay when native PiP is disabled.
+  // Redirect site/player Picture-in-Picture triggers into FloatPlay while extension is enabled.
   let handlingPip = false;
   document.addEventListener(
     'enterpictureinpicture',
     (event) => {
-      if (!nativePipDisabled || handlingPip) return;
+      if (!extensionEnabled || handlingPip) return;
       const target = event.target;
       if (!(target instanceof HTMLVideoElement)) return;
       handlingPip = true;
@@ -568,6 +581,9 @@ function initVideoDetector(): void {
         }
 
         case 'floatplay:getVideoState': {
+          if (!extensionEnabled) {
+            return false;
+          }
           scanVideos();
           const target = findPrimaryVideo();
           if (!target) {
@@ -581,12 +597,14 @@ function initVideoDetector(): void {
             sendResponse(emptyState);
             return false;
           }
+          const isLive = detectIsLiveVideo(target);
           const directSrc = extractDirectVideoSrc(target);
           const state: ActiveTabVideoState = {
             hasVideo: true,
-            currentTime: Number.isFinite(target.currentTime) ? target.currentTime : 0,
-            duration: Number.isFinite(target.duration) ? target.duration : 0,
+            currentTime: !isLive && Number.isFinite(target.currentTime) ? target.currentTime : 0,
+            duration: !isLive && Number.isFinite(target.duration) ? target.duration : 0,
             paused: target.paused,
+            ...(isLive ? { isLive: true } : {}),
             ...(directSrc ? { src: directSrc } : {}),
             title: getBestPageTitle(),
             subtitles: extractVideoTrackSubtitles(target),
@@ -617,9 +635,9 @@ function initVideoDetector(): void {
           return false;
         }
 
-        case 'floatplay:setDisableNativePip': {
-          applyNativePipModeToAll(Boolean(message.disabled));
-          sendResponse({ ok: true, disabled: nativePipDisabled });
+        case 'floatplay:setExtensionEnabled': {
+          applyExtensionEnabled(Boolean(message.enabled));
+          sendResponse({ ok: true, enabled: extensionEnabled });
           return false;
         }
 

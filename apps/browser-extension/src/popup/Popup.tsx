@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { WindowMode } from '@floatplay/protocol';
 import type {
   ControlAction,
   ExtensionRuntimeMessage,
@@ -32,43 +31,16 @@ export function Popup() {
   const [busy, setBusy] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [disableNativePip, setDisableNativePip] = useState(true);
+  const [extensionEnabled, setExtensionEnabled] = useState(true);
+  const [powerBusy, setPowerBusy] = useState(false);
 
   useEffect(() => {
-    chrome.storage?.local?.get('disableNativePip', (result) => {
-      if (typeof result?.disableNativePip === 'boolean') {
-        setDisableNativePip(result.disableNativePip);
+    chrome.storage?.local?.get('extensionEnabled', (result) => {
+      if (typeof result?.extensionEnabled === 'boolean') {
+        setExtensionEnabled(result.extensionEnabled);
       }
     });
   }, []);
-
-  const handleToggleNativePip = async () => {
-    const next = !disableNativePip;
-    setDisableNativePip(next);
-    try {
-      await chrome.storage?.local?.set({ disableNativePip: next });
-      const tabs = await chrome.tabs?.query({});
-      if (tabs) {
-        await Promise.allSettled(
-          tabs
-            .filter((t): t is chrome.tabs.Tab & { id: number } => typeof t.id === 'number')
-            .map((t) =>
-              chrome.tabs.sendMessage(t.id, {
-                type: 'floatplay:setDisableNativePip',
-                disabled: next,
-              }),
-            ),
-        );
-      }
-      setStatusNote(
-        next
-          ? 'Browser PiP disabled — videos open in FloatPlay Overlay'
-          : 'Browser PiP enabled — native PiP option restored',
-      );
-    } catch {
-      setErrorMsg('Failed to update Picture-in-Picture mode');
-    }
-  };
 
   const refresh = useCallback(async () => {
     try {
@@ -76,6 +48,9 @@ export function Popup() {
         type: 'floatplay:getTabInfo',
       });
       setInfo(response);
+      if (typeof response.extensionEnabled === 'boolean') {
+        setExtensionEnabled(response.extensionEnabled);
+      }
       setErrorMsg(null);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to query extension background');
@@ -83,6 +58,33 @@ export function Popup() {
       setLoading(false);
     }
   }, []);
+
+  const handleTogglePower = async () => {
+    const next = !extensionEnabled;
+    setPowerBusy(true);
+    setErrorMsg(null);
+    setStatusNote(null);
+    setExtensionEnabled(next);
+    try {
+      const res = await sendRuntime<{ ok: boolean; extensionEnabled?: boolean }>({
+        type: 'floatplay:setExtensionEnabled',
+        enabled: next,
+      });
+      const applied = typeof res?.extensionEnabled === 'boolean' ? res.extensionEnabled : next;
+      setExtensionEnabled(applied);
+      setStatusNote(
+        applied
+          ? 'FloatPlay extension powered ON — PiP blocking & stream sniffing active'
+          : 'FloatPlay extension powered OFF — native browser PiP restored',
+      );
+      await refresh();
+    } catch (err) {
+      setExtensionEnabled(!next);
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to toggle extension power');
+    } finally {
+      setPowerBusy(false);
+    }
+  };
 
   useEffect(() => {
     void refresh();
@@ -154,6 +156,7 @@ export function Popup() {
   const currentSpeed = pb?.modifiers.speed ?? 1.0;
   const currentOpacity = pb?.opacity ?? 1.0;
   const currentMode = pb?.windowMode ?? 'overlay';
+  const isFullscreen = currentMode === 'fullscreen';
   const silenceEnabled = pb?.modifiers.silenceSkip.enabled ?? false;
   const nightModeEnabled = pb?.modifiers.audio.nightMode ?? false;
 
@@ -161,7 +164,7 @@ export function Popup() {
     <div className="popup-shell">
       <header className="header-row">
         <div className="brand">
-          <span className="brand-dot" />
+          <span className={`brand-dot ${extensionEnabled ? '' : 'off'}`} />
           <span>FloatPlay</span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -178,6 +181,38 @@ export function Popup() {
           >
             ↻
           </button>
+          <button
+            type="button"
+            className={`power-btn ${extensionEnabled ? 'on' : 'off'}`}
+            disabled={powerBusy}
+            onClick={() => void handleTogglePower()}
+            title={
+              extensionEnabled
+                ? 'Power off FloatPlay extension'
+                : 'Power on FloatPlay extension'
+            }
+            aria-label={
+              extensionEnabled
+                ? 'Power off FloatPlay extension'
+                : 'Power on FloatPlay extension'
+            }
+            aria-pressed={extensionEnabled}
+          >
+            <svg
+              viewBox="0 0 24 24"
+              width="14"
+              height="14"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
+              <line x1="12" y1="2" x2="12" y2="12" />
+            </svg>
+          </button>
         </div>
       </header>
 
@@ -188,127 +223,148 @@ export function Popup() {
         </div>
       )}
 
-      <section className="card">
-        <div className="section-title">
-          <span>Active Tab</span>
-          {info?.videoState?.hasVideo && (
-            <span>
-              {formatTime(info.videoState.currentTime)}
-              {info.videoState.duration > 0 ? ` / ${formatTime(info.videoState.duration)}` : ''}
-            </span>
-          )}
-        </div>
+      {!extensionEnabled ? (
+        <section className="card power-off-card">
+          <div className="section-title">
+            <span>Power Status</span>
+            <span className="chip live">OFF</span>
+          </div>
+          <div className="power-off-title">FloatPlay Extension Powered Off</div>
+          <div className="power-off-desc">
+            The overlay pill, stream sniffing, keyboard shortcuts, and PiP blocking are paused.
+            Native browser Picture-in-Picture is restored across open tabs.
+          </div>
+          <button
+            type="button"
+            className="primary-btn"
+            disabled={powerBusy}
+            onClick={() => void handleTogglePower()}
+          >
+            {powerBusy ? 'Powering On...' : 'Power On FloatPlay'}
+          </button>
+        </section>
+      ) : (
+        <>
+          <section className="card">
+            <div className="section-title">
+              <span>Active Tab</span>
+              {info?.videoState?.hasVideo && (
+                <span>
+                  {info.videoState.isLive
+                    ? '● LIVE'
+                    : `${formatTime(info.videoState.currentTime)}${
+                        info.videoState.duration > 0
+                          ? ` / ${formatTime(info.videoState.duration)}`
+                          : ''
+                      }`}
+                </span>
+              )}
+            </div>
 
-        <div className="tab-title" title={info?.tabUrl ?? undefined}>
-          {loading ? 'Inspecting active tab...' : info?.tabTitle || info?.tabUrl || 'No active tab'}
-        </div>
+            <div className="tab-title" title={info?.tabUrl ?? undefined}>
+              {loading
+                ? 'Inspecting active tab...'
+                : info?.tabTitle || info?.tabUrl || 'No active tab'}
+            </div>
 
-        <div className="meta-chips">
-          {info?.drmStreamingSite && <span className="chip stremio">DRM Web Overlay</span>}
-          {info?.ytdlpPreferred && <span className="chip accent">yt-dlp extractor</span>}
-          {info?.stremio?.isStremioWeb && (
-            <span className="chip stremio">
-              Stremio Web
-              {info.stremio.imdbId ? ` · ${info.stremio.imdbId}` : ''}
-              {info.stremio.season !== undefined && info.stremio.episode !== undefined
-                ? ` S${String(info.stremio.season).padStart(2, '0')}E${String(
-                    info.stremio.episode,
-                  ).padStart(2, '0')}`
-                : ''}
-            </span>
-          )}
-          {info?.videoState?.hasVideo && <span className="chip">&lt;video&gt; detected</span>}
-          {info && info.streams.length > 0 && (
-            <span className="chip accent">{info.streams.length} stream(s) sniffed</span>
-          )}
-        </div>
+            <div className="meta-chips">
+              {info?.videoState?.isLive && <span className="chip live">LIVE</span>}
+              {info?.drmStreamingSite && <span className="chip stremio">DRM Web Overlay</span>}
+              {info?.ytdlpPreferred && <span className="chip accent">yt-dlp extractor</span>}
+              {info?.stremio?.isStremioWeb && (
+                <span className="chip stremio">
+                  Stremio Web
+                  {info.stremio.imdbId ? ` · ${info.stremio.imdbId}` : ''}
+                  {info.stremio.season !== undefined && info.stremio.episode !== undefined
+                    ? ` S${String(info.stremio.season).padStart(2, '0')}E${String(
+                        info.stremio.episode,
+                      ).padStart(2, '0')}`
+                    : ''}
+                </span>
+              )}
+              {info?.videoState?.hasVideo && <span className="chip">&lt;video&gt; detected</span>}
+              {info && info.streams.length > 0 && (
+                <span className="chip accent">{info.streams.length} stream(s) sniffed</span>
+              )}
+            </div>
 
-        <button
-          type="button"
-          className="primary-btn"
-          disabled={busy || !info?.tabUrl}
-          onClick={() => void handlePopOut()}
-        >
-          {busy ? 'Opening FloatPlay...' : 'Pop out Current Tab'}
-        </button>
-
-        <button
-          type="button"
-          className="mini-btn"
-          style={{ width: '100%', marginTop: 8, padding: '7px 10px' }}
-          onClick={() => void handleToggleNativePip()}
-        >
-          {disableNativePip
-            ? 'PiP: FloatPlay Overlay (Click to enable Browser PiP)'
-            : 'PiP: Browser PiP Enabled (Click for FloatPlay Overlay)'}
-        </button>
-      </section>
-
-      <section className="card">
-        <div className="section-title">
-          <span>Detected Streams &amp; Headers</span>
-          {selectedStreamUrl && (
             <button
               type="button"
-              className="mini-btn"
-              style={{ flex: 'none', minWidth: 'auto', padding: '1px 6px', fontSize: 10 }}
-              onClick={() => setSelectedStreamUrl(null)}
+              className="primary-btn"
+              disabled={busy || !info?.tabUrl}
+              onClick={() => void handlePopOut()}
             >
-              Auto
+              {busy ? 'Opening FloatPlay...' : 'Pop out Current Tab'}
             </button>
-          )}
-        </div>
+          </section>
 
-        {!info || info.streams.length === 0 ? (
-          <div className="muted-note">
-            No direct .m3u8/.mpd/.mp4 requests sniffed on this tab yet. Start video playback or pop
-            out via page URL extractor.
-          </div>
-        ) : (
-          <div className="stream-list">
-            {info.streams.map((stream) => {
-              const isSelected =
-                selectedStreamUrl === stream.url ||
-                (!selectedStreamUrl && info.bestStream?.url === stream.url);
-              const capturedHeaderNames = Object.keys(stream.headers);
-              return (
+          <section className="card">
+            <div className="section-title">
+              <span>Detected Streams &amp; Headers</span>
+              {selectedStreamUrl && (
                 <button
-                  key={stream.url}
                   type="button"
-                  className={`stream-item ${isSelected ? 'selected' : ''}`}
-                  onClick={() => setSelectedStreamUrl(stream.url)}
+                  className="mini-btn"
+                  style={{ flex: 'none', minWidth: 'auto', padding: '1px 6px', fontSize: 10 }}
+                  onClick={() => setSelectedStreamUrl(null)}
                 >
-                  <div className="stream-top">
-                    <span className="stream-kind">{stream.kind}</span>
-                    <span className="muted-note">
-                      {isSelected ? 'Selected' : `score ${stream.score}`}
-                    </span>
-                  </div>
-                  <div className="stream-url" title={stream.url}>
-                    {stream.url}
-                  </div>
-                  {capturedHeaderNames.length > 0 && (
-                    <div className="header-pills">
-                      {capturedHeaderNames.map((h) => (
-                        <span key={h} className="header-pill">
-                          {h}
-                        </span>
-                      ))}
-                    </div>
-                  )}
+                  Auto
                 </button>
-              );
-            })}
-          </div>
-        )}
-      </section>
+              )}
+            </div>
+
+            {!info || info.streams.length === 0 ? (
+              <div className="muted-note">
+                No direct .m3u8/.mpd/.mp4 requests sniffed on this tab yet. Start video playback or
+                pop out via page URL extractor.
+              </div>
+            ) : (
+              <div className="stream-list">
+                {info.streams.map((stream) => {
+                  const isSelected =
+                    selectedStreamUrl === stream.url ||
+                    (!selectedStreamUrl && info.bestStream?.url === stream.url);
+                  const capturedHeaderNames = Object.keys(stream.headers);
+                  return (
+                    <button
+                      key={stream.url}
+                      type="button"
+                      className={`stream-item ${isSelected ? 'selected' : ''}`}
+                      onClick={() => setSelectedStreamUrl(stream.url)}
+                    >
+                      <div className="stream-top">
+                        <span className="stream-kind">{stream.kind}</span>
+                        <span className="muted-note">
+                          {isSelected ? 'Selected' : `score ${stream.score}`}
+                        </span>
+                      </div>
+                      <div className="stream-url" title={stream.url}>
+                        {stream.url}
+                      </div>
+                      {capturedHeaderNames.length > 0 && (
+                        <div className="header-pills">
+                          {capturedHeaderNames.map((h) => (
+                            <span key={h} className="header-pill">
+                              {h}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </>
+      )}
 
       <section className="card">
         <div className="section-title">
           <span>Quick Controls</span>
           {pb && !pb.idle && (
             <span>
-              {formatTime(pb.timePosSec)} / {formatTime(pb.durationSec)}
+              {pb.isLive ? '● LIVE' : `${formatTime(pb.timePosSec)} / ${formatTime(pb.durationSec)}`}
             </span>
           )}
         </div>
@@ -355,17 +411,30 @@ export function Popup() {
         </div>
 
         <div className="pill-row">
-          {(['overlay', 'standard', 'fullscreen'] as WindowMode[]).map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              className={`mini-btn ${currentMode === mode ? 'active' : ''}`}
-              disabled={!info?.connected}
-              onClick={() => void runControl({ kind: 'setWindowMode', mode })}
-            >
-              {mode === 'overlay' ? 'Overlay' : mode === 'standard' ? 'Window' : 'Fullscreen'}
-            </button>
-          ))}
+          <button
+            type="button"
+            className={`mini-btn ${currentMode === 'overlay' ? 'active' : ''}`}
+            disabled={!info?.connected}
+            onClick={() => void runControl({ kind: 'setWindowMode', mode: 'overlay' })}
+          >
+            Overlay
+          </button>
+          <button
+            type="button"
+            className={`mini-btn ${
+              isFullscreen || currentMode === 'standard' ? 'active' : ''
+            }`}
+            disabled={!info?.connected}
+            title={isFullscreen ? 'Switch to Standard Window' : 'Switch to Fullscreen'}
+            onClick={() =>
+              void runControl({
+                kind: 'setWindowMode',
+                mode: isFullscreen ? 'standard' : 'fullscreen',
+              })
+            }
+          >
+            {isFullscreen ? 'Standard' : 'Fullscreen'}
+          </button>
         </div>
 
         <div className="pill-row">

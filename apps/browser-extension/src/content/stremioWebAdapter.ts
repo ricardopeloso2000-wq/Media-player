@@ -50,8 +50,12 @@ function initStremioWebAdapter(): void {
 
   let lastSignature = '';
   let reportTimer: ReturnType<typeof setTimeout> | null = null;
+  let extensionEnabled = true;
 
   const reportToBackground = (): void => {
+    if (!extensionEnabled) {
+      return;
+    }
     const { stremio, payload } = collectCurrentStremioState();
     const sig = JSON.stringify({
       route: stremio.route,
@@ -79,6 +83,9 @@ function initStremioWebAdapter(): void {
   };
 
   const scheduleReport = (): void => {
+    if (!extensionEnabled) {
+      return;
+    }
     if (reportTimer !== null) {
       clearTimeout(reportTimer);
     }
@@ -87,6 +94,35 @@ function initStremioWebAdapter(): void {
       reportToBackground();
     }, 150);
   };
+
+  const applyExtensionEnabled = (enabled: boolean): void => {
+    extensionEnabled = enabled;
+    if (!extensionEnabled) {
+      if (reportTimer !== null) {
+        clearTimeout(reportTimer);
+        reportTimer = null;
+      }
+      lastSignature = '';
+    } else {
+      scheduleReport();
+    }
+  };
+
+  try {
+    chrome.storage?.local?.get('extensionEnabled', (result) => {
+      if (typeof result?.extensionEnabled === 'boolean') {
+        applyExtensionEnabled(result.extensionEnabled);
+      }
+    });
+    chrome.storage?.onChanged?.addListener((changes, area) => {
+      if (area === 'local' && changes.extensionEnabled) {
+        const nextVal = changes.extensionEnabled.newValue;
+        applyExtensionEnabled(typeof nextVal === 'boolean' ? nextVal : true);
+      }
+    });
+  } catch {
+    // Ignore storage access errors in restricted contexts.
+  }
 
   window.addEventListener('hashchange', scheduleReport);
   window.addEventListener('popstate', scheduleReport);
@@ -113,7 +149,15 @@ function initStremioWebAdapter(): void {
       if (!message || typeof message !== 'object' || !('type' in message)) {
         return false;
       }
+      if (message.type === 'floatplay:setExtensionEnabled') {
+        applyExtensionEnabled(Boolean(message.enabled));
+        sendResponse({ ok: true, enabled: extensionEnabled });
+        return false;
+      }
       if (message.type === 'floatplay:collectStremioMedia') {
+        if (!extensionEnabled) {
+          return false;
+        }
         sendResponse(collectCurrentStremioState(message.startTimeSec));
         return false;
       }
