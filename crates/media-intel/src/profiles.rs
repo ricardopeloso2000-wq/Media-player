@@ -136,6 +136,8 @@ pub struct StoreSnapshot {
     pub stremio_session: Option<StremioSession>,
     #[serde(default)]
     pub custom_stremio_addons: Vec<String>,
+    #[serde(default)]
+    pub disabled_stremio_addons: Vec<String>,
 }
 
 impl Default for StoreSnapshot {
@@ -150,6 +152,7 @@ impl Default for StoreSnapshot {
             exclude_from_capture: false,
             stremio_session: None,
             custom_stremio_addons: Vec::new(),
+            disabled_stremio_addons: Vec::new(),
         }
     }
 }
@@ -516,6 +519,65 @@ impl ProfileStore {
         });
         self.data.custom_stremio_addons.len() != before
     }
+
+    pub fn disabled_stremio_addons(&self) -> &[String] {
+        &self.data.disabled_stremio_addons
+    }
+
+    pub fn is_stremio_addon_enabled(&self, addon_id: &str) -> bool {
+        let canonical = normalize_stremio_addon_id(addon_id);
+        if canonical.is_empty() {
+            return true;
+        }
+        !self
+            .data
+            .disabled_stremio_addons
+            .iter()
+            .any(|id| normalize_stremio_addon_id(id) == canonical)
+    }
+
+    pub fn set_stremio_addon_enabled(&mut self, addon_id: &str, enabled: bool) {
+        let canonical = normalize_stremio_addon_id(addon_id);
+        if canonical.is_empty() {
+            return;
+        }
+        if enabled {
+            self.data
+                .disabled_stremio_addons
+                .retain(|id| normalize_stremio_addon_id(id) != canonical);
+        } else if !self
+            .data
+            .disabled_stremio_addons
+            .iter()
+            .any(|id| normalize_stremio_addon_id(id) == canonical)
+        {
+            self.data.disabled_stremio_addons.push(canonical);
+        }
+    }
+
+    pub fn clear_disabled_stremio_addons(&mut self) {
+        self.data.disabled_stremio_addons.clear();
+    }
+}
+
+fn normalize_stremio_addon_id(addon_id: &str) -> String {
+    let trimmed = addon_id.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let normalized = if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("stremio://") {
+        format!("https://{}", &trimmed[10..])
+    } else {
+        trimmed.to_string()
+    };
+    let without_manifest = if normalized.len() >= 14
+        && normalized[normalized.len() - 14..].eq_ignore_ascii_case("/manifest.json")
+    {
+        &normalized[..normalized.len() - 14]
+    } else {
+        normalized.as_str()
+    };
+    without_manifest.trim_end_matches('/').to_ascii_lowercase()
 }
 
 /// Normalizes a user-supplied Stremio addon URL (`stremio://` -> `https://`, ensures `/manifest.json` suffix).
@@ -960,5 +1022,51 @@ mod tests {
 
         assert!(reloaded.remove_custom_stremio_addon("https://torrentio.strem.fun/manifest.json"));
         assert!(reloaded.custom_stremio_addons().is_empty());
+    }
+
+    #[test]
+    fn disabled_stremio_addons_normalize_persist_and_load_legacy_snapshots() {
+        let temp = TempDirGuard::new("disabled_stremio_addons");
+        let store_path = store_path_in_app_data(&temp.path);
+
+        // Legacy JSON missing `disabledStremioAddons` defaults cleanly to empty (all enabled).
+        std::fs::write(&store_path, r#"{"version":1,"profiles":[]}"#).unwrap();
+        let mut store = ProfileStore::load_or_init(&store_path).unwrap();
+        assert!(store.disabled_stremio_addons().is_empty());
+        assert!(store.is_stremio_addon_enabled("https://torrentio.strem.fun"));
+
+        // Disabling normalizes case, scheme, trailing slash, and `/manifest.json`, and deduplicates.
+        store.set_stremio_addon_enabled("HTTPS://Torrentio.Strem.Fun/manifest.json/", false);
+        store.set_stremio_addon_enabled("stremio://torrentio.strem.fun/manifest.json", false);
+        store.set_stremio_addon_enabled("https://comet.elfhosted.com", false);
+        assert_eq!(
+            store.disabled_stremio_addons(),
+            &[
+                "https://torrentio.strem.fun".to_string(),
+                "https://comet.elfhosted.com".to_string(),
+            ]
+        );
+        assert!(!store.is_stremio_addon_enabled("https://torrentio.strem.fun"));
+        assert!(!store.is_stremio_addon_enabled("STREMIO://TORRENTIO.STREM.FUN/manifest.json"));
+        assert!(!store.is_stremio_addon_enabled("https://comet.elfhosted.com/"));
+        assert!(store.is_stremio_addon_enabled("https://mediafusion.elfhosted.com"));
+
+        store.save().unwrap();
+        let mut reloaded = ProfileStore::load_or_init(&store_path).unwrap();
+        assert!(!reloaded.is_stremio_addon_enabled("https://torrentio.strem.fun"));
+        assert!(!reloaded.is_stremio_addon_enabled("https://comet.elfhosted.com"));
+
+        // Re-enabling removes the canonical entry.
+        reloaded.set_stremio_addon_enabled("https://TORRENTIO.STREM.FUN/manifest.json", true);
+        assert!(reloaded.is_stremio_addon_enabled("https://torrentio.strem.fun"));
+        assert_eq!(
+            reloaded.disabled_stremio_addons(),
+            &["https://comet.elfhosted.com".to_string()]
+        );
+
+        // Clearing removes all remaining disabled entries.
+        reloaded.clear_disabled_stremio_addons();
+        assert!(reloaded.disabled_stremio_addons().is_empty());
+        assert!(reloaded.is_stremio_addon_enabled("https://comet.elfhosted.com"));
     }
 }

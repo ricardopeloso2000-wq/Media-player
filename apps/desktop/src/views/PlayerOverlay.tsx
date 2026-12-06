@@ -76,13 +76,17 @@ export function PlayerOverlay({
     inspectorOpen,
     authPrompt,
     undoSkipToast,
+    stremioAuth,
     stremioContext,
+    stremioPlayerFallback,
     keybinds,
     platformCapabilities,
   } = snapshot;
   const primaryMod = platformCapabilities.primaryModifierLabel;
   const mods = state.modifiers;
   const inTauri = isTauriRuntime();
+  const stremioSeriesReady = Boolean(stremioAuth.connected && stremioContext);
+  const activePlayerFallback = stremioAuth.connected ? stremioPlayerFallback : null;
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteMounted, setPaletteMounted] = useState(false);
@@ -95,22 +99,20 @@ export function PlayerOverlay({
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const nextStremioEpisode = useMemo(
-    () => findNextStremioEpisode(stremioContext),
-    [stremioContext],
+    () => (stremioSeriesReady ? findNextStremioEpisode(stremioContext) : null),
+    [stremioSeriesReady, stremioContext],
   );
 
   const handleNextEpisode = useCallback(async () => {
-    if (!nextStremioEpisode || nextEpisodeLoading) return;
+    if (!stremioSeriesReady || !nextStremioEpisode || nextEpisodeLoading) return;
     setNextEpisodeError(null);
     setNextEpisodeLoading(true);
     try {
       const res = await bridge.playNextStremioEpisode();
       if (!res.switched) {
-        if (res.needsAddonSetup) {
-          onOpenInspectorTab?.('episodes');
-          await bridge.toggleInspector(true, 'episodes');
-        }
-        if (res.message) {
+        if (res.fallback) {
+          setNextEpisodeError(null);
+        } else if (res.message) {
           setNextEpisodeError(res.message);
         }
       }
@@ -119,11 +121,16 @@ export function PlayerOverlay({
     } finally {
       setNextEpisodeLoading(false);
     }
-  }, [bridge, nextEpisodeLoading, nextStremioEpisode, onOpenInspectorTab]);
+  }, [bridge, nextEpisodeLoading, nextStremioEpisode, stremioSeriesReady]);
 
   useEffect(() => {
     setNextEpisodeError(null);
-  }, [stremioContext?.activeSeason, stremioContext?.activeEpisode]);
+  }, [
+    stremioAuth.connected,
+    stremioContext?.activeSeason,
+    stremioContext?.activeEpisode,
+    activePlayerFallback,
+  ]);
 
   const openCommandPalette = useCallback(
     (open: boolean) => {
@@ -165,6 +172,7 @@ export function PlayerOverlay({
     inspectorOpen,
     hasApprovalToast: authPrompt !== null,
     hasUndoToast: undoSkipToast !== null,
+    hasPlayerFallbackToast: activePlayerFallback !== null,
   });
 
   const openGamePicker = useCallback(async () => {
@@ -756,7 +764,7 @@ export function PlayerOverlay({
           onPointerLeave={() => setHoveringControls(false)}
           className="pointer-events-none absolute inset-x-3 bottom-20 z-30 flex flex-col items-end gap-2"
         >
-          {(state.error || nextEpisodeError) && (
+          {(nextEpisodeError || (state.error && !activePlayerFallback)) && (
             <div className="pointer-events-auto flex max-w-sm items-start gap-2 rounded-2xl border border-rose-400/35 bg-zinc-950/92 px-3 py-2 text-xs text-rose-100 shadow-2xl backdrop-blur-xl">
               <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
               <div className="min-w-0 flex-1 break-words text-[11px] leading-snug">
@@ -772,6 +780,50 @@ export function PlayerOverlay({
                   <X className="h-3 w-3" />
                 </button>
               )}
+            </div>
+          )}
+
+          {activePlayerFallback && (
+            <div className="pointer-events-auto flex max-w-sm items-start gap-2.5 rounded-2xl border border-amber-400/40 bg-zinc-950/92 px-3 py-2.5 text-xs shadow-2xl backdrop-blur-xl">
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+              <div className="min-w-0 flex-1 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-amber-200">
+                    Player unavailable · S{String(activePlayerFallback.season).padStart(2, '0')}E
+                    {String(activePlayerFallback.episode).padStart(2, '0')}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Dismiss player fallback"
+                    onClick={() => void bridge.dismissStremioPlayerFallback()}
+                    className="rounded-full p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+                <p className="break-words text-[11px] leading-snug text-zinc-200">
+                  {activePlayerFallback.message}
+                </p>
+                <div className="flex items-center gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onOpenInspectorTab?.('episodes');
+                      void bridge.toggleInspector(true, 'episodes');
+                    }}
+                    className="rounded-lg bg-cyan-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-cyan-400"
+                  >
+                    Choose Player
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void bridge.dismissStremioPlayerFallback()}
+                    className="rounded-lg bg-white/10 px-2.5 py-1 text-[11px] font-medium text-zinc-300 hover:bg-white/20"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
             </div>
           )}
 
@@ -865,7 +917,7 @@ export function PlayerOverlay({
             </button>
 
             {/* Next Episode (Stremio Series) */}
-            {stremioContext && nextStremioEpisode && (
+            {stremioSeriesReady && nextStremioEpisode && (
               <button
                 type="button"
                 disabled={nextEpisodeLoading}
@@ -1005,7 +1057,7 @@ export function PlayerOverlay({
             </div>
 
             {/* Stremio Episodes Shortcut */}
-            {stremioContext && (
+            {stremioSeriesReady && stremioContext && (
               <button
                 type="button"
                 title={`Episodes (${stremioContext.seriesTitle})`}

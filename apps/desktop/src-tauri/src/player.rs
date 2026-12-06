@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,10 +12,14 @@ use local_rpc::{
 };
 use media_intel::{
     chapters_to_skip_segments, compute_media_key, compute_opensubtitles_hash_file,
-    compute_opensubtitles_hash_http, extract_domain_from_url, merge_and_sort_segments,
-    parse_release_info, parse_stremio_local_url, parse_stremio_m3u_payloads, rank_subtitles,
-    select_best_subtitle, write_snapshot_bytes_async, CinemetaSeriesMeta, ResumeEntry,
-    StremioLibraryItem, StremioLibraryItemState, StremioSubtitleQuery, StremioTorrentFile,
+    compute_opensubtitles_hash_http, compute_player_signature, compute_stream_key,
+    extract_domain_from_url, extract_stream_url_hints, match_stream_for_player_path,
+    merge_and_sort_segments, parse_release_info, parse_stremio_local_url,
+    parse_stremio_m3u_payloads, parse_stremio_video_id, rank_subtitles, select_best_subtitle,
+    write_snapshot_bytes_async, CinemetaSeriesMeta, ResumeEntry, StremioAddonDescriptor,
+    StremioAddonManifest, StremioAddonResource, StremioAddonStream, StremioLibraryItem,
+    StremioLibraryItemState, StremioPlayerPreference, StremioSession, StremioSubtitleQuery,
+    StremioTorrentFile,
 };
 use mpv_bridge::{
     ChapterInfo, EngineEvent, FrameStepDirection, LazyMpvEngine, LibMpvConfig, OpenMediaPayload,
@@ -31,8 +35,11 @@ use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
 use crate::state::{
-    to_overlay_window_mode, AppState, InspectorChangedPayload, RpcAuthPromptPayload,
-    SkipUndoToastPayload, StremioEpisodeItemDto, StremioSeriesContextDto, TimePosEventPayload,
+    to_overlay_window_mode, AppState, InspectorChangedPayload, NextStremioEpisodeResultDto,
+    PendingAddonPlayback, RpcAuthPromptPayload, SkipUndoToastPayload, StremioAddonSource,
+    StremioAddonStreamDto, StremioAuthStateDto, StremioEpisodeItemDto,
+    StremioEpisodeStreamsResponseDto, StremioPlayerFallbackDto, StremioPlayerFallbackReason,
+    StremioSeriesContextDto, StremioUserAddonDto, TimePosEventPayload,
 };
 
 /// Resolves the GLSL shader directory across installed bundle resources, exe dir, app data, and dev paths.
@@ -130,18 +137,34 @@ pub async fn open_media_unified(
     if payload.playback_backend == PlaybackBackend::Webview
         || crate::web_player::is_drm_streaming_url(&payload.url)
     {
+        state.bump_stremio_enrich_seq();
         payload.playback_backend = PlaybackBackend::Webview;
         let _ = state.engine.close_media().await;
         if let Ok(mut host) = state.overlay_host.lock() {
             let _ = host.set_visible(false);
         }
-        if let Ok(mut ov) = state.overlay.write() {
-            ov.playback_backend = PlaybackBackend::Webview;
-            ov.web_player_url = Some(payload.url.clone());
-            ov.web_player_payload = Some(payload.clone());
-            ov.ab_loop = Default::default();
-            ov.last_error = None;
-            ov.active_youtube_id = None;
+        let had_fallback = {
+            if let Ok(mut ov) = state.overlay.write() {
+                ov.playback_backend = PlaybackBackend::Webview;
+                ov.web_player_url = Some(payload.url.clone());
+                ov.web_player_payload = Some(payload.clone());
+                ov.ab_loop = Default::default();
+                ov.last_error = None;
+                ov.active_youtube_id = None;
+                ov.stremio_context = None;
+                ov.active_player = None;
+                ov.active_binge_group = None;
+                ov.pending_addon_playback = None;
+                ov.failed_stream_keys.clear();
+                ov.failed_stream_target = None;
+                ov.stremio_player_fallback.take().is_some()
+            } else {
+                false
+            }
+        };
+        emit_stremio_context(app, None);
+        if had_fallback {
+            emit_stremio_player_fallback(app, None);
         }
         if let Ok(mut tracker) = state.segment_tracker.lock() {
             tracker.reset(Vec::new());
@@ -273,7 +296,7 @@ pub async fn open_media_unified(
         &payload.url,
     );
 
-    let profile_patch = {
+    let (profile_patch, stremio_signed_in) = {
         let store = state.profile_store.lock().await;
         if payload.start_time_sec.is_none() {
             if let Some(resume) = store.get_resume(&media_key) {
@@ -284,9 +307,12 @@ pub async fn open_media_unified(
                 }
             }
         }
-        store
-            .resolve_profile_for_media(domain.as_deref(), payload.imdb_id.as_deref(), None)
-            .map(|p| p.modifiers.clone())
+        (
+            store
+                .resolve_profile_for_media(domain.as_deref(), payload.imdb_id.as_deref(), None)
+                .map(|p| p.modifiers.clone()),
+            store.stremio_session().is_some(),
+        )
     };
 
     if let Some(patch) = profile_patch {
@@ -297,15 +323,84 @@ pub async fn open_media_unified(
         }
     }
 
-    // Reset host per-playback state before loading.
-    {
+    // Invalidate any prior in-flight enrichment before resetting host per-playback state,
+    // preserving same-series Stremio context in-place when signed in.
+    let enrich_seq = state.bump_stremio_enrich_seq();
+    let is_addon_origin = payload.source_origin.as_deref() == Some("stremio-addon");
+    let (is_stremio_local, local_hash, local_file_idx) = parse_stremio_local_url(&payload.url);
+    let (preserved_ctx, cleared_fallback) = {
+        let mut preserved_ctx = None;
+        let mut cleared_fallback = false;
         if let Ok(mut ov) = state.overlay.write() {
             ov.ab_loop = Default::default();
             ov.last_error = None;
             ov.active_youtube_id = yt_id.clone();
-            ov.stremio_context = None;
-            if payload.source_origin.as_deref() != Some("stremio-addon") {
+            cleared_fallback = ov.stremio_player_fallback.take().is_some();
+
+            if !is_addon_origin {
+                ov.active_player = None;
                 ov.active_binge_group = None;
+                ov.pending_addon_playback = None;
+            }
+
+            let incoming_series_id = payload
+                .imdb_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let is_same_series = stremio_signed_in
+                && incoming_series_id.is_some_and(|new_id| {
+                    ov.stremio_context
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.imdb_id.eq_ignore_ascii_case(new_id))
+                });
+
+            if is_same_series {
+                let next_active_player = ov.active_player.clone();
+                let next_binge_group = ov.active_binge_group.clone();
+                if let Some(ref mut ctx) = ov.stremio_context {
+                    ctx.active_season = payload.season;
+                    ctx.active_episode = payload.episode;
+                    ctx.active_info_hash = if is_stremio_local {
+                        local_hash.clone()
+                    } else {
+                        None
+                    };
+                    ctx.active_file_index = if is_stremio_local {
+                        local_file_idx
+                    } else {
+                        None
+                    };
+                    ctx.active_player = next_active_player;
+                    ctx.active_binge_group = next_binge_group;
+                    let has_explicit_se =
+                        ctx.active_season.is_some() || ctx.active_episode.is_some();
+                    for ep in &mut ctx.episodes {
+                        ep.is_current = if has_explicit_se {
+                            ctx.active_season == Some(ep.season)
+                                && ctx.active_episode == Some(ep.episode)
+                        } else {
+                            ctx.active_file_index.is_some()
+                                && ep.local_file_index == ctx.active_file_index
+                        };
+                    }
+                    preserved_ctx = Some(ctx.clone());
+                }
+            } else {
+                ov.stremio_context = None;
+            }
+
+            let next_target = match (incoming_series_id, payload.season, payload.episode) {
+                (Some(id), Some(s), Some(e)) => Some((id.to_ascii_lowercase(), s, e)),
+                _ => None,
+            };
+            let current_failed_target = ov
+                .failed_stream_target
+                .as_ref()
+                .map(|(id, s, e)| (id.to_ascii_lowercase(), *s, *e));
+            if next_target != current_failed_target {
+                ov.failed_stream_keys.clear();
+                ov.failed_stream_target = next_target;
             }
         }
         if let Ok(mut saved) = state.last_resume_saved_sec.lock() {
@@ -314,8 +409,12 @@ pub async fn open_media_unified(
         if let Ok(mut last_sync) = state.last_stremio_sync_at.lock() {
             *last_sync = None;
         }
+        (preserved_ctx, cleared_fallback)
+    };
+    emit_stremio_context(app, preserved_ctx.as_ref());
+    if cleared_fallback {
+        emit_stremio_player_fallback(app, None);
     }
-    emit_stremio_context(app, None);
 
     let initial_segments = if !chapters.is_empty() {
         chapters_to_skip_segments(&chapters, None)
@@ -350,12 +449,13 @@ pub async fn open_media_unified(
     let payload_bg = payload.clone();
     tauri::async_runtime::spawn(async move {
         emit_bookmarks_changed(app_bg.as_ref(), &state_bg).await;
-        enrich_loaded_media(
+        enrich_loaded_media_with_seq(
             app_bg.as_ref(),
             &state_bg,
             &payload_bg,
             yt_id,
             explicit_start_time_provided,
+            enrich_seq,
         )
         .await;
     });
@@ -377,12 +477,32 @@ pub async fn open_media_unified(
     Ok(composed)
 }
 
-async fn enrich_loaded_media(
+pub async fn enrich_loaded_media(
     app: Option<&AppHandle>,
     state: &Arc<AppState>,
     payload: &OpenMediaPayload,
     youtube_id: Option<String>,
     explicit_start_time_provided: bool,
+) {
+    let enrich_seq = state.bump_stremio_enrich_seq();
+    enrich_loaded_media_with_seq(
+        app,
+        state,
+        payload,
+        youtube_id,
+        explicit_start_time_provided,
+        enrich_seq,
+    )
+    .await;
+}
+
+pub async fn enrich_loaded_media_with_seq(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    payload: &OpenMediaPayload,
+    youtube_id: Option<String>,
+    explicit_start_time_provided: bool,
+    expected_enrich_seq: u64,
 ) {
     let sponsor_enabled = state
         .skip_prefs
@@ -407,47 +527,104 @@ async fn enrich_loaded_media(
     };
 
     let subs_and_stremio_fut = async {
-        let mut resolved_imdb = payload.imdb_id.clone();
-        let mut season = payload.season;
-        let mut episode = payload.episode;
-
-        let (is_stremio_local, info_hash, active_file_index) =
-            parse_stremio_local_url(&payload.url);
-        let (stremio_session, has_custom_addons) = {
+        let stremio_session = {
             let store = state.profile_store.lock().await;
-            (
-                store.stremio_session().cloned(),
-                !store.custom_stremio_addons().is_empty(),
-            )
+            store.stremio_session().cloned()
         };
 
+        let source_is_stremio = payload
+            .source_origin
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().starts_with("stremio"));
+        let skip_series_lookup = youtube_id.is_some() && !source_is_stremio;
         let has_supplied_subs = payload
             .subtitles
             .as_ref()
             .map(|s| !s.is_empty())
             .unwrap_or(false);
 
-        // Fetch Stremio local torrent metadata BEFORE resolving Cinemeta IMDb ID so numeric URL
-        // segments like `/11470/<hash>/64` never get mistaken for a movie title (e.g. "Journal 64").
-        let torrent_stats = match info_hash {
-            Some(ref hash) => match state.stremio_local.fetch_torrent_stats(hash).await {
-                Ok(stats) => stats,
-                Err(err) => {
-                    debug!(info_hash = %hash, error = %err, "Stremio local stats.json lookup failed");
-                    media_intel::StremioTorrentStats::default()
+        let url_hints = extract_stream_url_hints(&payload.url);
+
+        // Strict sign-in gate (and YouTube non-Stremio gate): skip all Stremio library/series
+        // context lookups, clear any stale context, and only run auto-subtitles if IMDb ID is known.
+        if stremio_session.is_none() || skip_series_lookup {
+            if state.current_stremio_enrich_seq() != expected_enrich_seq {
+                return;
+            }
+            if let Ok(mut ov) = state.overlay.write() {
+                ov.stremio_context = None;
+            }
+            emit_stremio_context(app, None);
+
+            if !has_supplied_subs {
+                let mut known_imdb = payload
+                    .imdb_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.to_ascii_lowercase().starts_with("tt"))
+                    .map(str::to_ascii_lowercase)
+                    .or_else(|| url_hints.imdb_id.clone());
+                let mut sub_season = payload.season;
+                let mut sub_episode = payload.episode;
+                let mut filename_hint = payload
+                    .title
+                    .as_deref()
+                    .filter(|t| is_usable_media_hint(t))
+                    .map(str::to_string);
+
+                if let Some(ref t) = payload.title {
+                    let rel = parse_release_info(t);
+                    sub_season = sub_season.or(rel.season);
+                    sub_episode = sub_episode.or(rel.episode);
+                    if known_imdb.is_none() {
+                        known_imdb = rel.imdb_id;
+                    }
                 }
-            },
-            None => media_intel::StremioTorrentStats::default(),
+                for cand in &url_hints.candidates {
+                    if filename_hint.is_none() && is_usable_media_hint(cand) {
+                        filename_hint = Some(cand.clone());
+                    }
+                    let rel = parse_release_info(cand);
+                    sub_season = sub_season.or(rel.season);
+                    sub_episode = sub_episode.or(rel.episode);
+                    if known_imdb.is_none() {
+                        known_imdb = rel.imdb_id;
+                    }
+                }
+
+                if let Some(imdb_id) = known_imdb {
+                    auto_attach_best_subtitle(
+                        state,
+                        payload,
+                        &imdb_id,
+                        sub_season,
+                        sub_episode,
+                        filename_hint,
+                    )
+                    .await;
+                }
+            }
+            return;
+        }
+
+        let session = stremio_session.expect("checked is_some above");
+        let (is_stremio_local, info_hash, active_file_index) =
+            parse_stremio_local_url(&payload.url);
+
+        // Only inspect local Stremio torrent metadata for `127.0.0.1:11470/<hash>/<idx>` streams.
+        let torrent_stats = match info_hash {
+            Some(ref hash) if is_stremio_local => {
+                match state.stremio_local.fetch_torrent_stats(hash).await {
+                    Ok(stats) => stats,
+                    Err(err) => {
+                        debug!(info_hash = %hash, error = %err, "Stremio local stats.json lookup failed");
+                        media_intel::StremioTorrentStats::default()
+                    }
+                }
+            }
+            _ => media_intel::StremioTorrentStats::default(),
         };
         let torrent_files = torrent_stats.files;
-
-        let is_usable_hint = |raw: &str| -> bool {
-            let trimmed = raw.trim();
-            !trimmed.is_empty()
-                && !trimmed.starts_with("http://")
-                && !trimmed.starts_with("https://")
-                && trimmed.chars().any(|c| c.is_alphabetic())
-        };
 
         let active_torrent_file = active_file_index
             .and_then(|idx| torrent_files.iter().find(|f| f.index == idx))
@@ -458,19 +635,25 @@ async fn enrich_loaded_media(
                 .iter()
                 .any(|f| f.season.is_some() || f.episode.is_some());
 
+        let mut resolved_series_id = payload
+            .imdb_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| url_hints.series_id.clone());
+        let mut season = payload.season;
+        let mut episode = payload.episode;
+
         if let Some(file) = active_torrent_file {
-            if season.is_none() {
-                season = file.season;
-            }
-            if episode.is_none() {
-                episode = file.episode;
-            }
+            season = season.or(file.season);
+            episode = episode.or(file.episode);
         }
 
         let explicit_title_hint = payload
             .title
             .as_deref()
-            .filter(|t| is_usable_hint(t))
+            .filter(|t| is_usable_media_hint(t))
             .map(str::to_string);
 
         let torrent_file_hint = active_torrent_file.map(|f| {
@@ -484,142 +667,216 @@ async fn enrich_loaded_media(
             }
         });
 
-        let url_tail_hint = if is_stremio_local {
-            None
-        } else {
-            payload
-                .url
-                .rsplit(['/', '\\'])
-                .next()
-                .filter(|seg| is_usable_hint(seg))
-                .map(str::to_string)
+        let mut hint_candidates = Vec::new();
+        let mut push_hint = |candidate: &str| {
+            let trimmed = candidate.trim();
+            if is_usable_media_hint(trimmed)
+                && !hint_candidates.iter().any(|existing| existing == trimmed)
+            {
+                hint_candidates.push(trimmed.to_string());
+            }
         };
 
-        let release_hint = explicit_title_hint
-            .clone()
-            .or_else(|| torrent_file_hint.clone())
-            .or_else(|| torrent_stats.name.clone())
-            .or(url_tail_hint);
-
-        let mut hint_candidates = Vec::new();
         if let Some(ref h) = explicit_title_hint {
-            hint_candidates.push(h.clone());
+            push_hint(h);
+        }
+        for url_cand in &url_hints.candidates {
+            push_hint(url_cand);
         }
         if let Some(ref h) = torrent_file_hint {
-            if !hint_candidates.iter().any(|existing| existing == h) {
-                hint_candidates.push(h.clone());
-            }
+            push_hint(h);
         }
         if let Some(ref h) = torrent_stats.name {
-            if is_usable_hint(h) && !hint_candidates.iter().any(|existing| existing == h) {
-                hint_candidates.push(h.clone());
-            }
-        }
-        if hint_candidates.is_empty() {
-            if let Some(ref h) = release_hint {
-                hint_candidates.push(h.clone());
-            }
+            push_hint(h);
         }
 
+        let release_hint = hint_candidates.first().cloned();
+
+        let mut parsed_titles: Vec<(String, Option<u32>)> = Vec::new();
         for hint in &hint_candidates {
-            let mut rel = parse_release_info(hint);
-            if season.is_none() {
-                season = rel.season;
+            let rel = parse_release_info(hint);
+            season = season.or(rel.season);
+            episode = episode.or(rel.episode);
+            if resolved_series_id.is_none() {
+                resolved_series_id = rel.imdb_id.clone();
             }
-            if episode.is_none() {
-                episode = rel.episode;
-            }
-            if resolved_imdb.is_none() {
-                resolved_imdb = rel.imdb_id.clone();
-            }
-            if resolved_imdb.is_none() && rel.title.chars().any(|c| c.is_alphabetic()) {
-                if rel.season.is_none() {
-                    rel.season = season;
-                }
-                if rel.episode.is_none() {
-                    rel.episode = episode;
-                }
-                if rel.season.is_none() && rel.episode.is_none() && is_multi_episode_torrent {
-                    rel.season = Some(1);
-                }
-                if let Ok(Some(meta)) = state.cinemeta.resolve_imdb_id(&rel).await {
-                    resolved_imdb = Some(meta.id);
-                }
-            }
-            if resolved_imdb.is_some() {
-                break;
+            if is_meaningful_series_title(&rel.title)
+                && !parsed_titles
+                    .iter()
+                    .any(|(t, y)| t.eq_ignore_ascii_case(&rel.title) && *y == rel.year)
+            {
+                parsed_titles.push((rel.title, rel.year));
             }
         }
 
-        let series_meta_fut = async {
-            let imdb_id = resolved_imdb.as_ref()?;
-            if season.is_none() && episode.is_none() && !is_stremio_local {
-                return None;
-            }
-            match state.cinemeta.fetch_series_meta(imdb_id).await {
-                Ok(meta) => meta,
-                Err(err) => {
-                    debug!(imdb_id = %imdb_id, error = %err, "Cinemeta series meta lookup failed");
-                    None
-                }
-            }
-        };
+        let has_parseable_title = !parsed_titles.is_empty();
+        let has_episode_hint = season.is_some()
+            || episode.is_some()
+            || is_multi_episode_torrent
+            || is_stremio_local
+            || source_is_stremio;
 
-        let library_item_fut = async {
-            let (Some(ref imdb_id), Some(ref session)) = (&resolved_imdb, &stremio_session) else {
-                return None;
-            };
-            match state
+        // Resolve canonical series ID + matching Stremio library item:
+        // (a) explicit / URL ID -> single library item fetch
+        // (b) matching Stremio library item by series name
+        // (c) Cinemeta series catalog resolution by name
+        // (d) recent Stremio libraryItem (within 10m) only for opaque Stremio stream URLs
+        let mut library_item: Option<StremioLibraryItem> = None;
+        if let Some(ref sid) = resolved_series_id {
+            library_item = match state
                 .stremio_api
-                .get_library_item(&session.auth_key, imdb_id)
+                .get_library_item(&session.auth_key, sid)
                 .await
             {
                 Ok(item) => item,
                 Err(err) => {
-                    debug!(imdb_id = %imdb_id, error = %err, "Stremio library item lookup failed");
+                    debug!(series_id = %sid, error = %err, "Stremio library item lookup failed");
                     None
                 }
-            }
-        };
+            };
+        } else {
+            let library_items = match state.stremio_api.get_library_items(&session.auth_key).await {
+                Ok(items) => items,
+                Err(err) => {
+                    debug!(error = %err, "Stremio library items listing failed");
+                    Vec::new()
+                }
+            };
 
-        let subs_fut = async {
-            if has_supplied_subs {
-                return;
+            if let Some(matched_item) =
+                match_library_item_by_titles(&library_items, &parsed_titles, has_episode_hint)
+            {
+                resolved_series_id = Some(matched_item.id.clone());
+                library_item = Some(matched_item);
             }
-            let Some(imdb_id) = resolved_imdb.clone() else {
-                return;
-            };
-            let (video_hash, video_size) =
-                compute_hash_for_url(&state.http_client, &payload.url, payload.headers.as_ref())
-                    .await;
-            let query = StremioSubtitleQuery {
-                imdb_id,
-                season,
-                episode,
-                video_hash,
-                video_size,
-                filename: release_hint,
-            };
-            if let Ok(mut candidates) = state.stremio_subs.fetch_subtitles(&query).await {
-                let prefs = vec!["en".to_string()];
-                rank_subtitles(&mut candidates, &prefs, query.filename.as_deref());
-                if let Some(best) =
-                    select_best_subtitle(&candidates, &prefs, query.filename.as_deref())
-                {
-                    if let Some(sub_input) = best.to_subtitle_input(Some(true)) {
-                        if let Err(err) = state.engine.add_subtitle(sub_input).await {
-                            debug!(error = %err, "failed to attach auto-discovered subtitle");
+
+            if resolved_series_id.is_none() {
+                for (cand_title, cand_year) in &parsed_titles {
+                    match state
+                        .cinemeta
+                        .resolve_series_by_name(cand_title, *cand_year, has_episode_hint)
+                        .await
+                    {
+                        Ok(Some(meta)) => {
+                            resolved_series_id = Some(meta.id.clone());
+                            library_item = library_items
+                                .iter()
+                                .find(|it| it.id.eq_ignore_ascii_case(&meta.id))
+                                .cloned();
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            debug!(title = %cand_title, error = %err, "Cinemeta resolve_series_by_name failed");
                         }
                     }
                 }
             }
+
+            if resolved_series_id.is_none()
+                && (is_stremio_local || source_is_stremio)
+                && !has_parseable_title
+            {
+                if let Some(recent_item) =
+                    find_recent_stremio_series_library_item(&library_items, Utc::now(), 600)
+                {
+                    resolved_series_id = Some(recent_item.id.clone());
+                    library_item = Some(recent_item);
+                }
+            }
+        }
+
+        if season.is_none() && episode.is_none() && (is_stremio_local || source_is_stremio) {
+            if let (Some(ref sid), Some(ref item)) = (&resolved_series_id, &library_item) {
+                if let Some((vid_series, vid_season, vid_ep)) = item
+                    .state
+                    .video_id
+                    .as_deref()
+                    .and_then(parse_stremio_video_id)
+                {
+                    if vid_series.eq_ignore_ascii_case(sid) {
+                        season = Some(vid_season);
+                        episode = Some(vid_ep);
+                    }
+                }
+            }
+        }
+
+        // Fetch Stremio DB series metadata (Cinemeta first, fallback to user meta addons),
+        // hydrate/check user addons, and auto-attach subtitles concurrently.
+        let addons_fut = resolve_user_addons(app, state, false);
+        let cinemeta_series_fut = async {
+            let series_id = resolved_series_id.as_ref()?;
+            if series_id.to_ascii_lowercase().starts_with("kitsu:") {
+                return None;
+            }
+            match state.cinemeta.fetch_series_meta(series_id).await {
+                Ok(meta) => meta,
+                Err(err) => {
+                    debug!(series_id = %series_id, error = %err, "Cinemeta series meta lookup failed");
+                    None
+                }
+            }
+        };
+        let subs_fut = async {
+            if has_supplied_subs {
+                return;
+            }
+            let Some(ref sid) = resolved_series_id else {
+                return;
+            };
+            let imdb_for_subs = if sid.to_ascii_lowercase().starts_with("tt") {
+                Some(sid.clone())
+            } else {
+                url_hints.imdb_id.clone()
+            };
+            let Some(imdb_id) = imdb_for_subs else {
+                return;
+            };
+            auto_attach_best_subtitle(state, payload, &imdb_id, season, episode, release_hint)
+                .await;
         };
 
-        let (series_meta, library_item, ()) =
-            tokio::join!(series_meta_fut, library_item_fut, subs_fut);
+        let (resolved_addons_res, cinemeta_meta, ()) =
+            tokio::join!(addons_fut, cinemeta_series_fut, subs_fut);
 
-        if let (Some(ref imdb_id), Some(ref item)) = (&resolved_imdb, &library_item) {
+        let mut series_meta = cinemeta_meta;
+        if series_meta.as_ref().is_none_or(|m| m.videos.is_empty()) {
+            if let (Some(ref series_id), Ok(ref resolved_addons)) =
+                (&resolved_series_id, &resolved_addons_res)
+            {
+                let descriptors: Vec<StremioAddonDescriptor> = resolved_addons
+                    .iter()
+                    .map(|a| a.descriptor.clone())
+                    .collect();
+                if let Some(addon_meta) = state
+                    .stremio_api
+                    .fetch_addon_series_meta(&descriptors, series_id)
+                    .await
+                {
+                    if !addon_meta.videos.is_empty() || series_meta.is_none() {
+                        series_meta = Some(addon_meta);
+                    }
+                }
+            }
+        }
+
+        if state.current_stremio_enrich_seq() != expected_enrich_seq {
+            return;
+        }
+        let still_signed_in = {
+            let store = state.profile_store.lock().await;
+            store.stremio_session().is_some()
+        };
+        if !still_signed_in || state.current_stremio_enrich_seq() != expected_enrich_seq {
+            return;
+        }
+
+        if let (Some(ref series_id), Some(ref item)) = (&resolved_series_id, &library_item) {
             let current_pos_sec = state.engine.state().await.time_pos_sec;
+            if state.current_stremio_enrich_seq() != expected_enrich_seq {
+                return;
+            }
             if let Some(seek_sec) = resolve_stremio_resume_sec(
                 if explicit_start_time_provided {
                     Some(payload.start_time_sec.unwrap_or(0.0))
@@ -627,7 +884,7 @@ async fn enrich_loaded_media(
                     None
                 },
                 Some(item),
-                imdb_id,
+                series_id,
                 season,
                 episode,
                 current_pos_sec,
@@ -641,32 +898,66 @@ async fn enrich_loaded_media(
         let watched_video_id = library_item
             .as_ref()
             .and_then(|item| item.state.video_id.as_deref());
-        let addon_streams_available = stremio_session.is_some() || has_custom_addons;
+        let addon_streams_available = match &resolved_addons_res {
+            Ok(list) => list
+                .iter()
+                .any(|a| a.dto.enabled && a.dto.supports_series_streams),
+            Err(_) => true,
+        };
 
-        if let Some(ref imdb_id) = resolved_imdb {
+        if let Some(ref series_id) = resolved_series_id {
+            let (active_player, active_binge_group) = state
+                .overlay
+                .read()
+                .map(|ov| (ov.active_player.clone(), ov.active_binge_group.clone()))
+                .unwrap_or((None, None));
+
             if let Some(mut ctx) = build_stremio_series_context(
-                imdb_id,
+                series_id,
                 series_meta.as_ref(),
                 &torrent_files,
-                info_hash.as_deref(),
-                active_file_index,
+                info_hash.as_deref().filter(|_| is_stremio_local),
+                active_file_index.filter(|_| is_stremio_local),
                 season,
                 episode,
                 watched_video_id,
                 addon_streams_available,
+                active_player,
             ) {
-                if let Ok(mut ov) = state.overlay.write() {
-                    ctx.active_binge_group = ov.active_binge_group.clone();
-                    ov.stremio_context = Some(ctx.clone());
+                if ctx.active_binge_group.is_none() {
+                    ctx.active_binge_group = active_binge_group;
                 }
-                emit_stremio_context(app, Some(&ctx));
+                let still_signed_in = {
+                    let store = state.profile_store.lock().await;
+                    store.stremio_session().is_some()
+                };
+                if !still_signed_in || state.current_stremio_enrich_seq() != expected_enrich_seq {
+                    return;
+                }
+                let committed = if let Ok(mut ov) = state.overlay.write() {
+                    if state.current_stremio_enrich_seq() != expected_enrich_seq {
+                        false
+                    } else {
+                        ctx.active_player = ov.active_player.clone();
+                        ctx.active_binge_group =
+                            ov.active_binge_group.clone().or(ctx.active_binge_group);
+                        ov.stremio_context = Some(ctx.clone());
+                        true
+                    }
+                } else {
+                    false
+                };
+                if committed {
+                    emit_stremio_context(app, Some(&ctx));
+                }
             }
         }
     };
 
     let (discovered_segments, ()) = tokio::join!(sponsor_fut, subs_and_stremio_fut);
 
-    if !discovered_segments.is_empty() {
+    if !discovered_segments.is_empty() && state.current_stremio_enrich_seq() == expected_enrich_seq
+    {
         let merged = {
             if let Ok(mut tracker) = state.segment_tracker.lock() {
                 let mut combined = tracker.segments().to_vec();
@@ -683,6 +974,263 @@ async fn enrich_loaded_media(
             emit_state_and_rpc(app, state).await;
         }
     }
+}
+
+async fn auto_attach_best_subtitle(
+    state: &Arc<AppState>,
+    payload: &OpenMediaPayload,
+    imdb_id: &str,
+    season: Option<u32>,
+    episode: Option<u32>,
+    filename: Option<String>,
+) {
+    let (video_hash, video_size) =
+        compute_hash_for_url(&state.http_client, &payload.url, payload.headers.as_ref()).await;
+    let query = StremioSubtitleQuery {
+        imdb_id: imdb_id.to_string(),
+        season,
+        episode,
+        video_hash,
+        video_size,
+        filename,
+    };
+    if let Ok(mut candidates) = state.stremio_subs.fetch_subtitles(&query).await {
+        let prefs = vec!["en".to_string()];
+        rank_subtitles(&mut candidates, &prefs, query.filename.as_deref());
+        if let Some(best) = select_best_subtitle(&candidates, &prefs, query.filename.as_deref()) {
+            if let Some(sub_input) = best.to_subtitle_input(Some(true)) {
+                if let Err(err) = state.engine.add_subtitle(sub_input).await {
+                    debug!(error = %err, "failed to attach auto-discovered subtitle");
+                }
+            }
+        }
+    }
+}
+
+fn is_usable_media_hint(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with("http://")
+        && !trimmed.starts_with("https://")
+        && trimmed.chars().any(|c| c.is_alphabetic())
+}
+
+fn is_meaningful_series_title(title: &str) -> bool {
+    let normalized = normalize_series_title_cmp(title);
+    if normalized.is_empty() || !normalized.chars().any(|c| c.is_alphabetic()) {
+        return false;
+    }
+    let alpha_only: String = normalized
+        .split_whitespace()
+        .filter(|w| !w.chars().all(|c| c.is_ascii_digit()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if alpha_only.is_empty() {
+        return false;
+    }
+    !matches!(
+        alpha_only.as_str(),
+        "stream"
+            | "streams"
+            | "video"
+            | "videos"
+            | "movie"
+            | "movies"
+            | "series"
+            | "episode"
+            | "episodes"
+            | "file"
+            | "play"
+            | "player"
+            | "playlist"
+            | "default"
+            | "unknown"
+            | "untitled"
+            | "clip"
+            | "channel"
+            | "stremio"
+            | "direct stream"
+    )
+}
+
+fn normalize_series_title_cmp(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn strip_leading_article_cmp(s: &str) -> &str {
+    for prefix in ["the ", "a ", "an "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    s
+}
+
+fn is_word_bounded_match(needle: &str, haystack: &str) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(needle) {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let before_ok = start == 0 || bytes[start - 1] == b' ';
+        let after_ok = end == bytes.len() || bytes[end] == b' ';
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn is_series_library_item(item: &StremioLibraryItem) -> bool {
+    if item.removed {
+        return false;
+    }
+    match item.media_type.as_deref().map(str::trim) {
+        Some(t) if t.eq_ignore_ascii_case("series") || t.eq_ignore_ascii_case("anime") => true,
+        Some(t) if t.eq_ignore_ascii_case("movie") => false,
+        _ => item
+            .state
+            .video_id
+            .as_deref()
+            .and_then(parse_stremio_video_id)
+            .is_some(),
+    }
+}
+
+fn parse_library_item_timestamp(item: &StremioLibraryItem) -> Option<chrono::DateTime<Utc>> {
+    item.state
+        .last_watched
+        .as_deref()
+        .or(item.mtime.as_deref())
+        .or(item.ctime.as_deref())
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw.trim()).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn match_library_item_by_titles(
+    items: &[StremioLibraryItem],
+    parsed_titles: &[(String, Option<u32>)],
+    has_episode_hint: bool,
+) -> Option<StremioLibraryItem> {
+    let norm_targets: Vec<String> = parsed_titles
+        .iter()
+        .map(|(t, _)| normalize_series_title_cmp(t))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if norm_targets.is_empty() {
+        return None;
+    }
+    let min_score = if has_episode_hint { 70 } else { 90 };
+
+    items
+        .iter()
+        .filter(|item| is_series_library_item(item))
+        .filter_map(|item| {
+            let item_name = item.name.as_deref()?;
+            let norm_item = normalize_series_title_cmp(item_name);
+            if norm_item.is_empty() {
+                return None;
+            }
+            let item_no_art = strip_leading_article_cmp(&norm_item);
+            let best_score = norm_targets
+                .iter()
+                .map(|target| {
+                    if norm_item == *target {
+                        100
+                    } else {
+                        let target_no_art = strip_leading_article_cmp(target);
+                        if !item_no_art.is_empty() && item_no_art == target_no_art {
+                            90
+                        } else {
+                            let (shorter, longer) = if norm_item.len() <= target.len() {
+                                (norm_item.as_str(), target.as_str())
+                            } else {
+                                (target.as_str(), norm_item.as_str())
+                            };
+                            if is_word_bounded_match(shorter, longer)
+                                && shorter.len().saturating_mul(100) / longer.len().max(1) >= 65
+                            {
+                                70
+                            } else {
+                                0
+                            }
+                        }
+                    }
+                })
+                .max()
+                .unwrap_or(0);
+
+            if best_score < min_score {
+                return None;
+            }
+            let ts = parse_library_item_timestamp(item)
+                .map(|dt| dt.timestamp())
+                .unwrap_or(i64::MIN);
+            let canonical_bonus = i32::from(
+                item.id.starts_with("tt") || item.id.to_ascii_lowercase().starts_with("kitsu:"),
+            );
+            Some(((best_score, canonical_bonus, ts), item.clone()))
+        })
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, item)| item)
+}
+
+fn find_recent_stremio_series_library_item(
+    items: &[StremioLibraryItem],
+    now: chrono::DateTime<Utc>,
+    max_age_secs: i64,
+) -> Option<StremioLibraryItem> {
+    items
+        .iter()
+        .filter(|item| is_series_library_item(item))
+        .filter_map(|item| {
+            let ts = parse_library_item_timestamp(item)?;
+            let age_secs = now.signed_duration_since(ts).num_seconds();
+            if (-60..=max_age_secs).contains(&age_secs) {
+                Some((ts, item.clone()))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(ts, _)| *ts)
+        .map(|(_, item)| item)
+}
+
+/// Re-runs Stremio context enrichment on the currently active media (e.g. immediately after signing in).
+pub async fn refresh_stremio_context_for_active_media(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+) {
+    let enrich_seq = state.bump_stremio_enrich_seq();
+    let composed = state.compose_playback_state().await;
+    let Some(media) = composed.media else {
+        return;
+    };
+    let youtube_id = state
+        .overlay
+        .read()
+        .ok()
+        .and_then(|ov| ov.active_youtube_id.clone())
+        .or_else(|| extract_youtube_id_from_url(&media.url));
+    enrich_loaded_media_with_seq(app, state, &media, youtube_id, true, enrich_seq).await;
 }
 
 async fn compute_hash_for_url(
@@ -888,6 +1436,32 @@ pub fn enumerate_tauri_monitors(app: &AppHandle) -> Vec<MonitorWorkArea> {
         .collect()
 }
 
+fn normalize_inspector_tab(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "speed" => Some("speed"),
+        "transform" => Some("transform"),
+        "color" => Some("color"),
+        "audio" => Some("audio"),
+        "sync" => Some("sync"),
+        "keys" => Some("keys"),
+        "episodes" => Some("episodes"),
+        _ => None,
+    }
+}
+
+/// Builds the initial WebView2 URL for the `inspector` window, encoding any valid tab so
+/// cold-start launches open directly on the requested tab before IPC events arrive.
+pub fn build_inspector_window_url(tab: Option<&str>, fallback_tab: &str) -> String {
+    let validated = match tab {
+        Some(explicit) => normalize_inspector_tab(explicit),
+        None => normalize_inspector_tab(fallback_tab),
+    };
+    match validated {
+        Some(t) => format!("index.html?window=inspector&tab={t}"),
+        None => "index.html?window=inspector".to_string(),
+    }
+}
+
 /// Positions and shows/hides the side-anchored `inspector` popover window next to `main`,
 /// lazily constructing the WebView2 window only on first `open == true`.
 pub fn sync_inspector_window(
@@ -896,12 +1470,17 @@ pub fn sync_inspector_window(
     open: bool,
     tab: Option<String>,
 ) -> Result<(), String> {
-    if let Ok(mut ov) = state.overlay.write() {
+    let effective_tab = if let Ok(mut ov) = state.overlay.write() {
         ov.inspector_open = open;
         if let Some(ref t) = tab {
-            ov.inspector_tab = t.clone();
+            ov.inspector_tab = normalize_inspector_tab(t)
+                .map(str::to_string)
+                .unwrap_or_else(|| t.clone());
         }
-    }
+        ov.inspector_tab.clone()
+    } else {
+        tab.clone().unwrap_or_else(|| "speed".to_string())
+    };
 
     if !open {
         if let Some(inspector) = app.get_webview_window("inspector") {
@@ -914,24 +1493,21 @@ pub fn sync_inspector_window(
         return Ok(());
     }
 
+    let inspector_url = build_inspector_window_url(tab.as_deref(), &effective_tab);
     let inspector = match app.get_webview_window("inspector") {
         Some(existing) => existing,
-        None => WebviewWindowBuilder::new(
-            app,
-            "inspector",
-            WebviewUrl::App("index.html?window=inspector".into()),
-        )
-        .title("FloatPlay Inspector")
-        .inner_size(340.0, 440.0)
-        .resizable(false)
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .shadow(false)
-        .visible(false)
-        .build()
-        .map_err(|e| format!("failed to build inspector window: {e}"))?,
+        None => WebviewWindowBuilder::new(app, "inspector", WebviewUrl::App(inspector_url.into()))
+            .title("FloatPlay Inspector")
+            .inner_size(340.0, 440.0)
+            .resizable(false)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .shadow(false)
+            .visible(false)
+            .build()
+            .map_err(|e| format!("failed to build inspector window: {e}"))?,
     };
 
     if let Some(main_win) = app.get_webview_window("main") {
@@ -1253,15 +1829,12 @@ impl PlayerControlBridge for HostRpcBridge {
 
     async fn close_media(&self) -> Result<(), LocalRpcError> {
         self.state.engine.close_media().await?;
-        if let Ok(mut ov) = self.state.overlay.write() {
-            ov.ab_loop = Default::default();
-            ov.active_youtube_id = None;
-            ov.stremio_context = None;
-            ov.active_binge_group = None;
-        }
+        clear_stremio_playback_state(&self.state, false);
         if let Ok(mut tracker) = self.state.segment_tracker.lock() {
             tracker.reset(Vec::new());
         }
+        emit_stremio_context(self.app.as_ref(), None);
+        emit_stremio_player_fallback(self.app.as_ref(), None);
         emit_state_and_rpc(self.app.as_ref(), &self.state).await;
         Ok(())
     }
@@ -1326,22 +1899,37 @@ pub fn spawn_engine_event_loop(app: AppHandle, state: Arc<AppState>) {
 }
 
 async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: EngineEvent) {
+    process_engine_event(Some(app), state, event).await;
+}
+
+/// Processes a [`MediaEngine`] event and emits updates to Tauri windows (if provided) and RPC clients.
+pub async fn process_engine_event(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    event: EngineEvent,
+) {
     match event {
         EngineEvent::TimePos {
             time_pos_sec,
             duration_sec,
         } => {
-            let _ = app.emit(
-                "floatplay://time-pos",
-                TimePosEventPayload {
-                    time_pos_sec,
-                    duration_sec,
-                },
-            );
+            if let Some(app_handle) = app {
+                let _ = app_handle.emit(
+                    "floatplay://time-pos",
+                    TimePosEventPayload {
+                        time_pos_sec,
+                        duration_sec,
+                    },
+                );
+            }
             state.broadcast_rpc(RpcEvent::TimePos {
                 time_pos_sec,
                 duration_sec,
             });
+
+            if time_pos_sec > 0.5 {
+                confirm_pending_addon_playback(app, state, true).await;
+            }
 
             // Enforce A-B loop.
             let ab_target = state.overlay.read().ok().and_then(|ov| {
@@ -1383,15 +1971,17 @@ async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: Engi
             if let Some(action) = skip_action {
                 let _ = state.engine.seek(action.seek_to_sec, false).await;
                 let expires_at_ms = Utc::now().timestamp_millis() + action.undo_window_ms as i64;
-                let _ = app.emit(
-                    "floatplay://skip-toast",
-                    SkipUndoToastPayload {
-                        segment: action.segment,
-                        from_sec: action.original_time_sec,
-                        to_sec: action.seek_to_sec,
-                        expires_at_ms,
-                    },
-                );
+                if let Some(app_handle) = app {
+                    let _ = app_handle.emit(
+                        "floatplay://skip-toast",
+                        SkipUndoToastPayload {
+                            segment: action.segment,
+                            from_sec: action.original_time_sec,
+                            to_sec: action.seek_to_sec,
+                            expires_at_ms,
+                        },
+                    );
+                }
             }
 
             // Periodically persist local resume timestamp (every ~5s delta).
@@ -1466,7 +2056,7 @@ async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: Engi
                 }
             }
             state.broadcast_rpc(RpcEvent::Paused { paused });
-            emit_state_and_rpc(Some(app), state).await;
+            emit_state_and_rpc(app, state).await;
         }
         EngineEvent::Speed {
             speed,
@@ -1479,11 +2069,17 @@ async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: Engi
                 silence_active: Some(st.silence_active),
                 hold_boost_active: Some(st.hold_boost_active),
             });
-            emit_state_and_rpc(Some(app), state).await;
+            emit_state_and_rpc(app, state).await;
         }
         EngineEvent::TracksChanged { tracks } => {
+            let has_av_track = tracks
+                .iter()
+                .any(|t| matches!(t.track_type, TrackType::Video | TrackType::Audio));
+            if has_av_track {
+                confirm_pending_addon_playback(app, state, false).await;
+            }
             state.broadcast_rpc(RpcEvent::TracksChanged { tracks });
-            emit_state_and_rpc(Some(app), state).await;
+            emit_state_and_rpc(app, state).await;
         }
         EngineEvent::ChaptersChanged { chapters } => {
             let dur = state.engine.state().await.duration_sec;
@@ -1506,7 +2102,7 @@ async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: Engi
             if let Some(segments) = updated_segments {
                 state.broadcast_rpc(RpcEvent::SkipSegments { segments });
             }
-            emit_state_and_rpc(Some(app), state).await;
+            emit_state_and_rpc(app, state).await;
         }
         EngineEvent::SilenceLog { .. } => {
             let transition = {
@@ -1532,14 +2128,43 @@ async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: Engi
                     silence_active: Some(tr.state.silence_active),
                     hold_boost_active: Some(tr.state.hold_boost_active),
                 });
-                emit_state_and_rpc(Some(app), state).await;
+                emit_state_and_rpc(app, state).await;
             }
         }
         EngineEvent::CropDetected { .. } => {
-            emit_state_and_rpc(Some(app), state).await;
+            emit_state_and_rpc(app, state).await;
         }
-        EngineEvent::Eof { .. } => {
-            emit_state_and_rpc(Some(app), state).await;
+        EngineEvent::Eof { reason_error } => {
+            if let Some(err) = reason_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let unconfirmed = state.overlay.write().ok().and_then(|mut ov| {
+                    let pending = ov.pending_addon_playback.take()?;
+                    if pending.confirmed_playing {
+                        None
+                    } else {
+                        Some(pending)
+                    }
+                });
+                if let Some(pending) = unconfirmed {
+                    handle_addon_playback_failure(
+                        app,
+                        state,
+                        &pending.imdb_id,
+                        pending.season,
+                        pending.episode,
+                        &pending.episode_title,
+                        &pending.stream,
+                        &pending.stream_key,
+                        StremioPlayerFallbackReason::PlaybackError,
+                        Some(err),
+                    )
+                    .await;
+                }
+            }
+            emit_state_and_rpc(app, state).await;
         }
         EngineEvent::Closed {
             last_time_pos_sec,
@@ -1575,13 +2200,61 @@ async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: Engi
                 last_time_pos_sec,
                 url,
             });
-            emit_state_and_rpc(Some(app), state).await;
+            emit_state_and_rpc(app, state).await;
         }
         EngineEvent::StateChanged { state: eng_state } => {
             let composed = state.merge_host_fields(eng_state);
-            let _ = app.emit("floatplay://state", &composed);
+            if let Some(app_handle) = app {
+                let _ = app_handle.emit("floatplay://state", &composed);
+            }
             state.broadcast_rpc(RpcEvent::State { state: composed });
         }
+    }
+}
+
+async fn confirm_pending_addon_playback(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    require_not_buffering: bool,
+) {
+    let pending_expected_url = state.overlay.read().ok().and_then(|ov| {
+        ov.pending_addon_playback
+            .as_ref()
+            .filter(|p| !p.confirmed_playing)
+            .map(|p| p.expected_url.clone())
+    });
+    let Some(expected_url) = pending_expected_url else {
+        return;
+    };
+
+    let snap = state.engine.state().await;
+    if require_not_buffering && snap.buffering {
+        return;
+    }
+    if !snap.media.as_ref().is_none_or(|m| m.url == expected_url) {
+        return;
+    }
+
+    let cleared_fallback = state
+        .overlay
+        .write()
+        .map(|mut ov| {
+            let confirmed = match ov.pending_addon_playback {
+                Some(ref mut pending) if pending.expected_url == expected_url => {
+                    pending.confirmed_playing = true;
+                    true
+                }
+                _ => false,
+            };
+            if confirmed {
+                ov.stremio_player_fallback.take().is_some()
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if cleared_fallback {
+        emit_stremio_player_fallback(app, None);
     }
 }
 
@@ -1790,7 +2463,8 @@ fn resolve_episode_thumbnail(
         .map(str::to_string)
 }
 
-/// Merges Cinemeta series metadata and Stremio local torrent files into [`StremioSeriesContextDto`].
+/// Builds [`StremioSeriesContextDto`] strictly from Stremio DB series metadata (`meta.videos`),
+/// optionally attaching `local_file_index` to matching DB episodes when `info_hash` is active.
 #[allow(clippy::too_many_arguments)]
 pub fn build_stremio_series_context(
     imdb_id: &str,
@@ -1802,107 +2476,82 @@ pub fn build_stremio_series_context(
     active_episode: Option<u32>,
     watched_video_id: Option<&str>,
     addon_streams_available: bool,
+    active_player: Option<StremioPlayerPreference>,
 ) -> Option<StremioSeriesContextDto> {
+    let series_meta = meta?;
+    if series_meta.videos.is_empty() {
+        return None;
+    }
+
     let mut episodes = Vec::new();
     let mut seasons_set = BTreeSet::new();
     let mut seen_episodes = BTreeSet::new();
-    let series_poster = meta.and_then(|m| m.poster.as_deref());
+    let series_poster = series_meta.poster.as_deref();
+    let normalized_hash = info_hash
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_string);
+    let has_active_hash = normalized_hash.is_some();
+    let has_explicit_se = active_season.is_some() || active_episode.is_some();
 
-    if let Some(series_meta) = meta {
-        for ep in &series_meta.videos {
-            if ep.episode == 0 && ep.season == 0 {
-                continue;
-            }
-            if !seen_episodes.insert((ep.season, ep.episode)) {
-                continue;
-            }
-            let local_file_index = torrent_files
+    for ep in &series_meta.videos {
+        if ep.episode == 0 && ep.season == 0 {
+            continue;
+        }
+        if !seen_episodes.insert((ep.season, ep.episode)) {
+            continue;
+        }
+
+        let local_file_index = if has_active_hash {
+            torrent_files
                 .iter()
                 .find(|f| f.season == Some(ep.season) && f.episode == Some(ep.episode))
-                .map(|f| f.index);
-            let is_current = (active_season == Some(ep.season)
-                && active_episode == Some(ep.episode))
-                || (active_file_index.is_some() && local_file_index == active_file_index);
-            let watched = watched_video_id == Some(ep.id.as_str());
-            let title = ep
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("Episode {}", ep.episode));
-            let thumbnail = resolve_episode_thumbnail(
-                imdb_id,
-                ep.season,
-                ep.episode,
-                ep.thumbnail.as_deref(),
-                series_poster,
-            );
+                .map(|f| f.index)
+        } else {
+            None
+        };
 
-            seasons_set.insert(ep.season);
-            episodes.push(StremioEpisodeItemDto {
-                id: if ep.id.trim().is_empty() {
-                    format!("{imdb_id}:{}:{}", ep.season, ep.episode)
-                } else {
-                    ep.id.clone()
-                },
-                season: ep.season,
-                episode: ep.episode,
-                title,
-                thumbnail,
-                released: ep.released.clone(),
-                local_file_index,
-                is_current,
-                watched,
-            });
-        }
-    }
+        let is_current = if has_explicit_se {
+            active_season == Some(ep.season) && active_episode == Some(ep.episode)
+        } else {
+            active_file_index.is_some() && local_file_index == active_file_index
+        };
 
-    // Always merge any local torrent episodes that were missing from Cinemeta metadata.
-    for f in torrent_files {
-        if let (Some(s), Some(e)) = (f.season, f.episode) {
-            if !seen_episodes.insert((s, e)) {
-                continue;
-            }
-            let id = format!("{imdb_id}:{s}:{e}");
-            let is_current = (active_season == Some(s) && active_episode == Some(e))
-                || active_file_index == Some(f.index);
-            let watched = watched_video_id == Some(id.as_str());
-            let thumbnail = resolve_episode_thumbnail(imdb_id, s, e, None, series_poster);
-            seasons_set.insert(s);
-            episodes.push(StremioEpisodeItemDto {
-                id,
-                season: s,
-                episode: e,
-                title: format!("Episode {e}"),
-                thumbnail,
-                released: None,
-                local_file_index: Some(f.index),
-                is_current,
-                watched,
-            });
-        }
-    }
+        let ep_id = if ep.id.trim().is_empty() {
+            format!("{imdb_id}:{}:{}", ep.season, ep.episode)
+        } else {
+            ep.id.clone()
+        };
+        let fallback_ep_id = format!("{imdb_id}:{}:{}", ep.season, ep.episode);
+        let watched = watched_video_id
+            .is_some_and(|vid| vid == ep_id.as_str() || vid == fallback_ep_id.as_str());
+        let title = ep
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Episode {}", ep.episode));
+        let thumbnail = resolve_episode_thumbnail(
+            imdb_id,
+            ep.season,
+            ep.episode,
+            ep.thumbnail.as_deref(),
+            series_poster,
+        );
 
-    // Ensure the currently playing episode is always represented in the list.
-    if let (Some(s), Some(e)) = (active_season, active_episode) {
-        if seen_episodes.insert((s, e)) {
-            let id = format!("{imdb_id}:{s}:{e}");
-            let watched = watched_video_id == Some(id.as_str());
-            let thumbnail = resolve_episode_thumbnail(imdb_id, s, e, None, series_poster);
-            seasons_set.insert(s);
-            episodes.push(StremioEpisodeItemDto {
-                id,
-                season: s,
-                episode: e,
-                title: format!("Episode {e}"),
-                thumbnail,
-                released: None,
-                local_file_index: active_file_index,
-                is_current: true,
-                watched,
-            });
-        }
+        seasons_set.insert(ep.season);
+        episodes.push(StremioEpisodeItemDto {
+            id: ep_id,
+            season: ep.season,
+            episode: ep.episode,
+            title,
+            thumbnail,
+            released: ep.released.clone(),
+            local_file_index,
+            is_current,
+            watched,
+        });
     }
 
     if episodes.is_empty() {
@@ -1910,28 +2559,1181 @@ pub fn build_stremio_series_context(
     }
 
     episodes.sort_by_key(|ep| (ep.season, ep.episode));
-    let series_title = meta
-        .map(|m| m.name.clone())
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| imdb_id.to_string());
+    let series_title = if series_meta.name.trim().is_empty() {
+        imdb_id.to_string()
+    } else {
+        series_meta.name.clone()
+    };
+    let active_binge_group = active_player.as_ref().and_then(|p| p.binge_group.clone());
 
     Some(StremioSeriesContextDto {
         imdb_id: imdb_id.to_string(),
         series_title,
-        active_info_hash: info_hash.map(str::to_string),
+        active_info_hash: normalized_hash,
         active_file_index,
         active_season,
         active_episode,
         seasons: seasons_set.into_iter().collect(),
         episodes,
         addon_streams_available,
-        active_binge_group: None,
+        active_binge_group,
+        active_player,
     })
+}
+
+/// Strictly selects the immediate next episode in ascending `(season, episode)` order,
+/// skipping Season 0 specials unless `ctx.active_season == Some(0)` and prioritizing
+/// `(ctx.active_season, ctx.active_episode)` before `ep.is_current`.
+pub fn find_next_stremio_episode(ctx: &StremioSeriesContextDto) -> Option<StremioEpisodeItemDto> {
+    if ctx.episodes.is_empty() {
+        return None;
+    }
+    let include_specials = ctx.active_season == Some(0);
+    let mut ordered: Vec<&StremioEpisodeItemDto> = ctx
+        .episodes
+        .iter()
+        .filter(|ep| include_specials || ep.season > 0)
+        .collect();
+    if ordered.is_empty() {
+        return None;
+    }
+    ordered.sort_by_key(|ep| (ep.season, ep.episode));
+
+    let current_idx = match (ctx.active_season, ctx.active_episode) {
+        (Some(s), Some(e)) => ordered
+            .iter()
+            .position(|ep| ep.season == s && ep.episode == e),
+        _ => ordered.iter().position(|ep| ep.is_current),
+    }?;
+
+    ordered.get(current_idx + 1).map(|ep| (*ep).clone())
+}
+
+pub fn emit_stremio_auth(app: Option<&AppHandle>, auth: &StremioAuthStateDto) {
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit("floatplay://stremio-auth", auth);
+    }
+}
+
+pub fn emit_stremio_addons(app: Option<&AppHandle>, addons: &[StremioUserAddonDto]) {
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit("floatplay://stremio-addons", addons);
+    }
 }
 
 pub fn emit_stremio_context(app: Option<&AppHandle>, ctx: Option<&StremioSeriesContextDto>) {
     if let Some(app_handle) = app {
         let _ = app_handle.emit("floatplay://stremio-context", ctx);
+    }
+}
+
+pub fn emit_stremio_player_fallback(
+    app: Option<&AppHandle>,
+    fallback: Option<&StremioPlayerFallbackDto>,
+) {
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit("floatplay://stremio-player-fallback", fallback);
+    }
+}
+
+pub fn normalize_stremio_addon_id(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let normalized = if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("stremio://") {
+        format!("https://{}", &trimmed[10..])
+    } else {
+        trimmed.to_string()
+    };
+    let without_manifest = if normalized.len() >= 14
+        && normalized[normalized.len() - 14..].eq_ignore_ascii_case("/manifest.json")
+    {
+        &normalized[..normalized.len() - 14]
+    } else {
+        normalized.as_str()
+    };
+    without_manifest.trim_end_matches('/').to_ascii_lowercase()
+}
+
+pub fn session_to_auth_dto(
+    session: Option<&StremioSession>,
+    custom_addons: &[String],
+    status_message: Option<String>,
+) -> StremioAuthStateDto {
+    match session {
+        Some(s) => StremioAuthStateDto {
+            connected: true,
+            email: Some(s.email.clone()),
+            sync_progress_enabled: s.sync_progress_enabled,
+            status_message,
+            custom_addons: custom_addons.to_vec(),
+        },
+        None => StremioAuthStateDto {
+            connected: false,
+            email: None,
+            sync_progress_enabled: true,
+            status_message,
+            custom_addons: custom_addons.to_vec(),
+        },
+    }
+}
+
+pub fn clear_stremio_playback_state(state: &Arc<AppState>, clear_account_addons: bool) {
+    state.bump_stremio_enrich_seq();
+    if clear_account_addons {
+        if let Ok(mut guard) = state.stremio_account_addons.write() {
+            guard.clear();
+        }
+    }
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.ab_loop = Default::default();
+        ov.active_youtube_id = None;
+        ov.last_error = None;
+        ov.stremio_context = None;
+        ov.active_player = None;
+        ov.active_binge_group = None;
+        ov.pending_addon_playback = None;
+        ov.stremio_player_fallback = None;
+        ov.last_episode_streams = None;
+        ov.failed_stream_keys.clear();
+        ov.failed_stream_target = None;
+    }
+}
+
+/// Internal bundle pairing a Stremio addon descriptor with its serialized UI DTO.
+#[derive(Debug, Clone)]
+pub struct ResolvedUserAddon {
+    pub descriptor: StremioAddonDescriptor,
+    pub dto: StremioUserAddonDto,
+}
+
+fn descriptor_to_user_addon_dto(
+    desc: &StremioAddonDescriptor,
+    source: StremioAddonSource,
+    enabled: bool,
+) -> StremioUserAddonDto {
+    let id = desc.canonical_id();
+    let description = desc
+        .manifest
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let logo = desc
+        .manifest
+        .logo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    StremioUserAddonDto {
+        id,
+        manifest_id: desc.manifest.id.clone(),
+        name: desc.display_name(),
+        description,
+        logo,
+        transport_url: desc.transport_url.clone(),
+        source,
+        enabled,
+        supports_series_streams: desc.supports_any_series_stream(),
+    }
+}
+
+fn fallback_custom_addon_descriptor(raw_url: &str) -> StremioAddonDescriptor {
+    let canonical = normalize_stremio_addon_id(raw_url);
+    let host = url::Url::parse(raw_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| canonical.clone());
+    StremioAddonDescriptor {
+        transport_url: raw_url.trim().to_string(),
+        transport_name: Some(host.clone()),
+        manifest: StremioAddonManifest {
+            id: canonical,
+            name: host,
+            description: Some("Custom Stremio addon".to_string()),
+            resources: vec![StremioAddonResource::Name("stream".to_string())],
+            types: vec!["series".to_string()],
+            ..Default::default()
+        },
+    }
+}
+
+/// Resolves merged Account + Custom addons annotated with persisted `enabled` flags.
+/// Returns an empty list when no Stremio account is connected.
+pub async fn resolve_user_addons(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    refresh: bool,
+) -> Result<Vec<ResolvedUserAddon>, String> {
+    let (auth_key, custom_urls, disabled_ids) = {
+        let store = state.profile_store.lock().await;
+        let disabled: HashSet<String> = store
+            .disabled_stremio_addons()
+            .iter()
+            .map(|id| normalize_stremio_addon_id(id))
+            .collect();
+        (
+            store.stremio_session().map(|s| s.auth_key.clone()),
+            store.custom_stremio_addons().to_vec(),
+            disabled,
+        )
+    };
+
+    let Some(auth_key) = auth_key else {
+        if let Ok(mut guard) = state.stremio_account_addons.write() {
+            guard.clear();
+        }
+        return Ok(Vec::new());
+    };
+
+    let cached_account = state
+        .stremio_account_addons
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let mut account_addons = cached_account;
+    let mut refreshed_account = false;
+    if refresh || account_addons.is_empty() {
+        match state.stremio_api.get_addon_collection(&auth_key).await {
+            Ok(list) => {
+                if let Ok(mut guard) = state.stremio_account_addons.write() {
+                    *guard = list.clone();
+                }
+                account_addons = list;
+                refreshed_account = true;
+            }
+            Err(err) => {
+                if refresh || (account_addons.is_empty() && custom_urls.is_empty()) {
+                    return Err(err.to_string());
+                }
+                debug!(error = %err, "failed to refresh Stremio account addons; using fallback");
+            }
+        }
+    }
+
+    let mut seen_ids = HashSet::new();
+    let mut resolved = Vec::new();
+
+    for desc in account_addons {
+        let id = desc.canonical_id();
+        if id.is_empty() || !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        let enabled = !disabled_ids.contains(&id);
+        let dto = descriptor_to_user_addon_dto(&desc, StremioAddonSource::Account, enabled);
+        resolved.push(ResolvedUserAddon {
+            descriptor: desc,
+            dto,
+        });
+    }
+
+    if !custom_urls.is_empty() {
+        let cached_custom = state
+            .stremio_custom_addons
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut to_fetch = Vec::new();
+        let mut custom_descriptors: HashMap<String, StremioAddonDescriptor> = HashMap::new();
+
+        for url in &custom_urls {
+            let id = normalize_stremio_addon_id(url);
+            if id.is_empty() || seen_ids.contains(&id) {
+                continue;
+            }
+            if !refresh {
+                if let Some(desc) = cached_custom.get(&id) {
+                    custom_descriptors.insert(id, desc.clone());
+                    continue;
+                }
+            }
+            to_fetch.push((id, url.clone()));
+        }
+
+        if !to_fetch.is_empty() {
+            let mut handles = Vec::with_capacity(to_fetch.len());
+            for (id, url) in to_fetch {
+                let api = state.stremio_api.clone();
+                handles.push(tokio::spawn(async move {
+                    let res = api.fetch_addon_descriptor(&url).await;
+                    (id, url, res)
+                }));
+            }
+
+            let mut newly_cached = Vec::new();
+            for handle in handles {
+                if let Ok((id, url, res)) = handle.await {
+                    match res {
+                        Ok(desc) => {
+                            let canonical = desc.canonical_id();
+                            newly_cached.push((canonical.clone(), desc.clone()));
+                            custom_descriptors.insert(id, desc);
+                        }
+                        Err(err) => {
+                            debug!(url = %url, error = %err, "failed to fetch custom Stremio addon manifest");
+                            custom_descriptors.insert(id, fallback_custom_addon_descriptor(&url));
+                        }
+                    }
+                }
+            }
+
+            if !newly_cached.is_empty() {
+                if let Ok(mut guard) = state.stremio_custom_addons.write() {
+                    for (k, v) in newly_cached {
+                        guard.insert(k, v);
+                    }
+                }
+            }
+        }
+
+        for url in &custom_urls {
+            let id = normalize_stremio_addon_id(url);
+            if id.is_empty() || !seen_ids.insert(id.clone()) {
+                continue;
+            }
+            let desc = custom_descriptors
+                .remove(&id)
+                .unwrap_or_else(|| fallback_custom_addon_descriptor(url));
+            let enabled = !disabled_ids.contains(&id);
+            let dto = descriptor_to_user_addon_dto(&desc, StremioAddonSource::Custom, enabled);
+            resolved.push(ResolvedUserAddon {
+                descriptor: desc,
+                dto,
+            });
+        }
+    }
+
+    if refreshed_account && app.is_some() {
+        let dtos: Vec<StremioUserAddonDto> = resolved.iter().map(|r| r.dto.clone()).collect();
+        emit_stremio_addons(app, &dtos);
+    }
+
+    Ok(resolved)
+}
+
+/// Non-blocking startup / post-login warmup that populates `stremio_account_addons`
+/// and notifies connected UI windows.
+pub async fn warmup_stremio_addons(app: Option<&AppHandle>, state: &Arc<AppState>) {
+    match resolve_user_addons(app, state, false).await {
+        Ok(resolved) => {
+            let dtos: Vec<StremioUserAddonDto> = resolved.iter().map(|r| r.dto.clone()).collect();
+            emit_stremio_addons(app, &dtos);
+            let has_stream_addon = dtos.iter().any(|a| a.enabled && a.supports_series_streams);
+            let updated_ctx = state.overlay.write().ok().and_then(|mut ov| {
+                let ctx = ov.stremio_context.as_mut()?;
+                ctx.addon_streams_available = has_stream_addon;
+                Some(ctx.clone())
+            });
+            if let Some(ctx) = updated_ctx {
+                emit_stremio_context(app, Some(&ctx));
+            }
+        }
+        Err(err) => {
+            debug!(error = %err, "Stremio addon warmup failed");
+        }
+    }
+}
+
+/// Queries enabled user addons (or explicit `addon_ids` subset) for a specific episode
+/// and caches results in `ov.last_episode_streams`.
+pub async fn fetch_episode_streams_internal(
+    state: &Arc<AppState>,
+    imdb_id: &str,
+    season: u32,
+    episode: u32,
+    addon_ids: Option<&[String]>,
+) -> Result<StremioEpisodeStreamsResponseDto, String> {
+    let is_signed_in = {
+        let store = state.profile_store.lock().await;
+        store.stremio_session().is_some()
+    };
+    if !is_signed_in {
+        return Err("Sign in to your Stremio account in Sync to load episode streams.".to_string());
+    }
+
+    let resolved = resolve_user_addons(None, state, false).await?;
+    let requested_set: Option<HashSet<String>> = addon_ids.and_then(|ids| {
+        let normalized: HashSet<String> = ids
+            .iter()
+            .map(|id| normalize_stremio_addon_id(id))
+            .filter(|id| !id.is_empty())
+            .collect();
+        if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        }
+    });
+
+    let target_addons: Vec<StremioAddonDescriptor> = resolved
+        .into_iter()
+        .filter(|item| match &requested_set {
+            Some(req) => req.contains(&item.dto.id),
+            None => item.dto.enabled,
+        })
+        .map(|item| item.descriptor)
+        .collect();
+
+    if target_addons.is_empty() {
+        if let Ok(mut ov) = state.overlay.write() {
+            ov.last_episode_streams = Some(((imdb_id.to_string(), season, episode), Vec::new()));
+        }
+        return Ok(StremioEpisodeStreamsResponseDto {
+            imdb_id: imdb_id.to_string(),
+            season,
+            episode,
+            streams: Vec::new(),
+            queried_addons: 0,
+            errors: Vec::new(),
+        });
+    }
+
+    let report = state
+        .stremio_api
+        .fetch_episode_streams_with_report(&target_addons, imdb_id, season, episode)
+        .await;
+
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.last_episode_streams = Some((
+            (imdb_id.to_string(), season, episode),
+            report.streams.clone(),
+        ));
+    }
+
+    Ok(StremioEpisodeStreamsResponseDto {
+        imdb_id: imdb_id.to_string(),
+        season,
+        episode,
+        streams: report.streams,
+        queried_addons: report.queried_addons,
+        errors: report.errors,
+    })
+}
+
+/// Auto-picks the highest-priority stream when no addon player is locked yet:
+/// preferred `binge_group` -> direct HTTP URL -> torrent `info_hash` -> first stream.
+pub fn pick_best_stremio_addon_stream(
+    streams: &[StremioAddonStream],
+    preferred_binge_group: Option<&str>,
+) -> Option<StremioAddonStream> {
+    if streams.is_empty() {
+        return None;
+    }
+    if let Some(bg) = preferred_binge_group
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(matched) = streams
+            .iter()
+            .find(|s| s.binge_group.as_deref().map(str::trim) == Some(bg))
+        {
+            return Some(matched.clone());
+        }
+    }
+    if let Some(direct) = streams.iter().find(|s| {
+        s.url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|u| !u.is_empty())
+    }) {
+        return Some(direct.clone());
+    }
+    streams
+        .iter()
+        .find(|s| {
+            s.info_hash
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|h| !h.is_empty())
+        })
+        .cloned()
+        .or_else(|| streams.first().cloned())
+}
+
+fn effective_stream_key(stream: &StremioAddonStream) -> String {
+    let trimmed = stream.stream_key.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else {
+        compute_stream_key(stream)
+    }
+}
+
+fn is_stream_failed(stream: &StremioAddonStream, failed_keys: &[String]) -> bool {
+    if failed_keys.is_empty() {
+        return false;
+    }
+    let eff = effective_stream_key(stream);
+    let computed = compute_stream_key(stream);
+    failed_keys.iter().any(|fk| fk == &eff || fk == &computed)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn build_stremio_fallback_dto(
+    state: &Arc<AppState>,
+    imdb_id: &str,
+    season: u32,
+    episode: u32,
+    episode_title: &str,
+    reason_kind: StremioPlayerFallbackReason,
+    failed_addon_id: Option<&str>,
+    failed_addon_name: Option<&str>,
+    failed_player_label: Option<&str>,
+    candidate_streams: Option<Vec<StremioAddonStream>>,
+    failed_keys: &[String],
+    error_detail: Option<&str>,
+) -> StremioPlayerFallbackDto {
+    let has_disabled_addons = match resolve_user_addons(None, state, false).await {
+        Ok(list) => list
+            .iter()
+            .any(|a| a.dto.supports_series_streams && !a.dto.enabled),
+        Err(_) => false,
+    };
+
+    let raw_streams = if let Some(streams) = candidate_streams {
+        streams
+    } else {
+        let cached = state.overlay.read().ok().and_then(|ov| {
+            let ((c_id, c_s, c_e), ref list) = ov.last_episode_streams.as_ref()?;
+            if c_id.eq_ignore_ascii_case(imdb_id) && *c_s == season && *c_e == episode {
+                Some(list.clone())
+            } else {
+                None
+            }
+        });
+        match cached {
+            Some(list) => list,
+            None => fetch_episode_streams_internal(state, imdb_id, season, episode, None)
+                .await
+                .map(|r| r.streams)
+                .unwrap_or_default(),
+        }
+    };
+
+    let remaining: Vec<StremioAddonStream> = raw_streams
+        .into_iter()
+        .filter(|s| !is_stream_failed(s, failed_keys))
+        .collect();
+
+    let norm_failed_addon = failed_addon_id
+        .map(normalize_stremio_addon_id)
+        .filter(|s| !s.is_empty());
+
+    let (same_addon_streams, other_addon_streams): (Vec<_>, Vec<_>) =
+        if let Some(ref target_addon) = norm_failed_addon {
+            remaining
+                .into_iter()
+                .partition(|s| normalize_stremio_addon_id(&s.addon_id) == *target_addon)
+        } else {
+            (Vec::new(), remaining)
+        };
+
+    let effective_reason = if reason_kind == StremioPlayerFallbackReason::PathNotFound
+        && same_addon_streams.is_empty()
+        && other_addon_streams.is_empty()
+    {
+        StremioPlayerFallbackReason::NoStreamsFound
+    } else {
+        reason_kind
+    };
+
+    let addon_label = failed_addon_name.unwrap_or("addon");
+    let player_label = failed_player_label.unwrap_or(addon_label);
+    let message = match effective_reason {
+        StremioPlayerFallbackReason::AddonDisabled => format!(
+            "{addon_label} is currently disabled for S{season:02}E{episode:02}. Re-enable {addon_label} or choose a player from another addon."
+        ),
+        StremioPlayerFallbackReason::StreamLaunchFailed
+        | StremioPlayerFallbackReason::PlaybackError => {
+            let detail = error_detail
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            let guidance = if !same_addon_streams.is_empty() {
+                format!("Try another player from {addon_label} or switch addons.")
+            } else if !other_addon_streams.is_empty() {
+                "Switch to a different addon.".to_string()
+            } else {
+                "Enable more addons or choose another source.".to_string()
+            };
+            format!("\"{player_label}\" from {addon_label} failed to play{detail}. {guidance}")
+        }
+        StremioPlayerFallbackReason::PathNotFound => {
+            if !same_addon_streams.is_empty() {
+                format!(
+                    "\"{player_label}\" from {addon_label} isn't available for S{season:02}E{episode:02}. Try another player from {addon_label} or switch addons."
+                )
+            } else if !other_addon_streams.is_empty() {
+                format!(
+                    "{addon_label} has no matching player for S{season:02}E{episode:02}. Switch to a different addon."
+                )
+            } else {
+                format!("No streams found from enabled addons for S{season:02}E{episode:02}.")
+            }
+        }
+        StremioPlayerFallbackReason::NoStreamsFound => {
+            format!("No streams found from enabled addons for S{season:02}E{episode:02}.")
+        }
+    };
+
+    StremioPlayerFallbackDto {
+        imdb_id: imdb_id.to_string(),
+        season,
+        episode,
+        episode_title: episode_title.to_string(),
+        reason_kind: effective_reason,
+        message,
+        failed_addon_id: failed_addon_id.map(str::to_string),
+        failed_addon_name: failed_addon_name.map(str::to_string),
+        failed_player_label: failed_player_label.map(str::to_string),
+        same_addon_streams,
+        other_addon_streams,
+        has_disabled_addons,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_addon_playback_failure(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    imdb_id: &str,
+    season: u32,
+    episode: u32,
+    episode_title: &str,
+    stream: &StremioAddonStream,
+    stream_key: &str,
+    reason_kind: StremioPlayerFallbackReason,
+    error_detail: Option<&str>,
+) -> StremioPlayerFallbackDto {
+    let failed_keys = if let Ok(mut ov) = state.overlay.write() {
+        let target = (imdb_id.to_ascii_lowercase(), season, episode);
+        if ov.failed_stream_target.as_ref() != Some(&target) {
+            ov.failed_stream_keys.clear();
+            ov.failed_stream_target = Some(target);
+        }
+        if !stream_key.trim().is_empty() && !ov.failed_stream_keys.iter().any(|k| k == stream_key) {
+            ov.failed_stream_keys.push(stream_key.to_string());
+        }
+        ov.last_error = None;
+        ov.failed_stream_keys.clone()
+    } else {
+        vec![stream_key.to_string()]
+    };
+
+    let player_label = stream
+        .name
+        .clone()
+        .or_else(|| stream.player_signature.clone())
+        .unwrap_or_else(|| stream.addon_name.clone());
+
+    let fallback = build_stremio_fallback_dto(
+        state,
+        imdb_id,
+        season,
+        episode,
+        episode_title,
+        reason_kind,
+        Some(&stream.addon_id),
+        Some(&stream.addon_name),
+        Some(&player_label),
+        None,
+        &failed_keys,
+        error_detail,
+    )
+    .await;
+
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.stremio_player_fallback = Some(fallback.clone());
+    }
+    emit_stremio_player_fallback(app, Some(&fallback));
+    emit_state_and_rpc(app, state).await;
+    fallback
+}
+
+fn resolve_episode_title_for_fallback(
+    state: &Arc<AppState>,
+    imdb_id: &str,
+    season: u32,
+    episode: u32,
+    full_title: &str,
+) -> String {
+    if let Ok(ov) = state.overlay.read() {
+        if let Some(ref ctx) = ov.stremio_context {
+            if ctx.imdb_id.eq_ignore_ascii_case(imdb_id) {
+                if let Some(ep) = ctx
+                    .episodes
+                    .iter()
+                    .find(|ep| ep.season == season && ep.episode == episode)
+                {
+                    return ep.title.clone();
+                }
+            }
+        }
+    }
+    full_title
+        .rsplit(" — ")
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("Episode {episode}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn play_stremio_local_episode_internal(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    info_hash: String,
+    file_index: u32,
+    title: String,
+    imdb_id: String,
+    season: u32,
+    episode: u32,
+) -> Result<PlaybackState, String> {
+    let hash = info_hash.trim();
+    if hash.is_empty() {
+        return Err("infoHash must not be empty".to_string());
+    }
+    let url = format!("{}/{hash}/{file_index}", state.stremio_local.base_url());
+    let payload = OpenMediaPayload {
+        url,
+        title: Some(title),
+        imdb_id: Some(imdb_id),
+        season: Some(season),
+        episode: Some(episode),
+        source_origin: Some("stremio-local".to_string()),
+        ..Default::default()
+    };
+    open_media_unified(app, state, payload, false, false, None, Vec::new()).await
+}
+
+pub async fn play_stremio_addon_stream_internal(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    mut stream: StremioAddonStreamDto,
+    imdb_id: String,
+    season: u32,
+    episode: u32,
+    title: String,
+) -> Result<PlaybackState, String> {
+    let norm_addon_id = normalize_stremio_addon_id(&stream.addon_id);
+    if !norm_addon_id.is_empty() {
+        stream.addon_id = norm_addon_id;
+    }
+    if stream.player_signature.is_none() {
+        stream.player_signature =
+            compute_player_signature(stream.name.as_deref(), stream.title.as_deref());
+    }
+    let stream_key = effective_stream_key(&stream);
+    if stream.stream_key.trim().is_empty() {
+        stream.stream_key = stream_key.clone();
+    }
+
+    let pref = StremioPlayerPreference::from_stream(&stream);
+    let episode_title =
+        resolve_episode_title_for_fallback(state, &imdb_id, season, episode, &title);
+
+    if let Ok(mut ov) = state.overlay.write() {
+        let target = (imdb_id.to_ascii_lowercase(), season, episode);
+        if ov.failed_stream_target.as_ref() != Some(&target) {
+            ov.failed_stream_keys.clear();
+            ov.failed_stream_target = Some(target);
+        }
+        ov.active_player = Some(pref.clone());
+        ov.active_binge_group = pref.binge_group.clone();
+        if let Some(ref mut ctx) = ov.stremio_context {
+            if ctx.imdb_id.eq_ignore_ascii_case(&imdb_id) {
+                ctx.active_player = Some(pref.clone());
+                ctx.active_binge_group = pref.binge_group.clone();
+            }
+        }
+    }
+
+    let url = if let Some(direct_url) = stream.url.clone().filter(|u| !u.trim().is_empty()) {
+        direct_url
+    } else if let Some(hash) = stream.info_hash.clone().filter(|h| !h.trim().is_empty()) {
+        match state
+            .stremio_local
+            .ensure_torrent_stream_with_options(
+                &hash,
+                stream.file_idx,
+                &stream.sources,
+                Some(season),
+                Some(episode),
+            )
+            .await
+        {
+            Ok(resolved_url) => resolved_url,
+            Err(err) => {
+                let err_msg = err.to_string();
+                if let Ok(mut ov) = state.overlay.write() {
+                    ov.pending_addon_playback = None;
+                }
+                handle_addon_playback_failure(
+                    app,
+                    state,
+                    &imdb_id,
+                    season,
+                    episode,
+                    &episode_title,
+                    &stream,
+                    &stream_key,
+                    StremioPlayerFallbackReason::StreamLaunchFailed,
+                    Some(&err_msg),
+                )
+                .await;
+                return Err(err_msg);
+            }
+        }
+    } else {
+        return Err("Selected stream has neither a URL nor an infoHash".to_string());
+    };
+
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.pending_addon_playback = Some(PendingAddonPlayback {
+            imdb_id: imdb_id.clone(),
+            season,
+            episode,
+            episode_title: episode_title.clone(),
+            stream: stream.clone(),
+            stream_key: stream_key.clone(),
+            expected_url: url.clone(),
+            confirmed_playing: false,
+        });
+    }
+
+    let payload = OpenMediaPayload {
+        url,
+        title: Some(title),
+        headers: stream.proxy_headers.clone(),
+        imdb_id: Some(imdb_id.clone()),
+        season: Some(season),
+        episode: Some(episode),
+        source_origin: Some("stremio-addon".to_string()),
+        ..Default::default()
+    };
+
+    match open_media_unified(app, state, payload, false, false, None, Vec::new()).await {
+        Ok(playback_state) => Ok(playback_state),
+        Err(err_msg) => {
+            if let Ok(mut ov) = state.overlay.write() {
+                ov.pending_addon_playback = None;
+            }
+            handle_addon_playback_failure(
+                app,
+                state,
+                &imdb_id,
+                season,
+                episode,
+                &episode_title,
+                &stream,
+                &stream_key,
+                StremioPlayerFallbackReason::StreamLaunchFailed,
+                Some(&err_msg),
+            )
+            .await;
+            Err(err_msg)
+        }
+    }
+}
+
+pub async fn play_next_stremio_episode_internal(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+) -> Result<NextStremioEpisodeResultDto, String> {
+    let is_signed_in = {
+        let store = state.profile_store.lock().await;
+        store.stremio_session().is_some()
+    };
+    if !is_signed_in {
+        return Ok(NextStremioEpisodeResultDto {
+            switched: false,
+            next_episode: None,
+            fallback: None,
+            message: Some(
+                "Sign in to Stremio with an active series to play the next episode.".to_string(),
+            ),
+        });
+    }
+
+    let (ctx, locked_player) = match state.overlay.read() {
+        Ok(ov) => (
+            ov.stremio_context.clone(),
+            ov.active_player.clone().or_else(|| {
+                ov.stremio_context
+                    .as_ref()
+                    .and_then(|c| c.active_player.clone())
+            }),
+        ),
+        Err(_) => return Err("overlay state lock poisoned".to_string()),
+    };
+
+    let Some(ctx) = ctx else {
+        return Ok(NextStremioEpisodeResultDto {
+            switched: false,
+            next_episode: None,
+            fallback: None,
+            message: Some("No active Stremio series context.".to_string()),
+        });
+    };
+
+    let Some(next_ep) = find_next_stremio_episode(&ctx) else {
+        return Ok(NextStremioEpisodeResultDto {
+            switched: false,
+            next_episode: None,
+            fallback: None,
+            message: Some("No next episode available in series.".to_string()),
+        });
+    };
+
+    let ep_title = format!(
+        "{} · S{:02}E{:02} — {}",
+        ctx.series_title, next_ep.season, next_ep.episode, next_ep.title
+    );
+
+    let failed_keys = if let Ok(mut ov) = state.overlay.write() {
+        let target = (
+            ctx.imdb_id.to_ascii_lowercase(),
+            next_ep.season,
+            next_ep.episode,
+        );
+        if ov.failed_stream_target.as_ref() != Some(&target) {
+            ov.failed_stream_keys.clear();
+            ov.failed_stream_target = Some(target);
+        }
+        ov.failed_stream_keys.clone()
+    } else {
+        Vec::new()
+    };
+
+    if let Some(pref) = locked_player {
+        let user_addons = resolve_user_addons(app, state, false).await?;
+        let locked_norm_id = normalize_stremio_addon_id(&pref.addon_id);
+        let locked_enabled = user_addons
+            .iter()
+            .find(|a| a.dto.id == locked_norm_id)
+            .is_some_and(|a| a.dto.enabled);
+        let failed_player_label = pref
+            .stream_name
+            .clone()
+            .or_else(|| pref.player_signature.clone())
+            .unwrap_or_else(|| pref.addon_name.clone());
+
+        let streams_resp = fetch_episode_streams_internal(
+            state,
+            &ctx.imdb_id,
+            next_ep.season,
+            next_ep.episode,
+            None,
+        )
+        .await?;
+
+        if !locked_enabled {
+            let fallback = build_stremio_fallback_dto(
+                state,
+                &ctx.imdb_id,
+                next_ep.season,
+                next_ep.episode,
+                &next_ep.title,
+                StremioPlayerFallbackReason::AddonDisabled,
+                Some(&pref.addon_id),
+                Some(&pref.addon_name),
+                Some(&failed_player_label),
+                Some(streams_resp.streams),
+                &failed_keys,
+                None,
+            )
+            .await;
+            if let Ok(mut ov) = state.overlay.write() {
+                ov.stremio_player_fallback = Some(fallback.clone());
+            }
+            emit_stremio_player_fallback(app, Some(&fallback));
+            let msg = fallback.message.clone();
+            return Ok(NextStremioEpisodeResultDto {
+                switched: false,
+                next_episode: Some(next_ep),
+                fallback: Some(fallback),
+                message: Some(msg),
+            });
+        }
+
+        if let Some(matched) = match_stream_for_player_path(
+            &streams_resp.streams,
+            &pref,
+            ctx.active_info_hash.as_deref(),
+            &failed_keys,
+        ) {
+            match play_stremio_addon_stream_internal(
+                app,
+                state,
+                matched,
+                ctx.imdb_id.clone(),
+                next_ep.season,
+                next_ep.episode,
+                ep_title,
+            )
+            .await
+            {
+                Ok(_) => {
+                    return Ok(NextStremioEpisodeResultDto {
+                        switched: true,
+                        next_episode: Some(next_ep),
+                        fallback: None,
+                        message: None,
+                    });
+                }
+                Err(err_msg) => {
+                    let fb = state
+                        .overlay
+                        .read()
+                        .ok()
+                        .and_then(|ov| ov.stremio_player_fallback.clone());
+                    return Ok(NextStremioEpisodeResultDto {
+                        switched: false,
+                        next_episode: Some(next_ep),
+                        fallback: fb,
+                        message: Some(err_msg),
+                    });
+                }
+            }
+        }
+
+        let fallback = build_stremio_fallback_dto(
+            state,
+            &ctx.imdb_id,
+            next_ep.season,
+            next_ep.episode,
+            &next_ep.title,
+            StremioPlayerFallbackReason::PathNotFound,
+            Some(&pref.addon_id),
+            Some(&pref.addon_name),
+            Some(&failed_player_label),
+            Some(streams_resp.streams),
+            &failed_keys,
+            None,
+        )
+        .await;
+        if let Ok(mut ov) = state.overlay.write() {
+            ov.stremio_player_fallback = Some(fallback.clone());
+        }
+        emit_stremio_player_fallback(app, Some(&fallback));
+        let msg = fallback.message.clone();
+        return Ok(NextStremioEpisodeResultDto {
+            switched: false,
+            next_episode: Some(next_ep),
+            fallback: Some(fallback),
+            message: Some(msg),
+        });
+    }
+
+    // No locked player yet: use instant local torrent file if available,
+    // otherwise auto-pick best stream from enabled addons and lock onto its player path.
+    if let (Some(file_idx), Some(ref hash)) = (next_ep.local_file_index, &ctx.active_info_hash) {
+        match play_stremio_local_episode_internal(
+            app,
+            state,
+            hash.clone(),
+            file_idx,
+            ep_title,
+            ctx.imdb_id.clone(),
+            next_ep.season,
+            next_ep.episode,
+        )
+        .await
+        {
+            Ok(_) => {
+                return Ok(NextStremioEpisodeResultDto {
+                    switched: true,
+                    next_episode: Some(next_ep),
+                    fallback: None,
+                    message: None,
+                });
+            }
+            Err(err_msg) => {
+                return Ok(NextStremioEpisodeResultDto {
+                    switched: false,
+                    next_episode: Some(next_ep),
+                    fallback: None,
+                    message: Some(err_msg),
+                });
+            }
+        }
+    }
+
+    let streams_resp =
+        fetch_episode_streams_internal(state, &ctx.imdb_id, next_ep.season, next_ep.episode, None)
+            .await?;
+    let available: Vec<StremioAddonStream> = streams_resp
+        .streams
+        .into_iter()
+        .filter(|s| !is_stream_failed(s, &failed_keys))
+        .collect();
+
+    let Some(best) = pick_best_stremio_addon_stream(&available, ctx.active_binge_group.as_deref())
+    else {
+        let fallback = build_stremio_fallback_dto(
+            state,
+            &ctx.imdb_id,
+            next_ep.season,
+            next_ep.episode,
+            &next_ep.title,
+            StremioPlayerFallbackReason::NoStreamsFound,
+            None,
+            None,
+            None,
+            Some(Vec::new()),
+            &failed_keys,
+            None,
+        )
+        .await;
+        if let Ok(mut ov) = state.overlay.write() {
+            ov.stremio_player_fallback = Some(fallback.clone());
+        }
+        emit_stremio_player_fallback(app, Some(&fallback));
+        let msg = fallback.message.clone();
+        return Ok(NextStremioEpisodeResultDto {
+            switched: false,
+            next_episode: Some(next_ep),
+            fallback: Some(fallback),
+            message: Some(msg),
+        });
+    };
+
+    match play_stremio_addon_stream_internal(
+        app,
+        state,
+        best,
+        ctx.imdb_id.clone(),
+        next_ep.season,
+        next_ep.episode,
+        ep_title,
+    )
+    .await
+    {
+        Ok(_) => Ok(NextStremioEpisodeResultDto {
+            switched: true,
+            next_episode: Some(next_ep),
+            fallback: None,
+            message: None,
+        }),
+        Err(err_msg) => {
+            let fb = state
+                .overlay
+                .read()
+                .ok()
+                .and_then(|ov| ov.stremio_player_fallback.clone());
+            Ok(NextStremioEpisodeResultDto {
+                switched: false,
+                next_episode: Some(next_ep),
+                fallback: fb,
+                message: Some(err_msg),
+            })
+        }
     }
 }
 

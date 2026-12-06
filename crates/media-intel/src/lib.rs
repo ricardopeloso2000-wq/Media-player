@@ -27,16 +27,18 @@ pub use silence_skipper::{
     SpeedTransition, DEFAULT_HOLD_BOOST_MULTIPLIER, DEFAULT_SPEECH_RETURN_GUARD,
 };
 pub use stremio::{
-    extract_imdb_id, is_hls_media_playlist, parse_release_info, parse_stremio_local_url,
-    parse_stremio_m3u, parse_stremio_m3u_payloads, CinemetaClient, CinemetaEpisode,
-    CinemetaMediaType, CinemetaMeta, CinemetaSeriesMeta, CinemetaVideo, ReleaseInfo,
-    StremioPlaylistItem, CINEMETA_BASE_URL, STREMIO_STREAM_PORT,
+    extract_imdb_id, extract_stream_url_hints, is_hls_media_playlist, parse_release_info,
+    parse_stremio_local_url, parse_stremio_m3u, parse_stremio_m3u_payloads, parse_stremio_video_id,
+    CinemetaClient, CinemetaEpisode, CinemetaMediaType, CinemetaMeta, CinemetaSeriesMeta,
+    CinemetaVideo, ReleaseInfo, StreamUrlHints, StremioPlaylistItem, CINEMETA_BASE_URL,
+    STREMIO_STREAM_PORT,
 };
 pub use stremio_api::{
+    compute_player_signature, compute_stream_key, match_stream_for_player_path,
     StremioAddonDescriptor, StremioAddonManifest, StremioAddonQueryReport, StremioAddonResource,
     StremioAddonStream, StremioApiClient, StremioLibraryItem, StremioLibraryItemState,
-    StremioLocalServerClient, StremioSession, StremioTorrentFile, StremioTorrentStats,
-    STREMIO_API_BASE_URL, STREMIO_LOCAL_BASE_URL,
+    StremioLocalServerClient, StremioPlayerPreference, StremioSession, StremioTorrentFile,
+    StremioTorrentStats, STREMIO_API_BASE_URL, STREMIO_LOCAL_BASE_URL,
 };
 pub use subtitles::{
     compute_opensubtitles_hash, compute_opensubtitles_hash_file,

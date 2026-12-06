@@ -17,13 +17,22 @@ import {
 } from '../src/lib/inspector.ts';
 import {
   FloatPlayDesktopBridge,
+  computeStremioPlayerSignature,
   createDemoGames,
   createDemoPlaybackState,
+  createStremioPlayerPreference,
+  detectInitialInspectorTab,
+  detectInitialWindowLabel,
   findNextStremioEpisode,
+  matchStremioPlayerPath,
   pickBestStremioAddonStream,
+  type NextStremioEpisodeResult,
   type StremioAddonStream,
   type StremioAuthState,
+  type StremioEpisodeStreamsResponse,
+  type StremioPlayerFallback,
   type StremioSeriesContext,
+  type StremioUserAddon,
   type TauriApiAdapter,
 } from '../src/lib/ipc.ts';
 
@@ -143,6 +152,7 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     assert.equal(shouldKeepHudVisible({ ...base, paused: true, menuOpen: true }), true);
     assert.equal(shouldKeepHudVisible({ ...base, hasApprovalToast: true }), true);
     assert.equal(shouldKeepHudVisible({ ...base, hasUndoToast: true }), true);
+    assert.equal(shouldKeepHudVisible({ ...base, hasPlayerFallbackToast: true }), true);
     assert.equal(shouldKeepHudVisible({ ...base, idleMedia: true }), true);
 
     assert.deepEqual(parseCropInputs('1920', '800', '0', '140'), {
@@ -221,15 +231,17 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     // Yield a microtask tick so all parallel calls inside initTauri() have started
     await Promise.resolve();
 
-    // All 8 listeners + initial state/settings/stremio fetches must be dispatched in parallel before any resolve
-    assert.equal(listenedEvents.length, 8);
+    // All 11 listeners + initial state/settings/stremio fetches must be dispatched in parallel before any resolve
+    assert.equal(listenedEvents.length, 11);
     assert.deepEqual(invokedCommands, [
       'get_playback_state',
       'get_bookmarks',
       'get_keybinds',
       'get_platform_capabilities',
       'get_stremio_auth_state',
+      'list_stremio_addons',
       'get_stremio_series_context',
+      'get_stremio_player_fallback',
     ]);
     assert.equal(invokedCommands.includes('list_game_processes'), false);
 
@@ -254,7 +266,9 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       'get_keybinds',
       'get_platform_capabilities',
       'get_stremio_auth_state',
+      'list_stremio_addons',
       'get_stremio_series_context',
+      'get_stremio_player_fallback',
       'list_game_processes',
     ]);
     while (deferredResolvers.length > 0) {
@@ -444,35 +458,72 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     tauriBridge.dispose();
   });
 
-  it('manages Stremio auth, local episode switch, and addon stream fetch/play in demo and Tauri modes', async () => {
+  it('enforces strict Stremio sign-in gate, addon toggling, stream fetch/play, and Tauri IPC events', async () => {
     const demoBridge = new FloatPlayDesktopBridge({
       enableWebSocket: false,
       enableBroadcastSync: false,
       seedDemoMedia: true,
     });
 
-    // Stremio auth transitions in demo mode
+    // Strict sign-in gate in demo mode: disconnected => no context, no addons, no fallback
     assert.equal(demoBridge.getSnapshot().stremioAuth.connected, false);
+    assert.equal(demoBridge.getSnapshot().stremioContext, null);
+    assert.deepEqual(demoBridge.getSnapshot().stremioAddons, []);
+    assert.equal(demoBridge.getSnapshot().stremioPlayerFallback, null);
+    await assert.rejects(
+      () => demoBridge.fetchStremioEpisodeStreams('tt12590266', 1, 1),
+      /Sign in to Stremio/i,
+    );
+    const blockedNext = await demoBridge.playNextStremioEpisode();
+    assert.equal(blockedNext.switched, false);
+    assert.equal(blockedNext.nextEpisode, null);
+
+    // Sign in hydrates addons & series context immediately
     const loggedIn = await demoBridge.loginStremio('user@stremio.example', 'secret123');
     assert.equal(loggedIn.connected, true);
     assert.equal(loggedIn.email, 'user@stremio.example');
     assert.equal(loggedIn.syncProgressEnabled, true);
+    assert.ok(demoBridge.getSnapshot().stremioContext !== null);
+    assert.ok(demoBridge.getSnapshot().stremioAddons.length >= 3);
 
     const toggledOff = await demoBridge.setStremioSyncEnabled(false);
     assert.equal(toggledOff.syncProgressEnabled, false);
 
+    // Disconnect clears addons, context, and fallback immediately
     const disconnected = await demoBridge.disconnectStremio();
     assert.equal(disconnected.connected, false);
     assert.equal(disconnected.email, null);
+    assert.equal(demoBridge.getSnapshot().stremioContext, null);
+    assert.deepEqual(demoBridge.getSnapshot().stremioAddons, []);
+    assert.equal(demoBridge.getSnapshot().stremioPlayerFallback, null);
 
+    // Auth key reconnect re-hydrates addons & context
     const keyConnected = await demoBridge.connectStremioAuthKey('demo-auth-key-xyz');
     assert.equal(keyConnected.connected, true);
-
-    // Local Tier 1 episode switch
     const ctx = demoBridge.getSnapshot().stremioContext;
     assert.ok(ctx !== null);
     assert.equal(ctx.activeEpisode, 1);
 
+    // Addon listing & toggling filters fetched streams to enabled addons only
+    const listedAddons = await demoBridge.listStremioAddons(true);
+    assert.ok(listedAddons.some((a) => a.name === 'Torrentio' && a.supportsSeriesStreams));
+    assert.ok(listedAddons.some((a) => a.name === 'MediaFusion' && a.supportsSeriesStreams));
+    assert.ok(listedAddons.some((a) => a.name === 'Cinemeta' && !a.supportsSeriesStreams));
+
+    await demoBridge.setStremioAddonEnabled('https://mediafusion.elfhosted.com', false);
+    const torrentioOnly = await demoBridge.fetchStremioEpisodeStreams(ctx.imdbId, 1, 4);
+    assert.equal(torrentioOnly.queriedAddons, 1);
+    assert.ok(torrentioOnly.streams.length >= 1);
+    assert.ok(torrentioOnly.streams.every((s) => s.addonName === 'Torrentio'));
+
+    // Re-enable MediaFusion and confirm both stream addons are queried
+    await demoBridge.setStremioAddonEnabled('https://mediafusion.elfhosted.com', true);
+    const allStreamsResp = await demoBridge.fetchStremioEpisodeStreams(ctx.imdbId, 1, 4);
+    assert.equal(allStreamsResp.queriedAddons, 2);
+    assert.ok(allStreamsResp.streams.some((s) => s.addonName === 'MediaFusion'));
+    assert.ok(allStreamsResp.streams.some((s) => s.addonName === 'Torrentio'));
+
+    // Local Tier 1 episode switch
     const localState = await demoBridge.playStremioLocalEpisode(
       ctx.activeInfoHash!,
       1,
@@ -491,10 +542,8 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       true,
     );
 
-    // Tier 2 addon stream fetch & play
-    const streams = await demoBridge.fetchStremioEpisodeStreams(ctx.imdbId, 1, 4);
-    assert.ok(streams.length >= 2);
-    const httpStream = streams.find((s) => Boolean(s.url))!;
+    // Tier 2 addon stream play locks activePlayer
+    const httpStream = allStreamsResp.streams.find((s) => Boolean(s.url))!;
     const addonState = await demoBridge.playStremioAddonStream(
       httpStream,
       ctx.imdbId,
@@ -505,10 +554,18 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     assert.equal(addonState.media?.url, httpStream.url);
     assert.equal(addonState.media?.episode, 4);
     assert.equal(demoBridge.getSnapshot().stremioContext?.activeEpisode, 4);
+    assert.equal(
+      demoBridge.getSnapshot().stremioContext?.activePlayer?.addonId,
+      httpStream.addonId,
+    );
+
+    // Clear active player works in demo mode
+    await demoBridge.clearStremioActivePlayer();
+    assert.equal(demoBridge.getSnapshot().stremioContext?.activePlayer, null);
 
     demoBridge.dispose();
 
-    // Tauri mode IPC wiring + floatplay://stremio-context event
+    // Tauri mode IPC wiring + all 4 Stremio events + new commands
     const eventHandlers = new Map<string, (ev: { payload: unknown }) => void>();
     const tauriCalls: Array<{ command: string; args?: Record<string, unknown> }> = [];
     const mockAuth: StremioAuthState = {
@@ -517,6 +574,17 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       syncProgressEnabled: true,
       statusMessage: 'Connected',
     };
+    const mockAddons: StremioUserAddon[] = [
+      {
+        id: 'https://torrentio.strem.fun',
+        manifestId: 'com.stremio.torrentio.addon',
+        name: 'Torrentio',
+        transportUrl: 'https://torrentio.strem.fun/manifest.json',
+        source: 'account',
+        enabled: true,
+        supportsSeriesStreams: true,
+      },
+    ];
     const mockContext: StremioSeriesContext = {
       imdbId: 'tt0944947',
       seriesTitle: 'Game of Thrones',
@@ -526,6 +594,7 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       activeEpisode: 1,
       seasons: [1],
       addonStreamsAvailable: true,
+      activePlayer: null,
       episodes: [
         {
           id: 'tt0944947:1:1',
@@ -547,15 +616,38 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
         },
       ],
     };
-    const mockAddonStreams: StremioAddonStream[] = [
-      {
-        addonName: 'Torrentio',
-        name: '1080p',
-        title: 'Game.of.Thrones.S01E02.1080p',
-        infoHash: 'addonhash',
-        fileIdx: 0,
-      },
-    ];
+    const mockStreamsResponse: StremioEpisodeStreamsResponse = {
+      imdbId: 'tt0944947',
+      season: 1,
+      episode: 2,
+      queriedAddons: 1,
+      errors: [],
+      streams: [
+        {
+          addonId: 'https://torrentio.strem.fun',
+          addonName: 'Torrentio',
+          name: 'Torrentio 1080p',
+          title: 'Game.of.Thrones.S01E02.1080p',
+          infoHash: 'addonhash',
+          fileIdx: 0,
+          streamKey: 'torrentio|hash:addonhash:0',
+        },
+      ],
+    };
+    const mockFallback: StremioPlayerFallback = {
+      imdbId: 'tt0944947',
+      season: 1,
+      episode: 2,
+      episodeTitle: 'The Kingsroad',
+      reasonKind: 'path_not_found',
+      message: 'Locked player unavailable for S01E02.',
+      failedAddonId: 'https://torrentio.strem.fun',
+      failedAddonName: 'Torrentio',
+      failedPlayerLabel: 'Torrentio 4K',
+      sameAddonStreams: mockStreamsResponse.streams,
+      otherAddonStreams: [],
+      hasDisabledAddons: false,
+    };
 
     const mockTauriApi: TauriApiAdapter = {
       invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
@@ -566,14 +658,37 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
         if (command === 'get_stremio_auth_state') {
           return { connected: false, syncProgressEnabled: true } as unknown as T;
         }
+        if (command === 'list_stremio_addons') {
+          return mockAddons as unknown as T;
+        }
+        if (command === 'set_stremio_addon_enabled') {
+          return mockAddons.map((a) =>
+            a.id === args?.addonId ? { ...a, enabled: Boolean(args?.enabled) } : a,
+          ) as unknown as T;
+        }
         if (command === 'get_stremio_series_context') {
           return null as unknown as T;
+        }
+        if (command === 'get_stremio_player_fallback') {
+          return null as unknown as T;
+        }
+        if (command === 'clear_stremio_active_player') {
+          return { ...mockContext, activePlayer: null } as unknown as T;
         }
         if (command === 'login_stremio') {
           return mockAuth as unknown as T;
         }
         if (command === 'fetch_stremio_episode_streams') {
-          return mockAddonStreams as unknown as T;
+          return mockStreamsResponse as unknown as T;
+        }
+        if (command === 'play_next_stremio_episode') {
+          const res: NextStremioEpisodeResult = {
+            switched: false,
+            nextEpisode: mockContext.episodes[1]!,
+            fallback: mockFallback,
+            message: mockFallback.message,
+          };
+          return res as unknown as T;
         }
         if (command === 'play_stremio_addon_stream' || command === 'play_stremio_local_episode') {
           return {
@@ -604,32 +719,65 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     });
     await tauriBridge.start();
 
+    eventHandlers.get('floatplay://stremio-auth')?.({ payload: mockAuth });
+    eventHandlers.get('floatplay://stremio-addons')?.({ payload: mockAddons });
     eventHandlers.get('floatplay://stremio-context')?.({ payload: mockContext });
+    assert.equal(tauriBridge.getSnapshot().stremioAuth.connected, true);
+    assert.equal(tauriBridge.getSnapshot().stremioAddons.length, 1);
     assert.equal(tauriBridge.getSnapshot().stremioContext?.imdbId, 'tt0944947');
 
-    const tauriLogin = await tauriBridge.loginStremio('tauri@stremio.example', 'pw');
-    assert.equal(tauriLogin.connected, true);
+    const toggledAddons = await tauriBridge.setStremioAddonEnabled(
+      'https://torrentio.strem.fun',
+      false,
+    );
+    assert.equal(toggledAddons[0]?.enabled, false);
 
-    const fetchedStreams = await tauriBridge.fetchStremioEpisodeStreams('tt0944947', 1, 2);
-    assert.equal(fetchedStreams.length, 1);
-    assert.equal(fetchedStreams[0]?.addonName, 'Torrentio');
+    const fetchedStreamsResp = await tauriBridge.fetchStremioEpisodeStreams('tt0944947', 1, 2);
+    assert.equal(fetchedStreamsResp.streams.length, 1);
+    assert.equal(fetchedStreamsResp.streams[0]?.addonName, 'Torrentio');
 
     await tauriBridge.playStremioAddonStream(
-      fetchedStreams[0]!,
+      fetchedStreamsResp.streams[0]!,
       'tt0944947',
       1,
       2,
       'Game of Thrones · S01E02 — The Kingsroad',
     );
     assert.equal(tauriBridge.getSnapshot().state.media?.episode, 2);
-    assert.ok(tauriCalls.some((c) => c.command === 'login_stremio'));
+
+    const nextResult = await tauriBridge.playNextStremioEpisode();
+    assert.equal(nextResult.switched, false);
+    assert.equal(tauriBridge.getSnapshot().stremioPlayerFallback?.reasonKind, 'path_not_found');
+
+    await tauriBridge.dismissStremioPlayerFallback();
+    assert.equal(tauriBridge.getSnapshot().stremioPlayerFallback, null);
+
+    eventHandlers.get('floatplay://stremio-player-fallback')?.({ payload: mockFallback });
+    assert.equal(tauriBridge.getSnapshot().stremioPlayerFallback?.failedAddonName, 'Torrentio');
+
+    await tauriBridge.clearStremioActivePlayer();
+    assert.equal(tauriBridge.getSnapshot().stremioContext?.activePlayer, null);
+
+    // Signing out via floatplay://stremio-auth clears context & fallback
+    eventHandlers.get('floatplay://stremio-auth')?.({
+      payload: { connected: false, email: null, syncProgressEnabled: true },
+    });
+    assert.equal(tauriBridge.getSnapshot().stremioContext, null);
+    assert.equal(tauriBridge.getSnapshot().stremioPlayerFallback, null);
+
+    assert.ok(tauriCalls.some((c) => c.command === 'list_stremio_addons'));
+    assert.ok(tauriCalls.some((c) => c.command === 'set_stremio_addon_enabled'));
     assert.ok(tauriCalls.some((c) => c.command === 'fetch_stremio_episode_streams'));
     assert.ok(tauriCalls.some((c) => c.command === 'play_stremio_addon_stream'));
+    assert.ok(tauriCalls.some((c) => c.command === 'play_next_stremio_episode'));
+    assert.ok(tauriCalls.some((c) => c.command === 'dismiss_stremio_player_fallback'));
+    assert.ok(tauriCalls.some((c) => c.command === 'clear_stremio_active_player'));
 
     tauriBridge.dispose();
   });
 
-  it('finds next episode across seasons and switches via local torrent or matching addon bingeGroup', async () => {
+  it('orders next episodes strictly by (season, episode), matches locked player paths, and surfaces fallback suggestions', async () => {
+    // 1. Strict ordering & activeSeason/activeEpisode precedence over stale isCurrent flags
     const ctx: StremioSeriesContext = {
       imdbId: 'tt0944947',
       seriesTitle: 'Game of Thrones',
@@ -638,27 +786,10 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       activeSeason: 1,
       activeEpisode: 2,
       activeBingeGroup: 'torrentio|1080p-group',
-      seasons: [1, 2],
+      seasons: [0, 1, 2],
       addonStreamsAvailable: true,
       episodes: [
-        {
-          id: 'tt0944947:1:1',
-          season: 1,
-          episode: 1,
-          title: 'Winter Is Coming',
-          localFileIndex: 0,
-          isCurrent: false,
-          watched: true,
-        },
-        {
-          id: 'tt0944947:1:2',
-          season: 1,
-          episode: 2,
-          title: 'The Kingsroad',
-          localFileIndex: 1,
-          isCurrent: true,
-          watched: false,
-        },
+        // Out of order + Season 0 special + stale isCurrent on S01E01
         {
           id: 'tt0944947:2:1',
           season: 2,
@@ -668,49 +799,323 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
           isCurrent: false,
           watched: false,
         },
+        {
+          id: 'tt0944947:0:1',
+          season: 0,
+          episode: 1,
+          title: 'Special Making Of',
+          localFileIndex: null,
+          isCurrent: false,
+          watched: false,
+        },
+        {
+          id: 'tt0944947:1:1',
+          season: 1,
+          episode: 1,
+          title: 'Winter Is Coming',
+          localFileIndex: 0,
+          isCurrent: true, // stale collision from fileIdx: 0!
+          watched: true,
+        },
+        {
+          id: 'tt0944947:1:2',
+          season: 1,
+          episode: 2,
+          title: 'The Kingsroad',
+          localFileIndex: 1,
+          isCurrent: false,
+          watched: false,
+        },
       ],
     };
 
+    // Must prioritize (activeSeason=1, activeEpisode=2) over stale isCurrent on S01E01 -> returns S02E01!
     const nextEp = findNextStremioEpisode(ctx);
     assert.equal(nextEp?.id, 'tt0944947:2:1');
 
-    const picked = pickBestStremioAddonStream(
-      [
-        { addonName: 'Other', url: 'https://other.example/1.mp4', bingeGroup: 'other' },
-        { addonName: 'Torrentio', infoHash: 'abc', bingeGroup: 'torrentio|1080p-group' },
-      ],
-      ctx.activeBingeGroup,
-    );
-    assert.equal(picked?.addonName, 'Torrentio');
+    // Falls back to isCurrent only when activeSeason/activeEpisode are null
+    const fallbackCurrent = findNextStremioEpisode({
+      ...ctx,
+      activeSeason: null,
+      activeEpisode: null,
+    });
+    assert.equal(fallbackCurrent?.id, 'tt0944947:1:2');
+
+    // Includes Season 0 only when activeSeason === 0
+    const fromSpecial = findNextStremioEpisode({
+      ...ctx,
+      activeSeason: 0,
+      activeEpisode: 1,
+    });
+    assert.equal(fromSpecial?.id, 'tt0944947:1:1');
 
     const finale = findNextStremioEpisode({
       ...ctx,
       activeSeason: 2,
       activeEpisode: 1,
-      episodes: ctx.episodes.map((ep) => ({
-        ...ep,
-        isCurrent: ep.id === 'tt0944947:2:1',
-      })),
     });
     assert.equal(finale, null);
 
+    // 2. Player signature & strict same-addon path matching
+    assert.equal(
+      computeStremioPlayerSignature('Torrentio 1080p S01E02', null),
+      computeStremioPlayerSignature('Torrentio 1080p S01E03', null),
+    );
+    assert.equal(
+      computeStremioPlayerSignature(null, 'Anime 1x04 1080p\nExtra info'),
+      computeStremioPlayerSignature(null, 'Anime Ep 05 1080p\nOther info'),
+    );
+
+    const lockedStream: StremioAddonStream = {
+      addonId: 'https://torrentio.strem.fun',
+      addonName: 'Torrentio',
+      name: 'Torrentio 1080p',
+      title: 'Show.S01E01.1080p.WEB-DL-NTb.mkv',
+      infoHash: 'packhash',
+      fileIdx: 0,
+      bingeGroup: 'torrentio|1080p-group',
+      streamKey: 'k-locked',
+    };
+    const pref = createStremioPlayerPreference(lockedStream);
+
+    // Never crosses to a different addon even if bingeGroup matches
+    const crossAddonOnly = matchStremioPlayerPath(
+      [
+        {
+          addonId: 'https://other.addon',
+          addonName: 'Other',
+          name: 'Other 1080p',
+          url: 'https://other.example/1.mp4',
+          bingeGroup: 'torrentio|1080p-group',
+          streamKey: 'k-other',
+        },
+      ],
+      pref,
+    );
+    assert.equal(crossAddonOnly, null);
+
+    // Matches same addon by bingeGroup and respects failedKeys exclusion
+    const candidateBinge: StremioAddonStream = {
+      addonId: 'https://torrentio.strem.fun',
+      addonName: 'Torrentio',
+      name: 'Torrentio 1080p',
+      title: 'Show.S01E02.1080p.WEB-DL-NTb.mkv',
+      infoHash: 'newhash',
+      fileIdx: 0,
+      bingeGroup: 'torrentio|1080p-group',
+      streamKey: 'k-ep2-binge',
+    };
+    assert.equal(
+      matchStremioPlayerPath([candidateBinge], pref)?.streamKey,
+      'k-ep2-binge',
+    );
+    assert.equal(
+      matchStremioPlayerPath([candidateBinge], pref, null, ['k-ep2-binge']),
+      null,
+    );
+
+    // Matches same addon by playerSignature when bingeGroup is omitted
+    const sigOnlyPref = createStremioPlayerPreference({
+      addonId: 'https://torrentio.strem.fun',
+      addonName: 'Torrentio',
+      name: 'Torrentio RD+ 1080p S01E01',
+      title: 'Show.S01E01.1080p.WEB-DL-NTb.mkv',
+      url: 'https://rd.example/ep1.mkv',
+      streamKey: 'k-sig-1',
+    });
+    const sigCandidate: StremioAddonStream = {
+      addonId: 'https://torrentio.strem.fun',
+      addonName: 'Torrentio',
+      name: 'Torrentio RD+ 1080p S01E02',
+      title: 'Show.S01E02.1080p.WEB-DL-NTb.mkv',
+      url: 'https://rd.example/ep2.mkv',
+      streamKey: 'k-sig-2',
+    };
+    assert.equal(
+      matchStremioPlayerPath([sigCandidate], sigOnlyPref)?.streamKey,
+      'k-sig-2',
+    );
+
+    // Matches same addon by infoHash (season pack) when bingeGroup & signature differ
+    const hashCandidate: StremioAddonStream = {
+      addonId: 'https://torrentio.strem.fun',
+      addonName: 'Torrentio',
+      name: 'Pack Stream',
+      infoHash: 'PACKHASH',
+      fileIdx: 1,
+      streamKey: 'k-pack-ep2',
+    };
+    assert.equal(
+      matchStremioPlayerPath([hashCandidate], pref, 'packhash')?.streamKey,
+      'k-pack-ep2',
+    );
+
+    // Matches same addon by unambiguous (resolution, releaseGroup, preferDirectHttp)
+    const profileCandidate: StremioAddonStream = {
+      addonId: 'https://torrentio.strem.fun',
+      addonName: 'Torrentio',
+      name: 'Different Label',
+      title: 'Show.S01E02.1080p.WEB-DL-NTb.mkv',
+      infoHash: 'otherhash',
+      fileIdx: 0,
+      streamKey: 'k-profile-ep2',
+    };
+    assert.equal(
+      matchStremioPlayerPath([profileCandidate], pref)?.streamKey,
+      'k-profile-ep2',
+    );
+
+    const picked = pickBestStremioAddonStream(
+      [
+        {
+          addonId: 'https://other.addon',
+          addonName: 'Other',
+          url: 'https://other.example/1.mp4',
+          bingeGroup: 'other',
+          streamKey: 'k-1',
+        },
+        {
+          addonId: 'https://torrentio.strem.fun',
+          addonName: 'Torrentio',
+          infoHash: 'abc',
+          bingeGroup: 'torrentio|1080p-group',
+          streamKey: 'k-2',
+        },
+      ],
+      ctx.activeBingeGroup,
+    );
+    assert.equal(picked?.addonName, 'Torrentio');
+
+    // 3. Demo-mode playNextStremioEpisode parity: local -> auto-pick & lock -> reuse -> fallback
     const demoBridge = new FloatPlayDesktopBridge({
       enableWebSocket: false,
       enableBroadcastSync: false,
       seedDemoMedia: true,
     });
-    const nextRes = await demoBridge.playNextStremioEpisode();
-    assert.equal(nextRes.switched, true);
-    assert.equal(nextRes.nextEpisode?.episode, 2);
-    assert.equal(demoBridge.getSnapshot().state.media?.episode, 2);
+    await demoBridge.loginStremio('binge@stremio.example', 'secret');
 
-    await demoBridge.addStremioAddon('https://torrentio.strem.fun/manifest.json');
+    // E01 -> E02 (local instant)
+    const step2 = await demoBridge.playNextStremioEpisode();
+    assert.equal(step2.switched, true);
+    assert.equal(step2.nextEpisode?.episode, 2);
+    assert.equal(demoBridge.getSnapshot().state.media?.episode, 2);
+    assert.equal(demoBridge.getSnapshot().stremioContext?.activePlayer, null);
+
+    // E02 -> E03 (local instant)
+    const step3 = await demoBridge.playNextStremioEpisode();
+    assert.equal(step3.switched, true);
+    assert.equal(step3.nextEpisode?.episode, 3);
+
+    // E03 -> E04 (non-local first switch: auto-picks best direct HTTP & locks activePlayer)
+    const step4 = await demoBridge.playNextStremioEpisode();
+    assert.equal(step4.switched, true);
+    assert.equal(step4.nextEpisode?.episode, 4);
+    assert.equal(
+      demoBridge.getSnapshot().stremioContext?.activePlayer?.addonName,
+      'MediaFusion',
+    );
+    assert.equal(
+      demoBridge.getSnapshot().stremioContext?.activePlayer?.streamName,
+      'MediaFusion Direct',
+    );
+
+    // E04 -> E05 (reuses locked MediaFusion Direct path seamlessly)
+    const step5 = await demoBridge.playNextStremioEpisode();
+    assert.equal(step5.switched, true);
+    assert.equal(step5.nextEpisode?.episode, 5);
+    assert.equal(
+      demoBridge.getSnapshot().stremioContext?.activePlayer?.streamName,
+      'MediaFusion Direct',
+    );
+
+    // Switch back to E04 using MediaFusion 4K HDR (not available on E05) -> Next triggers path_not_found fallback
+    const ep4Streams = await demoBridge.fetchStremioEpisodeStreams('tt12590266', 1, 4);
+    const mf4k = ep4Streams.streams.find((s) => s.name === 'MediaFusion 4K HDR')!;
+    assert.ok(mf4k);
+    await demoBridge.playStremioAddonStream(
+      mf4k,
+      'tt12590266',
+      1,
+      4,
+      'Cyberpunk: Edgerunners · S01E04 — Lucky You',
+    );
+    const missingPathRes = await demoBridge.playNextStremioEpisode();
+    assert.equal(missingPathRes.switched, false);
+    assert.equal(missingPathRes.fallback?.reasonKind, 'path_not_found');
+    assert.equal(missingPathRes.fallback?.failedAddonName, 'MediaFusion');
+    assert.ok((missingPathRes.fallback?.sameAddonStreams.length ?? 0) >= 1);
+    assert.ok((missingPathRes.fallback?.otherAddonStreams.length ?? 0) >= 1);
+    assert.equal(
+      demoBridge.getSnapshot().stremioPlayerFallback?.reasonKind,
+      'path_not_found',
+    );
+
+    // Disable locked addon -> Next triggers addon_disabled fallback with otherAddonStreams
+    await demoBridge.setStremioAddonEnabled('https://mediafusion.elfhosted.com', false);
+    const disabledRes = await demoBridge.playNextStremioEpisode();
+    assert.equal(disabledRes.switched, false);
+    assert.equal(disabledRes.fallback?.reasonKind, 'addon_disabled');
+    assert.equal(disabledRes.fallback?.hasDisabledAddons, true);
+    assert.equal(disabledRes.fallback?.sameAddonStreams.length, 0);
+    assert.ok((disabledRes.fallback?.otherAddonStreams.length ?? 0) >= 1);
+
+    // Custom addon add/remove syncs with both stremioAuth.customAddons and stremioAddons
+    await demoBridge.addStremioAddon('https://comet.elfhosted.com/manifest.json');
     assert.deepEqual(demoBridge.getSnapshot().stremioAuth.customAddons, [
-      'https://torrentio.strem.fun/manifest.json',
+      'https://comet.elfhosted.com/manifest.json',
     ]);
-    await demoBridge.removeStremioAddon('https://torrentio.strem.fun/manifest.json');
+    assert.ok(
+      demoBridge
+        .getSnapshot()
+        .stremioAddons.some((a) => a.source === 'custom' && a.name === 'comet.elfhosted.com'),
+    );
+    await demoBridge.removeStremioAddon('https://comet.elfhosted.com/manifest.json');
     assert.deepEqual(demoBridge.getSnapshot().stremioAuth.customAddons, []);
+    assert.equal(
+      demoBridge.getSnapshot().stremioAddons.some((a) => a.name === 'comet.elfhosted.com'),
+      false,
+    );
 
     demoBridge.dispose();
+  });
+
+  it('initializes inspectorTab from URL query parameter ?window=inspector&tab=episodes', () => {
+    const g = globalThis as { window?: unknown };
+    const hadWindow = Object.prototype.hasOwnProperty.call(g, 'window');
+    const prevWindow = g.window;
+
+    try {
+      g.window = {
+        location: {
+          search: '?window=inspector&tab=episodes',
+          hash: '',
+        },
+      };
+      assert.equal(detectInitialWindowLabel(), 'inspector');
+      assert.equal(detectInitialInspectorTab(), 'episodes');
+
+      const bridge = new FloatPlayDesktopBridge({
+        enableWebSocket: false,
+        enableBroadcastSync: false,
+        seedDemoMedia: false,
+      });
+      assert.equal(bridge.getSnapshot().inspectorTab, 'episodes');
+      bridge.dispose();
+
+      // Invalid or missing tab falls back to 'speed'
+      g.window = {
+        location: {
+          search: '?window=inspector&tab=unknown',
+          hash: '',
+        },
+      };
+      assert.equal(detectInitialInspectorTab(), 'speed');
+    } finally {
+      if (hadWindow) {
+        g.window = prevWindow;
+      } else {
+        delete g.window;
+      }
+    }
   });
 });

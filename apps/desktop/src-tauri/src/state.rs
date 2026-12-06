@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -6,8 +8,8 @@ use local_rpc::{OriginAuthStore, RpcEvent, RpcServerHandle, YtDlpManager};
 use media_intel::{
     compute_media_key, AniSkipClient, Bookmark, CinemetaClient, OpenSubtitlesRestClient,
     OpenSubtitlesRestConfig, ProfileStore, SegmentSkipTracker, SilenceSkipper, SponsorBlockClient,
-    StremioAddonStream, StremioApiClient, StremioLocalServerClient, StremioOpenSubtitlesClient,
-    TraktClient, TraktConfig, TraktToken,
+    StremioAddonDescriptor, StremioAddonStream, StremioApiClient, StremioLocalServerClient,
+    StremioOpenSubtitlesClient, StremioPlayerPreference, TraktClient, TraktConfig, TraktToken,
 };
 use mpv_bridge::{
     AbLoopState, GameProcessInfo, GraphicsApi as MpvGraphicsApi, MediaEngine, OpenMediaPayload,
@@ -151,6 +153,31 @@ pub struct StremioEpisodeItemDto {
     pub watched: bool,
 }
 
+/// Source of a synced Stremio addon matching `StremioUserAddon.source` in `apps/desktop/src/lib/ipc.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StremioAddonSource {
+    Account,
+    Custom,
+}
+
+/// Synced Stremio addon DTO matching `StremioUserAddon` in `apps/desktop/src/lib/ipc.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StremioUserAddonDto {
+    pub id: String,
+    pub manifest_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+    pub transport_url: String,
+    pub source: StremioAddonSource,
+    pub enabled: bool,
+    pub supports_series_streams: bool,
+}
+
 /// Stremio series context DTO matching `StremioSeriesContext` in `apps/desktop/src/lib/ipc.ts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -170,10 +197,82 @@ pub struct StremioSeriesContextDto {
     pub addon_streams_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_binge_group: Option<String>,
+    #[serde(default)]
+    pub active_player: Option<StremioPlayerPreference>,
 }
 
 /// Stremio addon stream DTO matching `StremioAddonStream` in `apps/desktop/src/lib/ipc.ts`.
 pub type StremioAddonStreamDto = StremioAddonStream;
+
+/// Response DTO matching `StremioEpisodeStreamsResponse` in `apps/desktop/src/lib/ipc.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StremioEpisodeStreamsResponseDto {
+    pub imdb_id: String,
+    pub season: u32,
+    pub episode: u32,
+    pub streams: Vec<StremioAddonStreamDto>,
+    pub queried_addons: usize,
+    pub errors: Vec<String>,
+}
+
+/// Failure category matching `StremioPlayerFallbackReason` in `apps/desktop/src/lib/ipc.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StremioPlayerFallbackReason {
+    PathNotFound,
+    AddonDisabled,
+    StreamLaunchFailed,
+    PlaybackError,
+    NoStreamsFound,
+}
+
+/// Actionable player fallback DTO matching `StremioPlayerFallback` in `apps/desktop/src/lib/ipc.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StremioPlayerFallbackDto {
+    pub imdb_id: String,
+    pub season: u32,
+    pub episode: u32,
+    pub episode_title: String,
+    pub reason_kind: StremioPlayerFallbackReason,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_addon_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_addon_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_player_label: Option<String>,
+    pub same_addon_streams: Vec<StremioAddonStreamDto>,
+    pub other_addon_streams: Vec<StremioAddonStreamDto>,
+    pub has_disabled_addons: bool,
+}
+
+/// Next-episode command result DTO matching `NextStremioEpisodeResult` in `apps/desktop/src/lib/ipc.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NextStremioEpisodeResultDto {
+    pub switched: bool,
+    pub next_episode: Option<StremioEpisodeItemDto>,
+    #[serde(default)]
+    pub fallback: Option<StremioPlayerFallbackDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Tracks a newly launched Stremio addon stream until `libmpv` confirms playback
+/// (`TracksChanged` with video/audio or `timePos > 0.5s`) or reports an `Eof` error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAddonPlayback {
+    pub imdb_id: String,
+    pub season: u32,
+    pub episode: u32,
+    pub episode_title: String,
+    pub stream: StremioAddonStream,
+    pub stream_key: String,
+    pub expected_url: String,
+    pub confirmed_playing: bool,
+}
 
 /// Host-side window, overlay, loop, and status state layered over `MediaEngine::state()`.
 #[derive(Debug, Clone)]
@@ -196,6 +295,12 @@ pub struct OverlayRuntimeState {
     pub web_player_payload: Option<OpenMediaPayload>,
     pub stremio_context: Option<StremioSeriesContextDto>,
     pub active_binge_group: Option<String>,
+    pub active_player: Option<StremioPlayerPreference>,
+    pub pending_addon_playback: Option<PendingAddonPlayback>,
+    pub stremio_player_fallback: Option<StremioPlayerFallbackDto>,
+    pub last_episode_streams: Option<((String, u32, u32), Vec<StremioAddonStream>)>,
+    pub failed_stream_keys: Vec<String>,
+    pub failed_stream_target: Option<(String, u32, u32)>,
 }
 
 impl Default for OverlayRuntimeState {
@@ -219,6 +324,12 @@ impl Default for OverlayRuntimeState {
             web_player_payload: None,
             stremio_context: None,
             active_binge_group: None,
+            active_player: None,
+            pending_addon_playback: None,
+            stremio_player_fallback: None,
+            last_episode_streams: None,
+            failed_stream_keys: Vec::new(),
+            failed_stream_target: None,
         }
     }
 }
@@ -321,6 +432,9 @@ pub struct AppState {
     pub stremio_subs: StremioOpenSubtitlesClient,
     pub stremio_api: StremioApiClient,
     pub stremio_local: StremioLocalServerClient,
+    pub stremio_account_addons: RwLock<Vec<StremioAddonDescriptor>>,
+    pub stremio_custom_addons: RwLock<HashMap<String, StremioAddonDescriptor>>,
+    pub stremio_enrich_seq: AtomicU64,
     pub opensubs_rest: OpenSubtitlesRestClient,
     pub sponsorblock: SponsorBlockClient,
     pub aniskip: AniSkipClient,
@@ -417,6 +531,9 @@ impl AppState {
             stremio_subs,
             stremio_api,
             stremio_local,
+            stremio_account_addons: RwLock::new(Vec::new()),
+            stremio_custom_addons: RwLock::new(HashMap::new()),
+            stremio_enrich_seq: AtomicU64::new(0),
             opensubs_rest,
             sponsorblock,
             aniskip,
@@ -489,6 +606,16 @@ impl AppState {
     /// Broadcasts an [`RpcEvent`] to connected WebSocket clients.
     pub fn broadcast_rpc(&self, event: RpcEvent) {
         let _ = self.rpc_events_tx.send(event);
+    }
+
+    /// Bumps and returns the monotonic Stremio enrichment sequence counter to invalidate in-flight tasks.
+    pub fn bump_stremio_enrich_seq(&self) -> u64 {
+        self.stremio_enrich_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Returns the current Stremio enrichment sequence counter.
+    pub fn current_stremio_enrich_seq(&self) -> u64 {
+        self.stremio_enrich_seq.load(Ordering::SeqCst)
     }
 }
 

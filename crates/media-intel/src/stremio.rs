@@ -432,6 +432,409 @@ pub fn extract_imdb_id(input: &str) -> Option<String> {
         .map(|m| m.as_str().to_ascii_lowercase())
 }
 
+/// Extracted series/IMDb identifiers and normalized path candidates from a stream URL.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamUrlHints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imdb_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_id: Option<String>,
+    #[serde(default)]
+    pub candidates: Vec<String>,
+}
+
+/// Parses a Stremio video identifier (`<series_id>:<season>:<episode>` or `kitsu:<id>:<ep>`)
+/// into `(series_id, season, episode)`.
+#[must_use]
+pub fn parse_stremio_video_id(video_id: &str) -> Option<(String, u32, u32)> {
+    let trimmed = video_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    match parts.len() {
+        3 => {
+            let p0 = parts[0].trim();
+            let p1 = parts[1].trim();
+            let p2 = parts[2].trim();
+            if p0.is_empty() || p1.is_empty() || p2.is_empty() {
+                return None;
+            }
+            if p0.eq_ignore_ascii_case("kitsu") {
+                if !p1.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    return None;
+                }
+                let episode = p2.parse::<u32>().ok()?;
+                return Some((format!("kitsu:{p1}"), 1, episode));
+            }
+            if matches!(
+                p0.to_ascii_lowercase().as_str(),
+                "tmdb" | "tvdb" | "mal" | "anilist" | "anidb"
+            ) {
+                return None;
+            }
+            let season = p1.parse::<u32>().ok()?;
+            let episode = p2.parse::<u32>().ok()?;
+            let series_id = if p0.len() >= 9
+                && p0[..2].eq_ignore_ascii_case("tt")
+                && p0[2..].chars().all(|c| c.is_ascii_digit())
+            {
+                p0.to_ascii_lowercase()
+            } else {
+                p0.to_string()
+            };
+            Some((series_id, season, episode))
+        }
+        4 => {
+            let ns = parts[0].trim();
+            let id = parts[1].trim();
+            let s_str = parts[2].trim();
+            let e_str = parts[3].trim();
+            if ns.is_empty() || id.is_empty() {
+                return None;
+            }
+            let season = s_str.parse::<u32>().ok()?;
+            let episode = e_str.parse::<u32>().ok()?;
+            Some((format!("{}:{id}", ns.to_ascii_lowercase()), season, episode))
+        }
+        _ => None,
+    }
+}
+
+/// Extracts IMDb/Kitsu IDs and clean multi-segment path/filename release hints from a stream URL
+/// for downstream [`parse_release_info`] parsing.
+#[must_use]
+pub fn extract_stream_url_hints(raw_url: &str) -> StreamUrlHints {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return StreamUrlHints::default();
+    }
+
+    let (clean_url, _) = split_inline_pipe_headers(trimmed);
+    let Ok(parsed) = url::Url::parse(&clean_url) else {
+        let imdb_id = extract_imdb_id_relaxed(&clean_url);
+        let kitsu_id = extract_kitsu_id(&clean_url);
+        let series_id = imdb_id.clone().or(kitsu_id);
+        return StreamUrlHints {
+            imdb_id,
+            series_id,
+            candidates: Vec::new(),
+        };
+    };
+
+    let decoded_segments: Vec<String> = parsed
+        .path_segments()
+        .map(|segs| {
+            segs.filter(|s| !s.is_empty())
+                .map(|s| percent_decode_path(s).unwrap_or_else(|| s.to_string()))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut imdb_id: Option<String> = None;
+    let mut kitsu_id: Option<String> = None;
+
+    for seg in &decoded_segments {
+        if imdb_id.is_none() {
+            imdb_id = extract_imdb_id_relaxed(seg);
+        }
+        if kitsu_id.is_none() {
+            kitsu_id = extract_kitsu_id(seg);
+        }
+    }
+    for (k, v) in parsed.query_pairs() {
+        if imdb_id.is_none() {
+            imdb_id = extract_imdb_id_relaxed(&v).or_else(|| extract_imdb_id_relaxed(&k));
+        }
+        if kitsu_id.is_none() {
+            kitsu_id = extract_kitsu_id(&v).or_else(|| extract_kitsu_id(&k));
+        }
+    }
+    if let Some(raw_q) = parsed.query() {
+        let decoded_q = percent_decode_path(raw_q).unwrap_or_else(|| raw_q.to_string());
+        if imdb_id.is_none() {
+            imdb_id = extract_imdb_id_relaxed(&decoded_q);
+        }
+        if kitsu_id.is_none() {
+            kitsu_id = extract_kitsu_id(&decoded_q);
+        }
+    }
+
+    let series_id = imdb_id.clone().or(kitsu_id);
+
+    // Collect meaningful decoded path segments, ignoring generic/opaque/numeric noise while
+    // preserving season folders and numeric episode filenames (e.g. `02.mkv`) in multi-segment paths.
+    let seg_count = decoded_segments.len();
+    let mut kept: Vec<String> = Vec::new();
+    for (idx, seg) in decoded_segments.iter().enumerate() {
+        let is_tail = idx + 1 == seg_count;
+        if is_season_url_segment(seg)
+            || (is_tail && is_numeric_video_file(seg))
+            || (!is_generic_url_segment(seg) && !is_opaque_url_segment(seg))
+        {
+            kept.push(seg.clone());
+        }
+    }
+
+    // Drop trailing season-only folders when no file follows them (leave the series folder).
+    while kept.len() > 1 && is_season_url_segment(kept.last().map(String::as_str).unwrap_or("")) {
+        kept.pop();
+    }
+
+    let tail_start = kept.len().saturating_sub(3);
+    let tail_slice = &kept[tail_start..];
+
+    let mut candidates = Vec::new();
+
+    if tail_slice.len() == 1 {
+        let only = &tail_slice[0];
+        if !is_season_url_segment(only) && !is_numeric_video_file(only) {
+            push_unique_candidate(&mut candidates, only.clone());
+        }
+    } else if tail_slice.len() >= 2 {
+        let last = tail_slice.last().expect("non-empty tail_slice");
+        push_unique_candidate(&mut candidates, tail_slice.join("/"));
+        if !is_numeric_video_file(last) && !is_season_url_segment(last) {
+            push_unique_candidate(&mut candidates, last.clone());
+        }
+        let parents = &tail_slice[..tail_slice.len() - 1];
+        let has_season_parent = parents.iter().any(|s| is_season_url_segment(s));
+        if is_numeric_video_file(last) || has_season_parent {
+            if let Some(series_dir) = parents
+                .iter()
+                .rev()
+                .find(|s| !is_season_url_segment(s) && !is_numeric_video_file(s))
+            {
+                push_unique_candidate(&mut candidates, series_dir.clone());
+            }
+        }
+    }
+
+    // Fallback: inspect explicit filename-bearing query parameters only when the path was opaque.
+    if candidates.is_empty() {
+        for (k, v) in parsed.query_pairs() {
+            if matches!(
+                k.trim().to_ascii_lowercase().as_str(),
+                "filename" | "file" | "name" | "title"
+            ) {
+                let val = v.trim();
+                if !val.is_empty()
+                    && !is_generic_url_segment(val)
+                    && !is_opaque_url_segment(val)
+                    && !is_numeric_video_file(val)
+                    && !is_season_url_segment(val)
+                {
+                    push_unique_candidate(&mut candidates, val.to_string());
+                }
+            }
+        }
+    }
+
+    StreamUrlHints {
+        imdb_id,
+        series_id,
+        candidates,
+    }
+}
+
+fn push_unique_candidate(candidates: &mut Vec<String>, candidate: String) {
+    let trimmed = candidate.trim();
+    if !trimmed.is_empty() && !candidates.iter().any(|existing| existing == trimmed) {
+        candidates.push(trimmed.to_string());
+    }
+}
+
+fn extract_imdb_id_relaxed(input: &str) -> Option<String> {
+    static IMDB_RELAXED_RE: OnceLock<Regex> = OnceLock::new();
+    let re = IMDB_RELAXED_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z0-9])(tt\d{7,10})(?:$|[^0-9])")
+            .expect("valid relaxed imdb regex")
+    });
+    re.captures(input)
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str().to_ascii_lowercase())
+}
+
+fn extract_kitsu_id(input: &str) -> Option<String> {
+    static KITSU_RE: OnceLock<Regex> = OnceLock::new();
+    let re = KITSU_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z0-9])(kitsu:\d+)(?:$|[^0-9])").expect("valid kitsu regex")
+    });
+    re.captures(input)
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str().to_ascii_lowercase())
+}
+
+fn strip_url_media_ext(segment: &str) -> (&str, bool) {
+    static MEDIA_EXT_RE: OnceLock<Regex> = OnceLock::new();
+    let re = MEDIA_EXT_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\.(mkv|mp4|avi|mov|webm|m4v|ts|wmv|flv|mpg|mpeg|m3u8|m3u|mpd|json|bin|dat|php|html|htm|txt)$",
+        )
+        .expect("valid media ext regex")
+    });
+    if let Some(m) = re.find(segment) {
+        (&segment[..m.start()], true)
+    } else {
+        (segment, false)
+    }
+}
+
+fn is_numeric_video_file(segment: &str) -> bool {
+    static VIDEO_EXT_RE: OnceLock<Regex> = OnceLock::new();
+    let re = VIDEO_EXT_RE.get_or_init(|| {
+        Regex::new(r"(?i)\.(mkv|mp4|avi|mov|webm|m4v|ts|wmv|flv|mpg|mpeg)$")
+            .expect("valid video ext regex")
+    });
+    let Some(m) = re.find(segment.trim()) else {
+        return false;
+    };
+    let stem = segment.trim()[..m.start()].trim();
+    !stem.is_empty()
+        && stem.len() <= 3
+        && stem.chars().all(|c| c.is_ascii_digit())
+        && stem.parse::<u32>().is_ok_and(|n| (1..=999).contains(&n))
+}
+
+fn is_season_url_segment(segment: &str) -> bool {
+    static SEASON_SEG_RE: OnceLock<Regex> = OnceLock::new();
+    let re = SEASON_SEG_RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:season|temporada|series|s|t)[\s._-]*\d{1,2}$")
+            .expect("valid season segment regex")
+    });
+    re.is_match(segment.trim())
+}
+
+fn is_generic_url_segment(segment: &str) -> bool {
+    let (stem, _) = strip_url_media_ext(segment.trim());
+    let lower = stem.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "" | "d"
+            | "dl"
+            | "download"
+            | "downloads"
+            | "file"
+            | "files"
+            | "get"
+            | "media"
+            | "play"
+            | "player"
+            | "playlist"
+            | "master"
+            | "manifest"
+            | "index"
+            | "stream"
+            | "streams"
+            | "streaming"
+            | "video"
+            | "videos"
+            | "watch"
+            | "hls"
+            | "dash"
+            | "live"
+            | "cdn"
+            | "proxy"
+            | "redirect"
+            | "resolve"
+            | "api"
+            | "v1"
+            | "v2"
+            | "v3"
+            | "torrent"
+            | "torrents"
+            | "debrid"
+            | "rd"
+            | "ad"
+            | "pm"
+            | "tb"
+            | "realdebrid"
+            | "alldebrid"
+            | "series"
+            | "movie"
+            | "movies"
+            | "anime"
+            | "tv"
+            | "shows"
+            | "show"
+            | "content"
+            | "assets"
+            | "static"
+            | "public"
+            | "private"
+            | "chunklist"
+            | "segment"
+            | "default"
+            | "output"
+            | "source"
+            | "raw"
+            | "direct"
+            | "link"
+            | "links"
+            | "item"
+            | "items"
+            | "object"
+            | "blob"
+            | "storage"
+            | "bucket"
+    )
+}
+
+fn is_opaque_url_segment(segment: &str) -> bool {
+    static ID_ONLY_RE: OnceLock<Regex> = OnceLock::new();
+    static UUID_RE: OnceLock<Regex> = OnceLock::new();
+    static EP_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+
+    let (stem_raw, _) = strip_url_media_ext(segment.trim());
+    let stem = stem_raw.trim();
+    if stem.is_empty() || stem.len() == 1 {
+        return true;
+    }
+    if stem.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let id_only_re = ID_ONLY_RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:tt\d{7,10}|kitsu:\d+|tmdb:\d+)(?::\d+){0,2}$")
+            .expect("valid id only regex")
+    });
+    if id_only_re.is_match(stem) {
+        return true;
+    }
+    let uuid_re = UUID_RE.get_or_init(|| {
+        Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+            .expect("valid uuid regex")
+    });
+    if uuid_re.is_match(stem) {
+        return true;
+    }
+    if stem.len() >= 16 && stem.chars().all(|c| c.is_ascii_hexdigit()) {
+        return true;
+    }
+    if !stem.contains([' ', '.', '_', '-', '(', ')', '[', ']']) {
+        let ep_token_re = EP_TOKEN_RE.get_or_init(|| {
+            Regex::new(r"(?i)^(?:[ST]\d{1,2}E\d{1,3}|\d{1,2}x\d{2,3}|Ep?\d{1,3})$")
+                .expect("valid ep token regex")
+        });
+        if ep_token_re.is_match(stem) {
+            return false;
+        }
+        if stem.len() >= 24 {
+            return true;
+        }
+        if stem.len() >= 8
+            && stem.chars().any(|c| c.is_ascii_alphabetic())
+            && stem.chars().any(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parses release metadata (title, year, `SxxExx` or anime episode, resolution,
 /// source, codecs, HDR tags, and release group) from a filename or display title.
 pub fn parse_release_info(input: &str) -> ReleaseInfo {
@@ -969,18 +1372,98 @@ pub struct CinemetaVideo {
 }
 
 /// Full episode metadata returned by Cinemeta `/meta/series/{imdb_id}.json`.
-fn deserialize_null_u32<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
+fn deserialize_null_string<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_null_u32_opt<'de, D>(deserializer: D) -> std::result::Result<Option<u32>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(match opt {
-        Some(serde_json::Value::Number(n)) => {
-            n.as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0)
-        }
-        Some(serde_json::Value::String(s)) => s.trim().parse::<u32>().unwrap_or(0),
-        _ => 0,
+        Some(serde_json::Value::Number(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<u32>().ok(),
+        _ => None,
     })
+}
+
+fn non_empty_trimmed(opt: Option<String>) -> Option<String> {
+    opt.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCinemetaEpisode {
+    #[serde(default, deserialize_with = "deserialize_null_string")]
+    id: String,
+    #[serde(default, deserialize_with = "deserialize_null_u32_opt")]
+    season: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_null_u32_opt")]
+    episode: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_null_u32_opt")]
+    number: Option<u32>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    overview: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    thumbnail: Option<String>,
+    #[serde(default)]
+    released: Option<String>,
+}
+
+impl From<RawCinemetaEpisode> for CinemetaEpisode {
+    fn from(raw: RawCinemetaEpisode) -> Self {
+        let mut season = raw.season.unwrap_or(0);
+        let mut episode = raw
+            .episode
+            .filter(|&n| n > 0)
+            .or(raw.number)
+            .or(raw.episode)
+            .unwrap_or(0);
+
+        if season == 0 && episode == 0 {
+            if let Some((_, s, e)) = parse_stremio_video_id(&raw.id) {
+                season = s;
+                episode = e;
+            }
+        } else if raw.season.is_none() && episode > 0 {
+            if let Some((_, s, e)) = parse_stremio_video_id(&raw.id) {
+                if e == episode && s > 0 {
+                    season = s;
+                }
+            }
+        }
+
+        let title = non_empty_trimmed(raw.title).or_else(|| non_empty_trimmed(raw.name));
+        let overview =
+            non_empty_trimmed(raw.overview).or_else(|| non_empty_trimmed(raw.description));
+
+        Self {
+            id: raw.id,
+            season,
+            episode,
+            title,
+            overview,
+            thumbnail: non_empty_trimmed(raw.thumbnail),
+            released: non_empty_trimmed(raw.released),
+        }
+    }
 }
 
 fn deserialize_resilient_episodes<'de, D>(
@@ -993,39 +1476,22 @@ where
         Option::<Vec<serde_json::Value>>::deserialize(deserializer)?.unwrap_or_default();
     let mut out = Vec::with_capacity(raw_items.len());
     for item in raw_items {
-        if let Ok(mut ep) = serde_json::from_value::<CinemetaEpisode>(item) {
-            if ep.season == 0 && ep.episode == 0 {
-                let mut parts = ep.id.split(':');
-                let _id_part = parts.next();
-                if let (Some(s_str), Some(e_str)) = (parts.next(), parts.next()) {
-                    if let (Ok(s), Ok(e)) = (s_str.parse::<u32>(), e_str.parse::<u32>()) {
-                        ep.season = s;
-                        ep.episode = e;
-                    }
-                }
-            }
-            out.push(ep);
+        if let Ok(raw) = serde_json::from_value::<RawCinemetaEpisode>(item) {
+            out.push(CinemetaEpisode::from(raw));
         }
     }
     Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "RawCinemetaEpisode")]
 pub struct CinemetaEpisode {
-    #[serde(default)]
     pub id: String,
-    #[serde(default, deserialize_with = "deserialize_null_u32")]
     pub season: u32,
-    #[serde(default, alias = "number", deserialize_with = "deserialize_null_u32")]
     pub episode: u32,
-    #[serde(default, alias = "name")]
     pub title: Option<String>,
-    #[serde(default)]
     pub overview: Option<String>,
-    #[serde(default)]
     pub thumbnail: Option<String>,
-    #[serde(default)]
     pub released: Option<String>,
 }
 
@@ -1274,6 +1740,250 @@ impl CinemetaClient {
 
         Ok(pick_best_cinemeta_match(candidates, info))
     }
+
+    /// Resolves a series explicitly against Cinemeta's `series` catalog by title,
+    /// falling back to [`strip_series_pack_noise`] when pack/quality tags pollute the title.
+    ///
+    /// When `has_episode_hint` is `false`, requires a strong title match (rejecting weak
+    /// substring noise) and guards against obvious movies when `year` is provided.
+    pub async fn resolve_series_by_name(
+        &self,
+        raw_title: &str,
+        year: Option<u32>,
+        has_episode_hint: bool,
+    ) -> Result<Option<CinemetaMeta>> {
+        let cleaned_input = clean_release_title(raw_title.trim());
+        if cleaned_input.is_empty() || !cleaned_input.chars().any(|c| c.is_alphabetic()) {
+            return Ok(None);
+        }
+
+        let stripped = strip_series_pack_noise(&cleaned_input);
+        let mut target_titles = Vec::new();
+        let norm_primary = normalize_title_for_compare(&cleaned_input);
+        if !norm_primary.is_empty() {
+            target_titles.push(norm_primary);
+        }
+        let norm_stripped = normalize_title_for_compare(&stripped);
+        if !norm_stripped.is_empty() && !target_titles.contains(&norm_stripped) {
+            target_titles.push(norm_stripped);
+        }
+        if target_titles.is_empty() {
+            return Ok(None);
+        }
+
+        let mut query_used = cleaned_input.clone();
+        let mut candidates = self
+            .search_catalog(CinemetaMediaType::Series, &cleaned_input)
+            .await?;
+
+        let best_initial = score_best_cinemeta_candidate(&candidates, &target_titles, year);
+        let needs_fallback = candidates.is_empty()
+            || best_initial
+                .as_ref()
+                .is_none_or(|scored| scored.title_score < 65);
+
+        if needs_fallback
+            && !stripped.is_empty()
+            && stripped.chars().any(|c| c.is_alphabetic())
+            && !stripped.eq_ignore_ascii_case(&cleaned_input)
+        {
+            let fallback_candidates = self
+                .search_catalog(CinemetaMediaType::Series, &stripped)
+                .await?;
+            if !fallback_candidates.is_empty() {
+                query_used = stripped.clone();
+                candidates.extend(fallback_candidates);
+            }
+        }
+
+        let Some(best_series) = score_best_cinemeta_candidate(&candidates, &target_titles, year)
+        else {
+            return Ok(None);
+        };
+
+        let min_title_score = if has_episode_hint { 30 } else { 65 };
+        if best_series.title_score < min_title_score {
+            return Ok(None);
+        }
+
+        if !has_episode_hint {
+            if let Some(target_year) = year {
+                let movie_candidates = self
+                    .search_catalog(CinemetaMediaType::Movie, &query_used)
+                    .await?;
+                if let Some(best_movie) = score_best_cinemeta_candidate(
+                    &movie_candidates,
+                    &target_titles,
+                    Some(target_year),
+                ) {
+                    if best_movie.title_score >= 90
+                        && best_movie.exact_year_match
+                        && best_movie.total_score > best_series.total_score
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        Ok(Some(best_series.meta))
+    }
+}
+
+struct ScoredCinemetaCandidate {
+    meta: CinemetaMeta,
+    title_score: i32,
+    total_score: i32,
+    exact_year_match: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum YearMatchKind {
+    None,
+    InRange,
+    Exact,
+}
+
+fn score_best_cinemeta_candidate(
+    candidates: &[CinemetaMeta],
+    target_titles: &[String],
+    target_year: Option<u32>,
+) -> Option<ScoredCinemetaCandidate> {
+    use std::cmp::Reverse;
+
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, meta)| {
+            let meta_norm = normalize_title_for_compare(&meta.name);
+            let title_score = target_titles
+                .iter()
+                .map(|target| score_normalized_title(&meta_norm, target))
+                .max()
+                .unwrap_or(0);
+
+            let year_kind = target_year
+                .map(|y| meta_year_match_kind(meta, y))
+                .unwrap_or(YearMatchKind::None);
+            let year_bonus = match year_kind {
+                YearMatchKind::Exact => 60,
+                YearMatchKind::InRange => 40,
+                YearMatchKind::None => 0,
+            };
+            let imdb_bonus = if meta.id.starts_with("tt") { 10 } else { 0 };
+            let total_score = title_score + year_bonus + imdb_bonus;
+
+            (
+                idx,
+                ScoredCinemetaCandidate {
+                    meta: meta.clone(),
+                    title_score,
+                    total_score,
+                    exact_year_match: year_kind == YearMatchKind::Exact,
+                },
+            )
+        })
+        .max_by_key(|(idx, scored)| (scored.total_score, scored.title_score, Reverse(*idx)))
+        .map(|(_, scored)| scored)
+}
+
+fn score_normalized_title(meta_norm: &str, target_norm: &str) -> i32 {
+    if meta_norm.is_empty() || target_norm.is_empty() {
+        return 0;
+    }
+    if meta_norm == target_norm {
+        return 100;
+    }
+    let meta_no_art = strip_leading_article(meta_norm);
+    let target_no_art = strip_leading_article(target_norm);
+    if !meta_no_art.is_empty() && meta_no_art == target_no_art {
+        return 90;
+    }
+
+    let (shorter, longer) = if meta_norm.len() <= target_norm.len() {
+        (meta_norm, target_norm)
+    } else {
+        (target_norm, meta_norm)
+    };
+
+    if is_word_bounded_substring(shorter, longer) {
+        let ratio_pct = shorter.len().saturating_mul(100) / longer.len().max(1);
+        if ratio_pct >= 65 {
+            return 70;
+        }
+        if ratio_pct >= 45 {
+            return 45;
+        }
+        return 35;
+    }
+
+    if longer.contains(shorter) {
+        return 15;
+    }
+    0
+}
+
+fn strip_leading_article(s: &str) -> &str {
+    for prefix in ["the ", "a ", "an "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    s
+}
+
+fn is_word_bounded_substring(needle: &str, haystack: &str) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(needle) {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let before_ok = start == 0 || bytes[start - 1] == b' ';
+        let after_ok = end == bytes.len() || bytes[end] == b' ';
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn meta_year_match_kind(meta: &CinemetaMeta, target_year: u32) -> YearMatchKind {
+    if meta.year == Some(target_year) {
+        return YearMatchKind::Exact;
+    }
+    let Some(rel) = &meta.release_info else {
+        return YearMatchKind::None;
+    };
+
+    static FOUR_DIGIT_YEAR_RE: OnceLock<Regex> = OnceLock::new();
+    let re = FOUR_DIGIT_YEAR_RE
+        .get_or_init(|| Regex::new(r"\b((?:19|20)\d{2})\b").expect("valid 4-digit year regex"));
+    let years: Vec<u32> = re
+        .captures_iter(rel)
+        .filter_map(|c| c.get(1)?.as_str().parse::<u32>().ok())
+        .collect();
+
+    if let Some(&first_year) = years.first() {
+        if first_year == target_year {
+            return YearMatchKind::Exact;
+        }
+        if let Some(&second_year) = years.get(1) {
+            if target_year >= first_year && target_year <= second_year {
+                return YearMatchKind::InRange;
+            }
+        } else if (rel.trim_end().ends_with('-') || rel.trim_end().ends_with('–'))
+            && target_year >= first_year
+        {
+            return YearMatchKind::InRange;
+        }
+    }
+    YearMatchKind::None
 }
 
 fn encode_path_param(input: &str) -> String {
@@ -1592,5 +2302,271 @@ https://download.real-debrid.com/d/XYZ/Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.At
         let numeric = parse_release_info("64");
         let resolved = client.resolve_imdb_id(&numeric).await.unwrap();
         assert!(resolved.is_none());
+    }
+
+    #[test]
+    fn cinemeta_series_meta_preserves_episodes_with_both_episode_and_number_and_title_and_name() {
+        let payload = r#"{
+            "id": "tt0944947",
+            "name": "Game of Thrones",
+            "poster": "https://img.example/poster.jpg",
+            "videos": [
+                {
+                    "id": "tt0944947:1:1",
+                    "season": 1,
+                    "episode": 1,
+                    "number": 1,
+                    "title": "Winter Is Coming",
+                    "name": "Winter Is Coming (Alt)",
+                    "overview": "Primary overview",
+                    "description": "Secondary description",
+                    "thumbnail": "https://img.example/s01e01.jpg",
+                    "released": "2011-04-17T00:00:00.000Z"
+                },
+                {
+                    "id": "tt0944947:1:2",
+                    "season": 1,
+                    "episode": null,
+                    "number": 2,
+                    "title": "",
+                    "name": "The Kingsroad",
+                    "overview": "",
+                    "description": "Journey south"
+                },
+                {
+                    "id": "tt0944947:1:3",
+                    "season": 0,
+                    "episode": 0,
+                    "name": "Lord Snow"
+                },
+                {
+                    "id": "kitsu:12345:7",
+                    "name": "Kitsu Ep 7"
+                },
+                {
+                    "id": "tt0944947:0:1",
+                    "season": 0,
+                    "episode": 1,
+                    "name": "Special Feature"
+                },
+                null
+            ]
+        }"#;
+
+        let meta: CinemetaSeriesMeta = serde_json::from_str(payload).unwrap();
+        assert_eq!(meta.videos.len(), 5);
+
+        assert_eq!(meta.videos[0].season, 1);
+        assert_eq!(meta.videos[0].episode, 1);
+        assert_eq!(meta.videos[0].title.as_deref(), Some("Winter Is Coming"));
+        assert_eq!(meta.videos[0].overview.as_deref(), Some("Primary overview"));
+
+        assert_eq!(meta.videos[1].season, 1);
+        assert_eq!(meta.videos[1].episode, 2);
+        assert_eq!(meta.videos[1].title.as_deref(), Some("The Kingsroad"));
+        assert_eq!(meta.videos[1].overview.as_deref(), Some("Journey south"));
+
+        assert_eq!(meta.videos[2].season, 1);
+        assert_eq!(meta.videos[2].episode, 3);
+        assert_eq!(meta.videos[2].title.as_deref(), Some("Lord Snow"));
+
+        assert_eq!(meta.videos[3].season, 1);
+        assert_eq!(meta.videos[3].episode, 7);
+        assert_eq!(meta.videos[3].title.as_deref(), Some("Kitsu Ep 7"));
+
+        assert_eq!(meta.videos[4].season, 0);
+        assert_eq!(meta.videos[4].episode, 1);
+        assert_eq!(meta.videos[4].title.as_deref(), Some("Special Feature"));
+
+        // Direct CinemetaEpisode serialize -> deserialize round-trip.
+        let serialized = serde_json::to_string(&meta.videos[0]).unwrap();
+        let roundtripped: CinemetaEpisode = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtripped, meta.videos[0]);
+    }
+
+    #[test]
+    fn parse_stremio_video_id_supports_imdb_kitsu_tmdb_and_rejects_invalid() {
+        assert_eq!(
+            parse_stremio_video_id("tt1234567:1:2"),
+            Some(("tt1234567".to_string(), 1, 2))
+        );
+        assert_eq!(
+            parse_stremio_video_id("TT0903747:02:10"),
+            Some(("tt0903747".to_string(), 2, 10))
+        );
+        assert_eq!(
+            parse_stremio_video_id("kitsu:12345:1:2"),
+            Some(("kitsu:12345".to_string(), 1, 2))
+        );
+        assert_eq!(
+            parse_stremio_video_id("kitsu:12345:2"),
+            Some(("kitsu:12345".to_string(), 1, 2))
+        );
+        assert_eq!(
+            parse_stremio_video_id("KITSU:999:14"),
+            Some(("kitsu:999".to_string(), 1, 14))
+        );
+        assert_eq!(
+            parse_stremio_video_id("tmdb:1396:3:4"),
+            Some(("tmdb:1396".to_string(), 3, 4))
+        );
+        assert_eq!(
+            parse_stremio_video_id("tt0944947:0:1"),
+            Some(("tt0944947".to_string(), 0, 1))
+        );
+
+        assert_eq!(parse_stremio_video_id(""), None);
+        assert_eq!(parse_stremio_video_id("tt1234567"), None);
+        assert_eq!(parse_stremio_video_id("kitsu:12345"), None);
+        assert_eq!(parse_stremio_video_id("tmdb:1396:4"), None);
+        assert_eq!(parse_stremio_video_id("kitsu::2"), None);
+        assert_eq!(parse_stremio_video_id(":1:2"), None);
+        assert_eq!(parse_stremio_video_id("tt1234567:a:b"), None);
+    }
+
+    #[test]
+    fn extract_stream_url_hints_extracts_ids_and_clean_candidates() {
+        let debrid = extract_stream_url_hints(
+            "https://download.real-debrid.com/d/XY7Z98AB12CD/Game.of.Thrones.S01E02.1080p.WEB-DL.mkv?token=secret#t=15",
+        );
+        assert_eq!(debrid.imdb_id, None);
+        assert_eq!(debrid.series_id, None);
+        assert_eq!(
+            debrid.candidates,
+            vec!["Game.of.Thrones.S01E02.1080p.WEB-DL.mkv"]
+        );
+        let parsed = parse_release_info(&debrid.candidates[0]);
+        assert_eq!(parsed.title, "Game of Thrones");
+        assert_eq!(parsed.season, Some(1));
+        assert_eq!(parsed.episode, Some(2));
+
+        let nested = extract_stream_url_hints(
+            "https://cdn.example/dl/A1B2C3D4E5F6/Breaking%20Bad/Season%201/02.mkv?expires=999",
+        );
+        assert_eq!(nested.candidates[0], "Breaking Bad/Season 1/02.mkv");
+        assert!(nested.candidates.iter().any(|c| c == "Breaking Bad"));
+        let nested_rel = parse_release_info(&nested.candidates[0]);
+        assert_eq!(nested_rel.title, "Breaking Bad");
+        assert_eq!(nested_rel.season, Some(1));
+        assert_eq!(nested_rel.episode, Some(2));
+
+        let with_imdb = extract_stream_url_hints(
+            "https://cdn.example/stream/tt0903747/Breaking%20Bad/Season%201/03.mkv?sig=1",
+        );
+        assert_eq!(with_imdb.imdb_id.as_deref(), Some("tt0903747"));
+        assert_eq!(with_imdb.series_id.as_deref(), Some("tt0903747"));
+        assert_eq!(with_imdb.candidates[0], "Breaking Bad/Season 1/03.mkv");
+
+        let with_kitsu_path = extract_stream_url_hints(
+            "https://cdn.example/anime/kitsu%3A12345/Frieren.S01E05.1080p.mkv",
+        );
+        assert_eq!(with_kitsu_path.imdb_id, None);
+        assert_eq!(with_kitsu_path.series_id.as_deref(), Some("kitsu:12345"));
+        assert_eq!(with_kitsu_path.candidates, vec!["Frieren.S01E05.1080p.mkv"]);
+
+        let with_kitsu_query =
+            extract_stream_url_hints("https://cdn.example/play?id=kitsu:5555:4&token=abc");
+        assert_eq!(with_kitsu_query.imdb_id, None);
+        assert_eq!(with_kitsu_query.series_id.as_deref(), Some("kitsu:5555"));
+        assert!(with_kitsu_query.candidates.is_empty());
+
+        let generic_tail =
+            extract_stream_url_hints("https://cdn.example/watch/Dark/index.m3u8?auth=xyz");
+        assert_eq!(generic_tail.candidates, vec!["Dark"]);
+
+        let numeric_tail = extract_stream_url_hints("https://cdn.example/series/The.Bear/123456");
+        assert_eq!(numeric_tail.candidates, vec!["The.Bear"]);
+
+        let opaque_local = extract_stream_url_hints(
+            "http://127.0.0.1:11470/0123456789abcdef0123456789abcdef01234567/0",
+        );
+        assert!(opaque_local.candidates.is_empty());
+
+        let opaque_cdn =
+            extract_stream_url_hints("https://cdn.example/stream/987654/video.mp4?token=abc");
+        assert!(opaque_cdn.candidates.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cinemeta_resolve_series_by_name_resolves_pack_titles_and_guards_movies() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+
+                let body = if req.contains(
+                    "/catalog/series/top/search=Breaking%20Bad%20Complete%20Series%201080p.json",
+                ) {
+                    r#"{"metas":[]}"#
+                } else if req.contains("/catalog/series/top/search=Breaking%20Bad.json") {
+                    r#"{"metas":[{"id":"tt0903747","type":"series","name":"Breaking Bad","releaseInfo":"2008-2013"}]}"#
+                } else if req.contains("/catalog/series/top/search=Dune%20Part%20Two.json") {
+                    r#"{"metas":[{"id":"tt9999991","type":"series","name":"Dune: Part Two","releaseInfo":"2019"}]}"#
+                } else if req.contains("/catalog/movie/top/search=Dune%20Part%20Two.json") {
+                    r#"{"metas":[{"id":"tt15239678","type":"movie","name":"Dune: Part Two","releaseInfo":"2024","year":2024}]}"#
+                } else if req.contains("/catalog/series/top/search=Dark.json") {
+                    r#"{"metas":[{"id":"tt4159076","type":"series","name":"Dark Matter","releaseInfo":"2015-2017"}]}"#
+                } else if req.contains("/catalog/series/top/search=The%20Last%20of%20Us.json") {
+                    r#"{"metas":[{"id":"tt3581920","type":"series","name":"The Last of Us","releaseInfo":"2023-"}]}"#
+                } else {
+                    r#"{"metas":[]}"#
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = CinemetaClient::with_base_url(format!("http://{addr}")).unwrap();
+
+        // 1. Direct name resolution without episode hint.
+        let bb = client
+            .resolve_series_by_name("Breaking Bad", None, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bb.id, "tt0903747");
+
+        // 2. Pack-noise stripping fallback.
+        let bb_pack = client
+            .resolve_series_by_name("Breaking Bad Complete Series 1080p", None, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bb_pack.id, "tt0903747");
+
+        // 3. Movie guard: exact movie match with year outscores series when !has_episode_hint.
+        let movie_guarded = client
+            .resolve_series_by_name("Dune Part Two", Some(2024), false)
+            .await
+            .unwrap();
+        assert!(movie_guarded.is_none());
+
+        // 4. Rejects weak substring noise ("Dark" vs "Dark Matter") when !has_episode_hint.
+        let noisy = client
+            .resolve_series_by_name("Dark", None, false)
+            .await
+            .unwrap();
+        assert!(noisy.is_none());
+
+        // 5. Series with exact title + year passes movie guard.
+        let tlou = client
+            .resolve_series_by_name("The Last of Us", Some(2023), false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tlou.id, "tt3581920");
     }
 }
