@@ -1431,7 +1431,38 @@ mod tests {
 
     #[tokio::test]
     async fn ytdlp_failure_on_youtube_page_returns_error_without_loading_html() {
-        let state = test_app_state(Vec::new(), Vec::new(), None);
+        let dir = std::env::temp_dir().join(format!(
+            "floatplay_ytdlp_fail_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let invalid_bin = dir.join(if cfg!(windows) {
+            "not-a-valid-ytdlp.exe"
+        } else {
+            "not-a-valid-ytdlp"
+        });
+        std::fs::write(&invalid_bin, b"not-an-executable").unwrap();
+
+        let state = Arc::new(
+            AppState::new(
+                Arc::new(MockMpvEngine::new()),
+                dir.clone(),
+                dir.join("shaders"),
+                Box::new(NoopOverlayHost::default()),
+                Box::new(MockGameHookBackend::new(Vec::new(), Vec::new())),
+                ProfileStore::in_app_data(&dir),
+                OriginAuthStore::in_memory(AuthConfig::default()),
+                Arc::new(
+                    YtDlpManager::system_only()
+                        .with_native_innertube(false)
+                        .with_binary_path(&invalid_bin),
+                ),
+                None,
+            )
+            .expect("AppState::new"),
+        );
+
         let result = open_media_unified(
             None,
             &state,
@@ -1450,11 +1481,14 @@ mod tests {
         assert!(result.is_err(), "expected yt-dlp failure to return Err");
         let snapshot = state.compose_playback_state().await;
         assert!(snapshot.idle, "HTML webpage must not be loaded into mpv");
+        assert!(!snapshot.loading, "loading spinner must clear after yt-dlp error");
         assert!(
             snapshot.error.as_deref().is_some_and(|e| !e.is_empty()),
             "expected overlay error to be populated, got {:?}",
             snapshot.error
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[ignore = "requires dist/FloatPlay/{libmpv-2.dll,yt-dlp.exe} and network"]
@@ -1769,12 +1803,13 @@ mod tests {
         assert!((after.time_pos_sec - 0.0).abs() < 1e-6);
         assert_eq!(after.media.as_ref().and_then(|m| m.start_time_sec), None);
 
-        // Also verify merge_host_fields exposes loading=true and placeholder media when loading_media_label is set.
+        // Also verify merge_host_fields exposes loading=true, idle=false, and placeholder media when loading_media_label is set.
         if let Ok(mut ov) = state.overlay.write() {
             ov.loading_media_label = Some("Loading Live Channel".to_string());
         }
         let loading_state = state.merge_host_fields(mpv_bridge::PlaybackState::default());
         assert!(loading_state.loading);
+        assert!(!loading_state.idle);
         assert_eq!(
             loading_state.media.as_ref().and_then(|m| m.title.as_deref()),
             Some("Loading Live Channel")

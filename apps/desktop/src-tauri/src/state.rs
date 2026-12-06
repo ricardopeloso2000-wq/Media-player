@@ -539,6 +539,7 @@ impl AppState {
             state.screen_share_mode = ov.screen_share_mode;
             if let Some(ref label) = ov.loading_media_label {
                 state.loading = true;
+                state.idle = false;
                 if state.media.is_none() {
                     state.media = Some(OpenMediaPayload {
                         url: label.clone(),
