@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { registerHooks } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 import {
   createInitialPlaybackState,
@@ -33,6 +34,11 @@ import {
   isYouTubeLiveBadgeActive,
   restoreNativePictureInPicture,
 } from '../src/lib/videoUtils.ts';
+import {
+  FIREFOX_AMO_GECKO_ID,
+  FIREFOX_MIN_VERSION,
+  transformManifestForFirefox,
+} from '../src/lib/firefoxManifest.ts';
 import type {
   BackgroundRpcClient,
   ChromeApiSubset,
@@ -1414,5 +1420,46 @@ describe('@floatplay/browser-extension background warming & parallel RPC', () =>
       (globalThis as Record<string, unknown>).Element = prevGlobals.Element;
       (globalThis as Record<string, unknown>).MutationObserver = prevGlobals.MutationObserver;
     }
+  });
+
+  it('transformManifestForFirefox preserves AMO gecko ID, data_collection_permissions, and MV3 module scripts', () => {
+    const publicManifestPath = fileURLToPath(
+      new URL('../public/manifest.json', import.meta.url),
+    );
+    const packageJsonPath = fileURLToPath(new URL('../package.json', import.meta.url));
+    const publicManifest = JSON.parse(fs.readFileSync(publicManifestPath, 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8')) as {
+      version: string;
+    };
+
+    const transformed = transformManifestForFirefox(publicManifest);
+    const settings = transformed.browser_specific_settings as {
+      gecko: {
+        id: string;
+        strict_min_version: string;
+        data_collection_permissions: { required: string[] };
+      };
+      gecko_android: { strict_min_version: string };
+    };
+    const bg = transformed.background as Record<string, unknown>;
+
+    assert.equal(settings.gecko.id, FIREFOX_AMO_GECKO_ID);
+    assert.equal(settings.gecko.id, 'floatplay@floatplay.app');
+    assert.equal(settings.gecko.strict_min_version, FIREFOX_MIN_VERSION);
+    assert.deepEqual(settings.gecko.data_collection_permissions.required, ['none']);
+    assert.equal(settings.gecko_android.strict_min_version, FIREFOX_MIN_VERSION);
+    assert.deepEqual(bg, { scripts: ['background.js'], type: 'module' });
+    assert.equal('service_worker' in bg, false);
+    assert.equal(transformed.version, packageJson.version);
+
+    const defaulted = transformManifestForFirefox({ manifest_version: 3, name: 'Test' });
+    const defaultedSettings = defaulted.browser_specific_settings as typeof settings;
+    assert.equal(defaultedSettings.gecko.id, 'floatplay@floatplay.app');
+    assert.equal(defaultedSettings.gecko.strict_min_version, '142.0');
+    assert.deepEqual(defaultedSettings.gecko.data_collection_permissions.required, ['none']);
+    assert.equal(defaultedSettings.gecko_android.strict_min_version, '142.0');
   });
 });

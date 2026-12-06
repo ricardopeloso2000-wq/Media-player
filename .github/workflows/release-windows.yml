@@ -163,6 +163,16 @@ jobs:
             gh release upload "${{ github.ref_name }}" "$asset" --clobber
           done
 
+      - name: Update GitHub Release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          notes_file="release-notes/${{ github.ref_name }}.md"
+          if [ -f "$notes_file" ]; then
+            gh release edit "${{ github.ref_name }}" --title "FloatPlay ${{ github.ref_name }}" --notes-file "$notes_file"
+          fi
+
       - name: Upload browser extension artifacts
         uses: actions/upload-artifact@v4
         with:

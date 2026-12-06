@@ -3,6 +3,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
 import { build, defineConfig, type Plugin } from 'vite';
+import { transformManifestForFirefox } from './src/lib/firefoxManifest.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = __dirname;
@@ -89,17 +90,8 @@ function buildMv3EntriesPlugin(): Plugin {
           string,
           unknown
         >;
-        manifest.background = {
-          scripts: ['background.js'],
-          type: 'module',
-        };
-        manifest.browser_specific_settings = {
-          gecko: {
-            id: 'companion@floatplay.app',
-            strict_min_version: '121.0',
-          },
-        };
-        fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+        const firefoxManifest = transformManifestForFirefox(manifest);
+        fs.writeFileSync(manifestPath, `${JSON.stringify(firefoxManifest, null, 2)}\n`, 'utf8');
       }
     },
   };
