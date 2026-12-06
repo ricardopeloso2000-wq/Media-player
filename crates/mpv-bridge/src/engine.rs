@@ -15,15 +15,16 @@ use tracing::{debug, info, warn};
 
 use crate::ffi::{
     MpvContext, MpvLibrary, MpvPropertyValue, RawMpvEvent, MPV_END_FILE_REASON_EOF,
-    MPV_END_FILE_REASON_ERROR, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_NONE,
+    MPV_END_FILE_REASON_ERROR, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64,
+    MPV_FORMAT_NONE,
 };
 use crate::filters::{
-    build_crop_filter_command, build_cropdetect_attach_command, build_cropdetect_remove_command,
-    build_init_options, build_modifier_ops, parse_cropdetect_metadata_json,
-    translate_payload_headers, MpvOp,
+    build_buffer_options, build_crop_filter_command, build_cropdetect_attach_command,
+    build_cropdetect_remove_command, build_init_options, build_modifier_ops,
+    parse_cropdetect_metadata_json, translate_payload_headers, MpvOp,
 };
 use crate::types::{
-    ChapterInfo, CropRect, CropSetting, EngineError, EngineEvent, FrameStepDirection,
+    BufferPreset, ChapterInfo, CropRect, CropSetting, EngineError, EngineEvent, FrameStepDirection,
     OpenMediaPayload, PartialVideoModifiers, PlaybackState, SubtitleInput, TrackInfo, TrackType,
     VideoModifiers, SPEED_MAX, SPEED_MIN,
 };
@@ -99,6 +100,9 @@ pub trait MediaEngine: Send + Sync {
     /// Stops playback, returns to idle, and emits [`EngineEvent::Closed`].
     async fn close_media(&self) -> Result<(), EngineError>;
 
+    /// Updates the active network buffering/readahead preset for current and future streams.
+    async fn set_buffer_preset(&self, preset: BufferPreset) -> Result<(), EngineError>;
+
     /// Subscribes to real-time [`EngineEvent`] notifications.
     fn subscribe_events(&self) -> broadcast::Receiver<EngineEvent>;
 }
@@ -114,6 +118,10 @@ pub struct LibMpvConfig {
     pub search_dirs: Vec<PathBuf>,
     /// Minimum `libmpv` log level requested via `mpv_request_log_messages`.
     pub log_level: String,
+    /// Initial audio/video modifiers applied before playback starts.
+    pub initial_modifiers: VideoModifiers,
+    /// Initial network buffering and demuxer readahead preset.
+    pub buffer_preset: BufferPreset,
 }
 
 impl Default for LibMpvConfig {
@@ -123,6 +131,8 @@ impl Default for LibMpvConfig {
             shader_dir: PathBuf::from("shaders"),
             search_dirs: Vec::new(),
             log_level: "error".to_string(),
+            initial_modifiers: VideoModifiers::default(),
+            buffer_preset: BufferPreset::default(),
         }
     }
 }
@@ -132,6 +142,7 @@ pub struct LibMpvEngine {
     ctx: Arc<MpvContext>,
     config: LibMpvConfig,
     state: Arc<RwLock<PlaybackState>>,
+    buffer_preset: RwLock<BufferPreset>,
     pending_subtitles: Arc<std::sync::Mutex<Vec<SubtitleInput>>>,
     pending_audio: Arc<std::sync::Mutex<Option<String>>>,
     events_tx: broadcast::Sender<EngineEvent>,
@@ -188,20 +199,17 @@ impl LibMpvEngine {
             }
         }
 
-        // Fast-start stream-open & cache tuning for low-latency YouTube/HTTP playback.
-        for (opt_name, opt_val) in [
-            ("demuxer-lavf-probesize", "262144"),
-            ("demuxer-lavf-analyzeduration", "0.5"),
-            ("cache-pause-initial", "no"),
-            ("cache-pause-wait", "0.2"),
-            ("icy", "no"),
-            (
-                "stream-lavf-o",
-                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,http_persistent=1",
-            ),
-        ] {
-            if let Err(err) = ctx.set_option_string(opt_name, opt_val) {
-                debug!(option = opt_name, error = %err, "ignoring unsupported fast-start mpv option");
+        // Apply configured buffer preset and reconnect tuning prior to `mpv_initialize`.
+        let mut startup_opts = build_buffer_options(config.buffer_preset, false);
+        startup_opts.push(("icy", "no".to_string()));
+        startup_opts.push((
+            "stream-lavf-o",
+            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,http_persistent=1"
+                .to_string(),
+        ));
+        for (opt_name, opt_val) in startup_opts {
+            if let Err(err) = ctx.set_option_string(opt_name, &opt_val) {
+                debug!(option = opt_name, error = %err, "ignoring unsupported buffer/stream mpv option");
             }
         }
 
@@ -216,8 +224,16 @@ impl LibMpvEngine {
         ctx.observe_property(6, "eof-reached", MPV_FORMAT_FLAG)?;
         ctx.observe_property(7, "track-list", MPV_FORMAT_NONE)?;
         ctx.observe_property(8, "chapter-list", MPV_FORMAT_NONE)?;
+        ctx.observe_property(9, "demuxer-cache-duration", MPV_FORMAT_DOUBLE)?;
+        ctx.observe_property(10, "cache-buffering-state", MPV_FORMAT_INT64)?;
 
-        let initial_state = PlaybackState::default();
+        let initial_modifiers = config.initial_modifiers.clone().clamp();
+        let initial_silence_enabled = initial_modifiers.silence_skip.enabled;
+        let initial_state = PlaybackState {
+            effective_speed: initial_modifiers.speed,
+            modifiers: initial_modifiers,
+            ..PlaybackState::default()
+        };
         let initial_ops =
             build_modifier_ops(None, &initial_state.modifiers, Some(&config.shader_dir));
         for op in &initial_ops {
@@ -226,6 +242,7 @@ impl LibMpvEngine {
 
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let state = Arc::new(RwLock::new(initial_state));
+        let buffer_preset = RwLock::new(config.buffer_preset);
         let pending_subtitles = Arc::new(std::sync::Mutex::new(Vec::new()));
         let pending_audio = Arc::new(std::sync::Mutex::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -253,10 +270,11 @@ impl LibMpvEngine {
                 EngineError::Other(format!("failed to spawn mpv event loop thread: {err}"))
             })?;
 
-        Ok(Self {
+        let engine = Self {
             ctx,
             config,
             state,
+            buffer_preset,
             pending_subtitles,
             pending_audio,
             events_tx,
@@ -268,7 +286,9 @@ impl LibMpvEngine {
             silence_log_enabled: AtomicBool::new(false),
             shutdown,
             event_thread: std::sync::Mutex::new(Some(handle)),
-        })
+        };
+        engine.sync_silence_log_level(initial_silence_enabled)?;
+        Ok(engine)
     }
 
     fn sync_silence_log_level(&self, silence_enabled: bool) -> Result<(), EngineError> {
@@ -430,18 +450,30 @@ impl MediaEngine for LibMpvEngine {
             }
         }
 
-        match payload.start_time_sec {
-            Some(sec) if sec.is_finite() && sec > 0.0 => {
-                self.ctx
-                    .set_property_string("start", &format!("{sec:.3}"))?;
-                self.had_start_time.store(true, Ordering::Release);
-            }
-            _ => {
-                if self.had_start_time.swap(false, Ordering::AcqRel) {
-                    self.ctx.set_property_string("start", "none")?;
+        if payload.is_live {
+            self.ctx.set_property_string("start", "none")?;
+            self.had_start_time.store(false, Ordering::Release);
+        } else {
+            match payload.start_time_sec {
+                Some(sec) if sec.is_finite() && sec > 0.0 => {
+                    self.ctx
+                        .set_property_string("start", &format!("{sec:.3}"))?;
+                    self.had_start_time.store(true, Ordering::Release);
+                }
+                _ => {
+                    if self.had_start_time.swap(false, Ordering::AcqRel) {
+                        self.ctx.set_property_string("start", "none")?;
+                    }
                 }
             }
         }
+
+        let current_preset = self
+            .buffer_preset
+            .read()
+            .map(|guard| *guard)
+            .unwrap_or(self.config.buffer_preset);
+        apply_buffer_options_runtime(&self.ctx, current_preset, payload.is_live);
 
         {
             let mut pending = self
@@ -460,10 +492,21 @@ impl MediaEngine for LibMpvEngine {
                 .map_err(|_| EngineError::Other("state lock poisoned".to_string()))?;
             state.idle = false;
             state.media = Some(payload.clone());
-            state.time_pos_sec = payload.start_time_sec.unwrap_or(0.0).max(0.0);
+            state.time_pos_sec = if payload.is_live {
+                0.0
+            } else {
+                payload
+                    .start_time_sec
+                    .filter(|sec| sec.is_finite())
+                    .unwrap_or(0.0)
+                    .max(0.0)
+            };
             state.duration_sec = 0.0;
             state.paused = false;
             state.buffering = true;
+            state.is_live = payload.is_live;
+            state.buffered_sec = 0.0;
+            state.buffering_percent = None;
             state.eof_reached = false;
             state.tracks.clear();
             state.chapters.clear();
@@ -524,7 +567,7 @@ impl MediaEngine for LibMpvEngine {
         self.ctx
             .command(&["seek", &format!("{time_sec:.6}"), mode])?;
 
-        let (pos, dur) = {
+        let (pos, dur, buffered) = {
             let mut state = self
                 .state
                 .write()
@@ -540,12 +583,13 @@ impl MediaEngine for LibMpvEngine {
                 next
             };
             state.eof_reached = false;
-            (state.time_pos_sec, state.duration_sec)
+            (state.time_pos_sec, state.duration_sec, state.buffered_sec)
         };
 
         self.emit_event(EngineEvent::TimePos {
             time_pos_sec: pos,
             duration_sec: if dur > 0.0 { Some(dur) } else { None },
+            buffered_sec: Some(buffered),
         });
         Ok(())
     }
@@ -877,6 +921,10 @@ impl MediaEngine for LibMpvEngine {
             state.duration_sec = 0.0;
             state.paused = false;
             state.buffering = false;
+            state.loading = false;
+            state.is_live = false;
+            state.buffered_sec = 0.0;
+            state.buffering_percent = None;
             state.eof_reached = false;
             state.tracks.clear();
             state.chapters.clear();
@@ -895,8 +943,48 @@ impl MediaEngine for LibMpvEngine {
         Ok(())
     }
 
+    async fn set_buffer_preset(&self, preset: BufferPreset) -> Result<(), EngineError> {
+        let _guard = self.op_lock.lock().await;
+        if let Ok(mut guard) = self.buffer_preset.write() {
+            *guard = preset;
+        }
+        let is_live = self
+            .state
+            .read()
+            .map(|state| state.is_live)
+            .unwrap_or(false);
+        apply_buffer_options_runtime(&self.ctx, preset, is_live);
+        Ok(())
+    }
+
     fn subscribe_events(&self) -> broadcast::Receiver<EngineEvent> {
         self.events_tx.subscribe()
+    }
+}
+
+fn apply_buffer_options_runtime(ctx: &MpvContext, preset: BufferPreset, is_live: bool) {
+    for (opt_name, opt_val) in build_buffer_options(preset, is_live) {
+        if let Err(prop_err) = ctx.set_property_string(opt_name, &opt_val) {
+            if let Err(opt_err) = ctx.set_option_string(opt_name, &opt_val) {
+                debug!(
+                    option = opt_name,
+                    value = %opt_val,
+                    prop_error = %prop_err,
+                    opt_error = %opt_err,
+                    "ignoring unsupported runtime mpv buffer option"
+                );
+            }
+        }
+    }
+}
+
+#[inline]
+fn compute_buffered_sec(time_pos_sec: f64, cache_duration_sec: f64, duration_sec: f64) -> f64 {
+    let raw_end = time_pos_sec + cache_duration_sec.max(0.0);
+    if duration_sec > 0.0 {
+        raw_end.min(duration_sec)
+    } else {
+        raw_end
     }
 }
 
@@ -954,6 +1042,8 @@ fn run_mpv_event_loop(
     events_tx: &broadcast::Sender<EngineEvent>,
     shutdown: &Arc<AtomicBool>,
 ) {
+    let mut last_emitted_buffering_pct: Option<u8> = None;
+
     while !shutdown.load(Ordering::Relaxed) {
         let ev = ctx.wait_event(0.25);
         match ev {
@@ -993,6 +1083,8 @@ fn run_mpv_event_loop(
                 if let Ok(mut guard) = state.write() {
                     guard.idle = false;
                     guard.buffering = false;
+                    guard.buffering_percent = None;
+                    last_emitted_buffering_pct = None;
                     guard.eof_reached = false;
                     if let Some(d) = duration {
                         guard.duration_sec = d;
@@ -1015,6 +1107,8 @@ fn run_mpv_event_loop(
                 };
                 if let Ok(mut guard) = state.write() {
                     guard.buffering = false;
+                    guard.buffering_percent = None;
+                    last_emitted_buffering_pct = None;
                     if reason == MPV_END_FILE_REASON_EOF {
                         guard.eof_reached = true;
                     }
@@ -1051,18 +1145,30 @@ fn run_mpv_event_loop(
                 }
             }
             RawMpvEvent::PropertyChange { name, value, .. } => {
-                handle_property_change(ctx, state, events_tx, &name, value);
+                handle_property_change(
+                    ctx,
+                    state,
+                    events_tx,
+                    &mut last_emitted_buffering_pct,
+                    &name,
+                    value,
+                );
             }
             RawMpvEvent::StartFile => {
-                if let Ok(mut guard) = state.write() {
-                    guard.buffering = true;
-                    guard.eof_reached = false;
-                }
+                handle_buffering_lifecycle_event(
+                    state,
+                    events_tx,
+                    &mut last_emitted_buffering_pct,
+                    true,
+                );
             }
             RawMpvEvent::PlaybackRestart => {
-                if let Ok(mut guard) = state.write() {
-                    guard.buffering = false;
-                }
+                handle_buffering_lifecycle_event(
+                    state,
+                    events_tx,
+                    &mut last_emitted_buffering_pct,
+                    false,
+                );
             }
             RawMpvEvent::Seek
             | RawMpvEvent::VideoReconfig
@@ -1072,35 +1178,121 @@ fn run_mpv_event_loop(
     }
 }
 
+fn handle_buffering_lifecycle_event(
+    state: &Arc<RwLock<PlaybackState>>,
+    events_tx: &broadcast::Sender<EngineEvent>,
+    last_emitted_buffering_pct: &mut Option<u8>,
+    is_start_file: bool,
+) {
+    let snapshot = if let Ok(mut guard) = state.write() {
+        guard.buffering = is_start_file;
+        if is_start_file {
+            guard.eof_reached = false;
+        }
+        guard.buffering_percent = None;
+        *last_emitted_buffering_pct = None;
+        Some(guard.clone())
+    } else {
+        None
+    };
+    if let Some(snapshot) = snapshot {
+        let _ = events_tx.send(EngineEvent::StateChanged { state: snapshot });
+    }
+}
+
 fn handle_property_change(
     ctx: &MpvContext,
     state: &Arc<RwLock<PlaybackState>>,
     events_tx: &broadcast::Sender<EngineEvent>,
+    last_emitted_buffering_pct: &mut Option<u8>,
     name: &str,
     value: MpvPropertyValue,
 ) {
+    if handle_scalar_property_change(state, events_tx, last_emitted_buffering_pct, name, value) {
+        return;
+    }
+
+    match name {
+        "track-list" => {
+            if let Ok(Some(json)) = ctx.get_property_string("track-list") {
+                if let Ok(tracks) = parse_mpv_track_list(&json) {
+                    if let Ok(mut guard) = state.write() {
+                        guard.tracks = tracks.clone();
+                    }
+                    let _ = events_tx.send(EngineEvent::TracksChanged { tracks });
+                }
+            }
+        }
+        "chapter-list" => {
+            let dur = state.read().ok().and_then(|g| {
+                if g.duration_sec > 0.0 {
+                    Some(g.duration_sec)
+                } else {
+                    None
+                }
+            });
+            if let Ok(Some(json)) = ctx.get_property_string("chapter-list") {
+                if let Ok(chapters) = parse_mpv_chapter_list(&json, dur) {
+                    if let Ok(mut guard) = state.write() {
+                        guard.chapters = chapters.clone();
+                    }
+                    let _ = events_tx.send(EngineEvent::ChaptersChanged { chapters });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_scalar_property_change(
+    state: &Arc<RwLock<PlaybackState>>,
+    events_tx: &broadcast::Sender<EngineEvent>,
+    last_emitted_buffering_pct: &mut Option<u8>,
+    name: &str,
+    value: MpvPropertyValue,
+) -> bool {
     match (name, value) {
         ("time-pos", MpvPropertyValue::Double(pos)) if pos.is_finite() => {
             let clamped_pos = pos.max(0.0);
-            let dur = if let Ok(mut guard) = state.write() {
+            let (dur, buffered) = if let Ok(mut guard) = state.write() {
                 guard.time_pos_sec = clamped_pos;
-                if guard.duration_sec > 0.0 {
+                let dur = if guard.duration_sec > 0.0 {
                     Some(guard.duration_sec)
+                } else {
+                    None
+                };
+                (dur, Some(guard.buffered_sec))
+            } else {
+                (None, None)
+            };
+            let _ = events_tx.send(EngineEvent::TimePos {
+                time_pos_sec: clamped_pos,
+                duration_sec: dur,
+                buffered_sec: buffered,
+            });
+            true
+        }
+        ("duration", MpvPropertyValue::Double(dur)) if dur.is_finite() => {
+            let next = dur.max(0.0);
+            let snapshot = if let Ok(mut guard) = state.write() {
+                let prev = guard.duration_sec;
+                let significant = (prev <= 0.0 && next > 0.0) || (prev - next).abs() > 0.5;
+                guard.duration_sec = next;
+                if next > 0.0 && guard.buffered_sec > next {
+                    guard.buffered_sec = next;
+                }
+                if significant {
+                    Some(guard.clone())
                 } else {
                     None
                 }
             } else {
                 None
             };
-            let _ = events_tx.send(EngineEvent::TimePos {
-                time_pos_sec: clamped_pos,
-                duration_sec: dur,
-            });
-        }
-        ("duration", MpvPropertyValue::Double(dur)) if dur.is_finite() => {
-            if let Ok(mut guard) = state.write() {
-                guard.duration_sec = dur.max(0.0);
+            if let Some(snapshot) = snapshot {
+                let _ = events_tx.send(EngineEvent::StateChanged { state: snapshot });
             }
+            true
         }
         ("pause", MpvPropertyValue::Flag(paused)) => {
             let changed = if let Ok(mut guard) = state.write() {
@@ -1113,16 +1305,78 @@ fn handle_property_change(
             if changed {
                 let _ = events_tx.send(EngineEvent::Paused { paused });
             }
+            true
         }
         ("paused-for-cache", MpvPropertyValue::Flag(buffering)) => {
-            if let Ok(mut guard) = state.write() {
+            let snapshot = if let Ok(mut guard) = state.write() {
+                let had_percent = guard.buffering_percent.is_some();
+                let changed = guard.buffering != buffering || (!buffering && had_percent);
                 guard.buffering = buffering;
+                if !buffering {
+                    guard.buffering_percent = None;
+                    *last_emitted_buffering_pct = None;
+                }
+                if changed {
+                    Some(guard.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(snapshot) = snapshot {
+                let _ = events_tx.send(EngineEvent::StateChanged { state: snapshot });
             }
+            true
+        }
+        ("demuxer-cache-duration", MpvPropertyValue::Double(cache_dur))
+            if cache_dur.is_finite() =>
+        {
+            if let Ok(mut guard) = state.write() {
+                guard.buffered_sec =
+                    compute_buffered_sec(guard.time_pos_sec, cache_dur, guard.duration_sec);
+            }
+            true
+        }
+        ("cache-buffering-state", value) => {
+            let parsed_pct = match value {
+                MpvPropertyValue::Int64(v) => Some(v.clamp(0, 100) as u8),
+                MpvPropertyValue::Double(v) if v.is_finite() => {
+                    Some(v.round().clamp(0.0, 100.0) as u8)
+                }
+                _ => None,
+            };
+            if let Some(pct) = parsed_pct {
+                let snapshot = if let Ok(mut guard) = state.write() {
+                    let prev_in_state = guard.buffering_percent;
+                    guard.buffering_percent = Some(pct);
+                    let baseline = if prev_in_state.is_none() {
+                        None
+                    } else {
+                        *last_emitted_buffering_pct
+                    };
+                    let should_emit =
+                        guard.buffering && baseline.is_none_or(|prev| pct.abs_diff(prev) >= 5);
+                    if should_emit {
+                        *last_emitted_buffering_pct = Some(pct);
+                        Some(guard.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(snapshot) = snapshot {
+                    let _ = events_tx.send(EngineEvent::StateChanged { state: snapshot });
+                }
+            }
+            true
         }
         ("eof-reached", MpvPropertyValue::Flag(eof)) => {
             if let Ok(mut guard) = state.write() {
                 guard.eof_reached = eof;
             }
+            true
         }
         ("speed", MpvPropertyValue::Double(effective)) if effective.is_finite() => {
             let emitted = if let Ok(mut guard) = state.write() {
@@ -1142,35 +1396,10 @@ fn handle_property_change(
                     effective_speed: effective,
                 });
             }
+            true
         }
-        ("track-list", _) => {
-            if let Ok(Some(json)) = ctx.get_property_string("track-list") {
-                if let Ok(tracks) = parse_mpv_track_list(&json) {
-                    if let Ok(mut guard) = state.write() {
-                        guard.tracks = tracks.clone();
-                    }
-                    let _ = events_tx.send(EngineEvent::TracksChanged { tracks });
-                }
-            }
-        }
-        ("chapter-list", _) => {
-            let dur = state.read().ok().and_then(|g| {
-                if g.duration_sec > 0.0 {
-                    Some(g.duration_sec)
-                } else {
-                    None
-                }
-            });
-            if let Ok(Some(json)) = ctx.get_property_string("chapter-list") {
-                if let Ok(chapters) = parse_mpv_chapter_list(&json, dur) {
-                    if let Ok(mut guard) = state.write() {
-                        guard.chapters = chapters.clone();
-                    }
-                    let _ = events_tx.send(EngineEvent::ChaptersChanged { chapters });
-                }
-            }
-        }
-        _ => {}
+        ("track-list", _) | ("chapter-list", _) => false,
+        _ => true,
     }
 }
 
@@ -1319,11 +1548,13 @@ pub enum MockCommand {
     DetectCrop,
     ClearCrop,
     CloseMedia,
+    SetBufferPreset(BufferPreset),
 }
 
 #[derive(Debug)]
 struct MockInner {
     state: PlaybackState,
+    buffer_preset: BufferPreset,
     commands: VecDeque<MockCommand>,
     mpv_ops: Vec<MpvOp>,
     shader_dir: PathBuf,
@@ -1355,6 +1586,7 @@ impl MockMpvEngine {
         Self {
             inner: std::sync::RwLock::new(MockInner {
                 state: PlaybackState::default(),
+                buffer_preset: BufferPreset::default(),
                 commands: VecDeque::new(),
                 mpv_ops: Vec::new(),
                 shader_dir: PathBuf::from("shaders"),
@@ -1378,6 +1610,33 @@ impl MockMpvEngine {
             guard.shader_dir = shader_dir.into();
         }
         self
+    }
+
+    /// Initializes the mock engine with pre-restored [`VideoModifiers`].
+    pub fn with_initial_modifiers(self, modifiers: VideoModifiers) -> Self {
+        let clamped = modifiers.clamp();
+        if let Ok(mut guard) = self.inner.write() {
+            guard.state.effective_speed = clamped.speed;
+            guard.state.modifiers = clamped;
+        }
+        self
+    }
+
+    /// Initializes the mock engine with a starting [`BufferPreset`].
+    pub fn with_buffer_preset(self, preset: BufferPreset) -> Self {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.buffer_preset = preset;
+        }
+        self
+    }
+
+    /// Returns the active [`BufferPreset`] configured on this mock engine.
+    #[must_use]
+    pub fn buffer_preset(&self) -> BufferPreset {
+        self.inner
+            .read()
+            .map(|g| g.buffer_preset)
+            .unwrap_or_default()
     }
 
     /// Returns all high-level commands recorded in chronological order.
@@ -1450,26 +1709,60 @@ impl MockMpvEngine {
         } else {
             0.0
         };
-        let emitted_dur = if let Ok(mut guard) = self.inner.write() {
+        let (emitted_dur, emitted_buffered) = if let Ok(mut guard) = self.inner.write() {
             guard.state.time_pos_sec = clamped_pos;
             if let Some(dur) = duration_sec {
                 if dur.is_finite() && dur >= 0.0 {
                     guard.state.duration_sec = dur;
                 }
             }
-            if guard.state.duration_sec > 0.0 {
+            let dur = if guard.state.duration_sec > 0.0 {
                 Some(guard.state.duration_sec)
             } else {
                 None
-            }
+            };
+            (dur, Some(guard.state.buffered_sec))
         } else {
-            duration_sec
+            (duration_sec, None)
         };
 
         let _ = self.events_tx.send(EngineEvent::TimePos {
             time_pos_sec: clamped_pos,
             duration_sec: emitted_dur,
+            buffered_sec: emitted_buffered,
         });
+    }
+
+    /// Simulates an `mpv` `demuxer-cache-duration` update relative to the current `time_pos_sec`.
+    pub fn simulate_demuxer_cache_duration(&self, cache_duration_sec: f64) -> f64 {
+        let safe_cache = if cache_duration_sec.is_finite() {
+            cache_duration_sec
+        } else {
+            0.0
+        };
+        let (pos, dur, buffered) = if let Ok(mut guard) = self.inner.write() {
+            let buffered = compute_buffered_sec(
+                guard.state.time_pos_sec,
+                safe_cache,
+                guard.state.duration_sec,
+            );
+            guard.state.buffered_sec = buffered;
+            let dur = if guard.state.duration_sec > 0.0 {
+                Some(guard.state.duration_sec)
+            } else {
+                None
+            };
+            (guard.state.time_pos_sec, dur, buffered)
+        } else {
+            return 0.0;
+        };
+
+        let _ = self.events_tx.send(EngineEvent::TimePos {
+            time_pos_sec: pos,
+            duration_sec: dur,
+            buffered_sec: Some(buffered),
+        });
+        buffered
     }
 
     /// Simulates an `mpv` `silencedetect` log line emitted to `media-intel`.
@@ -1499,6 +1792,7 @@ impl MockMpvEngine {
         let snapshot = if let Ok(mut guard) = self.inner.write() {
             guard.state.eof_reached = reason_error.is_none();
             guard.state.buffering = false;
+            guard.state.buffering_percent = None;
             guard.state.error = reason_error.clone();
             guard.state.clone()
         } else {
@@ -1538,6 +1832,18 @@ impl MediaEngine for MockMpvEngine {
             } else {
                 Vec::new()
             };
+            if payload.is_live {
+                ops.push(MpvOp::SetPropertyString {
+                    name: "start".to_string(),
+                    value: "none".to_string(),
+                });
+            }
+            for (opt_name, opt_val) in build_buffer_options(inner.buffer_preset, payload.is_live) {
+                ops.push(MpvOp::SetPropertyString {
+                    name: opt_name.to_string(),
+                    value: opt_val,
+                });
+            }
             let ext_audio = payload
                 .audio_url
                 .as_deref()
@@ -1616,10 +1922,21 @@ impl MediaEngine for MockMpvEngine {
 
             inner.state.idle = false;
             inner.state.media = Some(payload.clone());
-            inner.state.time_pos_sec = payload.start_time_sec.unwrap_or(0.0).max(0.0);
+            inner.state.time_pos_sec = if payload.is_live {
+                0.0
+            } else {
+                payload
+                    .start_time_sec
+                    .filter(|s| s.is_finite())
+                    .unwrap_or(0.0)
+                    .max(0.0)
+            };
             inner.state.duration_sec = 0.0;
             inner.state.paused = false;
             inner.state.buffering = false;
+            inner.state.is_live = payload.is_live;
+            inner.state.buffered_sec = 0.0;
+            inner.state.buffering_percent = None;
             inner.state.eof_reached = false;
             inner.state.tracks = tracks.clone();
             inner.state.chapters.clear();
@@ -1666,7 +1983,7 @@ impl MediaEngine for MockMpvEngine {
         }
 
         let _guard = self.op_lock.lock().await;
-        let (pos, dur) = {
+        let (pos, dur, buffered) = {
             let mut inner = self
                 .inner
                 .write()
@@ -1695,12 +2012,14 @@ impl MediaEngine for MockMpvEngine {
                 } else {
                     None
                 },
+                inner.state.buffered_sec,
             )
         };
 
         let _ = self.events_tx.send(EngineEvent::TimePos {
             time_pos_sec: pos,
             duration_sec: dur,
+            buffered_sec: Some(buffered),
         });
         Ok(())
     }
@@ -2050,6 +2369,10 @@ impl MediaEngine for MockMpvEngine {
             inner.state.duration_sec = 0.0;
             inner.state.paused = false;
             inner.state.buffering = false;
+            inner.state.loading = false;
+            inner.state.is_live = false;
+            inner.state.buffered_sec = 0.0;
+            inner.state.buffering_percent = None;
             inner.state.eof_reached = false;
             inner.state.tracks.clear();
             inner.state.chapters.clear();
@@ -2065,6 +2388,24 @@ impl MediaEngine for MockMpvEngine {
         let _ = self
             .events_tx
             .send(EngineEvent::StateChanged { state: snapshot });
+        Ok(())
+    }
+
+    async fn set_buffer_preset(&self, preset: BufferPreset) -> Result<(), EngineError> {
+        let _guard = self.op_lock.lock().await;
+        let mut inner = self
+            .inner
+            .write()
+            .map_err(|_| EngineError::Other("mock lock poisoned".to_string()))?;
+        inner.buffer_preset = preset;
+        inner.commands.push_back(MockCommand::SetBufferPreset(preset));
+        let is_live = inner.state.is_live;
+        for (opt_name, opt_val) in build_buffer_options(preset, is_live) {
+            inner.mpv_ops.push(MpvOp::SetPropertyString {
+                name: opt_name.to_string(),
+                value: opt_val,
+            });
+        }
         Ok(())
     }
 
@@ -2118,6 +2459,8 @@ pub struct LazyMpvEngine {
     ready_notify: Arc<Notify>,
     events_tx: broadcast::Sender<EngineEvent>,
     fallback_error: Arc<RwLock<Option<String>>>,
+    initial_modifiers: VideoModifiers,
+    buffer_preset: Arc<RwLock<BufferPreset>>,
     warmup_ms: Arc<AtomicU64>,
     warmup_done: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
@@ -2149,8 +2492,10 @@ impl LazyMpvEngine {
     /// or fails to initialize.
     #[must_use]
     pub fn spawn_warmup(cfg: LibMpvConfig, fallback_shader_dir: PathBuf) -> Arc<Self> {
-        Self::spawn_warmup_with(
-            move || match MpvLibrary::discover_and_load(&cfg.search_dirs) {
+        let initial_mods = cfg.initial_modifiers.clone().clamp();
+        let buffer_preset = cfg.buffer_preset;
+        Self::spawn_warmup_with_config(initial_mods.clone(), buffer_preset, move || {
+            match MpvLibrary::discover_and_load(&cfg.search_dirs) {
                 Ok(lib) => {
                     let wid = cfg.wid;
                     match LibMpvEngine::from_library(lib, cfg) {
@@ -2162,7 +2507,10 @@ impl LazyMpvEngine {
                             let msg =
                                 format!("libmpv init failed ({err}); running in fallback mode");
                             warn!("{msg}");
-                            let mock = MockMpvEngine::new().with_shader_dir(&fallback_shader_dir);
+                            let mock = MockMpvEngine::new()
+                                .with_shader_dir(&fallback_shader_dir)
+                                .with_initial_modifiers(initial_mods)
+                                .with_buffer_preset(buffer_preset);
                             mock.set_error(Some(msg.clone()));
                             (Arc::new(mock) as Arc<dyn MediaEngine>, Some(msg))
                         }
@@ -2173,12 +2521,15 @@ impl LazyMpvEngine {
                     "libmpv not found ({err}); running in fallback mode — run scripts/setup-mpv-windows.ps1 or bundle libmpv-2.dll"
                 );
                     warn!("{msg}");
-                    let mock = MockMpvEngine::new().with_shader_dir(&fallback_shader_dir);
+                    let mock = MockMpvEngine::new()
+                        .with_shader_dir(&fallback_shader_dir)
+                        .with_initial_modifiers(initial_mods)
+                        .with_buffer_preset(buffer_preset);
                     mock.set_error(Some(msg.clone()));
                     (Arc::new(mock) as Arc<dyn MediaEngine>, Some(msg))
                 }
-            },
-        )
+            }
+        })
     }
 
     /// Spawns background engine initialization using a custom blocking `loader` closure.
@@ -2187,12 +2538,28 @@ impl LazyMpvEngine {
     where
         F: FnOnce() -> (Arc<dyn MediaEngine>, Option<String>) + Send + 'static,
     {
+        Self::spawn_warmup_with_config(VideoModifiers::default(), BufferPreset::default(), loader)
+    }
+
+    /// Spawns background engine initialization using pre-restored modifiers/preset and a custom `loader`.
+    #[must_use]
+    pub fn spawn_warmup_with_config<F>(
+        initial_modifiers: VideoModifiers,
+        buffer_preset: BufferPreset,
+        loader: F,
+    ) -> Arc<Self>
+    where
+        F: FnOnce() -> (Arc<dyn MediaEngine>, Option<String>) + Send + 'static,
+    {
+        let clamped_mods = initial_modifiers.clamp();
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let engine = Arc::new(Self {
             inner: Arc::new(RwLock::new(None)),
             ready_notify: Arc::new(Notify::new()),
             events_tx,
             fallback_error: Arc::new(RwLock::new(None)),
+            initial_modifiers: clamped_mods.clone(),
+            buffer_preset: Arc::new(RwLock::new(buffer_preset)),
             warmup_ms: Arc::new(AtomicU64::new(0)),
             warmup_done: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -2231,6 +2598,8 @@ impl LazyMpvEngine {
 
             if let Some(err_msg) = fallback_err {
                 let fallback_state = PlaybackState {
+                    effective_speed: clamped_mods.speed,
+                    modifiers: clamped_mods,
                     error: Some(err_msg),
                     ..Default::default()
                 };
@@ -2425,7 +2794,12 @@ impl MediaEngine for LazyMpvEngine {
         if let Some(engine) = self.current_engine() {
             engine.state().await
         } else {
-            PlaybackState::default()
+            let mods = self.initial_modifiers.clone();
+            PlaybackState {
+                effective_speed: mods.speed,
+                modifiers: mods,
+                ..Default::default()
+            }
         }
     }
 
@@ -2433,7 +2807,185 @@ impl MediaEngine for LazyMpvEngine {
         self.ensure_ready().await.close_media().await
     }
 
+    async fn set_buffer_preset(&self, preset: BufferPreset) -> Result<(), EngineError> {
+        if let Ok(mut guard) = self.buffer_preset.write() {
+            *guard = preset;
+        }
+        self.ensure_ready().await.set_buffer_preset(preset).await
+    }
+
     fn subscribe_events(&self) -> broadcast::Receiver<EngineEvent> {
         self.events_tx.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scalar_property_and_lifecycle_handlers_emit_buffering_duration_and_cache_events() {
+        let state = Arc::new(RwLock::new(PlaybackState::default()));
+        let (events_tx, mut rx) = broadcast::channel(64);
+        let mut last_pct: Option<u8> = None;
+
+        // StartFile sets buffering=true, eof_reached=false, clears buffering_percent, and emits StateChanged.
+        state.write().unwrap().eof_reached = true;
+        state.write().unwrap().buffering_percent = Some(80);
+        handle_buffering_lifecycle_event(&state, &events_tx, &mut last_pct, true);
+        match rx.try_recv().unwrap() {
+            EngineEvent::StateChanged { state: s } => {
+                assert!(s.buffering);
+                assert!(!s.eof_reached);
+                assert!(s.buffering_percent.is_none());
+            }
+            other => panic!("expected StateChanged on StartFile, got {other:?}"),
+        }
+
+        // cache-buffering-state clamps 0..=100, stores percent, and throttles emissions to >= 5%.
+        handle_scalar_property_change(
+            &state,
+            &events_tx,
+            &mut last_pct,
+            "cache-buffering-state",
+            MpvPropertyValue::Int64(12),
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            EngineEvent::StateChanged { state: s } if s.buffering_percent == Some(12)
+        ));
+
+        // 2% delta should update state.buffering_percent without emitting StateChanged.
+        handle_scalar_property_change(
+            &state,
+            &events_tx,
+            &mut last_pct,
+            "cache-buffering-state",
+            MpvPropertyValue::Int64(14),
+        );
+        assert_eq!(state.read().unwrap().buffering_percent, Some(14));
+        assert!(rx.try_recv().is_err());
+
+        // >= 5% delta from last emitted (12 -> 18) emits StateChanged, and Double > 100 clamps to 100.
+        handle_scalar_property_change(
+            &state,
+            &events_tx,
+            &mut last_pct,
+            "cache-buffering-state",
+            MpvPropertyValue::Double(125.4),
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            EngineEvent::StateChanged { state: s } if s.buffering_percent == Some(100)
+        ));
+
+        // PlaybackRestart clears buffering & buffering_percent and emits StateChanged.
+        handle_buffering_lifecycle_event(&state, &events_tx, &mut last_pct, false);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            EngineEvent::StateChanged { state: s } if !s.buffering && s.buffering_percent.is_none()
+        ));
+
+        // paused-for-cache emits StateChanged only when buffering flips.
+        handle_scalar_property_change(
+            &state,
+            &events_tx,
+            &mut last_pct,
+            "paused-for-cache",
+            MpvPropertyValue::Flag(true),
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            EngineEvent::StateChanged { state: s } if s.buffering
+        ));
+        handle_scalar_property_change(
+            &state,
+            &events_tx,
+            &mut last_pct,
+            "paused-for-cache",
+            MpvPropertyValue::Flag(true),
+        );
+        assert!(rx.try_recv().is_err());
+        handle_scalar_property_change(
+            &state,
+            &events_tx,
+            &mut last_pct,
+            "cache-buffering-state",
+            MpvPropertyValue::Int64(42),
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            EngineEvent::StateChanged { state: s } if s.buffering_percent == Some(42)
+        ));
+        handle_scalar_property_change(
+            &state,
+            &events_tx,
+            &mut last_pct,
+            "paused-for-cache",
+            MpvPropertyValue::Flag(false),
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            EngineEvent::StateChanged { state: s } if !s.buffering && s.buffering_percent.is_none()
+        ));
+
+        // duration transition <= 0 -> > 0 emits StateChanged; minor 0.1s jitter does not.
+        handle_scalar_property_change(
+            &state,
+            &events_tx,
+            &mut last_pct,
+            "duration",
+            MpvPropertyValue::Double(120.0),
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            EngineEvent::StateChanged { state: s } if (s.duration_sec - 120.0).abs() < f64::EPSILON
+        ));
+        handle_scalar_property_change(
+            &state,
+            &events_tx,
+            &mut last_pct,
+            "duration",
+            MpvPropertyValue::Double(120.1),
+        );
+        assert!(rx.try_recv().is_err());
+
+        // demuxer-cache-duration computes clamped buffered_sec and time-pos forwards it.
+        handle_scalar_property_change(
+            &state,
+            &events_tx,
+            &mut last_pct,
+            "time-pos",
+            MpvPropertyValue::Double(50.0),
+        );
+        let _ = rx.try_recv().unwrap();
+        handle_scalar_property_change(
+            &state,
+            &events_tx,
+            &mut last_pct,
+            "demuxer-cache-duration",
+            MpvPropertyValue::Double(90.0),
+        );
+        assert!((state.read().unwrap().buffered_sec - 120.0).abs() < 0.2);
+
+        handle_scalar_property_change(
+            &state,
+            &events_tx,
+            &mut last_pct,
+            "time-pos",
+            MpvPropertyValue::Double(51.0),
+        );
+        match rx.try_recv().unwrap() {
+            EngineEvent::TimePos {
+                time_pos_sec,
+                duration_sec,
+                buffered_sec,
+            } => {
+                assert!((time_pos_sec - 51.0).abs() < f64::EPSILON);
+                assert!(duration_sec.is_some());
+                assert!(buffered_sec.is_some());
+            }
+            other => panic!("expected TimePos, got {other:?}"),
+        }
     }
 }

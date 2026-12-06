@@ -128,6 +128,18 @@ pub enum PlaybackBackend {
     Webview,
 }
 
+/// Network cache and demuxer readahead preset for `libmpv` playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum BufferPreset {
+    #[serde(rename = "fast_start")]
+    FastStart,
+    #[default]
+    #[serde(rename = "balanced")]
+    Balanced,
+    #[serde(rename = "low_internet")]
+    LowInternet,
+}
+
 /// Host operating system identifier reported in [`PlatformCapabilities`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -227,6 +239,8 @@ pub struct OpenMediaPayload {
     pub episode: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_time_sec: Option<f64>,
+    #[serde(default)]
+    pub is_live: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_origin: Option<String>,
     #[serde(default)]
@@ -776,6 +790,14 @@ pub struct PlaybackState {
     pub duration_sec: f64,
     pub paused: bool,
     pub buffering: bool,
+    #[serde(default)]
+    pub loading: bool,
+    #[serde(default)]
+    pub is_live: bool,
+    #[serde(default)]
+    pub buffered_sec: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffering_percent: Option<u8>,
     pub eof_reached: bool,
     pub window_mode: WindowMode,
     pub opacity: f64,
@@ -807,6 +829,10 @@ impl Default for PlaybackState {
             duration_sec: 0.0,
             paused: false,
             buffering: false,
+            loading: false,
+            is_live: false,
+            buffered_sec: 0.0,
+            buffering_percent: None,
             eof_reached: false,
             window_mode: WindowMode::Overlay,
             opacity: 1.0,
@@ -845,6 +871,8 @@ pub enum EngineEvent {
         time_pos_sec: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_sec: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        buffered_sec: Option<f64>,
     },
     #[serde(rename_all = "camelCase")]
     Paused { paused: bool },

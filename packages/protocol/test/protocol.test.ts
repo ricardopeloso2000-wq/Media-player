@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  BUFFER_PRESETS,
   DISPLAY_SERVERS,
   DEFAULT_VIDEO_MODIFIERS,
   FLOATPLAY_RPC_HTTP_URL,
@@ -18,6 +19,7 @@ import {
   createDefaultVideoModifiers,
   createInitialPlaybackState,
   isBookmark,
+  isBufferPreset,
   isChapterInfo,
   isContextProfile,
   isDisplayServer,
@@ -444,6 +446,115 @@ describe('@floatplay/protocol runtime validators', () => {
       audioUrl: 'javascript:alert(1)',
     });
     assert.equal(invalid.ok, false);
+  });
+
+  it('validates BufferPreset, live stream URIs, loading/buffering state, and timePos bufferedSec', () => {
+    assert.deepEqual(BUFFER_PRESETS, ['fast_start', 'balanced', 'low_internet']);
+    assert.equal(isBufferPreset('fast_start'), true);
+    assert.equal(isBufferPreset('balanced'), true);
+    assert.equal(isBufferPreset('low_internet'), true);
+    assert.equal(isBufferPreset('ultra'), false);
+    assert.equal(isBufferPreset(null), false);
+
+    assert.equal(
+      validateOpenMediaPayload({
+        url: 'https://www.twitch.tv/somechannel',
+        isLive: true,
+      }).ok,
+      true,
+    );
+    assert.equal(
+      validateOpenMediaPayload({
+        url: 'https://www.twitch.tv/somechannel',
+        isLive: 'yes',
+      }).ok,
+      false,
+    );
+
+    const liveUri = buildPlayUri({
+      url: 'https://www.youtube.com/watch?v=live123',
+      title: 'Live Stream',
+      isLive: true,
+    });
+    assert.equal(liveUri.includes('isLive=true'), true);
+    const parsedLive = parseFloatPlayUri(liveUri);
+    assert.equal(parsedLive.ok, true);
+    if (parsedLive.ok && parsedLive.value.action === 'play') {
+      assert.equal(parsedLive.value.payload.isLive, true);
+    }
+
+    const vodUri = buildPlayUri({
+      url: 'https://example.com/vod.mp4',
+      isLive: false,
+    });
+    assert.equal(vodUri.includes('isLive='), false);
+
+    const explicitFalse = parseFloatPlayUri(
+      'floatplay://play?url=https%3A%2F%2Fexample.com%2Fvod.mp4&isLive=false',
+    );
+    assert.equal(explicitFalse.ok, true);
+    if (explicitFalse.ok && explicitFalse.value.action === 'play') {
+      assert.equal(explicitFalse.value.payload.isLive, false);
+    }
+
+    assert.equal(
+      parseFloatPlayUri('floatplay://play?url=https%3A%2F%2Fexample.com%2Fvod.mp4&isLive=maybe')
+        .ok,
+      false,
+    );
+
+    const initial = createInitialPlaybackState();
+    assert.equal(initial.loading, false);
+    assert.equal(initial.isLive, false);
+    assert.equal(initial.bufferedSec, 0);
+    assert.equal('bufferingPercent' in initial, false);
+    assert.equal(isPlaybackState(initial), true);
+
+    assert.equal(
+      isPlaybackState({
+        ...initial,
+        loading: true,
+        isLive: true,
+        bufferedSec: 42.5,
+        bufferingPercent: 65,
+      }),
+      true,
+    );
+    assert.equal(isPlaybackState({ ...initial, bufferingPercent: 0 }), true);
+    assert.equal(isPlaybackState({ ...initial, bufferingPercent: 100 }), true);
+    assert.equal(isPlaybackState({ ...initial, loading: 'yes' }), false);
+    assert.equal(isPlaybackState({ ...initial, isLive: 1 }), false);
+    assert.equal(isPlaybackState({ ...initial, bufferedSec: -0.5 }), false);
+    assert.equal(isPlaybackState({ ...initial, bufferedSec: Number.NaN }), false);
+    assert.equal(isPlaybackState({ ...initial, bufferingPercent: -1 }), false);
+    assert.equal(isPlaybackState({ ...initial, bufferingPercent: 101 }), false);
+    assert.equal(isPlaybackState({ ...initial, bufferingPercent: Number.POSITIVE_INFINITY }), false);
+
+    assert.equal(
+      validateRpcEvent({
+        type: 'timePos',
+        timePosSec: 12.5,
+        durationSec: 120,
+        bufferedSec: 45.2,
+      }).ok,
+      true,
+    );
+    assert.equal(
+      validateRpcEvent({
+        type: 'timePos',
+        timePosSec: 12.5,
+        bufferedSec: -1,
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateRpcEvent({
+        type: 'timePos',
+        timePosSec: 12.5,
+        bufferedSec: Number.NaN,
+      }).ok,
+      false,
+    );
   });
 });
 

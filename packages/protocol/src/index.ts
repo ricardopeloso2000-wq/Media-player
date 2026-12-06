@@ -115,6 +115,9 @@ export type DisplayServer = (typeof DISPLAY_SERVERS)[number];
 export const WEBVIEW_DRM_SUPPORTS = ['full', 'fairplay', 'none'] as const;
 export type WebviewDrmSupport = (typeof WEBVIEW_DRM_SUPPORTS)[number];
 
+export const BUFFER_PRESETS = ['fast_start', 'balanced', 'low_internet'] as const;
+export type BufferPreset = (typeof BUFFER_PRESETS)[number];
+
 /** Runtime platform capability flags exposed by the desktop host. */
 export interface PlatformCapabilities {
   os: PlatformOs;
@@ -150,6 +153,7 @@ export interface OpenMediaPayload {
   season?: number;
   episode?: number;
   startTimeSec?: number;
+  isLive?: boolean;
   sourceOrigin?: string; // e.g. 'stremio-m3u' | 'stremio-web' | 'youtube.com'
   playbackBackend?: PlaybackBackend;
 }
@@ -323,6 +327,10 @@ export interface PlaybackState {
   durationSec: number;
   paused: boolean;
   buffering: boolean;
+  loading?: boolean;
+  isLive?: boolean;
+  bufferedSec?: number;
+  bufferingPercent?: number;
   eofReached: boolean;
   windowMode: WindowMode;
   opacity: number;
@@ -467,6 +475,7 @@ export type RpcEvent =
       type: 'timePos';
       timePosSec: number;
       durationSec?: number;
+      bufferedSec?: number;
     }
   | {
       type: 'paused';
@@ -568,6 +577,9 @@ export function createInitialPlaybackState(): PlaybackState {
     durationSec: 0,
     paused: false,
     buffering: false,
+    loading: false,
+    isLive: false,
+    bufferedSec: 0,
     eofReached: false,
     windowMode: 'overlay',
     opacity: 1.0,
@@ -694,6 +706,9 @@ export function buildPlayUri(payload: OpenMediaPayload): string {
   if (payload.startTimeSec !== undefined) {
     params.set('startTimeSec', String(payload.startTimeSec));
   }
+  if (payload.isLive === true) {
+    params.set('isLive', 'true');
+  }
   if (payload.imdbId !== undefined) {
     params.set('imdbId', payload.imdbId);
   }
@@ -774,6 +789,17 @@ export function parseFloatPlayUri(
 
   const playbackBackend = parsed.searchParams.get('playbackBackend');
   if (playbackBackend !== null) candidate.playbackBackend = playbackBackend;
+
+  const isLiveRaw = parsed.searchParams.get('isLive');
+  if (isLiveRaw !== null) {
+    if (isLiveRaw === 'true' || isLiveRaw === '1') {
+      candidate.isLive = true;
+    } else if (isLiveRaw === 'false' || isLiveRaw === '0') {
+      candidate.isLive = false;
+    } else {
+      return fail(['Query parameter "isLive" must be a boolean']);
+    }
+  }
 
   const startTimeRaw = parsed.searchParams.get('startTimeSec') ?? parsed.searchParams.get('t');
   if (startTimeRaw !== null) {
@@ -1186,6 +1212,10 @@ export function isWebviewDrmSupport(value: unknown): value is WebviewDrmSupport 
   return isStringEnum(WEBVIEW_DRM_SUPPORTS, value);
 }
 
+export function isBufferPreset(value: unknown): value is BufferPreset {
+  return isStringEnum(BUFFER_PRESETS, value);
+}
+
 export function isPlatformCapabilities(value: unknown): value is PlatformCapabilities {
   if (!isRecord(value)) return false;
   return (
@@ -1280,6 +1310,10 @@ export function validateOpenMediaPayload(
     (!isFiniteNumber(value.startTimeSec) || value.startTimeSec < 0)
   ) {
     errors.push('startTimeSec must be a non-negative finite number');
+  }
+
+  if (value.isLive !== undefined && typeof value.isLive !== 'boolean') {
+    errors.push('isLive must be a boolean');
   }
 
   if (value.sourceOrigin !== undefined && typeof value.sourceOrigin !== 'string') {
@@ -1426,6 +1460,17 @@ export function isPlaybackState(value: unknown): value is PlaybackState {
     typeof value.silenceActive !== 'boolean' ||
     typeof value.holdBoostActive !== 'boolean'
   ) {
+    return false;
+  }
+  if (value.loading !== undefined && typeof value.loading !== 'boolean') return false;
+  if (value.isLive !== undefined && typeof value.isLive !== 'boolean') return false;
+  if (
+    value.bufferedSec !== undefined &&
+    (!isFiniteNumber(value.bufferedSec) || value.bufferedSec < 0)
+  ) {
+    return false;
+  }
+  if (value.bufferingPercent !== undefined && !isFiniteInRange(value.bufferingPercent, 0, 100)) {
     return false;
   }
   if (!isWindowMode(value.windowMode)) return false;
@@ -1621,6 +1666,12 @@ export function validateRpcEvent(value: unknown): ValidationResult<RpcEvent> {
         (!isFiniteNumber(value.durationSec) || value.durationSec < 0)
       ) {
         return fail(['timePos.durationSec must be a non-negative finite number']);
+      }
+      if (
+        value.bufferedSec !== undefined &&
+        (!isFiniteNumber(value.bufferedSec) || value.bufferedSec < 0)
+      ) {
+        return fail(['timePos.bufferedSec must be a non-negative finite number']);
       }
       return { ok: true, value: value as unknown as RpcEvent };
 

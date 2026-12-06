@@ -14,23 +14,24 @@ pub use ffi::{
     MpvLibrary, MpvPropertyValue, RawMpvEvent,
 };
 pub use filters::{
-    build_crop_filter_command, build_cropdetect_attach_command, build_cropdetect_remove_command,
-    build_deband_filter_command, build_eq_filter_command, build_flip_filter_command,
-    build_init_options, build_init_options_for_platform, build_modifier_ops,
-    build_night_mode_filter_command, build_pitch_filter_command, build_shader_command,
-    build_sharpen_filter_command, build_silence_filter_command, compute_cursor_focal_zoom_pan,
-    escape_mpv_list_item, parse_cropdetect_metadata_json, resolve_shader_paths,
-    translate_http_headers, translate_payload_headers, MpvOp, MpvTargetOs, TranslatedHeaders,
+    build_buffer_options, build_crop_filter_command, build_cropdetect_attach_command,
+    build_cropdetect_remove_command, build_deband_filter_command, build_eq_filter_command,
+    build_flip_filter_command, build_init_options, build_init_options_for_platform,
+    build_modifier_ops, build_night_mode_filter_command, build_pitch_filter_command,
+    build_shader_command, build_sharpen_filter_command, build_silence_filter_command,
+    compute_cursor_focal_zoom_pan, escape_mpv_list_item, parse_cropdetect_metadata_json,
+    resolve_shader_paths, translate_http_headers, translate_payload_headers, MpvOp, MpvTargetOs,
+    TranslatedHeaders,
 };
 pub use types::{
-    AbLoopState, AudioSettings, ChapterInfo, ColorSettings, CropRect, CropSetting, DisplayServer,
-    EngineError, EngineEvent, EqBandsDb, FrameStepDirection, GameProcessInfo, GraphicsApi,
-    OpenMediaPayload, PartialAudioSettings, PartialColorSettings, PartialSilenceSkipConfig,
-    PartialVideoModifiers, PitchCorrectionMode, PlatformCapabilities, PlatformOs, PlaybackBackend,
-    PlaybackState, ShaderPreset, SilenceSkipConfig, SkipSegment, SkipSegmentActionType,
-    SkipSegmentCategory, SkipSegmentSource, SubtitleInput, SubtitleSource, TrackInfo, TrackType,
-    VideoModifiers, WebviewDrmSupport, WindowMode, EQ_BAND_FREQUENCIES_HZ, OPACITY_MAX,
-    OPACITY_MIN, SPEED_MAX, SPEED_MIN, VOLUME_MAX, VOLUME_MIN,
+    AbLoopState, AudioSettings, BufferPreset, ChapterInfo, ColorSettings, CropRect, CropSetting,
+    DisplayServer, EngineError, EngineEvent, EqBandsDb, FrameStepDirection, GameProcessInfo,
+    GraphicsApi, OpenMediaPayload, PartialAudioSettings, PartialColorSettings,
+    PartialSilenceSkipConfig, PartialVideoModifiers, PitchCorrectionMode, PlatformCapabilities,
+    PlatformOs, PlaybackBackend, PlaybackState, ShaderPreset, SilenceSkipConfig, SkipSegment,
+    SkipSegmentActionType, SkipSegmentCategory, SkipSegmentSource, SubtitleInput, SubtitleSource,
+    TrackInfo, TrackType, VideoModifiers, WebviewDrmSupport, WindowMode, EQ_BAND_FREQUENCIES_HZ,
+    OPACITY_MAX, OPACITY_MIN, SPEED_MAX, SPEED_MIN, VOLUME_MAX, VOLUME_MIN,
 };
 
 /// Returns the crate identifier for workspace wiring checks.
@@ -44,6 +45,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use super::*;
 
@@ -98,6 +100,18 @@ mod tests {
             serde_json::to_string(&PlaybackBackend::Webview).unwrap(),
             "\"webview\""
         );
+        assert_eq!(
+            serde_json::to_string(&BufferPreset::FastStart).unwrap(),
+            "\"fast_start\""
+        );
+        assert_eq!(
+            serde_json::to_string(&BufferPreset::Balanced).unwrap(),
+            "\"balanced\""
+        );
+        assert_eq!(
+            serde_json::to_string(&BufferPreset::LowInternet).unwrap(),
+            "\"low_internet\""
+        );
     }
 
     #[test]
@@ -135,6 +149,7 @@ mod tests {
         assert!(val["abLoop"]["aSec"].is_null());
         assert_eq!(val["modifiers"]["aspectOverride"], "auto");
         assert!(val["modifiers"].get("crop").is_none());
+        assert!(val.get("bufferingPercent").is_none());
 
         let roundtrip: PlaybackState = serde_json::from_value(val).unwrap();
         assert_eq!(roundtrip, state);
@@ -148,6 +163,16 @@ mod tests {
         let default_payload: OpenMediaPayload =
             serde_json::from_str(r#"{"url":"https://example.com/v.mp4"}"#).unwrap();
         assert_eq!(default_payload.playback_backend, PlaybackBackend::Mpv);
+        assert!(!default_payload.is_live);
+
+        let live_payload: OpenMediaPayload =
+            serde_json::from_str(r#"{"url":"https://twitch.tv/demo","isLive":true}"#).unwrap();
+        assert!(live_payload.is_live);
+
+        assert!(!state.loading);
+        assert!(!state.is_live);
+        assert!(state.buffered_sec.abs() < f64::EPSILON);
+        assert!(state.buffering_percent.is_none());
     }
 
     #[test]
@@ -155,11 +180,13 @@ mod tests {
         let ev = EngineEvent::TimePos {
             time_pos_sec: 42.5,
             duration_sec: Some(120.0),
+            buffered_sec: Some(88.5),
         };
         let v = serde_json::to_value(&ev).unwrap();
         assert_eq!(v["type"], "timePos");
         assert_eq!(v["timePosSec"], 42.5);
         assert_eq!(v["durationSec"], 120.0);
+        assert_eq!(v["bufferedSec"], 88.5);
 
         let closed = EngineEvent::Closed {
             last_time_pos_sec: 99.0,
@@ -247,13 +274,17 @@ mod tests {
         assert!(win_opts.contains(&("volume-max", "300".to_string())));
         assert!(win_opts.contains(&("sub-ass-override", "scale".to_string())));
         assert!(win_opts.contains(&("cache", "yes".to_string())));
-        assert!(win_opts.contains(&("demuxer-max-bytes", "67108864".to_string())));
-        assert!(win_opts.contains(&("demuxer-max-back-bytes", "16777216".to_string())));
-        assert!(win_opts.contains(&("demuxer-readahead-secs", "5".to_string())));
-        assert!(win_opts.contains(&("network-timeout", "10".to_string())));
+        assert!(win_opts.contains(&("cache-pause", "yes".to_string())));
+        assert!(win_opts.contains(&("cache-pause-initial", "yes".to_string())));
+        assert!(win_opts.contains(&("cache-pause-wait", "3.0".to_string())));
+        assert!(win_opts.contains(&("demuxer-max-bytes", "268435456".to_string())));
+        assert!(win_opts.contains(&("demuxer-max-back-bytes", "67108864".to_string())));
+        assert!(win_opts.contains(&("demuxer-readahead-secs", "60".to_string())));
+        assert!(win_opts.contains(&("network-timeout", "20".to_string())));
         assert!(win_opts.contains(&(
             "stream-lavf-o",
-            "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2".to_string()
+            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,http_persistent=1"
+                .to_string()
         )));
 
         let linux_opts = build_init_options_for_platform(None, MpvTargetOs::Linux);
@@ -721,5 +752,121 @@ mod tests {
             audio_add_count, 1,
             "subsequent muxed load must not emit audio-add"
         );
+    }
+
+    #[tokio::test]
+    async fn mock_engine_handles_buffer_presets_live_streams_and_buffered_sec() {
+        let engine = MockMpvEngine::new().with_buffer_preset(BufferPreset::Balanced);
+        let mut rx = engine.subscribe_events();
+
+        engine
+            .load_media(OpenMediaPayload {
+                url: "https://www.twitch.tv/somechannel".to_string(),
+                title: Some("Live Stream".to_string()),
+                start_time_sec: Some(120.0),
+                is_live: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let live_state = engine.state().await;
+        assert!(live_state.is_live);
+        assert!(
+            live_state.time_pos_sec.abs() < f64::EPSILON,
+            "live streams must ignore stale start_time_sec"
+        );
+        assert!(live_state.buffered_sec.abs() < f64::EPSILON);
+
+        let ops = engine.mpv_ops_history();
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            MpvOp::SetPropertyString { name, value } if name == "start" && value == "none"
+        )));
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            MpvOp::SetPropertyString { name, value } if name == "demuxer-lavf-probesize" && value == "1048576"
+        )));
+
+        engine.clear_history();
+        engine
+            .set_buffer_preset(BufferPreset::LowInternet)
+            .await
+            .unwrap();
+        assert_eq!(engine.buffer_preset(), BufferPreset::LowInternet);
+        assert!(engine
+            .command_history()
+            .contains(&MockCommand::SetBufferPreset(BufferPreset::LowInternet)));
+        let preset_ops = engine.mpv_ops_history();
+        assert!(preset_ops.iter().any(|op| matches!(
+            op,
+            MpvOp::SetPropertyString { name, value } if name == "demuxer-readahead-secs" && value == "25"
+        )));
+
+        engine.simulate_time_pos(50.0, Some(100.0));
+        let buffered = engine.simulate_demuxer_cache_duration(75.0);
+        assert!((buffered - 100.0).abs() < f64::EPSILON);
+        assert!((engine.state().await.buffered_sec - 100.0).abs() < f64::EPSILON);
+
+        engine.seek(20.0, false).await.unwrap();
+        let mut saw_time_pos_with_buffer = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let EngineEvent::TimePos {
+                time_pos_sec,
+                buffered_sec,
+                ..
+            } = ev
+            {
+                if (time_pos_sec - 20.0).abs() < f64::EPSILON && buffered_sec == Some(100.0) {
+                    saw_time_pos_with_buffer = true;
+                }
+            }
+        }
+        assert!(saw_time_pos_with_buffer);
+
+        engine.close_media().await.unwrap();
+        let closed_state = engine.state().await;
+        assert!(!closed_state.is_live);
+        assert!(closed_state.buffered_sec.abs() < f64::EPSILON);
+    }
+
+    #[tokio::test]
+    async fn lazy_engine_preserves_initial_modifiers_before_warmup_and_updates_buffer_preset() {
+        let custom_mods = VideoModifiers {
+            speed: 1.75,
+            deband: true,
+            audio: AudioSettings {
+                volume: 140.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mods_for_loader = custom_mods.clone();
+        let lazy = LazyMpvEngine::spawn_warmup_with_config(
+            custom_mods.clone(),
+            BufferPreset::LowInternet,
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                let mock = MockMpvEngine::new()
+                    .with_initial_modifiers(mods_for_loader)
+                    .with_buffer_preset(BufferPreset::LowInternet);
+                (Arc::new(mock) as Arc<dyn MediaEngine>, None)
+            },
+        );
+
+        let pre_warmup_state = lazy.state().await;
+        assert!(pre_warmup_state.idle);
+        assert!((pre_warmup_state.modifiers.speed - 1.75).abs() < f64::EPSILON);
+        assert!((pre_warmup_state.effective_speed - 1.75).abs() < f64::EPSILON);
+        assert!((pre_warmup_state.modifiers.audio.volume - 140.0).abs() < f64::EPSILON);
+        assert!(pre_warmup_state.modifiers.deband);
+
+        lazy.set_buffer_preset(BufferPreset::FastStart)
+            .await
+            .unwrap();
+        assert!(lazy.is_ready());
+        let post_warmup_state = lazy.state().await;
+        assert!((post_warmup_state.modifiers.speed - 1.75).abs() < f64::EPSILON);
     }
 }

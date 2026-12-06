@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::types::{
-    CropRect, CropSetting, EngineError, EqBandsDb, OpenMediaPayload, PitchCorrectionMode,
-    ShaderPreset, SilenceSkipConfig, VideoModifiers, EQ_BAND_FREQUENCIES_HZ,
+    BufferPreset, CropRect, CropSetting, EngineError, EqBandsDb, OpenMediaPayload,
+    PitchCorrectionMode, ShaderPreset, SilenceSkipConfig, VideoModifiers, EQ_BAND_FREQUENCIES_HZ,
 };
 
 /// Center frequencies (Hz) for FFmpeg `superequalizer` bands `1b`..`18b`.
@@ -103,13 +103,46 @@ pub fn build_init_options(wid: Option<i64>) -> Vec<(&'static str, String)> {
     build_init_options_for_platform(wid, MpvTargetOs::current())
 }
 
+/// Builds `libmpv` demuxer/cache options for the requested [`BufferPreset`] and stream type.
+#[must_use]
+pub fn build_buffer_options(preset: BufferPreset, is_live: bool) -> Vec<(&'static str, String)> {
+    let (readahead_secs, max_bytes, max_back_bytes, pause_wait, probesize, analyzeduration) =
+        if is_live {
+            let (readahead, wait) = match preset {
+                BufferPreset::LowInternet => ("25", "3.0"),
+                BufferPreset::FastStart | BufferPreset::Balanced => ("15", "1.5"),
+            };
+            (readahead, "134217728", "33554432", wait, "1048576", "2.0")
+        } else {
+            match preset {
+                BufferPreset::FastStart => ("20", "134217728", "33554432", "1.5", "262144", "0.5"),
+                BufferPreset::Balanced => ("60", "268435456", "67108864", "3.0", "262144", "0.5"),
+                BufferPreset::LowInternet => {
+                    ("120", "536870912", "134217728", "6.0", "524288", "1.0")
+                }
+            }
+        };
+
+    vec![
+        ("demuxer-readahead-secs", readahead_secs.to_string()),
+        ("demuxer-max-bytes", max_bytes.to_string()),
+        ("demuxer-max-back-bytes", max_back_bytes.to_string()),
+        ("cache-pause", "yes".to_string()),
+        ("cache-pause-initial", "yes".to_string()),
+        ("cache-pause-wait", pause_wait.to_string()),
+        ("demuxer-lavf-probesize", probesize.to_string()),
+        ("demuxer-lavf-analyzeduration", analyzeduration.to_string()),
+        ("hls-bitrate", "max".to_string()),
+    ]
+}
+
 /// Platform-parameterized variant of [`build_init_options`] for deterministic tests.
 #[must_use]
 pub fn build_init_options_for_platform(
     wid: Option<i64>,
     target_os: MpvTargetOs,
 ) -> Vec<(&'static str, String)> {
-    let mut opts = Vec::with_capacity(22);
+    let mut opts = Vec::with_capacity(26);
     if let Some(hwnd) = wid {
         opts.push(("wid", hwnd.to_string()));
     }
@@ -139,13 +172,17 @@ pub fn build_init_options_for_platform(
     opts.push(("input-default-bindings", "no".to_string()));
     opts.push(("input-vo-keyboard", "no".to_string()));
     opts.push(("cache", "yes".to_string()));
-    opts.push(("demuxer-max-bytes", "67108864".to_string()));
-    opts.push(("demuxer-max-back-bytes", "16777216".to_string()));
-    opts.push(("demuxer-readahead-secs", "5".to_string()));
-    opts.push(("network-timeout", "10".to_string()));
+    opts.push(("cache-pause", "yes".to_string()));
+    opts.push(("cache-pause-initial", "yes".to_string()));
+    opts.push(("cache-pause-wait", "3.0".to_string()));
+    opts.push(("demuxer-max-bytes", "268435456".to_string()));
+    opts.push(("demuxer-max-back-bytes", "67108864".to_string()));
+    opts.push(("demuxer-readahead-secs", "60".to_string()));
+    opts.push(("network-timeout", "20".to_string()));
     opts.push((
         "stream-lavf-o",
-        "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2".to_string(),
+        "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,http_persistent=1"
+            .to_string(),
     ));
     opts
 }
@@ -810,5 +847,61 @@ mod tests {
         let linux_headless = build_init_options_for_platform(None, MpvTargetOs::Linux);
         assert!(!linux_headless.iter().any(|(k, _)| *k == "wid"));
         assert!(linux_headless.contains(&("gpu-context", "auto".to_string())));
+
+        assert!(win.contains(&("cache-pause", "yes".to_string())));
+        assert!(win.contains(&("cache-pause-initial", "yes".to_string())));
+        assert!(win.contains(&("cache-pause-wait", "3.0".to_string())));
+        assert!(win.contains(&("demuxer-max-bytes", "268435456".to_string())));
+        assert!(win.contains(&("demuxer-max-back-bytes", "67108864".to_string())));
+        assert!(win.contains(&("demuxer-readahead-secs", "60".to_string())));
+        assert!(win.contains(&("network-timeout", "20".to_string())));
+        assert!(win.contains(&(
+            "stream-lavf-o",
+            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,http_persistent=1"
+                .to_string(),
+        )));
+    }
+
+    #[test]
+    fn build_buffer_options_covers_vod_and_live_presets() {
+        let fast = build_buffer_options(BufferPreset::FastStart, false);
+        assert!(fast.contains(&("demuxer-readahead-secs", "20".to_string())));
+        assert!(fast.contains(&("demuxer-max-bytes", "134217728".to_string())));
+        assert!(fast.contains(&("demuxer-max-back-bytes", "33554432".to_string())));
+        assert!(fast.contains(&("cache-pause", "yes".to_string())));
+        assert!(fast.contains(&("cache-pause-initial", "yes".to_string())));
+        assert!(fast.contains(&("cache-pause-wait", "1.5".to_string())));
+        assert!(fast.contains(&("demuxer-lavf-probesize", "262144".to_string())));
+        assert!(fast.contains(&("demuxer-lavf-analyzeduration", "0.5".to_string())));
+        assert!(fast.contains(&("hls-bitrate", "max".to_string())));
+
+        let balanced = build_buffer_options(BufferPreset::Balanced, false);
+        assert!(balanced.contains(&("demuxer-readahead-secs", "60".to_string())));
+        assert!(balanced.contains(&("demuxer-max-bytes", "268435456".to_string())));
+        assert!(balanced.contains(&("demuxer-max-back-bytes", "67108864".to_string())));
+        assert!(balanced.contains(&("cache-pause-wait", "3.0".to_string())));
+
+        let low = build_buffer_options(BufferPreset::LowInternet, false);
+        assert!(low.contains(&("demuxer-readahead-secs", "120".to_string())));
+        assert!(low.contains(&("demuxer-max-bytes", "536870912".to_string())));
+        assert!(low.contains(&("demuxer-max-back-bytes", "134217728".to_string())));
+        assert!(low.contains(&("cache-pause-wait", "6.0".to_string())));
+        assert!(low.contains(&("demuxer-lavf-probesize", "524288".to_string())));
+        assert!(low.contains(&("demuxer-lavf-analyzeduration", "1.0".to_string())));
+
+        let live_bal = build_buffer_options(BufferPreset::Balanced, true);
+        assert!(live_bal.contains(&("demuxer-readahead-secs", "15".to_string())));
+        assert!(live_bal.contains(&("demuxer-max-bytes", "134217728".to_string())));
+        assert!(live_bal.contains(&("demuxer-max-back-bytes", "33554432".to_string())));
+        assert!(live_bal.contains(&("cache-pause-wait", "1.5".to_string())));
+        assert!(live_bal.contains(&("demuxer-lavf-probesize", "1048576".to_string())));
+        assert!(live_bal.contains(&("demuxer-lavf-analyzeduration", "2.0".to_string())));
+        assert!(live_bal.contains(&("hls-bitrate", "max".to_string())));
+
+        let live_low = build_buffer_options(BufferPreset::LowInternet, true);
+        assert!(live_low.contains(&("demuxer-readahead-secs", "25".to_string())));
+        assert!(live_low.contains(&("cache-pause-wait", "3.0".to_string())));
+        assert!(live_low.contains(&("demuxer-lavf-probesize", "1048576".to_string())));
+        assert!(live_low.contains(&("demuxer-lavf-analyzeduration", "2.0".to_string())));
     }
 }
