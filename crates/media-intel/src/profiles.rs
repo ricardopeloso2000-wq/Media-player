@@ -8,9 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
-use mpv_bridge::{OpenMediaPayload, PartialVideoModifiers, SkipSegmentCategory};
+use mpv_bridge::{
+    BufferPreset, OpenMediaPayload, PartialVideoModifiers, SkipSegmentCategory, VideoModifiers,
+    WindowMode, OPACITY_MAX, OPACITY_MIN,
+};
 use serde::{Deserialize, Serialize};
 
+use crate::silence_skipper::DEFAULT_HOLD_BOOST_MULTIPLIER;
 use crate::stremio_api::StremioSession;
 use crate::{MediaIntelError, Result};
 
@@ -23,8 +27,160 @@ pub const STORE_SCHEMA_VERSION: u32 = 1;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Minimum allowed Hold-to-Boost speed multiplier.
+pub const HOLD_BOOST_MIN: f64 = 1.1;
+
+/// Maximum allowed Hold-to-Boost speed multiplier.
+pub const HOLD_BOOST_MAX: f64 = 8.0;
+
 fn default_store_version() -> u32 {
     STORE_SCHEMA_VERSION
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_opacity() -> f64 {
+    1.0
+}
+
+fn default_hold_boost_multiplier() -> f64 {
+    DEFAULT_HOLD_BOOST_MULTIPLIER
+}
+
+fn default_auto_skip_categories() -> Vec<SkipSegmentCategory> {
+    vec![
+        SkipSegmentCategory::Sponsor,
+        SkipSegmentCategory::Op,
+        SkipSegmentCategory::Intro,
+    ]
+}
+
+#[inline]
+fn clamp_finite(value: f64, min: f64, max: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback.clamp(min, max)
+    }
+}
+
+/// Persisted outer window geometry in screen coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Persisted segment skip provider toggles and auto-skip settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedSkipPreferences {
+    #[serde(default = "default_true")]
+    pub sponsor_block_enabled: bool,
+    #[serde(default = "default_true")]
+    pub ani_skip_enabled: bool,
+    #[serde(default)]
+    pub chapter_auto_skip_enabled: bool,
+    #[serde(default)]
+    pub auto_skip_enabled: bool,
+    #[serde(default = "default_auto_skip_categories")]
+    pub auto_skip_categories: Vec<SkipSegmentCategory>,
+}
+
+impl Default for PersistedSkipPreferences {
+    fn default() -> Self {
+        Self {
+            sponsor_block_enabled: true,
+            ani_skip_enabled: true,
+            chapter_auto_skip_enabled: false,
+            auto_skip_enabled: false,
+            auto_skip_categories: default_auto_skip_categories(),
+        }
+    }
+}
+
+/// Persisted user configuration restored across FloatPlay launches.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserPreferences {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_bounds: Option<WindowBounds>,
+    #[serde(default)]
+    pub window_mode: WindowMode,
+    #[serde(default = "default_true")]
+    pub always_on_top: bool,
+    #[serde(default = "default_opacity")]
+    pub opacity: f64,
+    #[serde(default)]
+    pub modifiers: VideoModifiers,
+    #[serde(default = "default_hold_boost_multiplier")]
+    pub hold_boost_multiplier: f64,
+    #[serde(default)]
+    pub skip_prefs: PersistedSkipPreferences,
+    #[serde(default)]
+    pub buffer_preset: BufferPreset,
+}
+
+impl Default for UserPreferences {
+    fn default() -> Self {
+        Self {
+            window_bounds: None,
+            window_mode: WindowMode::Overlay,
+            always_on_top: true,
+            opacity: 1.0,
+            modifiers: VideoModifiers::default(),
+            hold_boost_multiplier: DEFAULT_HOLD_BOOST_MULTIPLIER,
+            skip_prefs: PersistedSkipPreferences::default(),
+            buffer_preset: BufferPreset::Balanced,
+        }
+    }
+}
+
+impl UserPreferences {
+    /// Sanitizes persisted preferences for startup restore, clamping numeric ranges,
+    /// clearing transient per-video framing transforms, converting transient window
+    /// modes back to `Overlay`, and dropping invalid tiny window bounds.
+    #[must_use]
+    pub fn sanitized_for_restore(&self) -> Self {
+        let mut modifiers = self.modifiers.clamp();
+        modifiers.zoom = 0.0;
+        modifiers.pan_x = 0.0;
+        modifiers.pan_y = 0.0;
+        modifiers.crop = None;
+        modifiers.rotate_deg = 0.0;
+        modifiers.flip_h = false;
+        modifiers.flip_v = false;
+
+        let window_mode = match self.window_mode {
+            WindowMode::Overlay | WindowMode::Standard => self.window_mode,
+            WindowMode::Fullscreen | WindowMode::GameHook => WindowMode::Overlay,
+        };
+
+        let window_bounds = self
+            .window_bounds
+            .filter(|b| b.width >= 200 && b.height >= 120);
+
+        Self {
+            window_bounds,
+            window_mode,
+            always_on_top: self.always_on_top,
+            opacity: clamp_finite(self.opacity, OPACITY_MIN, OPACITY_MAX, 1.0),
+            modifiers,
+            hold_boost_multiplier: clamp_finite(
+                self.hold_boost_multiplier,
+                HOLD_BOOST_MIN,
+                HOLD_BOOST_MAX,
+                DEFAULT_HOLD_BOOST_MULTIPLIER,
+            ),
+            skip_prefs: self.skip_prefs.clone(),
+            buffer_preset: self.buffer_preset,
+        }
+    }
 }
 
 /// Returns the current UTC timestamp encoded as RFC 3339.
@@ -136,6 +292,8 @@ pub struct StoreSnapshot {
     pub stremio_session: Option<StremioSession>,
     #[serde(default)]
     pub custom_stremio_addons: Vec<String>,
+    #[serde(default)]
+    pub preferences: UserPreferences,
 }
 
 impl Default for StoreSnapshot {
@@ -150,6 +308,7 @@ impl Default for StoreSnapshot {
             exclude_from_capture: false,
             stremio_session: None,
             custom_stremio_addons: Vec::new(),
+            preferences: UserPreferences::default(),
         }
     }
 }
@@ -516,6 +675,18 @@ impl ProfileStore {
         });
         self.data.custom_stremio_addons.len() != before
     }
+
+    pub fn preferences(&self) -> &UserPreferences {
+        &self.data.preferences
+    }
+
+    pub fn preferences_mut(&mut self) -> &mut UserPreferences {
+        &mut self.data.preferences
+    }
+
+    pub fn set_preferences(&mut self, prefs: UserPreferences) {
+        self.data.preferences = prefs;
+    }
 }
 
 /// Normalizes a user-supplied Stremio addon URL (`stremio://` -> `https://`, ensures `/manifest.json` suffix).
@@ -648,7 +819,7 @@ pub fn compute_media_key(
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use mpv_bridge::{PartialAudioSettings, ShaderPreset};
+    use mpv_bridge::{CropSetting, PartialAudioSettings, PitchCorrectionMode, ShaderPreset, SilenceSkipConfig};
 
     use super::*;
 
@@ -960,5 +1131,242 @@ mod tests {
 
         assert!(reloaded.remove_custom_stremio_addon("https://torrentio.strem.fun/manifest.json"));
         assert!(reloaded.custom_stremio_addons().is_empty());
+    }
+
+    #[test]
+    fn user_preferences_backward_compatible_json_and_partial_fields() {
+        let temp = TempDirGuard::new("prefs_compat");
+        let store_path = store_path_in_app_data(&temp.path);
+
+        // Old store JSON without `preferences` key must deserialize with defaults.
+        std::fs::write(
+            &store_path,
+            r#"{"version":1,"profiles":[],"bookmarks":[],"queue":[],"resumes":[]}"#,
+        )
+        .unwrap();
+        let store = ProfileStore::load_or_init(&store_path).unwrap();
+        let prefs = store.preferences();
+        assert!(prefs.window_bounds.is_none());
+        assert_eq!(prefs.window_mode, WindowMode::Overlay);
+        assert!(prefs.always_on_top);
+        assert!((prefs.opacity - 1.0).abs() < f64::EPSILON);
+        assert_eq!(prefs.modifiers, VideoModifiers::default());
+        assert!((prefs.hold_boost_multiplier - 2.5).abs() < f64::EPSILON);
+        assert!(prefs.skip_prefs.sponsor_block_enabled);
+        assert!(prefs.skip_prefs.ani_skip_enabled);
+        assert!(!prefs.skip_prefs.chapter_auto_skip_enabled);
+        assert!(!prefs.skip_prefs.auto_skip_enabled);
+        assert_eq!(
+            prefs.skip_prefs.auto_skip_categories,
+            vec![
+                SkipSegmentCategory::Sponsor,
+                SkipSegmentCategory::Op,
+                SkipSegmentCategory::Intro,
+            ]
+        );
+        assert_eq!(prefs.buffer_preset, BufferPreset::Balanced);
+
+        // Partial `preferences` and partial `skipPrefs` JSON also fill missing defaults.
+        std::fs::write(
+            &store_path,
+            r#"{"version":1,"preferences":{"opacity":0.8,"skipPrefs":{"autoSkipEnabled":true}}}"#,
+        )
+        .unwrap();
+        let partial_store = ProfileStore::load_or_init(&store_path).unwrap();
+        let partial = partial_store.preferences();
+        assert!((partial.opacity - 0.8).abs() < f64::EPSILON);
+        assert!(partial.always_on_top);
+        assert!((partial.hold_boost_multiplier - 2.5).abs() < f64::EPSILON);
+        assert!(partial.skip_prefs.sponsor_block_enabled);
+        assert!(partial.skip_prefs.ani_skip_enabled);
+        assert!(partial.skip_prefs.auto_skip_enabled);
+        assert_eq!(partial.buffer_preset, BufferPreset::Balanced);
+    }
+
+    #[test]
+    fn user_preferences_round_trip_persistence_via_profile_store() {
+        let temp = TempDirGuard::new("prefs_roundtrip");
+        let store_path = store_path_in_app_data(&temp.path);
+
+        let mut store = ProfileStore::load_or_init(&store_path).unwrap();
+        let mut custom = UserPreferences {
+            window_bounds: Some(WindowBounds {
+                x: 120,
+                y: 80,
+                width: 854,
+                height: 480,
+            }),
+            window_mode: WindowMode::Standard,
+            always_on_top: false,
+            opacity: 0.85,
+            modifiers: VideoModifiers {
+                speed: 1.25,
+                pitch_correction: PitchCorrectionMode::Rubberband,
+                silence_skip: SilenceSkipConfig {
+                    enabled: true,
+                    threshold_db: -32.0,
+                    min_silence_sec: 0.4,
+                    skip_speed: 3.5,
+                },
+                aspect_override: Some("16:9".to_string()),
+                sharpen: 1.2,
+                deband: true,
+                shader_preset: ShaderPreset::Anime4kFast,
+                sub_delay_ms: -250.0,
+                ..Default::default()
+            },
+            hold_boost_multiplier: 3.25,
+            skip_prefs: PersistedSkipPreferences {
+                sponsor_block_enabled: true,
+                ani_skip_enabled: false,
+                chapter_auto_skip_enabled: true,
+                auto_skip_enabled: true,
+                auto_skip_categories: vec![
+                    SkipSegmentCategory::Sponsor,
+                    SkipSegmentCategory::Outro,
+                ],
+            },
+            buffer_preset: BufferPreset::LowInternet,
+        };
+        custom.modifiers.color.brightness = 8.0;
+        custom.modifiers.audio.volume = 65.0;
+        custom.modifiers.audio.night_mode = true;
+
+        store.set_preferences(custom.clone());
+        store.preferences_mut().opacity = 0.75;
+        store.save().unwrap();
+
+        let reloaded = ProfileStore::load_or_init(&store_path).unwrap();
+        let expected = UserPreferences {
+            opacity: 0.75,
+            ..custom
+        };
+        assert_eq!(reloaded.preferences(), &expected);
+    }
+
+    #[test]
+    fn user_preferences_sanitized_for_restore_resets_transient_and_clamps_bounds() {
+        let mut dirty = UserPreferences {
+            window_bounds: Some(WindowBounds {
+                x: 50,
+                y: 50,
+                width: 199,
+                height: 400,
+            }),
+            window_mode: WindowMode::Fullscreen,
+            always_on_top: false,
+            opacity: 0.05,
+            modifiers: VideoModifiers {
+                speed: 12.0,
+                pitch_correction: PitchCorrectionMode::Rubberband,
+                silence_skip: SilenceSkipConfig {
+                    enabled: true,
+                    threshold_db: -40.0,
+                    min_silence_sec: 0.5,
+                    skip_speed: 4.0,
+                },
+                zoom: 2.2,
+                pan_x: 0.35,
+                pan_y: -0.2,
+                crop: Some(CropSetting::Auto),
+                aspect_override: Some("21:9".to_string()),
+                rotate_deg: 90.0,
+                flip_h: true,
+                flip_v: true,
+                sharpen: 1.5,
+                deband: true,
+                shader_preset: ShaderPreset::Fsr,
+                sub_delay_ms: 150.0,
+                ..Default::default()
+            },
+            hold_boost_multiplier: 12.0,
+            skip_prefs: PersistedSkipPreferences {
+                sponsor_block_enabled: true,
+                ani_skip_enabled: true,
+                chapter_auto_skip_enabled: false,
+                auto_skip_enabled: true,
+                auto_skip_categories: vec![SkipSegmentCategory::Op],
+            },
+            buffer_preset: BufferPreset::LowInternet,
+        };
+        dirty.modifiers.color.contrast = 20.0;
+        dirty.modifiers.audio.volume = 65.0;
+        dirty.modifiers.audio.night_mode = true;
+
+        let clean = dirty.sanitized_for_restore();
+        assert!(clean.window_bounds.is_none());
+        assert_eq!(clean.window_mode, WindowMode::Overlay);
+        assert!(!clean.always_on_top);
+        assert!((clean.opacity - OPACITY_MIN).abs() < f64::EPSILON);
+        assert!((clean.hold_boost_multiplier - HOLD_BOOST_MAX).abs() < f64::EPSILON);
+        assert_eq!(clean.buffer_preset, BufferPreset::LowInternet);
+        assert_eq!(clean.skip_prefs, dirty.skip_prefs);
+
+        // Transient per-video framing fields reset to neutral.
+        assert!((clean.modifiers.zoom - 0.0).abs() < f64::EPSILON);
+        assert!((clean.modifiers.pan_x - 0.0).abs() < f64::EPSILON);
+        assert!((clean.modifiers.pan_y - 0.0).abs() < f64::EPSILON);
+        assert!(clean.modifiers.crop.is_none());
+        assert!((clean.modifiers.rotate_deg - 0.0).abs() < f64::EPSILON);
+        assert!(!clean.modifiers.flip_h);
+        assert!(!clean.modifiers.flip_v);
+
+        // Persistent modifier preferences preserved & clamped.
+        assert!((clean.modifiers.speed - 8.0).abs() < f64::EPSILON);
+        assert_eq!(clean.modifiers.pitch_correction, PitchCorrectionMode::Rubberband);
+        assert!(clean.modifiers.silence_skip.enabled);
+        assert_eq!(clean.modifiers.aspect_override.as_deref(), Some("21:9"));
+        assert!((clean.modifiers.color.contrast - 20.0).abs() < f64::EPSILON);
+        assert!((clean.modifiers.sharpen - 1.5).abs() < f64::EPSILON);
+        assert!(clean.modifiers.deband);
+        assert_eq!(clean.modifiers.shader_preset, ShaderPreset::Fsr);
+        assert!((clean.modifiers.audio.volume - 65.0).abs() < f64::EPSILON);
+        assert!(clean.modifiers.audio.night_mode);
+        assert!((clean.modifiers.sub_delay_ms - 150.0).abs() < f64::EPSILON);
+
+        // Check non-finite fallbacks, GameHook -> Overlay, Standard preserved, valid bounds preserved, and height < 120 dropped.
+        let non_finite = UserPreferences {
+            window_bounds: Some(WindowBounds {
+                x: -10,
+                y: 20,
+                width: 400,
+                height: 119,
+            }),
+            window_mode: WindowMode::GameHook,
+            opacity: f64::NAN,
+            hold_boost_multiplier: f64::INFINITY,
+            ..Default::default()
+        }
+        .sanitized_for_restore();
+        assert!(non_finite.window_bounds.is_none());
+        assert_eq!(non_finite.window_mode, WindowMode::Overlay);
+        assert!((non_finite.opacity - 1.0).abs() < f64::EPSILON);
+        assert!((non_finite.hold_boost_multiplier - 2.5).abs() < f64::EPSILON);
+
+        let standard_valid = UserPreferences {
+            window_bounds: Some(WindowBounds {
+                x: -10,
+                y: 20,
+                width: 200,
+                height: 120,
+            }),
+            window_mode: WindowMode::Standard,
+            opacity: 2.0,
+            hold_boost_multiplier: 0.5,
+            ..Default::default()
+        }
+        .sanitized_for_restore();
+        assert_eq!(
+            standard_valid.window_bounds,
+            Some(WindowBounds {
+                x: -10,
+                y: 20,
+                width: 200,
+                height: 120,
+            })
+        );
+        assert_eq!(standard_valid.window_mode, WindowMode::Standard);
+        assert!((standard_valid.opacity - OPACITY_MAX).abs() < f64::EPSILON);
+        assert!((standard_valid.hold_boost_multiplier - HOLD_BOOST_MIN).abs() < f64::EPSILON);
     }
 }
