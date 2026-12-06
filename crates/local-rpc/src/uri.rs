@@ -180,6 +180,9 @@ fn build_media_action_uri(
     if let Some(start_time_sec) = payload.start_time_sec {
         serializer.append_pair("startTimeSec", &start_time_sec.to_string());
     }
+    if payload.is_live {
+        serializer.append_pair("isLive", "true");
+    }
     if let Some(imdb_id) = &payload.imdb_id {
         serializer.append_pair("imdbId", imdb_id);
     }
@@ -332,6 +335,20 @@ pub fn parse_floatplay_uri(
                 }
             };
 
+            let is_live = match params.remove("isLive").as_deref() {
+                None => false,
+                Some("true") | Some("1") => true,
+                Some("false") | Some("0") => false,
+                Some(other) => {
+                    return Err(LocalRpcError::InvalidQueryParam {
+                        name: "isLive",
+                        reason: format!(
+                            "expected boolean (`true`, `false`, `1`, or `0`), got `{other}`"
+                        ),
+                    });
+                }
+            };
+
             let payload = OpenMediaPayload {
                 url: url_param,
                 audio_url: params.remove("audioUrl").filter(|u| !u.trim().is_empty()),
@@ -342,6 +359,7 @@ pub fn parse_floatplay_uri(
                 season,
                 episode,
                 start_time_sec,
+                is_live,
                 source_origin: params.remove("sourceOrigin"),
                 playback_backend,
             };
@@ -515,14 +533,61 @@ mod tests {
             season: Some(1),
             episode: Some(2),
             start_time_sec: Some(142.5),
+            is_live: false,
             source_origin: Some("stremio-web".to_string()),
             playback_backend: PlaybackBackend::Webview,
         };
 
         let uri = build_play_uri(&payload).unwrap();
         assert!(uri.contains("playbackBackend=webview"));
+        assert!(!uri.contains("isLive="));
         let parsed = parse_floatplay_uri(&uri, false).unwrap();
         assert_eq!(parsed, ParsedFloatPlayUri::Play { payload });
+
+        let live_payload = OpenMediaPayload {
+            url: "https://www.twitch.tv/shroud".to_string(),
+            title: Some("Live Stream".to_string()),
+            is_live: true,
+            ..Default::default()
+        };
+        let live_uri = build_play_uri(&live_payload).unwrap();
+        assert!(live_uri.contains("isLive=true"));
+        assert_eq!(
+            parse_floatplay_uri(&live_uri, false).unwrap(),
+            ParsedFloatPlayUri::Play {
+                payload: live_payload
+            }
+        );
+
+        assert!(matches!(
+            parse_floatplay_uri(
+                "floatplay://open?url=https%3A%2F%2Fexample.com%2Flive.m3u8&isLive=1",
+                false
+            )
+            .unwrap(),
+            ParsedFloatPlayUri::Open { payload } if payload.is_live
+        ));
+        assert!(matches!(
+            parse_floatplay_uri(
+                "floatplay://open?url=https%3A%2F%2Fexample.com%2Fvod.mp4&isLive=0",
+                false
+            )
+            .unwrap(),
+            ParsedFloatPlayUri::Open { payload } if !payload.is_live
+        ));
+        assert!(matches!(
+            parse_floatplay_uri(
+                "floatplay://open?url=https%3A%2F%2Fexample.com%2Fvod.mp4&isLive=false",
+                false
+            )
+            .unwrap(),
+            ParsedFloatPlayUri::Open { payload } if !payload.is_live
+        ));
+        assert!(parse_floatplay_uri(
+            "floatplay://play?url=https%3A%2F%2Fexample.com%2Fv.mp4&isLive=maybe",
+            false
+        )
+        .is_err());
 
         assert!(parse_floatplay_uri(
             "floatplay://play?url=https%3A%2F%2Fexample.com%2Fv.mp4&playbackBackend=invalid",

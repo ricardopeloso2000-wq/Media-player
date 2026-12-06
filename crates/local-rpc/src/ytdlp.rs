@@ -24,12 +24,14 @@ const INNERTUBE_REQUEST_TIMEOUT: Duration = Duration::from_millis(2500);
 const INNERTUBE_VISITOR_TTL: Duration = Duration::from_secs(3600);
 const VISIONOS_INNERTUBE_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const IOS_INNERTUBE_UA: &str =
+    "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 /// Maximum number of resolved `yt-dlp` extraction entries retained in memory.
 pub const YTDLP_CACHE_MAX_ENTRIES: usize = 64;
 /// Default in-memory TTL for VOD `yt-dlp` extractions (5 minutes).
 pub const YTDLP_DEFAULT_CACHE_TTL: Duration = Duration::from_secs(300);
-/// Short in-memory TTL for live stream `yt-dlp` extractions (15 seconds).
-pub const YTDLP_LIVE_CACHE_TTL: Duration = Duration::from_secs(15);
+/// Short in-memory TTL for live stream `yt-dlp` extractions (5 seconds).
+pub const YTDLP_LIVE_CACHE_TTL: Duration = Duration::from_secs(5);
 
 const SUBTITLE_EXT_PRIORITY: &[&str] = &["ass", "ssa", "srt", "vtt", "lrc", "ttml"];
 const SKIPPED_SUBTITLE_EXTS: &[&str] = &["json3", "srv1", "srv2", "srv3"];
@@ -40,6 +42,107 @@ const DIRECT_MEDIA_EXTENSIONS: &[&str] = &[
     ".flv", ".mp3", ".flac", ".ogg", ".opus", ".aac", ".m4a", ".wav",
 ];
 const STREMIO_EXCLUDED_PATH_PREFIXES: &[&str] = &["/stats", "/settings", "/subtitles", "/thumb"];
+const TWITCH_NON_LIVE_SEGMENTS: &[&str] = &[
+    "videos",
+    "video",
+    "clip",
+    "clips",
+    "directory",
+    "settings",
+    "u",
+    "search",
+    "downloads",
+    "jobs",
+    "turbo",
+    "subscriptions",
+    "inventory",
+    "drops",
+    "wallet",
+    "login",
+    "signup",
+];
+
+fn is_youtube_host(host: &str) -> bool {
+    host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtube-nocookie.com"
+}
+
+fn is_twitch_host(host: &str) -> bool {
+    host == "twitch.tv" || host.ends_with(".twitch.tv")
+}
+
+fn parse_http_url_host(raw_url: &str) -> Option<(Url, String)> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    Some((parsed, host))
+}
+
+/// Returns `true` when `raw_url` points to a Twitch HTTP(S) page or endpoint.
+pub fn is_twitch_url(raw_url: &str) -> bool {
+    parse_http_url_host(raw_url)
+        .map(|(_, host)| is_twitch_host(&host))
+        .unwrap_or(false)
+}
+
+/// Returns `true` when `raw_url` points to a live stream page URL such as a Twitch channel
+/// page (`twitch.tv/<channel>`) or a YouTube `/live` URL (`/@handle/live`, `/channel/.../live`,
+/// `/c/.../live`, `/live/...`).
+pub fn is_live_stream_page_url(raw_url: &str) -> bool {
+    let Some((parsed, host)) = parse_http_url_host(raw_url) else {
+        return false;
+    };
+    let segments: Vec<String> = parsed
+        .path_segments()
+        .map(|segs| {
+            segs.filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if is_twitch_host(&host) {
+        if host == "clips.twitch.tv" {
+            return false;
+        }
+        if host == "player.twitch.tv" {
+            let has_channel = parsed
+                .query_pairs()
+                .any(|(k, v)| k == "channel" && !v.trim().is_empty());
+            let has_video = parsed
+                .query_pairs()
+                .any(|(k, v)| k == "video" && !v.trim().is_empty());
+            return has_channel && !has_video;
+        }
+        if segments.is_empty() {
+            return false;
+        }
+        if segments
+            .iter()
+            .any(|seg| TWITCH_NON_LIVE_SEGMENTS.contains(&seg.as_str()))
+        {
+            return false;
+        }
+        return segments.len() == 1;
+    }
+
+    if is_youtube_host(&host) {
+        if segments.first().map(String::as_str) == Some("live") {
+            return true;
+        }
+        if segments.len() >= 2 && segments.last().map(String::as_str) == Some("live") {
+            return true;
+        }
+    }
+
+    false
+}
 
 /// Returns `true` when `raw_url` points directly to a playable stream, file, manifest, or local
 /// Stremio stream endpoint and should bypass `yt-dlp` subprocess extraction completely.
@@ -281,7 +384,8 @@ impl YtDlpMediaInfo {
             imdb_id: None,
             season: None,
             episode: None,
-            start_time_sec,
+            start_time_sec: if self.is_live { None } else { start_time_sec },
+            is_live: self.is_live,
             source_origin,
             playback_backend: Default::default(),
         }
@@ -941,24 +1045,44 @@ impl YtDlpManager {
     }
 
     async fn extract_youtube_innertube(&self, video_id: &str) -> Result<YtDlpMediaInfo, String> {
-        let profile = InnerTubeClientProfile::visionos();
-        let visitor_id = self.get_or_fetch_visitor_data(false).await;
-        match self
-            .fetch_innertube_client(video_id, profile, visitor_id.as_deref())
+        let mut visitor_id = self.get_or_fetch_visitor_data(false).await;
+        let visionos = InnerTubeClientProfile::visionos();
+        let first_err = match self
+            .fetch_innertube_client(video_id, visionos, visitor_id.as_deref())
             .await
         {
-            Ok(info) => Ok(info),
+            Ok(info) => return Ok(info),
             Err(err) if err.contains("LOGIN_REQUIRED") && visitor_id.is_some() => {
                 let refreshed = self.get_or_fetch_visitor_data(true).await;
                 if refreshed.as_deref() != visitor_id.as_deref() && refreshed.is_some() {
-                    self.fetch_innertube_client(video_id, profile, refreshed.as_deref())
+                    visitor_id = refreshed;
+                    match self
+                        .fetch_innertube_client(video_id, visionos, visitor_id.as_deref())
                         .await
+                    {
+                        Ok(info) => return Ok(info),
+                        Err(retry_err) => retry_err,
+                    }
                 } else {
-                    Err(err)
+                    err
                 }
             }
-            Err(err) => Err(err),
-        }
+            Err(err) => err,
+        };
+
+        tracing::debug!(
+            video_id = %video_id,
+            visionos_error = %first_err,
+            "VISIONOS InnerTube extraction failed; trying IOS profile fallback"
+        );
+
+        self.fetch_innertube_client(
+            video_id,
+            InnerTubeClientProfile::ios(),
+            visitor_id.as_deref(),
+        )
+        .await
+        .map_err(|ios_err| format!("{first_err}; IOS fallback failed: {ios_err}"))
     }
 
     async fn fetch_innertube_client(
@@ -1007,6 +1131,12 @@ impl YtDlpManager {
     ) -> Result<YtDlpMediaInfo, LocalRpcError> {
         let bin_path = self.ensure_binary().await?;
 
+        let format_selector = if is_twitch_url(url) {
+            "best[protocol^=m3u8]/best"
+        } else {
+            "bv*+ba/b"
+        };
+
         let mut cmd = Command::new(&bin_path);
         cmd.arg("--dump-single-json")
             .arg("--force-ipv4")
@@ -1018,7 +1148,7 @@ impl YtDlpManager {
             .arg("--socket-timeout")
             .arg("10")
             .arg("--format")
-            .arg("bv*+ba/b");
+            .arg(format_selector);
 
         if let Some(headers) = headers {
             for (k, v) in headers {
@@ -1095,6 +1225,20 @@ impl InnerTubeClientProfile {
             device_model: Some("RealityDevice17,1"),
             os_name: Some("visionOS"),
             os_version: Some("26.5.23O471"),
+        }
+    }
+
+    const fn ios() -> Self {
+        Self {
+            client_name: "IOS",
+            client_id: "5",
+            client_version: "20.10.4",
+            user_agent: IOS_INNERTUBE_UA,
+            android_sdk_version: None,
+            device_make: Some("Apple"),
+            device_model: Some("iPhone16,2"),
+            os_name: Some("iPhone"),
+            os_version: Some("18.3.2.22D82"),
         }
     }
 
@@ -1181,6 +1325,8 @@ struct InnerTubeVideoDetails {
     length_seconds: Option<serde_json::Value>,
     #[serde(default)]
     is_live: Option<bool>,
+    #[serde(default)]
+    is_live_content: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1371,17 +1517,27 @@ fn parse_innertube_player_response(
         .streaming_data
         .ok_or_else(|| "missing streamingData".to_string())?;
     let details = raw.video_details;
-    let is_live = details.as_ref().and_then(|d| d.is_live).unwrap_or(false);
+    let duration_sec =
+        parse_innertube_duration(details.as_ref().and_then(|d| d.length_seconds.as_ref()));
+    let hls_url = streaming
+        .hls_manifest_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+
+    let explicit_live = details.as_ref().and_then(|d| d.is_live) == Some(true);
+    let live_content_hls = details.as_ref().and_then(|d| d.is_live_content) == Some(true)
+        && hls_url.is_some()
+        && duration_sec.unwrap_or(0.0) <= 0.0;
+    let is_live = explicit_live || live_content_hls;
 
     let (video_url, audio_url) = if is_live {
-        if let Some(hls) = streaming
-            .hls_manifest_url
-            .as_deref()
-            .filter(|u| !u.trim().is_empty())
-        {
+        if let Some(hls) = hls_url {
             (hls.to_string(), None)
         } else {
-            select_innertube_streams(&streaming)?
+            return Err(
+                "live stream missing hlsManifestUrl in InnerTube streamingData".to_string(),
+            );
         }
     } else {
         select_innertube_streams(&streaming)?
@@ -1405,9 +1561,7 @@ fn parse_innertube_player_response(
         subtitles: parse_innertube_captions(raw.captions),
         youtube_id: Some(video_id.clone()),
         title: details.as_ref().and_then(|d| d.title.clone()),
-        duration_sec: parse_innertube_duration(
-            details.as_ref().and_then(|d| d.length_seconds.as_ref()),
-        ),
+        duration_sec,
         webpage_url: Some(format!("https://www.youtube.com/watch?v={video_id}")),
         extractor_key: Some("Youtube".to_string()),
         is_live,
@@ -1516,6 +1670,8 @@ struct RawYtDlpRoot {
     #[serde(default)]
     is_live: Option<bool>,
     #[serde(default)]
+    live_status: Option<String>,
+    #[serde(default)]
     http_headers: Option<BTreeMap<String, String>>,
     #[serde(default)]
     requested_formats: Option<Vec<RawYtDlpFormat>>,
@@ -1618,6 +1774,13 @@ pub fn parse_ytdlp_json(raw_json: &str) -> Result<YtDlpMediaInfo, LocalRpcError>
         root.original_url.as_deref(),
     );
 
+    let is_live = root.is_live.unwrap_or(false)
+        || root
+            .live_status
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("is_live"))
+            .unwrap_or(false);
+
     Ok(YtDlpMediaInfo {
         video_url,
         audio_url,
@@ -1629,7 +1792,7 @@ pub fn parse_ytdlp_json(raw_json: &str) -> Result<YtDlpMediaInfo, LocalRpcError>
         duration_sec: root.duration.filter(|d| d.is_finite() && *d >= 0.0),
         webpage_url: root.webpage_url.or(root.original_url),
         extractor_key,
-        is_live: root.is_live.unwrap_or(false),
+        is_live,
     })
 }
 
@@ -1640,11 +1803,20 @@ fn format_has_video(fmt: &RawYtDlpFormat) -> bool {
         .unwrap_or(true)
 }
 
+fn is_hls_protocol(protocol: Option<&str>) -> bool {
+    let Some(proto) = protocol.map(str::trim) else {
+        return false;
+    };
+    let lower = proto.to_ascii_lowercase();
+    lower.starts_with("m3u8") || lower.starts_with("hls")
+}
+
 fn format_has_audio(fmt: &RawYtDlpFormat) -> bool {
-    fmt.acodec
-        .as_deref()
-        .map(|a| !a.eq_ignore_ascii_case("none"))
-        .unwrap_or(false)
+    match fmt.acodec.as_deref().map(str::trim) {
+        Some(a) if a.eq_ignore_ascii_case("none") => false,
+        Some(a) if !a.is_empty() => true,
+        _ => is_hls_protocol(fmt.protocol.as_deref()) && format_has_video(fmt),
+    }
 }
 
 fn is_usable_format(fmt: &RawYtDlpFormat) -> bool {
@@ -1880,7 +2052,7 @@ fn is_valid_youtube_id(candidate: &str) -> bool {
 
 /// Extracts an 11-character YouTube video ID from common YouTube URL shapes.
 pub fn extract_youtube_id_from_url(raw_url: &str) -> Option<String> {
-    let parsed = Url::parse(raw_url).ok()?;
+    let parsed = Url::parse(raw_url.trim()).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
 
     if host == "youtu.be" {
@@ -1888,7 +2060,7 @@ pub fn extract_youtube_id_from_url(raw_url: &str) -> Option<String> {
         return is_valid_youtube_id(seg).then(|| seg.to_string());
     }
 
-    if host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtube-nocookie.com" {
+    if is_youtube_host(&host) {
         if let Some((_, v)) = parsed.query_pairs().find(|(k, _)| k == "v") {
             let id = v.into_owned();
             if is_valid_youtube_id(&id) {
@@ -2621,5 +2793,418 @@ mod tests {
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_twitch_muxed_hls_and_strips_start_time_when_live() {
+        assert_eq!(YTDLP_LIVE_CACHE_TTL, Duration::from_secs(5));
+
+        let twitch_fixture = r#"{
+            "id": "41234567890",
+            "title": "Live Ranked Grind!",
+            "extractor_key": "TwitchStream",
+            "webpage_url": "https://www.twitch.tv/shroud",
+            "live_status": "is_live",
+            "formats": [
+                {
+                    "format_id": "audio_only",
+                    "url": "https://video-weaver.jfk01.hls.ttvnw.net/v1/playlist/audio_only.m3u8",
+                    "protocol": "m3u8_native",
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                    "abr": 160.0
+                },
+                {
+                    "format_id": "720p60",
+                    "url": "https://video-weaver.jfk01.hls.ttvnw.net/v1/playlist/720p60.m3u8",
+                    "protocol": "m3u8_native",
+                    "vcodec": "avc1.4D4020",
+                    "height": 720,
+                    "tbr": 3500.0
+                },
+                {
+                    "format_id": "1080p60__source_",
+                    "url": "https://video-weaver.jfk01.hls.ttvnw.net/v1/playlist/chunked.m3u8",
+                    "protocol": "m3u8_native",
+                    "vcodec": "avc1.64002A",
+                    "height": 1080,
+                    "tbr": 6200.0
+                }
+            ]
+        }"#;
+
+        let parsed = parse_ytdlp_json(twitch_fixture).unwrap();
+        assert!(parsed.is_live);
+        assert_eq!(
+            parsed.video_url,
+            "https://video-weaver.jfk01.hls.ttvnw.net/v1/playlist/chunked.m3u8"
+        );
+        assert_eq!(
+            parsed.audio_url, None,
+            "muxed Twitch HLS must NOT attach audio_only as external audio_url"
+        );
+
+        let payload = parsed.to_open_media_payload(
+            None,
+            Some(95.0),
+            Some("https://www.twitch.tv".to_string()),
+        );
+        assert!(payload.is_live);
+        assert_eq!(payload.start_time_sec, None);
+        assert_eq!(payload.audio_url, None);
+
+        // Also test live_status: "is_live" even when is_live is explicitly false or absent,
+        // and verify explicit acodec: "none" on HLS video-only tracks STILL pairs audio.
+        let explicit_video_only_hls = r#"{
+            "id": "hls-split-1",
+            "live_status": "was_live",
+            "formats": [
+                {
+                    "format_id": "video-hls",
+                    "url": "https://cdn.example/video.m3u8",
+                    "protocol": "hls",
+                    "vcodec": "avc1",
+                    "acodec": "none",
+                    "height": 1080
+                },
+                {
+                    "format_id": "audio-hls",
+                    "url": "https://cdn.example/audio.m3u8",
+                    "protocol": "hls",
+                    "vcodec": "none",
+                    "acodec": "mp4a",
+                    "abr": 128.0
+                }
+            ]
+        }"#;
+        let split = parse_ytdlp_json(explicit_video_only_hls).unwrap();
+        assert!(!split.is_live);
+        assert_eq!(split.video_url, "https://cdn.example/video.m3u8");
+        assert_eq!(
+            split.audio_url.as_deref(),
+            Some("https://cdn.example/audio.m3u8")
+        );
+    }
+
+    #[test]
+    fn classifies_twitch_and_live_stream_page_urls() {
+        assert!(is_twitch_url("https://www.twitch.tv/shroud"));
+        assert!(is_twitch_url("https://twitch.tv/videos/123456"));
+        assert!(is_twitch_url("https://m.twitch.tv/shroud"));
+        assert!(!is_twitch_url("https://notatwitch.tv/shroud"));
+        assert!(!is_twitch_url(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        ));
+
+        assert!(is_live_stream_page_url("https://www.twitch.tv/shroud"));
+        assert!(is_live_stream_page_url("https://twitch.tv/shroud/"));
+        assert!(is_live_stream_page_url(
+            "https://player.twitch.tv/?channel=shroud"
+        ));
+        assert!(!is_live_stream_page_url("https://www.twitch.tv/"));
+        assert!(!is_live_stream_page_url(
+            "https://www.twitch.tv/videos/123456"
+        ));
+        assert!(!is_live_stream_page_url(
+            "https://www.twitch.tv/shroud/clip/AmazingClip"
+        ));
+        assert!(!is_live_stream_page_url(
+            "https://clips.twitch.tv/AmazingClip"
+        ));
+        assert!(!is_live_stream_page_url(
+            "https://www.twitch.tv/directory/game/Valorant"
+        ));
+        assert!(!is_live_stream_page_url(
+            "https://www.twitch.tv/settings/profile"
+        ));
+        assert!(!is_live_stream_page_url("https://www.twitch.tv/u/shroud"));
+        assert!(!is_live_stream_page_url(
+            "https://www.twitch.tv/search?term=shroud"
+        ));
+
+        assert!(is_live_stream_page_url(
+            "https://www.youtube.com/@LofiGirl/live"
+        ));
+        assert!(is_live_stream_page_url(
+            "https://www.youtube.com/channel/UCSJ4gkVC6NrvII8umztf0Ow/live"
+        ));
+        assert!(is_live_stream_page_url(
+            "https://www.youtube.com/c/SomeChannel/live"
+        ));
+        assert!(is_live_stream_page_url(
+            "https://www.youtube.com/live/jfKfPfyJRdk?si=abc"
+        ));
+        assert!(!is_live_stream_page_url(
+            "https://www.youtube.com/watch?v=jfKfPfyJRdk"
+        ));
+        assert!(!is_live_stream_page_url(
+            "https://www.youtube.com/@LofiGirl/videos"
+        ));
+
+        assert_eq!(
+            extract_youtube_id_from_url("https://www.youtube.com/live/jfKfPfyJRdk?si=abc")
+                .as_deref(),
+            Some("jfKfPfyJRdk")
+        );
+        assert_eq!(
+            extract_youtube_id_from_url("https://www.youtube.com/@LofiGirl/live"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn twitch_subprocess_passes_m3u8_format_selector() {
+        let dir =
+            std::env::temp_dir().join(format!("floatplay_twitch_fmt_{}", Uuid::new_v4().simple()));
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fixture_path = dir.join("fixture.json");
+        let args_log_path = dir.join("args.log");
+        std::fs::write(
+            &fixture_path,
+            r#"{
+                "id": "999",
+                "title": "Twitch Live",
+                "extractor_key": "TwitchStream",
+                "live_status": "is_live",
+                "url": "https://video-weaver.example/chunked.m3u8"
+            }"#,
+        )
+        .unwrap();
+
+        #[cfg(windows)]
+        {
+            let p = bin_dir.join("yt-dlp.cmd");
+            std::fs::write(
+                &p,
+                format!(
+                    "@echo off\r\necho %*>>\"{}\"\r\ntype \"{}\"\r\n",
+                    args_log_path.display(),
+                    fixture_path.display()
+                ),
+            )
+            .unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = bin_dir.join("yt-dlp");
+            std::fs::write(
+                &p,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\ncat \"{}\"\n",
+                    args_log_path.display(),
+                    fixture_path.display()
+                ),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+        }
+
+        let manager = YtDlpManager::new(&dir);
+        let info = manager
+            .extract("https://www.twitch.tv/shroud", None)
+            .await
+            .unwrap();
+        assert!(info.is_live);
+        assert_eq!(info.video_url, "https://video-weaver.example/chunked.m3u8");
+
+        let logged_args = std::fs::read_to_string(&args_log_path).unwrap();
+        assert!(
+            logged_args.contains("best[protocol^=m3u8]/best"),
+            "expected Twitch m3u8 format selector in args: {logged_args}"
+        );
+        assert!(!logged_args.contains("bv*+ba/b"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn native_innertube_live_uses_ios_fallback_for_hls_and_rejects_dash_live() {
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Direct VISIONOS live response with isLive=true selects hlsManifestUrl.
+        let direct_parsed = parse_innertube_player_response(
+            "jfKfPfyJRdk",
+            serde_json::from_value(serde_json::json!({
+                "playabilityStatus": { "status": "OK" },
+                "videoDetails": {
+                    "videoId": "jfKfPfyJRdk",
+                    "title": "lofi hip hop radio",
+                    "lengthSeconds": "0",
+                    "isLive": true
+                },
+                "streamingData": {
+                    "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/live.m3u8",
+                    "adaptiveFormats": [
+                        {
+                            "url": "https://rr1.googlevideo.com/dash_should_not_be_picked",
+                            "mimeType": "video/mp4",
+                            "height": 1080
+                        }
+                    ]
+                }
+            }))
+            .unwrap(),
+            VISIONOS_INNERTUBE_UA,
+        )
+        .unwrap();
+        assert!(direct_parsed.is_live);
+        assert_eq!(
+            direct_parsed.video_url,
+            "https://manifest.googlevideo.com/api/manifest/hls_variant/live.m3u8"
+        );
+        assert_eq!(direct_parsed.audio_url, None);
+
+        // 2. isLiveContent=true + hlsManifestUrl + lengthSeconds="0" is treated as live,
+        // while isLiveContent=true + lengthSeconds="3600" (archived VOD) is NOT live.
+        let live_content_parsed = parse_innertube_player_response(
+            "jfKfPfyJRdk",
+            serde_json::from_value(serde_json::json!({
+                "playabilityStatus": { "status": "OK" },
+                "videoDetails": {
+                    "videoId": "jfKfPfyJRdk",
+                    "title": "Live Content Stream",
+                    "lengthSeconds": "0",
+                    "isLiveContent": true
+                },
+                "streamingData": {
+                    "hlsManifestUrl": "https://manifest.googlevideo.com/live_content.m3u8"
+                }
+            }))
+            .unwrap(),
+            VISIONOS_INNERTUBE_UA,
+        )
+        .unwrap();
+        assert!(live_content_parsed.is_live);
+
+        let archived_vod = parse_innertube_player_response(
+            "jfKfPfyJRdk",
+            serde_json::from_value(serde_json::json!({
+                "playabilityStatus": { "status": "OK" },
+                "videoDetails": {
+                    "videoId": "jfKfPfyJRdk",
+                    "title": "Past Stream VOD",
+                    "lengthSeconds": "3600",
+                    "isLiveContent": true
+                },
+                "streamingData": {
+                    "hlsManifestUrl": "https://manifest.googlevideo.com/vod.m3u8",
+                    "adaptiveFormats": [
+                        {
+                            "url": "https://rr1.googlevideo.com/vod_v.mp4",
+                            "mimeType": "video/mp4",
+                            "height": 1080
+                        },
+                        {
+                            "url": "https://rr1.googlevideo.com/vod_a.m4a",
+                            "mimeType": "audio/mp4",
+                            "averageBitrate": 128000
+                        }
+                    ]
+                }
+            }))
+            .unwrap(),
+            VISIONOS_INNERTUBE_UA,
+        )
+        .unwrap();
+        assert!(!archived_vod.is_live);
+        assert_eq!(
+            archived_vod.video_url,
+            "https://rr1.googlevideo.com/vod_v.mp4"
+        );
+
+        // 3. When VISIONOS returns isLive=true WITHOUT hlsManifestUrl (only DASH adaptiveFormats),
+        // it must NOT fall back to DASH and instead must retry with IOS profile!
+        let clients_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let clients_seen_clone = Arc::clone(&clients_seen);
+        let hits_clone = Arc::clone(&hits);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/youtubei/v1/player",
+            post(move |Json(req): Json<serde_json::Value>| {
+                let clients_seen = Arc::clone(&clients_seen_clone);
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let client_name = req["context"]["client"]["clientName"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    clients_seen.lock().unwrap().push(client_name.clone());
+
+                    if client_name == "VISIONOS" {
+                        Json(serde_json::json!({
+                            "playabilityStatus": { "status": "OK" },
+                            "videoDetails": {
+                                "videoId": "jfKfPfyJRdk",
+                                "title": "Live No HLS on VisionOS",
+                                "lengthSeconds": "0",
+                                "isLive": true
+                            },
+                            "streamingData": {
+                                "adaptiveFormats": [
+                                    {
+                                        "url": "https://rr1.googlevideo.com/dash_only",
+                                        "mimeType": "video/mp4",
+                                        "height": 1080
+                                    }
+                                ]
+                            }
+                        }))
+                    } else {
+                        Json(serde_json::json!({
+                            "playabilityStatus": { "status": "OK" },
+                            "videoDetails": {
+                                "videoId": "jfKfPfyJRdk",
+                                "title": "Live HLS on IOS",
+                                "lengthSeconds": "0",
+                                "isLive": true
+                            },
+                            "streamingData": {
+                                "hlsManifestUrl": "https://manifest.googlevideo.com/ios_live.m3u8"
+                            }
+                        }))
+                    }
+                }
+            }),
+        );
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let missing_bin =
+            std::env::temp_dir().join(format!("floatplay_no_ytdlp_{}", Uuid::new_v4().simple()));
+        let manager = YtDlpManager::system_only()
+            .with_binary_path(&missing_bin)
+            .with_innertube_api_url(format!("http://{addr}/youtubei/v1/player"));
+
+        let live_info = manager
+            .extract("https://www.youtube.com/live/jfKfPfyJRdk", None)
+            .await
+            .unwrap();
+        assert!(live_info.is_live);
+        assert_eq!(
+            live_info.video_url,
+            "https://manifest.googlevideo.com/ios_live.m3u8"
+        );
+        assert_eq!(live_info.audio_url, None);
+        assert_eq!(
+            live_info.http_headers.get("User-Agent").map(String::as_str),
+            Some(IOS_INNERTUBE_UA)
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *clients_seen.lock().unwrap(),
+            vec!["VISIONOS".to_string(), "IOS".to_string()]
+        );
+
+        server_task.abort();
     }
 }

@@ -178,6 +178,8 @@ pub enum RpcEvent {
         time_pos_sec: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_sec: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        buffered_sec: Option<f64>,
     },
     #[serde(rename_all = "camelCase")]
     Paused { paused: bool },
@@ -234,6 +236,10 @@ pub trait PlayerControlBridge: Send + Sync {
         merged.imdb_id = original.imdb_id;
         merged.season = original.season;
         merged.episode = original.episode;
+        merged.is_live = resolved.is_live || original.is_live;
+        if merged.is_live {
+            merged.start_time_sec = None;
+        }
         self.open_media(merged).await
     }
 
@@ -337,9 +343,11 @@ async fn convert_engine_event(
         EngineEvent::TimePos {
             time_pos_sec,
             duration_sec,
+            buffered_sec,
         } => Some(RpcEvent::TimePos {
             time_pos_sec,
             duration_sec,
+            buffered_sec,
         }),
         EngineEvent::Paused { paused } => Some(RpcEvent::Paused { paused }),
         EngineEvent::Speed {
@@ -2657,5 +2665,79 @@ mod tests {
 
         handle.stop().await;
         mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn forwards_buffered_sec_on_time_pos_and_preserves_is_live_in_open_ytdlp_media() {
+        let engine = Arc::new(MockMpvEngine::new());
+        let bridge = EngineBridgeAdapter::new(engine.clone());
+        let mut rx = bridge.subscribe_events();
+
+        engine
+            .load_media(OpenMediaPayload {
+                url: "https://cdn.example.com/vod.mp4".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        engine.simulate_time_pos(12.0, Some(120.0));
+
+        let mut saw_buffered = false;
+        for _ in 0..8 {
+            if let Ok(RpcEvent::TimePos {
+                time_pos_sec,
+                duration_sec,
+                buffered_sec,
+            }) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+            {
+                assert_eq!(time_pos_sec, 12.0);
+                assert_eq!(duration_sec, Some(120.0));
+                assert!(buffered_sec.is_some());
+                let serialized = serde_json::to_value(RpcEvent::TimePos {
+                    time_pos_sec,
+                    duration_sec,
+                    buffered_sec,
+                })
+                .unwrap();
+                assert_eq!(serialized["bufferedSec"], buffered_sec.unwrap());
+                saw_buffered = true;
+                break;
+            }
+        }
+        assert!(saw_buffered, "expected RpcEvent::TimePos with bufferedSec");
+
+        // When original.is_live is true (even if resolved.is_live was false), start_time_sec is cleared.
+        bridge
+            .open_ytdlp_media(
+                OpenMediaPayload {
+                    url: "https://www.twitch.tv/shroud".to_string(),
+                    start_time_sec: Some(45.0),
+                    is_live: true,
+                    ..Default::default()
+                },
+                YtDlpMediaInfo {
+                    video_url: "https://video-weaver.example/chunked.m3u8".to_string(),
+                    audio_url: None,
+                    http_headers: BTreeMap::new(),
+                    chapters: Vec::new(),
+                    subtitles: Vec::new(),
+                    youtube_id: None,
+                    title: Some("Live Channel".to_string()),
+                    duration_sec: None,
+                    webpage_url: Some("https://www.twitch.tv/shroud".to_string()),
+                    extractor_key: Some("TwitchStream".to_string()),
+                    is_live: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        let state = engine.state().await;
+        let media = state.media.unwrap();
+        assert!(media.is_live);
+        assert!(state.is_live);
+        assert_eq!(media.start_time_sec, None);
     }
 }
