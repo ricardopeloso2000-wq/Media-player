@@ -145,7 +145,7 @@ pub fn build_init_options_for_platform(
     wid: Option<i64>,
     target_os: MpvTargetOs,
 ) -> Vec<(&'static str, String)> {
-    let mut opts = Vec::with_capacity(28);
+    let mut opts = Vec::with_capacity(27);
     if let Some(hwnd) = wid {
         opts.push(("wid", hwnd.to_string()));
     }
@@ -180,7 +180,7 @@ pub fn build_init_options_for_platform(
     opts.push(("cache-pause", "yes".to_string()));
     opts.push(("cache-pause-initial", "yes".to_string()));
     opts.push(("cache-pause-wait", "3.0".to_string()));
-    opts.push(("demuxer-donate-buffer", "no".to_string()));
+    // Note: `demuxer-donate-buffer` requires mpv >= 0.38 and is applied soft-fail in `build_buffer_options`.
     opts.push(("demuxer-max-bytes", "134217728".to_string()));
     opts.push(("demuxer-max-back-bytes", "33554432".to_string()));
     opts.push(("demuxer-readahead-secs", "60".to_string()));
@@ -859,7 +859,7 @@ mod tests {
         assert!(win.contains(&("cache-pause", "yes".to_string())));
         assert!(win.contains(&("cache-pause-initial", "yes".to_string())));
         assert!(win.contains(&("cache-pause-wait", "3.0".to_string())));
-        assert!(win.contains(&("demuxer-donate-buffer", "no".to_string())));
+        assert!(!win.iter().any(|(k, _)| *k == "demuxer-donate-buffer"));
         assert!(win.contains(&("demuxer-max-bytes", "134217728".to_string())));
         assert!(win.contains(&("demuxer-max-back-bytes", "33554432".to_string())));
         assert!(win.contains(&("demuxer-readahead-secs", "60".to_string())));

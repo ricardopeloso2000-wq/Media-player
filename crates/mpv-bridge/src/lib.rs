@@ -293,7 +293,7 @@ mod tests {
         assert!(win_opts.contains(&("cache-pause", "yes".to_string())));
         assert!(win_opts.contains(&("cache-pause-initial", "yes".to_string())));
         assert!(win_opts.contains(&("cache-pause-wait", "3.0".to_string())));
-        assert!(win_opts.contains(&("demuxer-donate-buffer", "no".to_string())));
+        assert!(!win_opts.iter().any(|(k, _)| *k == "demuxer-donate-buffer"));
         assert!(win_opts.contains(&("demuxer-max-bytes", "134217728".to_string())));
         assert!(win_opts.contains(&("demuxer-max-back-bytes", "33554432".to_string())));
         assert!(win_opts.contains(&("demuxer-readahead-secs", "60".to_string())));

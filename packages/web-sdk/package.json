@@ -1,6 +1,6 @@
 {
   "name": "@floatplay/web-sdk",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "TypeScript and JavaScript SDK for launching and controlling the FloatPlay floating overlay media player",
   "type": "module",
   "main": "./dist/index.js",
