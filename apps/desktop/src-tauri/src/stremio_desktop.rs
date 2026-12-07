@@ -36,11 +36,28 @@ pub fn candidate_server_js_paths_from_env(
     match os {
         "windows" => {
             if let Some(lad) = local_app_data {
-                out.push(lad.join("Programs").join("LNV").join("Stremio-4").join("server.js"));
+                out.push(
+                    lad.join("Programs")
+                        .join("LNV")
+                        .join("Stremio-4")
+                        .join("server.js"),
+                );
                 out.push(lad.join("Programs").join("Stremio").join("server.js"));
-                out.push(lad.join("Programs").join("stremio-service").join("server.js"));
-                out.push(lad.join("Programs").join("Stremio Service").join("server.js"));
-                out.push(lad.join("Programs").join("StremioService").join("server.js"));
+                out.push(
+                    lad.join("Programs")
+                        .join("stremio-service")
+                        .join("server.js"),
+                );
+                out.push(
+                    lad.join("Programs")
+                        .join("Stremio Service")
+                        .join("server.js"),
+                );
+                out.push(
+                    lad.join("Programs")
+                        .join("StremioService")
+                        .join("server.js"),
+                );
                 out.push(lad.join("Stremio").join("server.js"));
                 out.push(lad.join("stremio-service").join("server.js"));
             }
@@ -59,10 +76,18 @@ pub fn candidate_server_js_paths_from_env(
             }
         }
         "macos" => {
-            out.push(PathBuf::from("/Applications/Stremio.app/Contents/MacOS/server.js"));
-            out.push(PathBuf::from("/Applications/Stremio.app/Contents/Resources/server.js"));
-            out.push(PathBuf::from("/Applications/StremioService.app/Contents/MacOS/server.js"));
-            out.push(PathBuf::from("/Applications/StremioService.app/Contents/Resources/server.js"));
+            out.push(PathBuf::from(
+                "/Applications/Stremio.app/Contents/MacOS/server.js",
+            ));
+            out.push(PathBuf::from(
+                "/Applications/Stremio.app/Contents/Resources/server.js",
+            ));
+            out.push(PathBuf::from(
+                "/Applications/StremioService.app/Contents/MacOS/server.js",
+            ));
+            out.push(PathBuf::from(
+                "/Applications/StremioService.app/Contents/Resources/server.js",
+            ));
             if let Some(h) = home {
                 out.push(h.join("Applications/Stremio.app/Contents/MacOS/server.js"));
                 out.push(h.join("Applications/Stremio.app/Contents/Resources/server.js"));
@@ -223,24 +248,26 @@ pub fn find_vlc_entry_insertion_index(content: &str) -> Option<usize> {
 
     while i + 4 < bytes.len() {
         // Match either `vlc` or `"vlc"` or `'vlc'`
-        let (key_start, key_end) = if bytes[i..].starts_with(b"\"vlc\"") {
-            (i, i + 5)
-        } else if bytes[i..].starts_with(b"'vlc'") {
-            (i, i + 5)
-        } else if bytes[i..].starts_with(b"vlc") {
-            let before_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'$');
-            let after_ident = bytes
-                .get(i + 3)
-                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$');
-            if before_ident || after_ident {
+        let (key_start, key_end) =
+            if bytes[i..].starts_with(b"\"vlc\"") || bytes[i..].starts_with(b"'vlc'") {
+                (i, i + 5)
+            } else if bytes[i..].starts_with(b"vlc") {
+                let before_ident = i > 0
+                    && (bytes[i - 1].is_ascii_alphanumeric()
+                        || bytes[i - 1] == b'_'
+                        || bytes[i - 1] == b'$');
+                let after_ident = bytes
+                    .get(i + 3)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$');
+                if before_ident || after_ident {
+                    i += 1;
+                    continue;
+                }
+                (i, i + 3)
+            } else {
                 i += 1;
                 continue;
-            }
-            (i, i + 3)
-        } else {
-            i += 1;
-            continue;
-        };
+            };
 
         // Must be preceded by `{` or `,` (or end of a block comment `*/`) ignoring ASCII whitespace.
         let mut back = key_start;
@@ -308,7 +335,10 @@ pub fn find_vlc_entry_insertion_index(content: &str) -> Option<usize> {
     best.map(|(_, idx)| idx)
 }
 
-fn build_floatplay_external_player_snippet(exe_path: &Path, indent: Option<&str>) -> Result<String, String> {
+fn build_floatplay_external_player_snippet(
+    exe_path: &Path,
+    indent: Option<&str>,
+) -> Result<String, String> {
     let exe_str = exe_path.to_string_lossy();
     let exe_json = serde_json::to_string(exe_str.as_ref())
         .map_err(|e| format!("failed to serialize executable path: {e}"))?;
@@ -350,8 +380,9 @@ fn line_indent_at(content: &str, idx: usize) -> Option<&str> {
 /// Re-patching strips any prior delimited FloatPlay block first.
 pub fn patch_stremio_server_js(content: &str, exe_path: &Path) -> Result<String, String> {
     let clean = unpatch_stremio_server_js(content);
-    let insert_idx = find_vlc_entry_insertion_index(&clean)
-        .ok_or_else(|| "Could not find external players (`vlc:`) definition in server.js".to_string())?;
+    let insert_idx = find_vlc_entry_insertion_index(&clean).ok_or_else(|| {
+        "Could not find external players (`vlc:`) definition in server.js".to_string()
+    })?;
     let indent = line_indent_at(&clean, insert_idx);
     let snippet = build_floatplay_external_player_snippet(exe_path, indent)?;
 
@@ -365,10 +396,7 @@ pub fn patch_stremio_server_js(content: &str, exe_path: &Path) -> Result<String,
 /// Removes any FloatPlay delimited external-player block from `server.js`.
 pub fn unpatch_stremio_server_js(content: &str) -> String {
     let mut current = content.to_string();
-    loop {
-        let Some(start) = current.find(FLOATPLAY_EXTERNAL_PLAYER_START) else {
-            break;
-        };
+    while let Some(start) = current.find(FLOATPLAY_EXTERNAL_PLAYER_START) {
         let search_from = start + FLOATPLAY_EXTERNAL_PLAYER_START.len();
         let Some(rel_end) = current[search_from..].find(FLOATPLAY_EXTERNAL_PLAYER_END) else {
             break;
@@ -419,10 +447,7 @@ fn write_file_atomic(target: &Path, content: &str) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("server.js");
-    let unique = format!(
-        "{file_name}.floatplay.tmp.{}",
-        std::process::id()
-    );
+    let unique = format!("{file_name}.floatplay.tmp.{}", std::process::id());
     let tmp_path = parent.join(unique);
 
     {
@@ -481,12 +506,45 @@ mod win_m3u_registry {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW,
-        RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE,
-        REG_NONE, REG_SZ, RRF_RT_ANY, RRF_RT_REG_SZ,
+        RegCloseKey, RegCreateKeyW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_NONE, REG_SZ,
+        RRF_RT_ANY, RRF_RT_REG_SZ,
     };
 
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHChangeNotify(
+            w_event_id: i32,
+            u_flags: u32,
+            dw_item1: *const std::ffi::c_void,
+            dw_item2: *const std::ffi::c_void,
+        );
+    }
+
+    const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+    const SHCNF_IDLIST: u32 = 0x0000;
     const PROG_ID: &str = "FloatPlay.M3U";
+    const LEGACY_M3U_PROG_ID: &str = "M3U Media Playlist";
+
+    fn notify_shell_assoc_changed() {
+        unsafe {
+            SHChangeNotify(
+                SHCNE_ASSOCCHANGED,
+                SHCNF_IDLIST,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+        }
+    }
+
+    fn exe_app_key(exe_path: &Path) -> String {
+        let name = exe_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or("floatplay-desktop.exe");
+        format!(r"Software\Classes\Applications\{name}")
+    }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -550,13 +608,8 @@ mod win_m3u_registry {
         };
 
         let mut hkey = HKEY::default();
-        let status = unsafe {
-            RegCreateKeyW(
-                HKEY_CURRENT_USER,
-                PCWSTR(subkey_w.as_ptr()),
-                &mut hkey,
-            )
-        };
+        let status =
+            unsafe { RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr()), &mut hkey) };
         if status != ERROR_SUCCESS {
             return Err(format!("RegCreateKeyW({subkey}) failed: {:?}", status));
         }
@@ -586,19 +639,13 @@ mod win_m3u_registry {
         let subkey_w = to_wide_null(subkey);
         let value_w = to_wide_null(value_name);
         let mut hkey = HKEY::default();
-        let status = unsafe {
-            RegCreateKeyW(
-                HKEY_CURRENT_USER,
-                PCWSTR(subkey_w.as_ptr()),
-                &mut hkey,
-            )
-        };
+        let status =
+            unsafe { RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr()), &mut hkey) };
         if status != ERROR_SUCCESS {
             return Err(format!("RegCreateKeyW({subkey}) failed: {:?}", status));
         }
-        let set_status = unsafe {
-            RegSetValueExW(hkey, PCWSTR(value_w.as_ptr()), 0, REG_NONE, Some(&[]))
-        };
+        let set_status =
+            unsafe { RegSetValueExW(hkey, PCWSTR(value_w.as_ptr()), 0, REG_NONE, Some(&[])) };
         unsafe {
             let _ = RegCloseKey(hkey);
         }
@@ -642,66 +689,203 @@ mod win_m3u_registry {
         }
     }
 
+    pub fn current_m3u_user_choice() -> Option<String> {
+        read_reg_sz(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.m3u\UserChoice",
+            Some("ProgId"),
+        )
+        .or_else(|| {
+            read_reg_sz(
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.m3u\UserChoiceLatest\ProgId",
+                Some("ProgId"),
+            )
+        })
+    }
+
     pub fn is_m3u_associated(exe_path: &Path) -> bool {
-        let Some(cmd) = read_reg_sz(r"Software\Classes\FloatPlay.M3U\shell\open\command", None) else {
+        let Some(cmd) = read_reg_sz(r"Software\Classes\FloatPlay.M3U\shell\open\command", None)
+        else {
             return false;
         };
         if !crate::deep_link_command_matches_exe(&cmd, exe_path) {
             return false;
         }
+        let app_cmd_key = format!(r"{}\shell\open\command", exe_app_key(exe_path));
+        let Some(app_cmd) = read_reg_sz(&app_cmd_key, None) else {
+            return false;
+        };
+        if !crate::deep_link_command_matches_exe(&app_cmd, exe_path) {
+            return false;
+        }
         reg_value_exists(r"Software\Classes\.m3u\OpenWithProgids", PROG_ID)
             && reg_value_exists(r"Software\Classes\.m3u8\OpenWithProgids", PROG_ID)
+            && reg_value_exists(
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.m3u\OpenWithProgids",
+                PROG_ID,
+            )
     }
 
     pub fn install_m3u_association(exe_path: &Path) -> Result<(), String> {
         let exe_str = exe_path.to_string_lossy();
+        let open_cmd = format!("\"{exe_str}\" \"%1\"");
+        let icon_ref = format!("\"{exe_str}\",0");
+
         write_reg_sz(
             r"Software\Classes\FloatPlay.M3U",
             None,
-            "FloatPlay M3U Playlist",
+            "FloatPlay Media Playlist",
+        )?;
+        write_reg_sz(
+            r"Software\Classes\FloatPlay.M3U",
+            Some("FriendlyTypeName"),
+            "FloatPlay Media Playlist",
+        )?;
+        write_reg_sz(
+            r"Software\Classes\FloatPlay.M3U\Application",
+            Some("ApplicationName"),
+            "FloatPlay",
+        )?;
+        write_reg_sz(
+            r"Software\Classes\FloatPlay.M3U\Application",
+            Some("ApplicationDescription"),
+            "FloatPlay floating media overlay & external player",
         )?;
         write_reg_sz(
             r"Software\Classes\FloatPlay.M3U\DefaultIcon",
             None,
-            &format!("\"{exe_str}\",0"),
+            &icon_ref,
+        )?;
+        write_reg_sz(r"Software\Classes\FloatPlay.M3U\shell", None, "open")?;
+        write_reg_sz(
+            r"Software\Classes\FloatPlay.M3U\shell\open",
+            None,
+            "Watch in FloatPlay",
+        )?;
+        write_reg_sz(
+            r"Software\Classes\FloatPlay.M3U\shell\open",
+            Some("FriendlyAppName"),
+            "FloatPlay",
         )?;
         write_reg_sz(
             r"Software\Classes\FloatPlay.M3U\shell\open\command",
             None,
-            &format!("\"{exe_str}\" \"%1\""),
+            &open_cmd,
         )?;
+
+        // Register Applications\<exe> so Windows "Open with" & Stremio v5 .m3u external player
+        // consistently surface "FloatPlay" across portable and installed builds.
+        let app_key = exe_app_key(exe_path);
+        write_reg_sz(&app_key, Some("FriendlyAppName"), "FloatPlay")?;
+        write_reg_sz(&format!(r"{app_key}\DefaultIcon"), None, &icon_ref)?;
+        write_reg_sz(&format!(r"{app_key}\shell"), None, "open")?;
+        write_reg_sz(
+            &format!(r"{app_key}\shell\open"),
+            None,
+            "Watch in FloatPlay",
+        )?;
+        write_reg_sz(&format!(r"{app_key}\shell\open\command"), None, &open_cmd)?;
+        let supported_types_key = format!(r"{app_key}\SupportedTypes");
+        for ext in [
+            ".m3u", ".m3u8", ".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m4v",
+        ] {
+            write_reg_sz(&supported_types_key, Some(ext), "")?;
+        }
+
+        // Register Windows Default Apps capabilities under HKCU.
+        write_reg_sz(
+            r"Software\FloatPlay\Capabilities",
+            Some("ApplicationName"),
+            "FloatPlay",
+        )?;
+        write_reg_sz(
+            r"Software\FloatPlay\Capabilities",
+            Some("ApplicationDescription"),
+            "FloatPlay floating media overlay & external player",
+        )?;
+        for ext in [
+            ".m3u", ".m3u8", ".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts",
+        ] {
+            write_reg_sz(
+                r"Software\FloatPlay\Capabilities\FileAssociations",
+                Some(ext),
+                PROG_ID,
+            )?;
+        }
+        write_reg_sz(
+            r"Software\RegisteredApplications",
+            Some("FloatPlay"),
+            r"Software\FloatPlay\Capabilities",
+        )?;
+
+        // Add FloatPlay.M3U to OpenWithProgids in both Software\Classes and Explorer\FileExts.
         write_reg_none(r"Software\Classes\.m3u\OpenWithProgids", PROG_ID)?;
         write_reg_none(r"Software\Classes\.m3u8\OpenWithProgids", PROG_ID)?;
+        write_reg_none(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.m3u\OpenWithProgids",
+            PROG_ID,
+        )?;
+        write_reg_none(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.m3u8\OpenWithProgids",
+            PROG_ID,
+        )?;
 
-        // If the user has no default .m3u/.m3u8 ProgID yet, bind FloatPlay.M3U cleanly
-        // so Stremio v5 M3U handoff works out of the box without clobbering existing players.
-        if read_reg_sz(r"Software\Classes\.m3u", None)
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(str::is_empty)
-        {
-            write_reg_sz(r"Software\Classes\.m3u", None, PROG_ID)?;
+        // Refresh stale legacy "M3U Media Playlist" entry left by prior Tauri bundle associations.
+        if read_reg_sz(&format!(r"Software\Classes\{LEGACY_M3U_PROG_ID}"), None).is_some() {
+            let _ = write_reg_sz(
+                &format!(r"Software\Classes\{LEGACY_M3U_PROG_ID}\DefaultIcon"),
+                None,
+                &icon_ref,
+            );
+            let _ = write_reg_sz(
+                &format!(r"Software\Classes\{LEGACY_M3U_PROG_ID}\shell\open"),
+                None,
+                "Open with FloatPlay",
+            );
+            let _ = write_reg_sz(
+                &format!(r"Software\Classes\{LEGACY_M3U_PROG_ID}\shell\open\command"),
+                None,
+                &open_cmd,
+            );
         }
-        if read_reg_sz(r"Software\Classes\.m3u8", None)
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(str::is_empty)
-        {
-            write_reg_sz(r"Software\Classes\.m3u8", None, PROG_ID)?;
+
+        // Bind FloatPlay.M3U as default when no external ProgID owns .m3u/.m3u8 (or when legacy FloatPlay owns it).
+        for ext_key in [r"Software\Classes\.m3u", r"Software\Classes\.m3u8"] {
+            let current = read_reg_sz(ext_key, None);
+            let trimmed = current.as_deref().map(str::trim).unwrap_or("");
+            if trimmed.is_empty() || trimmed == LEGACY_M3U_PROG_ID {
+                write_reg_sz(ext_key, None, PROG_ID)?;
+            }
         }
+        notify_shell_assoc_changed();
         Ok(())
     }
 
-    pub fn uninstall_m3u_association() {
+    pub fn uninstall_m3u_association(exe_path: Option<&Path>) {
         delete_reg_value(r"Software\Classes\.m3u\OpenWithProgids", Some(PROG_ID));
         delete_reg_value(r"Software\Classes\.m3u8\OpenWithProgids", Some(PROG_ID));
+        delete_reg_value(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.m3u\OpenWithProgids",
+            Some(PROG_ID),
+        );
+        delete_reg_value(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.m3u8\OpenWithProgids",
+            Some(PROG_ID),
+        );
         if read_reg_sz(r"Software\Classes\.m3u", None).as_deref() == Some(PROG_ID) {
             delete_reg_value(r"Software\Classes\.m3u", None);
         }
         if read_reg_sz(r"Software\Classes\.m3u8", None).as_deref() == Some(PROG_ID) {
             delete_reg_value(r"Software\Classes\.m3u8", None);
         }
+        delete_reg_value(r"Software\RegisteredApplications", Some("FloatPlay"));
+        delete_reg_tree(r"Software\FloatPlay\Capabilities");
+        if let Some(exe) = exe_path {
+            delete_reg_tree(&exe_app_key(exe));
+        } else {
+            delete_reg_tree(r"Software\Classes\Applications\floatplay-desktop.exe");
+        }
         delete_reg_tree(r"Software\Classes\FloatPlay.M3U");
+        notify_shell_assoc_changed();
     }
 }
 
@@ -727,7 +911,10 @@ pub fn get_status() -> StremioDesktopIntegrationStatus {
     let paths = discover_stremio_server_js_paths();
     let stremio_installed = detect_stremio_installed(&paths);
     let m3u_associated = check_m3u_associated(exe.as_deref());
-    let server_js_strings: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
+    let server_js_strings: Vec<String> = paths
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
 
     let all_patched = !paths.is_empty()
         && exe.as_deref().is_some_and(|exe_path| {
@@ -747,12 +934,34 @@ pub fn get_status() -> StremioDesktopIntegrationStatus {
     };
 
     let needs_stremio_restart = SERVER_JS_MODIFIED_THIS_SESSION.load(Ordering::Relaxed);
+    let m3u_user_choice_other = {
+        #[cfg(target_os = "windows")]
+        {
+            win_m3u_registry::current_m3u_user_choice().filter(|prog| {
+                let p = prog.trim();
+                !p.is_empty()
+                    && !p.eq_ignore_ascii_case("FloatPlay.M3U")
+                    && !p.eq_ignore_ascii_case("M3U Media Playlist")
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None::<String>
+        }
+    };
     let message = if !stremio_installed {
         Some("Stremio Desktop was not detected in default install folders.".to_string())
     } else if !paths.is_empty() && all_patched {
         Some("FloatPlay is added to Stremio Desktop's right-click Watch menu.".to_string())
     } else if paths.is_empty() && m3u_associated {
-        Some("Stremio v5 .m3u/.m3u8 external-player association is registered for FloatPlay.".to_string())
+        if m3u_user_choice_other.is_some() {
+            Some("FloatPlay is registered in Windows 'Open with' for .m3u/.m3u8. Set Stremio's 'Play in external player' to M3U Playlist and pick FloatPlay (or set it in Default Apps).".to_string())
+        } else {
+            Some(
+                "Stremio v5 .m3u/.m3u8 external-player association is registered for FloatPlay."
+                    .to_string(),
+            )
+        }
     } else {
         None
     };
@@ -837,7 +1046,7 @@ pub fn uninstall_integration() -> Result<StremioDesktopIntegrationStatus, String
     }
 
     #[cfg(target_os = "windows")]
-    win_m3u_registry::uninstall_m3u_association();
+    win_m3u_registry::uninstall_m3u_association(current_exe_path().ok().as_deref());
 
     if !errors.is_empty() {
         return Err(errors.join("; "));
@@ -857,6 +1066,35 @@ pub fn uninstall_integration() -> Result<StremioDesktopIntegrationStatus, String
         status.message = Some("Removed FloatPlay Stremio Desktop integration.".to_string());
     }
     Ok(status)
+}
+
+/// Registers Windows `.m3u`/`.m3u8` `OpenWithProgids`, `Applications\<exe>`, and Default Apps
+/// capabilities for the currently running FloatPlay binary on startup.
+pub fn ensure_startup_windows_association() {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(exe_path) = current_exe_path() {
+            if !win_m3u_registry::is_m3u_associated(&exe_path) {
+                let _ = win_m3u_registry::install_m3u_association(&exe_path);
+            }
+        }
+    }
+}
+
+/// Opens Windows Settings -> Default apps so the user can assign `.m3u` / `.m3u8` to FloatPlay.
+pub fn open_windows_default_apps() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg("ms-settings:defaultapps")
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("failed to open Windows Default Apps settings: {e}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Windows Default Apps is only available on Windows.".to_string())
+    }
 }
 
 #[cfg(test)]
@@ -944,7 +1182,8 @@ var externalPlayers = {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let server_js = dir.join("server.js");
-        let original = "var players={vlc:{title:\"VLC\",subArg:\"--sub-file=\",timeArg:\"--start-time=\"}};";
+        let original =
+            "var players={vlc:{title:\"VLC\",subArg:\"--sub-file=\",timeArg:\"--start-time=\"}};";
         std::fs::write(&server_js, original).unwrap();
 
         let exe = Path::new(r"C:\Tools\FloatPlay\floatplay.exe");
@@ -978,14 +1217,8 @@ var externalPlayers = {
         let server_js = stremio_dir.join("server.js");
         std::fs::write(&server_js, "// stub").unwrap();
 
-        let mut candidates = candidate_server_js_paths_from_env(
-            Some(&lad),
-            None,
-            None,
-            None,
-            None,
-            "windows",
-        );
+        let mut candidates =
+            candidate_server_js_paths_from_env(Some(&lad), None, None, None, None, "windows");
         // Push duplicate path to verify deduplication.
         candidates.push(server_js.clone());
         let found = discover_stremio_server_js_paths_in(&candidates);

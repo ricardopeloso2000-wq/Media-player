@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "floatplay-desktop"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2244,7 +2244,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "local-rpc"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2312,7 +2312,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "media-intel"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "chrono",
  "mpv-bridge",
@@ -2379,7 +2379,7 @@ dependencies = [
 
 [[package]]
 name = "mpv-bridge"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-trait",
  "libloading 0.8.9",
@@ -2723,7 +2723,7 @@ dependencies = [
 
 [[package]]
 name = "overlay-win32"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "objc2",
  "objc2-app-kit",

@@ -595,6 +595,9 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
                         }
                     });
                 }
+                tauri::async_runtime::spawn_blocking(|| {
+                    crate::stremio_desktop::ensure_startup_windows_association();
+                });
             }
             #[cfg(target_os = "linux")]
             {
@@ -781,6 +784,7 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             commands::get_stremio_desktop_integration,
             commands::install_stremio_desktop_integration,
             commands::uninstall_stremio_desktop_integration,
+            commands::open_windows_default_apps,
             commands::toggle_inspector,
             commands::get_bookmarks,
             commands::add_bookmark,
@@ -3540,11 +3544,10 @@ mod tests {
         assert_eq!(decode_subtitle_bytes_to_utf8(&utf16_be), "Hi!");
 
         // CP1252 bytes: 0x80 (€), 0x92 (’), 0x97 (—), 0xE9 (é), 0xE7 (ç)
-        let cp1252 = [0x80, b' ', b'i', b't', 0x92, b's', 0x97, b'c', b'a', b'f', 0xE9, b' ', 0xE7];
-        assert_eq!(
-            decode_subtitle_bytes_to_utf8(&cp1252),
-            "€ it’s—café ç"
-        );
+        let cp1252 = [
+            0x80, b' ', b'i', b't', 0x92, b's', 0x97, b'c', b'a', b'f', 0xE9, b' ', 0xE7,
+        ];
+        assert_eq!(decode_subtitle_bytes_to_utf8(&cp1252), "€ it’s—café ç");
     }
 
     #[test]
@@ -3679,13 +3682,17 @@ mod tests {
 
         // HTML page must be rejected.
         let html_url = format!("http://{addr}/error.html");
-        assert!(crate::player::download_and_prepare_subtitle(&state, &html_url)
-            .await
-            .is_err());
+        assert!(
+            crate::player::download_and_prepare_subtitle(&state, &html_url)
+                .await
+                .is_err()
+        );
 
         // Cache directory must be pruned to at most 100 files.
         let mut count = 0usize;
-        let mut rd = tokio::fs::read_dir(&state.subtitle_cache_dir).await.unwrap();
+        let mut rd = tokio::fs::read_dir(&state.subtitle_cache_dir)
+            .await
+            .unwrap();
         while let Some(ent) = rd.next_entry().await.unwrap() {
             if ent.metadata().await.unwrap().is_file() {
                 count += 1;
@@ -3958,7 +3965,13 @@ mod tests {
 
         // 3. TTL episode_streams_cache hits on repeat call and skips on force_refresh=true.
         let s1 = crate::player::fetch_episode_streams_with_options(
-            None, &state, "tt0903747", 1, 2, None, false,
+            None,
+            &state,
+            "tt0903747",
+            1,
+            2,
+            None,
+            false,
         )
         .await
         .unwrap();
@@ -3967,7 +3980,13 @@ mod tests {
         assert_eq!(addon_b_hits.load(Ordering::SeqCst), 1);
 
         let s2 = crate::player::fetch_episode_streams_with_options(
-            None, &state, "tt0903747", 1, 2, None, false,
+            None,
+            &state,
+            "tt0903747",
+            1,
+            2,
+            None,
+            false,
         )
         .await
         .unwrap();
@@ -3976,7 +3995,13 @@ mod tests {
         assert_eq!(addon_b_hits.load(Ordering::SeqCst), 1);
 
         let _ = crate::player::fetch_episode_streams_with_options(
-            None, &state, "tt0903747", 1, 2, None, true,
+            None,
+            &state,
+            "tt0903747",
+            1,
+            2,
+            None,
+            true,
         )
         .await
         .unwrap();

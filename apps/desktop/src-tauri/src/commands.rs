@@ -464,7 +464,8 @@ pub fn get_stremio_desktop_integration() -> StremioDesktopIntegrationStatus {
 }
 
 #[tauri::command]
-pub async fn install_stremio_desktop_integration() -> Result<StremioDesktopIntegrationStatus, String> {
+pub async fn install_stremio_desktop_integration() -> Result<StremioDesktopIntegrationStatus, String>
+{
     tauri::async_runtime::spawn_blocking(crate::stremio_desktop::install_integration)
         .await
         .map_err(|e| e.to_string())?
@@ -476,6 +477,11 @@ pub async fn uninstall_stremio_desktop_integration(
     tauri::async_runtime::spawn_blocking(crate::stremio_desktop::uninstall_integration)
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn open_windows_default_apps() -> Result<(), String> {
+    crate::stremio_desktop::open_windows_default_apps()
 }
 
 #[tauri::command]
@@ -768,10 +774,8 @@ pub async fn search_opensubtitles_internal(
             None => (None, None),
         }
     };
-    let ((video_hash, video_size), addon_bases) = tokio::join!(
-        hash_fut,
-        collect_enabled_subtitle_addon_bases(None, state),
-    );
+    let ((video_hash, video_size), addon_bases) =
+        tokio::join!(hash_fut, collect_enabled_subtitle_addon_bases(None, state),);
 
     let stremio_video_hash = video_hash.clone();
     let stremio_fut = async {

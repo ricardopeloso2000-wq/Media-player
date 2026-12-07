@@ -109,16 +109,16 @@ pub fn build_buffer_options(preset: BufferPreset, is_live: bool) -> Vec<(&'stati
     let (readahead_secs, max_bytes, max_back_bytes, pause_wait, probesize, analyzeduration) =
         if is_live {
             let (readahead, wait) = match preset {
-                BufferPreset::LowInternet => ("25", "1.0"),
-                BufferPreset::FastStart | BufferPreset::Balanced => ("15", "0.5"),
+                BufferPreset::LowInternet => ("25", "2.0"),
+                BufferPreset::FastStart | BufferPreset::Balanced => ("15", "1.0"),
             };
-            (readahead, "134217728", "33554432", wait, "1048576", "2.0")
+            (readahead, "67108864", "16777216", wait, "1048576", "2.0")
         } else {
             match preset {
-                BufferPreset::FastStart => ("20", "134217728", "33554432", "0.2", "262144", "0.5"),
-                BufferPreset::Balanced => ("60", "268435456", "67108864", "0.5", "262144", "0.5"),
+                BufferPreset::FastStart => ("20", "67108864", "16777216", "2.0", "262144", "0.5"),
+                BufferPreset::Balanced => ("60", "134217728", "33554432", "3.0", "262144", "0.5"),
                 BufferPreset::LowInternet => {
-                    ("120", "536870912", "134217728", "1.0", "524288", "1.0")
+                    ("120", "268435456", "67108864", "5.0", "524288", "1.0")
                 }
             }
         };
@@ -127,9 +127,10 @@ pub fn build_buffer_options(preset: BufferPreset, is_live: bool) -> Vec<(&'stati
         ("demuxer-readahead-secs", readahead_secs.to_string()),
         ("demuxer-max-bytes", max_bytes.to_string()),
         ("demuxer-max-back-bytes", max_back_bytes.to_string()),
+        ("demuxer-donate-buffer", "no".to_string()),
         ("cache-pause", "yes".to_string()),
-        // Wait briefly at initial start (`yes`) until `cache-pause-wait` (`0.2`–`1.0s`) fills
-        // both video and audio demuxers, preventing silent video starts when audio lags.
+        // Wait at start and after underruns until `cache-pause-wait` (`2.0`–`5.0s`) fills
+        // both video and audio demuxers so playback never progresses silently on a single track.
         ("cache-pause-initial", "yes".to_string()),
         ("cache-pause-wait", pause_wait.to_string()),
         ("demuxer-lavf-probesize", probesize.to_string()),
@@ -178,9 +179,10 @@ pub fn build_init_options_for_platform(
     opts.push(("cache", "yes".to_string()));
     opts.push(("cache-pause", "yes".to_string()));
     opts.push(("cache-pause-initial", "yes".to_string()));
-    opts.push(("cache-pause-wait", "0.5".to_string()));
-    opts.push(("demuxer-max-bytes", "268435456".to_string()));
-    opts.push(("demuxer-max-back-bytes", "67108864".to_string()));
+    opts.push(("cache-pause-wait", "3.0".to_string()));
+    opts.push(("demuxer-donate-buffer", "no".to_string()));
+    opts.push(("demuxer-max-bytes", "134217728".to_string()));
+    opts.push(("demuxer-max-back-bytes", "33554432".to_string()));
     opts.push(("demuxer-readahead-secs", "60".to_string()));
     opts.push(("network-timeout", "20".to_string()));
     opts.push((
@@ -856,9 +858,10 @@ mod tests {
         assert!(win.contains(&("sub-visibility", "yes".to_string())));
         assert!(win.contains(&("cache-pause", "yes".to_string())));
         assert!(win.contains(&("cache-pause-initial", "yes".to_string())));
-        assert!(win.contains(&("cache-pause-wait", "0.5".to_string())));
-        assert!(win.contains(&("demuxer-max-bytes", "268435456".to_string())));
-        assert!(win.contains(&("demuxer-max-back-bytes", "67108864".to_string())));
+        assert!(win.contains(&("cache-pause-wait", "3.0".to_string())));
+        assert!(win.contains(&("demuxer-donate-buffer", "no".to_string())));
+        assert!(win.contains(&("demuxer-max-bytes", "134217728".to_string())));
+        assert!(win.contains(&("demuxer-max-back-bytes", "33554432".to_string())));
         assert!(win.contains(&("demuxer-readahead-secs", "60".to_string())));
         assert!(win.contains(&("network-timeout", "20".to_string())));
         assert!(win.contains(&(
@@ -872,37 +875,38 @@ mod tests {
     fn build_buffer_options_covers_vod_and_live_presets() {
         let fast = build_buffer_options(BufferPreset::FastStart, false);
         assert!(fast.contains(&("demuxer-readahead-secs", "20".to_string())));
-        assert!(fast.contains(&("demuxer-max-bytes", "134217728".to_string())));
-        assert!(fast.contains(&("demuxer-max-back-bytes", "33554432".to_string())));
+        assert!(fast.contains(&("demuxer-max-bytes", "67108864".to_string())));
+        assert!(fast.contains(&("demuxer-max-back-bytes", "16777216".to_string())));
+        assert!(fast.contains(&("demuxer-donate-buffer", "no".to_string())));
         assert!(fast.contains(&("cache-pause", "yes".to_string())));
         assert!(fast.contains(&("cache-pause-initial", "yes".to_string())));
-        assert!(fast.contains(&("cache-pause-wait", "0.2".to_string())));
+        assert!(fast.contains(&("cache-pause-wait", "2.0".to_string())));
         assert!(fast.contains(&("demuxer-lavf-probesize", "262144".to_string())));
         assert!(fast.contains(&("demuxer-lavf-analyzeduration", "0.5".to_string())));
         assert!(fast.contains(&("hls-bitrate", "max".to_string())));
 
         let balanced = build_buffer_options(BufferPreset::Balanced, false);
         assert!(balanced.contains(&("demuxer-readahead-secs", "60".to_string())));
-        assert!(balanced.contains(&("demuxer-max-bytes", "268435456".to_string())));
-        assert!(balanced.contains(&("demuxer-max-back-bytes", "67108864".to_string())));
+        assert!(balanced.contains(&("demuxer-max-bytes", "134217728".to_string())));
+        assert!(balanced.contains(&("demuxer-max-back-bytes", "33554432".to_string())));
         assert!(balanced.contains(&("cache-pause-initial", "yes".to_string())));
-        assert!(balanced.contains(&("cache-pause-wait", "0.5".to_string())));
+        assert!(balanced.contains(&("cache-pause-wait", "3.0".to_string())));
 
         let low = build_buffer_options(BufferPreset::LowInternet, false);
         assert!(low.contains(&("demuxer-readahead-secs", "120".to_string())));
-        assert!(low.contains(&("demuxer-max-bytes", "536870912".to_string())));
-        assert!(low.contains(&("demuxer-max-back-bytes", "134217728".to_string())));
+        assert!(low.contains(&("demuxer-max-bytes", "268435456".to_string())));
+        assert!(low.contains(&("demuxer-max-back-bytes", "67108864".to_string())));
         assert!(low.contains(&("cache-pause-initial", "yes".to_string())));
-        assert!(low.contains(&("cache-pause-wait", "1.0".to_string())));
+        assert!(low.contains(&("cache-pause-wait", "5.0".to_string())));
         assert!(low.contains(&("demuxer-lavf-probesize", "524288".to_string())));
         assert!(low.contains(&("demuxer-lavf-analyzeduration", "1.0".to_string())));
 
         let live_bal = build_buffer_options(BufferPreset::Balanced, true);
         assert!(live_bal.contains(&("demuxer-readahead-secs", "15".to_string())));
-        assert!(live_bal.contains(&("demuxer-max-bytes", "134217728".to_string())));
-        assert!(live_bal.contains(&("demuxer-max-back-bytes", "33554432".to_string())));
+        assert!(live_bal.contains(&("demuxer-max-bytes", "67108864".to_string())));
+        assert!(live_bal.contains(&("demuxer-max-back-bytes", "16777216".to_string())));
         assert!(live_bal.contains(&("cache-pause-initial", "yes".to_string())));
-        assert!(live_bal.contains(&("cache-pause-wait", "0.5".to_string())));
+        assert!(live_bal.contains(&("cache-pause-wait", "1.0".to_string())));
         assert!(live_bal.contains(&("demuxer-lavf-probesize", "1048576".to_string())));
         assert!(live_bal.contains(&("demuxer-lavf-analyzeduration", "2.0".to_string())));
         assert!(live_bal.contains(&("hls-bitrate", "max".to_string())));
@@ -910,7 +914,7 @@ mod tests {
         let live_low = build_buffer_options(BufferPreset::LowInternet, true);
         assert!(live_low.contains(&("demuxer-readahead-secs", "25".to_string())));
         assert!(live_low.contains(&("cache-pause-initial", "yes".to_string())));
-        assert!(live_low.contains(&("cache-pause-wait", "1.0".to_string())));
+        assert!(live_low.contains(&("cache-pause-wait", "2.0".to_string())));
         assert!(live_low.contains(&("demuxer-lavf-probesize", "1048576".to_string())));
         assert!(live_low.contains(&("demuxer-lavf-analyzeduration", "2.0".to_string())));
     }

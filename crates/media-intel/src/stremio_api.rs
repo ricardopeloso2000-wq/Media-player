@@ -340,17 +340,20 @@ impl StremioAddonDescriptor {
     /// Returns `true` when this addon declares `"subtitles"` resource support.
     #[must_use]
     pub fn supports_subtitles(&self) -> bool {
-        self.manifest.resources.iter().any(|resource| match resource {
-            StremioAddonResource::Name(name) => resource_name_is_subtitles(name),
-            StremioAddonResource::Detailed { name, .. } => resource_name_is_subtitles(name),
-            StremioAddonResource::Unknown(val) => val
-                .as_str()
-                .is_some_and(resource_name_is_subtitles)
-                || val
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(resource_name_is_subtitles),
-        })
+        self.manifest
+            .resources
+            .iter()
+            .any(|resource| match resource {
+                StremioAddonResource::Name(name) => resource_name_is_subtitles(name),
+                StremioAddonResource::Detailed { name, .. } => resource_name_is_subtitles(name),
+                StremioAddonResource::Unknown(val) => {
+                    val.as_str().is_some_and(resource_name_is_subtitles)
+                        || val
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(resource_name_is_subtitles)
+                }
+            })
     }
 
     fn declared_series_and_anime_for_resource(
@@ -1449,7 +1452,8 @@ impl StremioApiClient {
                             return None;
                         }
                         let text = resp.text().await.ok()?;
-                        let parsed: RawAddonSeriesMetaResponse = serde_json::from_str(&text).ok()?;
+                        let parsed: RawAddonSeriesMetaResponse =
+                            serde_json::from_str(&text).ok()?;
                         parsed.meta
                     };
                     tokio::time::timeout(ADDON_META_TIMEOUT, req_fut)
@@ -2682,7 +2686,8 @@ mod tests {
             let (mut stream, _) = fast_listener.accept().await.unwrap();
             let mut buf = [0u8; 2048];
             let _ = stream.read(&mut buf).await;
-            let body = r#"{"streams":[{"name":"Fast 1080p","url":"https://fast.example/ep1.mp4"}]}"#;
+            let body =
+                r#"{"streams":[{"name":"Fast 1080p","url":"https://fast.example/ep1.mp4"}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),

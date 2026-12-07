@@ -30,7 +30,8 @@ use crate::types::{
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
-const AUDIO_UNDERRUN_MIN_CACHE_SEC: f64 = 0.15;
+const AUDIO_UNDERRUN_MIN_CACHE_SEC: f64 = 0.25;
+const VIDEO_UNDERRUN_MIN_CACHE_SEC: f64 = 0.25;
 const DEMUXER_CACHE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Consolidated buffering signals evaluated uniformly by [`BufferingTracker::compute`].
@@ -41,11 +42,84 @@ pub(crate) struct BufferingTracker {
     pub(crate) external_audio_ready: bool,
     pub(crate) mpv_seeking: bool,
     pub(crate) audio_underrun: bool,
+    pub(crate) video_underrun: bool,
+    pub(crate) audio_ready: bool,
+    pub(crate) video_ready: bool,
     pub(crate) paused_for_cache: bool,
     pub(crate) core_idle: bool,
+    pub(crate) buffer_hold: bool,
 }
 
 impl BufferingTracker {
+    #[inline]
+    pub(crate) fn external_audio_ready_or_not_expected(&self) -> bool {
+        !self.expecting_external_audio || self.external_audio_ready
+    }
+
+    /// Updates `self.buffer_hold` with hysteresis so playback pauses when either stream stalls
+    /// and only resumes once BOTH audio and video meet their target buffer depth.
+    pub(crate) fn update_buffer_hold(
+        &mut self,
+        idle: bool,
+        user_paused: bool,
+        eof_reached: bool,
+        optimistic_seeking: bool,
+    ) -> bool {
+        if idle || eof_reached || user_paused {
+            self.buffer_hold = false;
+            return false;
+        }
+        if self.loading_file {
+            self.buffer_hold = false;
+            return false;
+        }
+        let ext_missing = self.expecting_external_audio && !self.external_audio_ready;
+        if self.mpv_seeking {
+            self.buffer_hold = ext_missing;
+            return self.buffer_hold;
+        }
+        if optimistic_seeking {
+            self.buffer_hold = ext_missing || !self.audio_ready || !self.video_ready;
+            return self.buffer_hold;
+        }
+        if ext_missing || self.audio_underrun || self.video_underrun {
+            self.buffer_hold = true;
+        } else if self.buffer_hold
+            && self.external_audio_ready_or_not_expected()
+            && self.audio_ready
+            && self.video_ready
+            && !self.paused_for_cache
+        {
+            self.buffer_hold = false;
+        }
+        self.buffer_hold
+    }
+
+    /// Returns `true` when an optimistic out-of-buffer seek has finished loading at the target.
+    pub(crate) fn should_clear_optimistic_seek(
+        &self,
+        idle: bool,
+        paused: bool,
+        eof_reached: bool,
+        has_cache: bool,
+    ) -> bool {
+        if idle || eof_reached {
+            return true;
+        }
+        if self.mpv_seeking || self.paused_for_cache || !self.external_audio_ready_or_not_expected()
+        {
+            return false;
+        }
+        if !paused && self.core_idle {
+            return false;
+        }
+        !has_cache
+            || (self.audio_ready
+                && self.video_ready
+                && !self.audio_underrun
+                && !self.video_underrun)
+    }
+
     /// Computes `(buffering, buffering_reason)` from active demuxer, seek, and idle signals.
     pub(crate) fn compute(
         &self,
@@ -73,14 +147,53 @@ impl BufferingTracker {
         if self.mpv_seeking || optimistic_seeking {
             return (true, Some("Seeking…"));
         }
-        if self.audio_underrun {
+        if self.audio_underrun || (self.buffer_hold && !self.audio_ready) {
             return (true, Some("Buffering audio…"));
         }
-        if self.paused_for_cache || (self.core_idle && !paused && !idle) {
+        if self.paused_for_cache
+            || self.video_underrun
+            || self.buffer_hold
+            || (self.core_idle && !paused && !idle)
+        {
             return (true, Some("Buffering…"));
         }
         (false, None)
     }
+}
+
+/// Target seconds of buffered media required before resuming from startup/underrun pauses,
+/// bounded smoothly near EOF so short clips and video endings never stall.
+pub(crate) fn target_resume_buffer_sec(
+    preset: BufferPreset,
+    is_live: bool,
+    duration_sec: f64,
+    time_pos_sec: f64,
+) -> f64 {
+    let base: f64 = if is_live {
+        match preset {
+            BufferPreset::LowInternet => 2.0,
+            BufferPreset::FastStart | BufferPreset::Balanced => 1.0,
+        }
+    } else {
+        match preset {
+            BufferPreset::FastStart => 2.0,
+            BufferPreset::Balanced => 3.0,
+            BufferPreset::LowInternet => 5.0,
+        }
+    };
+    if duration_sec.is_finite() && duration_sec > 0.0 {
+        let pos = if time_pos_sec.is_finite() {
+            time_pos_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let remaining = (duration_sec - pos).max(0.0);
+        if remaining <= 0.5 {
+            return 0.1;
+        }
+        return base.min((remaining * 0.75).max(0.25));
+    }
+    base
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,24 +234,74 @@ struct RawDemuxerCacheState {
     ts_per_stream: Option<Vec<RawDemuxerCacheStream>>,
 }
 
-/// Returns `true` when `libmpv`'s `demuxer-cache-state` JSON indicates the audio stream
-/// is missing (while expecting an external audio track) or starved of buffered data.
-pub(crate) fn parse_demuxer_cache_audio_underrun(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DemuxerCacheReadiness {
+    pub(crate) audio_underrun: bool,
+    pub(crate) audio_ready: bool,
+    pub(crate) video_underrun: bool,
+    pub(crate) video_ready: bool,
+}
+
+impl Default for DemuxerCacheReadiness {
+    fn default() -> Self {
+        Self {
+            audio_underrun: false,
+            audio_ready: true,
+            video_underrun: false,
+            video_ready: true,
+        }
+    }
+}
+
+fn evaluate_stream_group_cache(
+    entries: &[&RawDemuxerCacheStream],
+    has_any_duration: bool,
+    underrun_threshold: f64,
+    ready_threshold: f64,
+) -> (bool, bool) {
+    let active: Vec<&&RawDemuxerCacheStream> =
+        entries.iter().filter(|s| s.eof != Some(true)).collect();
+    if active.is_empty() {
+        return (false, true);
+    }
+    let mut saw_duration = false;
+    let mut max_cache = 0.0_f64;
+    for stream in &active {
+        if let Some(sec) = stream.cached_seconds() {
+            saw_duration = true;
+            max_cache = max_cache.max(sec);
+        }
+    }
+    if saw_duration {
+        (max_cache < underrun_threshold, max_cache >= ready_threshold)
+    } else {
+        (has_any_duration, !has_any_duration)
+    }
+}
+
+/// Evaluates primary demuxer per-stream buffer readiness from `libmpv`'s `demuxer-cache-state`.
+///
+/// External `--audio-files` tracks (e.g. YouTube split DASH audio) run in a separate demuxer
+/// omitted from primary `ts-per-stream`, so missing `"audio"` entries are only treated as an
+/// underrun while `expecting_external_audio && !external_audio_ready` (before track attachment).
+pub(crate) fn parse_demuxer_cache_readiness(
     json: &str,
     expecting_external_audio: bool,
-) -> bool {
+    external_audio_ready: bool,
+    min_ready_sec: f64,
+) -> DemuxerCacheReadiness {
     let Ok(parsed) = serde_json::from_str::<RawDemuxerCacheState>(json) else {
-        return false;
+        return DemuxerCacheReadiness::default();
     };
     if parsed.eof == Some(true) {
-        return false;
+        return DemuxerCacheReadiness::default();
     }
     let Some(streams) = parsed.ts_per_stream else {
-        return false;
+        return DemuxerCacheReadiness::default();
     };
 
-    let mut has_video = false;
     let mut has_any_duration = false;
+    let mut video_entries: Vec<&RawDemuxerCacheStream> = Vec::new();
     let mut audio_entries: Vec<&RawDemuxerCacheStream> = Vec::new();
 
     for stream in &streams {
@@ -146,45 +309,55 @@ pub(crate) fn parse_demuxer_cache_audio_underrun(
             has_any_duration = true;
         }
         match stream.stream_type.as_deref() {
-            Some("video") => has_video = true,
+            Some("video") => video_entries.push(stream),
             Some("audio") => audio_entries.push(stream),
             _ => {}
         }
     }
 
-    if audio_entries.is_empty() {
-        return expecting_external_audio && has_video;
-    }
-
-    let active_audio: Vec<&&RawDemuxerCacheStream> = audio_entries
-        .iter()
-        .filter(|s| s.eof != Some(true))
-        .collect();
-    if active_audio.is_empty() {
-        return false;
-    }
-
-    let mut saw_audio_duration = false;
-    let mut max_audio_cache = 0.0_f64;
-    for stream in &active_audio {
-        if let Some(sec) = stream.cached_seconds() {
-            saw_audio_duration = true;
-            max_audio_cache = max_audio_cache.max(sec);
-        }
-    }
-
-    if saw_audio_duration {
-        max_audio_cache < AUDIO_UNDERRUN_MIN_CACHE_SEC
+    let safe_ready = if min_ready_sec.is_finite() && min_ready_sec > 0.0 {
+        min_ready_sec
     } else {
-        has_any_duration
+        AUDIO_UNDERRUN_MIN_CACHE_SEC
+    };
+
+    let (audio_underrun, audio_ready) = if audio_entries.is_empty() {
+        if expecting_external_audio && !external_audio_ready {
+            (!video_entries.is_empty(), false)
+        } else {
+            (false, true)
+        }
+    } else {
+        evaluate_stream_group_cache(
+            &audio_entries,
+            has_any_duration,
+            AUDIO_UNDERRUN_MIN_CACHE_SEC,
+            safe_ready,
+        )
+    };
+
+    let (video_underrun, video_ready) = if video_entries.is_empty() {
+        (false, true)
+    } else {
+        evaluate_stream_group_cache(
+            &video_entries,
+            has_any_duration,
+            VIDEO_UNDERRUN_MIN_CACHE_SEC,
+            safe_ready,
+        )
+    };
+
+    DemuxerCacheReadiness {
+        audio_underrun,
+        audio_ready,
+        video_underrun,
+        video_ready,
     }
 }
 
 #[inline]
 fn is_file_url(url: &str) -> bool {
-    url.trim_start()
-        .to_ascii_lowercase()
-        .starts_with("file://")
+    url.trim_start().to_ascii_lowercase().starts_with("file://")
 }
 
 #[inline]
@@ -329,7 +502,7 @@ pub struct LibMpvEngine {
     ctx: Arc<MpvContext>,
     config: LibMpvConfig,
     state: Arc<RwLock<PlaybackState>>,
-    buffer_preset: RwLock<BufferPreset>,
+    buffer_preset: Arc<RwLock<BufferPreset>>,
     pending_subtitles: Arc<std::sync::Mutex<Vec<SubtitleInput>>>,
     pending_audio: Arc<std::sync::Mutex<Option<String>>>,
     buffering_tracker: Arc<std::sync::Mutex<BufferingTracker>>,
@@ -342,6 +515,8 @@ pub struct LibMpvEngine {
     file_loaded: Arc<AtomicBool>,
     expecting_external_audio: Arc<AtomicBool>,
     optimistic_seeking: Arc<AtomicBool>,
+    user_paused: Arc<AtomicBool>,
+    buffer_hold_active: Arc<AtomicBool>,
     silence_log_enabled: AtomicBool,
     shutdown: Arc<AtomicBool>,
     event_thread: std::sync::Mutex<Option<JoinHandle<()>>>,
@@ -435,13 +610,15 @@ impl LibMpvEngine {
 
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let state = Arc::new(RwLock::new(initial_state));
-        let buffer_preset = RwLock::new(config.buffer_preset);
+        let buffer_preset = Arc::new(RwLock::new(config.buffer_preset));
         let pending_subtitles = Arc::new(std::sync::Mutex::new(Vec::new()));
         let pending_audio = Arc::new(std::sync::Mutex::new(None));
         let buffering_tracker = Arc::new(std::sync::Mutex::new(BufferingTracker::default()));
         let file_loaded = Arc::new(AtomicBool::new(false));
         let expecting_external_audio = Arc::new(AtomicBool::new(false));
         let optimistic_seeking = Arc::new(AtomicBool::new(false));
+        let user_paused = Arc::new(AtomicBool::new(false));
+        let buffer_hold_active = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let thread_ctx = Arc::clone(&ctx);
@@ -452,8 +629,11 @@ impl LibMpvEngine {
         let thread_file_loaded = Arc::clone(&file_loaded);
         let thread_expecting_ext_audio = Arc::clone(&expecting_external_audio);
         let thread_optimistic_seeking = Arc::clone(&optimistic_seeking);
+        let thread_user_paused = Arc::clone(&user_paused);
+        let thread_buffer_hold_active = Arc::clone(&buffer_hold_active);
         let thread_tx = events_tx.clone();
         let thread_shutdown = Arc::clone(&shutdown);
+        let thread_preset_clone = Arc::clone(&buffer_preset);
 
         let handle = thread::Builder::new()
             .name("floatplay-mpv-events".to_string())
@@ -461,12 +641,15 @@ impl LibMpvEngine {
                 run_mpv_event_loop(
                     &thread_ctx,
                     &thread_state,
+                    &thread_preset_clone,
                     &thread_subs,
                     &thread_audio,
                     &thread_tracker,
                     &thread_file_loaded,
                     &thread_expecting_ext_audio,
                     &thread_optimistic_seeking,
+                    &thread_user_paused,
+                    &thread_buffer_hold_active,
                     &thread_tx,
                     &thread_shutdown,
                 );
@@ -492,6 +675,8 @@ impl LibMpvEngine {
             file_loaded,
             expecting_external_audio,
             optimistic_seeking,
+            user_paused,
+            buffer_hold_active,
             silence_log_enabled: AtomicBool::new(false),
             shutdown,
             event_thread: std::sync::Mutex::new(Some(handle)),
@@ -697,6 +882,9 @@ impl MediaEngine for LibMpvEngine {
         self.expecting_external_audio
             .store(has_external_audio, Ordering::Release);
         self.optimistic_seeking.store(false, Ordering::Release);
+        self.user_paused.store(false, Ordering::Release);
+        self.buffer_hold_active.store(false, Ordering::Release);
+        let _ = self.ctx.set_property_flag("pause", false);
 
         self.ctx.command(&["loadfile", &payload.url, "replace"])?;
 
@@ -753,10 +941,10 @@ impl MediaEngine for LibMpvEngine {
 
     async fn set_paused(&self, paused: bool) -> Result<(), EngineError> {
         let _guard = self.op_lock.lock().await;
-        self.ctx.set_property_flag("pause", paused)?;
+        self.user_paused.store(paused, Ordering::Release);
 
         let updated_state = {
-            let tracker = self
+            let mut tracker = self
                 .buffering_tracker
                 .lock()
                 .map_err(|_| EngineError::Other("buffering tracker lock poisoned".to_string()))?;
@@ -764,19 +952,29 @@ impl MediaEngine for LibMpvEngine {
                 .state
                 .write()
                 .map_err(|_| EngineError::Other("state lock poisoned".to_string()))?;
-            state.paused = paused;
+            let opt_seeking = self.optimistic_seeking.load(Ordering::Acquire);
             if paused {
-                let (buffering, reason) = tracker.compute(
-                    state.idle,
-                    true,
-                    state.eof_reached,
-                    self.optimistic_seeking.load(Ordering::Acquire),
-                );
-                state.buffering = buffering;
-                state.buffering_reason = reason.map(str::to_string);
-                if !buffering {
-                    state.buffering_percent = None;
+                self.buffer_hold_active.store(false, Ordering::Release);
+                tracker.buffer_hold = false;
+                self.ctx.set_property_flag("pause", true)?;
+            } else {
+                let hold =
+                    tracker.update_buffer_hold(state.idle, false, state.eof_reached, opt_seeking);
+                if hold {
+                    self.buffer_hold_active.store(true, Ordering::Release);
+                    self.ctx.set_property_flag("pause", true)?;
+                } else {
+                    self.buffer_hold_active.store(false, Ordering::Release);
+                    self.ctx.set_property_flag("pause", false)?;
                 }
+            }
+            state.paused = paused;
+            let (buffering, reason) =
+                tracker.compute(state.idle, paused, state.eof_reached, opt_seeking);
+            state.buffering = buffering;
+            state.buffering_reason = reason.map(str::to_string);
+            if !buffering {
+                state.buffering_percent = None;
             }
             state.clone()
         };
@@ -801,7 +999,7 @@ impl MediaEngine for LibMpvEngine {
         }
 
         let _guard = self.op_lock.lock().await;
-        let outside_buffer = {
+        let (outside_buffer, next_pos, prev_pos) = {
             let state = self
                 .state
                 .read()
@@ -811,29 +1009,32 @@ impl MediaEngine for LibMpvEngine {
             }
             let next_pos =
                 compute_seek_target_pos(state.time_pos_sec, state.duration_sec, time_sec, relative);
-            should_trigger_optimistic_seek(
+            let outside = should_trigger_optimistic_seek(
                 state.media.as_ref().map(|m| m.url.as_str()),
                 state.time_pos_sec,
                 state.buffered_sec,
                 next_pos,
-            )
+            );
+            (outside, next_pos, state.time_pos_sec)
         };
 
         if outside_buffer {
             self.optimistic_seeking.store(true, Ordering::Release);
+            if let Ok(mut tracker) = self.buffering_tracker.lock() {
+                tracker.audio_ready = false;
+                tracker.video_ready = false;
+            }
         }
 
         let mode = if relative { "relative" } else { "absolute" };
-        if let Err(err) = self
-            .ctx
-            .command(&["seek", &format!("{time_sec:.6}"), mode])
-        {
+        if let Err(err) = self.ctx.command(&["seek", &format!("{time_sec:.6}"), mode]) {
             if outside_buffer {
                 self.optimistic_seeking.store(false, Ordering::Release);
             }
             return Err(err);
         }
 
+        let reset_buffer_cursor = outside_buffer || next_pos + 0.5 < prev_pos;
         let (pos, dur, buffered, opt_state) = {
             let mut state = self
                 .state
@@ -841,6 +1042,9 @@ impl MediaEngine for LibMpvEngine {
                 .map_err(|_| EngineError::Other("state lock poisoned".to_string()))?;
             state.time_pos_sec =
                 compute_seek_target_pos(state.time_pos_sec, state.duration_sec, time_sec, relative);
+            if reset_buffer_cursor {
+                state.buffered_sec = state.time_pos_sec;
+            }
             state.eof_reached = false;
             let opt_state = if outside_buffer && self.optimistic_seeking.load(Ordering::Acquire) {
                 state.buffering = true;
@@ -887,12 +1091,15 @@ impl MediaEngine for LibMpvEngine {
             FrameStepDirection::Backward => "frame-back-step",
         };
         self.ctx.command(&[cmd])?;
+        self.user_paused.store(true, Ordering::Release);
+        self.buffer_hold_active.store(false, Ordering::Release);
 
         let updated_state = {
-            let tracker = self
+            let mut tracker = self
                 .buffering_tracker
                 .lock()
                 .map_err(|_| EngineError::Other("buffering tracker lock poisoned".to_string()))?;
+            tracker.buffer_hold = false;
             let mut state = self
                 .state
                 .write()
@@ -1207,8 +1414,11 @@ impl MediaEngine for LibMpvEngine {
         if let Ok(mut pending_audio) = self.pending_audio.lock() {
             *pending_audio = None;
         }
-        self.expecting_external_audio.store(false, Ordering::Release);
+        self.expecting_external_audio
+            .store(false, Ordering::Release);
         self.optimistic_seeking.store(false, Ordering::Release);
+        self.user_paused.store(false, Ordering::Release);
+        self.buffer_hold_active.store(false, Ordering::Release);
         if self.had_external_audio.swap(false, Ordering::AcqRel) {
             let _ = self.ctx.set_property_string("audio-files", "");
         }
@@ -1349,11 +1559,50 @@ fn tracks_have_audio(tracks: &[TrackInfo]) -> bool {
     tracks.iter().any(|t| t.track_type == TrackType::Audio)
 }
 
-fn poll_audio_underrun(ctx: &MpvContext, expecting_external_audio: bool) -> bool {
+fn current_min_ready_sec(
+    state: &Arc<RwLock<PlaybackState>>,
+    buffer_preset: &RwLock<BufferPreset>,
+) -> f64 {
+    let preset = buffer_preset
+        .read()
+        .map(|g| *g)
+        .unwrap_or(BufferPreset::Balanced);
+    if let Ok(guard) = state.read() {
+        target_resume_buffer_sec(
+            preset,
+            guard.is_live,
+            guard.duration_sec,
+            guard.time_pos_sec,
+        )
+    } else {
+        target_resume_buffer_sec(preset, false, 0.0, 0.0)
+    }
+}
+
+fn poll_demuxer_cache_readiness(
+    ctx: &MpvContext,
+    expecting_external_audio: bool,
+    external_audio_ready: bool,
+    min_ready_sec: f64,
+) -> DemuxerCacheReadiness {
     ctx.get_property_string("demuxer-cache-state")
         .ok()
         .flatten()
-        .is_some_and(|json| parse_demuxer_cache_audio_underrun(&json, expecting_external_audio))
+        .map_or_else(DemuxerCacheReadiness::default, |json| {
+            parse_demuxer_cache_readiness(
+                &json,
+                expecting_external_audio,
+                external_audio_ready,
+                min_ready_sec,
+            )
+        })
+}
+
+fn apply_readiness_to_tracker(tracker: &mut BufferingTracker, readiness: DemuxerCacheReadiness) {
+    tracker.audio_underrun = readiness.audio_underrun;
+    tracker.video_underrun = readiness.video_underrun;
+    tracker.audio_ready = readiness.audio_ready;
+    tracker.video_ready = readiness.video_ready;
 }
 
 fn sync_buffering_state(
@@ -1392,15 +1641,54 @@ fn sync_buffering_state(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn update_buffer_hold_and_sync(
+    ctx: &MpvContext,
+    state: &Arc<RwLock<PlaybackState>>,
+    tracker: &mut BufferingTracker,
+    optimistic_seeking: &AtomicBool,
+    user_paused: &AtomicBool,
+    buffer_hold_active: &AtomicBool,
+    events_tx: &broadcast::Sender<EngineEvent>,
+    last_emitted_buffering_pct: &mut Option<u8>,
+) {
+    let opt_seeking = optimistic_seeking.load(Ordering::Acquire);
+    let user_is_paused = user_paused.load(Ordering::Acquire);
+    let (idle, eof) = state
+        .read()
+        .map(|g| (g.idle, g.eof_reached))
+        .unwrap_or((false, false));
+
+    let next_hold = tracker.update_buffer_hold(idle, user_is_paused, eof, opt_seeking);
+    let prev_hold = buffer_hold_active.swap(next_hold, Ordering::AcqRel);
+    if next_hold != prev_hold {
+        if next_hold {
+            let _ = ctx.set_property_flag("pause", true);
+        } else if !user_is_paused {
+            let _ = ctx.set_property_flag("pause", false);
+        }
+    }
+    sync_buffering_state(
+        state,
+        tracker,
+        optimistic_seeking,
+        events_tx,
+        last_emitted_buffering_pct,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_mpv_event_loop(
     ctx: &MpvContext,
     state: &Arc<RwLock<PlaybackState>>,
+    buffer_preset: &Arc<RwLock<BufferPreset>>,
     pending_subtitles: &Arc<std::sync::Mutex<Vec<SubtitleInput>>>,
     pending_audio: &Arc<std::sync::Mutex<Option<String>>>,
     buffering_tracker: &Arc<std::sync::Mutex<BufferingTracker>>,
     file_loaded: &Arc<AtomicBool>,
     expecting_external_audio: &Arc<AtomicBool>,
     optimistic_seeking: &Arc<AtomicBool>,
+    user_paused: &Arc<AtomicBool>,
+    buffer_hold_active: &Arc<AtomicBool>,
     events_tx: &broadcast::Sender<EngineEvent>,
     shutdown: &Arc<AtomicBool>,
 ) {
@@ -1451,28 +1739,52 @@ fn run_mpv_event_loop(
                 let core_idle = ctx.get_property_flag("core-idle").unwrap_or(false);
                 let paused_flag = ctx.get_property_flag("pause").ok();
                 let expecting_ext = expecting_external_audio.load(Ordering::Acquire);
-                let audio_underrun = poll_audio_underrun(ctx, expecting_ext);
+                let ext_ready = !expecting_ext || tracks_have_audio(&tracks);
+                let min_ready_sec = current_min_ready_sec(state, buffer_preset);
+                let readiness =
+                    poll_demuxer_cache_readiness(ctx, expecting_ext, ext_ready, min_ready_sec);
                 last_cache_state_poll = Some(Instant::now());
 
                 let snapshot = {
                     let mut tracker = buffering_tracker.lock().ok();
-                    let next_tracker = BufferingTracker {
+                    let mut next_tracker = BufferingTracker {
                         loading_file: false,
                         expecting_external_audio: expecting_ext,
-                        external_audio_ready: !expecting_ext || tracks_have_audio(&tracks),
+                        external_audio_ready: ext_ready,
                         mpv_seeking,
-                        audio_underrun,
+                        audio_underrun: readiness.audio_underrun,
+                        video_underrun: readiness.video_underrun,
+                        audio_ready: readiness.audio_ready,
+                        video_ready: readiness.video_ready,
                         paused_for_cache,
                         core_idle,
+                        buffer_hold: false,
                     };
+                    let user_is_paused = user_paused.load(Ordering::Acquire);
+                    let opt_seeking = optimistic_seeking.load(Ordering::Acquire);
+                    let next_hold =
+                        next_tracker.update_buffer_hold(false, user_is_paused, false, opt_seeking);
+                    let prev_hold = buffer_hold_active.swap(next_hold, Ordering::AcqRel);
+                    if next_hold != prev_hold {
+                        if next_hold {
+                            let _ = ctx.set_property_flag("pause", true);
+                        } else if !user_is_paused {
+                            let _ = ctx.set_property_flag("pause", false);
+                        }
+                    }
                     if let Some(ref mut t) = tracker {
                         **t = next_tracker;
                     }
                     state.write().ok().map(|mut guard| {
                         guard.idle = false;
                         guard.eof_reached = false;
-                        if let Some(paused) = paused_flag {
-                            guard.paused = paused;
+                        if !next_hold {
+                            if let Some(paused) = paused_flag {
+                                guard.paused = paused;
+                                user_paused.store(paused, Ordering::Release);
+                            }
+                        } else {
+                            guard.paused = user_is_paused;
                         }
                         if let Some(d) = duration {
                             guard.duration_sec = d;
@@ -1483,7 +1795,7 @@ fn run_mpv_event_loop(
                             guard.idle,
                             guard.paused,
                             guard.eof_reached,
-                            optimistic_seeking.load(Ordering::Acquire),
+                            opt_seeking,
                         );
                         guard.buffering = next_buffering;
                         guard.buffering_reason = next_reason.map(str::to_string);
@@ -1508,6 +1820,7 @@ fn run_mpv_event_loop(
                     None
                 };
                 optimistic_seeking.store(false, Ordering::Release);
+                buffer_hold_active.store(false, Ordering::Release);
                 let snapshot = {
                     let mut tracker = buffering_tracker.lock().ok();
                     if let Some(ref mut t) = tracker {
@@ -1558,9 +1871,13 @@ fn run_mpv_event_loop(
                 handle_property_change(
                     ctx,
                     state,
+                    buffer_preset,
+                    pending_audio,
                     buffering_tracker,
                     expecting_external_audio,
                     optimistic_seeking,
+                    user_paused,
+                    buffer_hold_active,
                     events_tx,
                     &mut last_emitted_buffering_pct,
                     &mut last_cache_state_poll,
@@ -1570,6 +1887,7 @@ fn run_mpv_event_loop(
             }
             RawMpvEvent::StartFile => {
                 file_loaded.store(false, Ordering::Release);
+                buffer_hold_active.store(false, Ordering::Release);
                 if let Ok(mut t) = buffering_tracker.lock() {
                     handle_buffering_lifecycle_event_with_tracker(
                         state,
@@ -1583,19 +1901,45 @@ fn run_mpv_event_loop(
                 }
             }
             RawMpvEvent::PlaybackRestart => {
-                optimistic_seeking.store(false, Ordering::Release);
                 let paused_for_cache = ctx.get_property_flag("paused-for-cache").unwrap_or(false);
                 let mpv_seeking = ctx.get_property_flag("seeking").unwrap_or(false);
                 let core_idle = ctx.get_property_flag("core-idle").unwrap_or(false);
                 let paused_flag = ctx.get_property_flag("pause").ok();
                 let eof_flag = ctx.get_property_flag("eof-reached").ok();
+                let cache_dur_opt = ctx
+                    .get_property_f64("demuxer-cache-duration")
+                    .ok()
+                    .filter(|d| d.is_finite());
                 let parsed_tracks = ctx
                     .get_property_string("track-list")
                     .ok()
                     .flatten()
                     .and_then(|json| parse_mpv_track_list(&json).ok());
-                let expecting_ext = expecting_external_audio.load(Ordering::Acquire);
-                let audio_underrun = poll_audio_underrun(ctx, expecting_ext);
+                let mut expecting_ext = expecting_external_audio.load(Ordering::Acquire);
+                let pending_audio_empty = pending_audio.lock().ok().is_none_or(|g| g.is_none());
+                let has_audio = parsed_tracks
+                    .as_ref()
+                    .map(|t| tracks_have_audio(t))
+                    .unwrap_or_else(|| {
+                        buffering_tracker
+                            .lock()
+                            .ok()
+                            .is_some_and(|t| t.external_audio_ready)
+                    });
+                if expecting_ext
+                    && !has_audio
+                    && pending_audio_empty
+                    && !paused_for_cache
+                    && !mpv_seeking
+                    && !core_idle
+                {
+                    expecting_external_audio.store(false, Ordering::Release);
+                    expecting_ext = false;
+                }
+                let ext_ready = !expecting_ext || has_audio;
+                let min_ready_sec = current_min_ready_sec(state, buffer_preset);
+                let readiness =
+                    poll_demuxer_cache_readiness(ctx, expecting_ext, ext_ready, min_ready_sec);
                 last_cache_state_poll = Some(Instant::now());
 
                 let mut changed_tracks = None;
@@ -1605,16 +1949,32 @@ fn run_mpv_event_loop(
                     t.mpv_seeking = mpv_seeking;
                     t.paused_for_cache = paused_for_cache;
                     t.core_idle = core_idle;
-                    t.audio_underrun = audio_underrun;
-                    if let Some(ref tracks) = parsed_tracks {
-                        t.external_audio_ready = !expecting_ext || tracks_have_audio(tracks);
-                    }
+                    t.external_audio_ready = ext_ready;
+                    apply_readiness_to_tracker(&mut t, readiness);
+
+                    let user_is_paused = user_paused.load(Ordering::Acquire);
+                    let mut is_local_file = false;
+                    let mut eof_val = eof_flag.unwrap_or(false);
+                    let mut idle_val = false;
                     if let Ok(mut guard) = state.write() {
-                        if let Some(paused) = paused_flag {
-                            guard.paused = paused;
+                        if !buffer_hold_active.load(Ordering::Acquire) {
+                            if let Some(paused) = paused_flag {
+                                guard.paused = paused;
+                                user_paused.store(paused, Ordering::Release);
+                            }
                         }
                         if let Some(eof) = eof_flag {
                             guard.eof_reached = eof;
+                        }
+                        eof_val = guard.eof_reached;
+                        idle_val = guard.idle;
+                        is_local_file = guard.media.as_ref().is_some_and(|m| is_file_url(&m.url));
+                        if let Some(cache_dur) = cache_dur_opt {
+                            guard.buffered_sec = compute_buffered_sec(
+                                guard.time_pos_sec,
+                                cache_dur,
+                                guard.duration_sec,
+                            );
                         }
                         if let Some(tracks) = parsed_tracks {
                             if guard.tracks != tracks {
@@ -1623,10 +1983,20 @@ fn run_mpv_event_loop(
                             }
                         }
                     }
-                    sync_buffering_state(
+
+                    let has_cache = !is_local_file && cache_dur_opt.is_some();
+                    if t.should_clear_optimistic_seek(idle_val, user_is_paused, eof_val, has_cache)
+                    {
+                        optimistic_seeking.store(false, Ordering::Release);
+                    }
+
+                    update_buffer_hold_and_sync(
+                        ctx,
                         state,
-                        &t,
+                        &mut t,
                         optimistic_seeking,
+                        user_paused,
+                        buffer_hold_active,
                         events_tx,
                         &mut last_emitted_buffering_pct,
                     );
@@ -1640,29 +2010,37 @@ fn run_mpv_event_loop(
                 let paused_for_cache = ctx.get_property_flag("paused-for-cache").unwrap_or(false);
                 let core_idle = ctx.get_property_flag("core-idle").unwrap_or(false);
                 let expecting_ext = expecting_external_audio.load(Ordering::Acquire);
-                let audio_underrun = poll_audio_underrun(ctx, expecting_ext);
+                let ext_ready = buffering_tracker
+                    .lock()
+                    .ok()
+                    .is_some_and(|t| !expecting_ext || t.external_audio_ready);
+                let min_ready_sec = current_min_ready_sec(state, buffer_preset);
+                let readiness =
+                    poll_demuxer_cache_readiness(ctx, expecting_ext, ext_ready, min_ready_sec);
                 last_cache_state_poll = Some(Instant::now());
 
                 if let Ok(mut t) = buffering_tracker.lock() {
                     t.mpv_seeking = mpv_seeking;
                     t.paused_for_cache = paused_for_cache;
                     t.core_idle = core_idle;
-                    t.audio_underrun = audio_underrun;
+                    apply_readiness_to_tracker(&mut t, readiness);
                     if let Ok(mut guard) = state.write() {
                         guard.eof_reached = false;
                     }
-                    sync_buffering_state(
+                    update_buffer_hold_and_sync(
+                        ctx,
                         state,
-                        &t,
+                        &mut t,
                         optimistic_seeking,
+                        user_paused,
+                        buffer_hold_active,
                         events_tx,
                         &mut last_emitted_buffering_pct,
                     );
                 }
             }
-            RawMpvEvent::VideoReconfig
-            | RawMpvEvent::AudioReconfig
-            | RawMpvEvent::Other { .. } => {}
+            RawMpvEvent::VideoReconfig | RawMpvEvent::AudioReconfig | RawMpvEvent::Other { .. } => {
+            }
         }
     }
 }
@@ -1731,9 +2109,13 @@ fn handle_buffering_lifecycle_event(
 fn handle_property_change(
     ctx: &MpvContext,
     state: &Arc<RwLock<PlaybackState>>,
+    buffer_preset: &Arc<RwLock<BufferPreset>>,
+    _pending_audio: &Arc<std::sync::Mutex<Option<String>>>,
     buffering_tracker: &Arc<std::sync::Mutex<BufferingTracker>>,
     expecting_external_audio: &AtomicBool,
     optimistic_seeking: &AtomicBool,
+    user_paused: &AtomicBool,
+    buffer_hold_active: &AtomicBool,
     events_tx: &broadcast::Sender<EngineEvent>,
     last_emitted_buffering_pct: &mut Option<u8>,
     last_cache_state_poll: &mut Option<Instant>,
@@ -1741,17 +2123,45 @@ fn handle_property_change(
     value: MpvPropertyValue,
 ) {
     match name {
-        "paused-for-cache" | "seeking" | "core-idle" | "pause" | "eof-reached"
+        "paused-for-cache"
+        | "seeking"
+        | "core-idle"
+        | "pause"
+        | "eof-reached"
         | "demuxer-cache-duration" => {
+            if name == "pause" {
+                if let MpvPropertyValue::Flag(paused_val) = value {
+                    if buffer_hold_active.load(Ordering::Acquire)
+                        && paused_val
+                        && !user_paused.load(Ordering::Acquire)
+                    {
+                        // Internal pause applied by buffer hold: keep UI play-intent intact.
+                        return;
+                    }
+                    if !buffer_hold_active.load(Ordering::Acquire) {
+                        user_paused.store(paused_val, Ordering::Release);
+                    }
+                }
+            }
             let expecting_ext = expecting_external_audio.load(Ordering::Acquire);
+            let ext_ready = buffering_tracker
+                .lock()
+                .ok()
+                .is_some_and(|t| !expecting_ext || t.external_audio_ready);
+            let min_ready_sec = current_min_ready_sec(state, buffer_preset);
             let should_poll_cache = matches!(name, "paused-for-cache" | "core-idle")
                 || (name == "seeking" && matches!(value, MpvPropertyValue::Flag(false)))
                 || (name == "demuxer-cache-duration"
                     && last_cache_state_poll
                         .is_none_or(|t| t.elapsed() >= DEMUXER_CACHE_POLL_INTERVAL));
-            let polled_underrun = if should_poll_cache {
+            let polled_readiness = if should_poll_cache {
                 *last_cache_state_poll = Some(Instant::now());
-                Some(poll_audio_underrun(ctx, expecting_ext))
+                Some(poll_demuxer_cache_readiness(
+                    ctx,
+                    expecting_ext,
+                    ext_ready,
+                    min_ready_sec,
+                ))
             } else {
                 None
             };
@@ -1762,8 +2172,8 @@ fn handle_property_change(
             };
 
             if let Ok(mut tracker) = buffering_tracker.lock() {
-                if let Some(underrun) = polled_underrun {
-                    tracker.audio_underrun = underrun;
+                if let Some(readiness) = polled_readiness {
+                    apply_readiness_to_tracker(&mut tracker, readiness);
                 }
                 if let Some(core_idle) = polled_core_idle {
                     tracker.core_idle = core_idle;
@@ -1777,40 +2187,76 @@ fn handle_property_change(
                     name,
                     value,
                 );
+                if optimistic_seeking.load(Ordering::Acquire) && polled_readiness.is_some() {
+                    let (idle_val, paused_val, eof_val, is_local) = state
+                        .read()
+                        .map(|g| {
+                            (
+                                g.idle,
+                                g.paused,
+                                g.eof_reached,
+                                g.media.as_ref().is_some_and(|m| is_file_url(&m.url)),
+                            )
+                        })
+                        .unwrap_or((false, false, false, false));
+                    if tracker
+                        .should_clear_optimistic_seek(idle_val, paused_val, eof_val, !is_local)
+                    {
+                        optimistic_seeking.store(false, Ordering::Release);
+                    }
+                }
+                update_buffer_hold_and_sync(
+                    ctx,
+                    state,
+                    &mut tracker,
+                    optimistic_seeking,
+                    user_paused,
+                    buffer_hold_active,
+                    events_tx,
+                    last_emitted_buffering_pct,
+                );
             }
         }
         "track-list" => {
             if let Ok(Some(json)) = ctx.get_property_string("track-list") {
                 if let Ok(tracks) = parse_mpv_track_list(&json) {
                     let expecting_ext = expecting_external_audio.load(Ordering::Acquire);
-                    let audio_underrun = poll_audio_underrun(ctx, expecting_ext);
+                    let ext_ready = !expecting_ext || tracks_have_audio(&tracks);
+                    let min_ready_sec = current_min_ready_sec(state, buffer_preset);
+                    let readiness =
+                        poll_demuxer_cache_readiness(ctx, expecting_ext, ext_ready, min_ready_sec);
                     *last_cache_state_poll = Some(Instant::now());
 
-                    let snapshot_tracker = if let Ok(mut tracker) = buffering_tracker.lock() {
+                    let mut should_sync_hold = false;
+                    if let Ok(mut tracker) = buffering_tracker.lock() {
                         tracker.expecting_external_audio = expecting_ext;
-                        tracker.external_audio_ready =
-                            !expecting_ext || tracks_have_audio(&tracks);
-                        tracker.audio_underrun = audio_underrun;
+                        tracker.external_audio_ready = ext_ready;
+                        apply_readiness_to_tracker(&mut tracker, readiness);
                         if let Ok(mut guard) = state.write() {
                             guard.tracks = tracks.clone();
                         }
-                        let _ = events_tx.send(EngineEvent::TracksChanged { tracks });
-                        Some(*tracker)
-                    } else {
-                        if let Ok(mut guard) = state.write() {
-                            guard.tracks = tracks.clone();
-                        }
-                        let _ = events_tx.send(EngineEvent::TracksChanged { tracks });
-                        None
-                    };
-                    if let Some(tracker) = snapshot_tracker {
-                        sync_buffering_state(
+                        let _ = events_tx.send(EngineEvent::TracksChanged {
+                            tracks: tracks.clone(),
+                        });
+                        update_buffer_hold_and_sync(
+                            ctx,
                             state,
-                            &tracker,
+                            &mut tracker,
                             optimistic_seeking,
+                            user_paused,
+                            buffer_hold_active,
                             events_tx,
                             last_emitted_buffering_pct,
                         );
+                        should_sync_hold = true;
+                    }
+                    if !should_sync_hold {
+                        if let Ok(mut guard) = state.write() {
+                            guard.tracks = tracks.clone();
+                        }
+                        let _ = events_tx.send(EngineEvent::TracksChanged {
+                            tracks: tracks.clone(),
+                        });
                     }
                 }
             }
@@ -1956,8 +2402,10 @@ fn handle_scalar_property_change_with_tracker(
             if cache_dur.is_finite() =>
         {
             if let Ok(mut guard) = state.write() {
-                guard.buffered_sec =
-                    compute_buffered_sec(guard.time_pos_sec, cache_dur, guard.duration_sec);
+                if !tracker.mpv_seeking {
+                    guard.buffered_sec =
+                        compute_buffered_sec(guard.time_pos_sec, cache_dur, guard.duration_sec);
+                }
             }
             sync_buffering_state(
                 state,
@@ -3663,8 +4111,12 @@ mod tests {
             external_audio_ready: false,
             mpv_seeking: true,
             audio_underrun: true,
+            video_underrun: false,
+            audio_ready: false,
+            video_ready: false,
             paused_for_cache: true,
             core_idle: true,
+            buffer_hold: false,
         };
         assert_eq!(tracker.compute(false, false, true, true), (false, None));
         assert_eq!(
@@ -3718,48 +4170,98 @@ mod tests {
 
         tracker.core_idle = false;
         assert_eq!(tracker.compute(false, false, false, false), (false, None));
+
+        // Dual-stream buffer hold gates playback until BOTH audio and video reach ready.
+        tracker.video_ready = true;
+        tracker.audio_ready = false;
+        tracker.audio_underrun = true;
+        assert!(tracker.update_buffer_hold(false, false, false, false));
+        assert_eq!(
+            tracker.compute(false, false, false, false),
+            (true, Some("Buffering audio…"))
+        );
+        // Even if underrun rises slightly above 0.25s (say 1.0s < 3.0s ready), hold remains until audio_ready=true.
+        tracker.audio_underrun = false;
+        assert!(tracker.update_buffer_hold(false, false, false, false));
+        assert_eq!(
+            tracker.compute(false, false, false, false),
+            (true, Some("Buffering audio…"))
+        );
+        tracker.audio_ready = true;
+        assert!(!tracker.update_buffer_hold(false, false, false, false));
+        assert_eq!(tracker.compute(false, false, false, false), (false, None));
     }
 
     #[test]
-    fn parse_demuxer_cache_audio_underrun_detects_missing_or_starved_audio() {
-        assert!(!parse_demuxer_cache_audio_underrun("not json", true));
-        assert!(!parse_demuxer_cache_audio_underrun("{}", true));
+    fn parse_demuxer_cache_readiness_handles_youtube_external_audio_and_muxed_streams() {
+        assert_eq!(
+            parse_demuxer_cache_readiness("not json", true, true, 3.0),
+            DemuxerCacheReadiness::default()
+        );
+        assert_eq!(
+            parse_demuxer_cache_readiness("{}", true, false, 3.0),
+            DemuxerCacheReadiness::default()
+        );
 
         let eof_json = r#"{"eof":true,"ts-per-stream":[{"type":"video","cache-duration":5.0},{"type":"audio","cache-duration":0.0}]}"#;
-        assert!(!parse_demuxer_cache_audio_underrun(eof_json, true));
+        assert_eq!(
+            parse_demuxer_cache_readiness(eof_json, true, true, 3.0),
+            DemuxerCacheReadiness::default()
+        );
 
+        // Split YouTube stream (`audio-files`): primary demuxer reports ONLY `video` in `ts-per-stream`.
+        // Before audio attaches -> audio underrun; once `external_audio_ready=true` -> NOT stuck!
         let video_only = r#"{"eof":false,"ts-per-stream":[{"type":"video","cache-duration":8.0}]}"#;
-        assert!(!parse_demuxer_cache_audio_underrun(video_only, false));
-        assert!(parse_demuxer_cache_audio_underrun(video_only, true));
+        assert_eq!(
+            parse_demuxer_cache_readiness(video_only, true, false, 3.0),
+            DemuxerCacheReadiness {
+                audio_underrun: true,
+                audio_ready: false,
+                video_underrun: false,
+                video_ready: true,
+            }
+        );
+        assert_eq!(
+            parse_demuxer_cache_readiness(video_only, true, true, 3.0),
+            DemuxerCacheReadiness {
+                audio_underrun: false,
+                audio_ready: true,
+                video_underrun: false,
+                video_ready: true,
+            }
+        );
 
-        let starved_audio = r#"{"eof":false,"ts-per-stream":[{"type":"video","cache-duration":8.0},{"type":"audio","cache-duration":0.05}]}"#;
-        assert!(parse_demuxer_cache_audio_underrun(starved_audio, false));
-        assert!(parse_demuxer_cache_audio_underrun(starved_audio, true));
+        // Muxed stream where video is buffered (`8s`) while audio is starved (`0.1s` or `1.0s < 3.0s`).
+        let starved_audio = r#"{"eof":false,"ts-per-stream":[{"type":"video","cache-duration":8.0},{"type":"audio","cache-duration":0.1}]}"#;
+        let r = parse_demuxer_cache_readiness(starved_audio, false, true, 3.0);
+        assert!(r.audio_underrun && !r.audio_ready && !r.video_underrun && r.video_ready);
 
-        let missing_audio_dur =
-            r#"{"eof":false,"ts-per-stream":[{"type":"video","cache-duration":8.0},{"type":"audio"}]}"#;
-        assert!(parse_demuxer_cache_audio_underrun(missing_audio_dur, true));
+        let below_target_audio = r#"{"eof":false,"ts-per-stream":[{"type":"video","cache-duration":8.0},{"type":"audio","cache-duration":1.5}]}"#;
+        let r2 = parse_demuxer_cache_readiness(below_target_audio, false, true, 3.0);
+        assert!(!r2.audio_underrun && !r2.audio_ready && !r2.video_underrun && r2.video_ready);
 
-        let fallback_pts_starved = r#"{"eof":false,"ts-per-stream":[{"type":"video","cache-duration":8.0},{"type":"audio","cache-end":100.05,"reader-pts":100.0}]}"#;
-        assert!(parse_demuxer_cache_audio_underrun(
-            fallback_pts_starved,
-            true
-        ));
-
-        let fallback_pts_healthy = r#"{"eof":false,"ts-per-stream":[{"type":"video","cache-duration":8.0},{"type":"audio","cache-end":104.0,"reader-pts":100.0}]}"#;
-        assert!(!parse_demuxer_cache_audio_underrun(
-            fallback_pts_healthy,
-            true
-        ));
-
-        let healthy = r#"{"eof":false,"ts-per-stream":[{"type":"video","cache-duration":8.0},{"type":"audio","cache-duration":2.5}]}"#;
-        assert!(!parse_demuxer_cache_audio_underrun(healthy, true));
+        let both_ready = r#"{"eof":false,"ts-per-stream":[{"type":"video","cache-duration":4.0},{"type":"audio","cache-duration":3.5}]}"#;
+        let r3 = parse_demuxer_cache_readiness(both_ready, false, true, 3.0);
+        assert!(!r3.audio_underrun && r3.audio_ready && !r3.video_underrun && r3.video_ready);
 
         let audio_eof = r#"{"eof":false,"ts-per-stream":[{"type":"video","cache-duration":8.0},{"type":"audio","cache-duration":0.0,"eof":true}]}"#;
-        assert!(!parse_demuxer_cache_audio_underrun(audio_eof, true));
+        assert_eq!(
+            parse_demuxer_cache_readiness(audio_eof, false, true, 3.0),
+            DemuxerCacheReadiness::default()
+        );
 
-        let no_durations = r#"{"ts-per-stream":[{"type":"video"},{"type":"audio"}]}"#;
-        assert!(!parse_demuxer_cache_audio_underrun(no_durations, true));
+        assert!(
+            (target_resume_buffer_sec(BufferPreset::FastStart, false, 100.0, 0.0) - 2.0).abs()
+                < 1e-6
+        );
+        assert!(
+            (target_resume_buffer_sec(BufferPreset::LowInternet, false, 100.0, 98.0) - 1.5).abs()
+                < 1e-6
+        );
+        assert!(
+            (target_resume_buffer_sec(BufferPreset::Balanced, false, 100.0, 99.8) - 0.1).abs()
+                < 1e-6
+        );
     }
 
     #[test]
@@ -3899,5 +4401,44 @@ mod tests {
             EngineEvent::StateChanged { state: s }
                 if s.eof_reached && !s.buffering && s.buffering_reason.is_none()
         ));
+    }
+
+    #[test]
+    fn optimistic_seek_stays_active_until_target_buffer_is_ready_both_playing_and_paused() {
+        let mut tracker = BufferingTracker {
+            loading_file: false,
+            expecting_external_audio: false,
+            external_audio_ready: true,
+            mpv_seeking: false,
+            audio_underrun: false,
+            video_underrun: false,
+            audio_ready: false,
+            video_ready: false,
+            paused_for_cache: false,
+            core_idle: false,
+            buffer_hold: false,
+        };
+        // Even if PlaybackRestart fires with 0s buffered (`audio_ready=false, video_ready=false`),
+        // optimistic_seeking MUST stay active (and buffer_hold pauses unpaused playback).
+        assert!(!tracker.should_clear_optimistic_seek(false, false, false, true));
+        assert!(!tracker.should_clear_optimistic_seek(false, true, false, true));
+        assert!(tracker.update_buffer_hold(false, false, false, true));
+
+        // Only video buffered while audio lags -> still holds and keeps Seeking… active.
+        tracker.video_ready = true;
+        assert!(!tracker.should_clear_optimistic_seek(false, false, false, true));
+        assert!(tracker.update_buffer_hold(false, false, false, true));
+
+        // Both audio and video buffered -> clears seek loading screen and releases hold.
+        tracker.audio_ready = true;
+        assert!(tracker.should_clear_optimistic_seek(false, false, false, true));
+        assert!(tracker.should_clear_optimistic_seek(false, true, false, true));
+        assert!(!tracker.update_buffer_hold(false, false, false, false));
+
+        // Paused seek still blocks clearing while mpv_seeking or paused_for_cache is active.
+        tracker.paused_for_cache = true;
+        assert!(!tracker.should_clear_optimistic_seek(false, true, false, true));
+        tracker.paused_for_cache = false;
+        assert!(tracker.should_clear_optimistic_seek(false, true, false, true));
     }
 }

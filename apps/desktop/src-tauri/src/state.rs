@@ -337,7 +337,10 @@ impl EpisodeStreamsCache {
             .retain(|_, v| v.cached_at.elapsed() < EPISODE_STREAMS_CACHE_TTL);
     }
 
-    pub fn get(&mut self, key: &EpisodeStreamsCacheKey) -> Option<StremioEpisodeStreamsResponseDto> {
+    pub fn get(
+        &mut self,
+        key: &EpisodeStreamsCacheKey,
+    ) -> Option<StremioEpisodeStreamsResponseDto> {
         self.prune_expired();
         if let Some(entry) = self.entries.get(key) {
             return Some(entry.response.clone());
@@ -377,7 +380,11 @@ impl EpisodeStreamsCache {
         None
     }
 
-    pub fn insert(&mut self, key: EpisodeStreamsCacheKey, response: StremioEpisodeStreamsResponseDto) {
+    pub fn insert(
+        &mut self,
+        key: EpisodeStreamsCacheKey,
+        response: StremioEpisodeStreamsResponseDto,
+    ) {
         self.prune_expired();
         if !self.entries.contains_key(&key) {
             while self.entries.len() >= EPISODE_STREAMS_CACHE_MAX_ENTRIES {

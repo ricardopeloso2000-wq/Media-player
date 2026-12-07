@@ -79,9 +79,9 @@ const BUFFER_PRESET_OPTIONS: ReadonlyArray<{
   label: string;
   detail: string;
 }> = [
-  { id: 'fast_start', label: 'Fast Start', detail: '20s · 128 MB' },
-  { id: 'balanced', label: 'Balanced', detail: '60s · 256 MB' },
-  { id: 'low_internet', label: 'Low Internet', detail: '120s · 512 MB' },
+  { id: 'fast_start', label: 'Fast Start', detail: '20s · 64 MB' },
+  { id: 'balanced', label: 'Balanced', detail: '60s · 128 MB' },
+  { id: 'low_internet', label: 'Low Internet', detail: '120s · 256 MB' },
 ];
 
 const SUBTITLE_LANGUAGE_OPTIONS: ReadonlyArray<{
@@ -1902,6 +1902,21 @@ export function InspectorPopover({
                         : 'Install'}
                   </button>
                 </div>
+                {stremioDesktopIntegration?.m3uAssociated &&
+                  snapshot.platformCapabilities.os === 'windows' && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-white/[0.03] px-2 py-1">
+                      <span className="text-[9px] text-zinc-400">
+                        If another app opens .m3u, set FloatPlay as default in Windows.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void bridge.openWindowsDefaultApps()}
+                        className="shrink-0 rounded-md border border-white/15 bg-white/10 px-2 py-0.5 text-[9px] font-medium text-zinc-200 hover:bg-white/15"
+                      >
+                        Default Apps
+                      </button>
+                    </div>
+                  )}
                 {desktopIntegrationError && (
                   <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">
                     {desktopIntegrationError}

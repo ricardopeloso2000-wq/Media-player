@@ -614,13 +614,12 @@ fn normalize_subtitle_addon_base(raw: &str) -> String {
     } else {
         trimmed.to_string()
     };
-    let without_manifest = if http.len() >= 14
-        && http[http.len() - 14..].eq_ignore_ascii_case("/manifest.json")
-    {
-        &http[..http.len() - 14]
-    } else {
-        http.as_str()
-    };
+    let without_manifest =
+        if http.len() >= 14 && http[http.len() - 14..].eq_ignore_ascii_case("/manifest.json") {
+            &http[..http.len() - 14]
+        } else {
+            http.as_str()
+        };
     without_manifest.trim_end_matches('/').to_string()
 }
 
@@ -715,8 +714,8 @@ pub fn is_local_stremio_stream_url(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url.trim()) else {
         return false;
     };
-    let scheme_ok =
-        parsed.scheme().eq_ignore_ascii_case("http") || parsed.scheme().eq_ignore_ascii_case("https");
+    let scheme_ok = parsed.scheme().eq_ignore_ascii_case("http")
+        || parsed.scheme().eq_ignore_ascii_case("https");
     let host_ok = parsed.host_str().is_some_and(|h| {
         h.eq_ignore_ascii_case("127.0.0.1")
             || h.eq_ignore_ascii_case("localhost")
@@ -1117,7 +1116,9 @@ pub fn normalize_sub_lang_code(raw: &str) -> String {
 
     if lower.contains('-') {
         let parts: Vec<&str> = lower.split('-').filter(|p| !p.is_empty()).collect();
-        if parts.len() >= 2 && (parts[0] == "pt" || parts[0] == "por") && parts.last() == Some(&"br")
+        if parts.len() >= 2
+            && (parts[0] == "pt" || parts[0] == "por")
+            && parts.last() == Some(&"br")
         {
             return "pt-br".to_string();
         }
@@ -1617,7 +1618,10 @@ mod tests {
         let client = reqwest::Client::new();
         let addons = vec![
             (format!("http://{a1}"), "OpenSubtitles v3".to_string()),
-            (format!("http://{a2}/manifest.json"), "CommunitySubs".to_string()),
+            (
+                format!("http://{a2}/manifest.json"),
+                "CommunitySubs".to_string(),
+            ),
             (format!("http://{a3}"), "BrokenSubs".to_string()),
         ];
         let cands = fetch_subtitles_from_addons(
@@ -1644,11 +1648,19 @@ mod tests {
 
     #[tokio::test]
     async fn local_stremio_stream_urls_skip_range_hash_and_external_timeout_caps_at_1500ms() {
-        assert!(is_local_stremio_stream_url("http://127.0.0.1:11470/abcdef/0"));
-        assert!(is_local_stremio_stream_url("http://localhost:11470/abcdef/1"));
+        assert!(is_local_stremio_stream_url(
+            "http://127.0.0.1:11470/abcdef/0"
+        ));
+        assert!(is_local_stremio_stream_url(
+            "http://localhost:11470/abcdef/1"
+        ));
         assert!(is_local_stremio_stream_url("http://[::1]:11470/abcdef/0"));
-        assert!(!is_local_stremio_stream_url("http://127.0.0.1:8080/video.mkv"));
-        assert!(!is_local_stremio_stream_url("https://debrid.example/movie.mkv"));
+        assert!(!is_local_stremio_stream_url(
+            "http://127.0.0.1:8080/video.mkv"
+        ));
+        assert!(!is_local_stremio_stream_url(
+            "https://debrid.example/movie.mkv"
+        ));
         assert!(!is_local_stremio_stream_url("file:///C:/movie.mkv"));
 
         let client = reqwest::Client::new();

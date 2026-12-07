@@ -1,6 +1,6 @@
 {
   "name": "@floatplay/browser-extension",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "private": true,
   "description": "Manifest V3 browser companion extension for FloatPlay",
   "type": "module",

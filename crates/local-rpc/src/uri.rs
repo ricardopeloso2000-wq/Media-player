@@ -583,10 +583,8 @@ where
                         opts.subtitle_urls.push(val.to_string());
                     }
                 }
-                "--title" | "--meta-title" => {
-                    if !val.is_empty() {
-                        opts.title = Some(val.to_string());
-                    }
+                "--title" | "--meta-title" if !val.is_empty() => {
+                    opts.title = Some(val.to_string());
                 }
                 _ => {}
             }

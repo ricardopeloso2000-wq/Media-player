@@ -1538,7 +1538,11 @@ fn ensure_vtt_caption_url(raw_url: &str) -> String {
 }
 
 fn format_auto_caption_label(base_label: String) -> String {
-    if base_label.trim_end().to_ascii_lowercase().ends_with("(auto)") {
+    if base_label
+        .trim_end()
+        .to_ascii_lowercase()
+        .ends_with("(auto)")
+    {
         base_label
     } else {
         format!("{base_label} (Auto)")

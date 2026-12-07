@@ -26,14 +26,15 @@ use uuid::Uuid;
 
 use crate::server::RpcAppState;
 
-/// Size of the first upstream chunk (1 MiB) for fast time-to-first-byte and seeks.
-pub const FIRST_CHUNK_BYTES: u64 = 1024 * 1024;
-/// Size of subsequent upstream chunks (2 MiB) for high sustained throughput without throttling.
-pub const NEXT_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+/// Size of the first upstream chunk (512 KiB) for fast time-to-first-byte and seeks.
+pub const FIRST_CHUNK_BYTES: u64 = 512 * 1024;
+/// Size of subsequent upstream chunks (1 MiB) for sustained throughput without multi-megabyte overfetch.
+pub const NEXT_CHUNK_BYTES: u64 = 1024 * 1024;
 /// Maximum number of active proxied stream entries retained in memory.
 pub const PROXY_MAX_ENTRIES: usize = 64;
-/// Bounded channel buffer between the upstream chunk producer and Axum response body.
-const PROXY_CHANNEL_CAPACITY: usize = 6;
+/// Tightly bounded channel buffer (`<= 1 MiB` in flight) so upstream pulls pause promptly
+/// once `libmpv` hits its configured `demuxer-readahead-secs` limit.
+const PROXY_CHANNEL_CAPACITY: usize = 1;
 /// Timeout per individual upstream chunk request.
 const CHUNK_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Maximum retries per chunk on transient transport or 5xx upstream errors.
@@ -723,8 +724,8 @@ mod tests {
 
     #[tokio::test]
     async fn chunked_proxy_serves_full_get_partial_range_head_416_404_and_probed_clen() {
-        // 5.5 MiB deterministic payload so full GET requires 1 MiB + 2 MiB + 2 MiB + 0.5 MiB chunks.
-        let total_size: usize = 5 * 1024 * 1024 + 512 * 1024;
+        // 2.75 MiB deterministic payload so full GET requires 512 KiB + 1 MiB + 1 MiB + 256 KiB chunks.
+        let total_size: usize = 2 * 1024 * 1024 + 768 * 1024;
         let payload = Arc::new(
             (0..total_size)
                 .map(|i| (i % 251) as u8)
@@ -833,8 +834,8 @@ mod tests {
 
         // 2. Partial Range GET spanning multiple chunks (mid-file seek).
         recorded_ranges.lock().unwrap().clear();
-        let range_start = 1_500_000usize;
-        let range_end = 4_200_000usize;
+        let range_start = 1_000_000usize;
+        let range_end = 2_200_000usize;
         let resp = client
             .get(&proxied_url)
             .header(header::RANGE, format!("bytes={range_start}-{range_end}"))

@@ -1852,14 +1852,46 @@ export class FloatPlayDesktopBridge {
 
   async seek(timeSec: number, relative = false): Promise<void> {
     const dur = this.snapshot.state.durationSec;
-    const rawTarget = relative ? this.snapshot.state.timePosSec + timeSec : timeSec;
+    const prevPos = this.snapshot.state.timePosSec;
+    const prevBuffered = this.snapshot.state.bufferedSec ?? 0;
+    const rawTarget = relative ? prevPos + timeSec : timeSec;
     const clamped =
       dur > 0 ? clamp(rawTarget, 0, dur) : Math.max(0, rawTarget);
+    const mediaUrl = this.snapshot.state.media?.url?.trim().toLowerCase() ?? '';
+    const isFileUrl = mediaUrl.startsWith('file://');
+    const outsideBuffer =
+      !this.snapshot.state.idle &&
+      !isFileUrl &&
+      (clamped > prevBuffered + 0.25 ||
+        clamped + 5 < prevPos ||
+        (prevBuffered <= 0.01 && clamped > 0.5));
+    const isLiveBackend = isTauriRuntime() || this.snapshot.mode === 'ws';
+
+    if (isLiveBackend) {
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        state: {
+          ...prev.state,
+          timePosSec: roundTo(clamped, 2),
+          eofReached: false,
+          ...(outsideBuffer
+            ? {
+                buffering: true,
+                bufferingReason: 'Seeking…',
+                bufferedSec: roundTo(clamped, 2),
+              }
+            : {}),
+        },
+      }));
+    }
 
     if (isTauriRuntime()) {
       await this.invokeTauri('seek_media', { timeSec, relative });
-    } else {
+      return;
+    }
+    if (this.snapshot.mode === 'ws') {
       this.sendWs({ type: 'seek', timeSec, relative });
+      return;
     }
 
     this.updateSnapshot((prev) => ({
@@ -3303,6 +3335,12 @@ export class FloatPlayDesktopBridge {
       stremioDesktopIntegration: demoRemoved,
     }));
     return demoRemoved;
+  }
+
+  async openWindowsDefaultApps(): Promise<void> {
+    if (this.isTauriActive()) {
+      await this.invokeTauriStrict<void>('open_windows_default_apps');
+    }
   }
 
   async fetchStremioEpisodeStreams(

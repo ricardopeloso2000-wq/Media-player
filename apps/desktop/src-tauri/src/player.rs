@@ -46,8 +46,8 @@ use crate::state::{
     RpcAuthPromptPayload, SkipPreferences, SkipUndoToastPayload, StremioAddonSource,
     StremioAddonStreamDto, StremioAuthStateDto, StremioEpisodeItemDto,
     StremioEpisodeStreamsPartialDto, StremioEpisodeStreamsResponseDto, StremioPlayerFallbackDto,
-    StremioPlayerFallbackReason, StremioSeriesContextDto, StremioUserAddonDto,
-    TimePosEventPayload, STREMIO_ADDONS_DISK_CACHE_STALE_AGE, SUBTITLE_CACHE_MAX_FILES,
+    StremioPlayerFallbackReason, StremioSeriesContextDto, StremioUserAddonDto, TimePosEventPayload,
+    STREMIO_ADDONS_DISK_CACHE_STALE_AGE, SUBTITLE_CACHE_MAX_FILES,
 };
 
 /// Resolves the GLSL shader directory across installed bundle resources, exe dir, app data, and dev paths.
@@ -1278,12 +1278,12 @@ fn decode_cp1252(bytes: &[u8]) -> String {
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
     let mut units = Vec::with_capacity(bytes.len() / 2);
-    let mut chunks = bytes.chunks_exact(2);
-    for pair in &mut chunks {
+    let (chunks, _) = bytes.as_chunks::<2>();
+    for pair in chunks {
         let u = if little_endian {
-            u16::from_le_bytes([pair[0], pair[1]])
+            u16::from_le_bytes(*pair)
         } else {
-            u16::from_be_bytes([pair[0], pair[1]])
+            u16::from_be_bytes(*pair)
         };
         units.push(u);
     }
@@ -1310,7 +1310,7 @@ pub fn decode_subtitle_bytes_to_utf8(bytes: &[u8]) -> String {
         return decode_utf16(&bytes[2..], false);
     }
     // Heuristic for BOM-less UTF-16 when alternating NUL bytes clearly dominate.
-    if bytes.len() >= 4 && bytes.len() % 2 == 0 {
+    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
         let sample_len = bytes.len().min(64);
         let pairs = sample_len / 2;
         let even_zeros = (0..pairs).filter(|&i| bytes[i * 2] == 0).count();
@@ -1434,8 +1434,8 @@ fn format_vtt_timestamp(sec: f64) -> String {
     format!("{hours:02}:{mins:02}:{secs:02}.{ms:03}")
 }
 
-fn collect_xml_tag_cues<'a>(
-    xml: &'a str,
+fn collect_xml_tag_cues(
+    xml: &str,
     tag_name: &str,
     close_tag: &str,
     time_in_ms: bool,
@@ -1503,7 +1503,11 @@ pub fn convert_youtube_xml_to_vtt(xml: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let lower_head: String = trimmed.chars().take(512).collect::<String>().to_ascii_lowercase();
+    let lower_head: String = trimmed
+        .chars()
+        .take(512)
+        .collect::<String>()
+        .to_ascii_lowercase();
     let raw_cues = if lower_head.contains("<transcript") {
         collect_xml_tag_cues(trimmed, "text", "</text>", false)
     } else if lower_head.contains("<timedtext") {
@@ -1652,9 +1656,12 @@ pub async fn download_and_prepare_subtitle(
         } else {
             PathBuf::from(trimmed)
         };
-        let bytes = tokio::fs::read(&local_path)
-            .await
-            .map_err(|e| format!("failed to read local subtitle {}: {e}", local_path.display()))?;
+        let bytes = tokio::fs::read(&local_path).await.map_err(|e| {
+            format!(
+                "failed to read local subtitle {}: {e}",
+                local_path.display()
+            )
+        })?;
         if bytes.is_empty() {
             return Err("subtitle file is empty".to_string());
         }
@@ -1666,8 +1673,9 @@ pub async fn download_and_prepare_subtitle(
             return write_cached_subtitle_file(&state.subtitle_cache_dir, &hash_key, "vtt", &vtt)
                 .await;
         }
-        let needs_transcode =
-            std::str::from_utf8(&bytes).is_err() || bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+        let needs_transcode = std::str::from_utf8(&bytes).is_err()
+            || bytes.starts_with(&[0xFF, 0xFE])
+            || bytes.starts_with(&[0xFE, 0xFF]);
         if needs_transcode {
             let ext = detect_subtitle_extension(trimmed, &decoded);
             return write_cached_subtitle_file(&state.subtitle_cache_dir, &hash_key, ext, &decoded)
@@ -1867,15 +1875,19 @@ fn find_matching_sub_track_id(tracks: &[TrackInfo], label: &str, url: &str) -> O
                 .find(|t| t.track_type == TrackType::Sub && t.title.as_deref() == Some(label))
         })
         .or_else(|| {
-            tracks
-                .iter()
-                .rev()
-                .find(|t| t.track_type == TrackType::Sub && t.selected && (t.external == Some(true) || !url.is_empty()))
+            tracks.iter().rev().find(|t| {
+                t.track_type == TrackType::Sub
+                    && t.selected
+                    && (t.external == Some(true) || !url.is_empty())
+            })
         })
         .map(|t| t.id)
 }
 
-fn sync_available_subtitles_with_tracks(state: &AppState, tracks: &[TrackInfo]) -> Option<Vec<AvailableSubtitleDto>> {
+fn sync_available_subtitles_with_tracks(
+    state: &AppState,
+    tracks: &[TrackInfo],
+) -> Option<Vec<AvailableSubtitleDto>> {
     let sub_tracks: Vec<&TrackInfo> = tracks
         .iter()
         .filter(|t| t.track_type == TrackType::Sub)
@@ -1892,10 +1904,9 @@ fn sync_available_subtitles_with_tracks(state: &AppState, tracks: &[TrackInfo]) 
             }
         }
         if avail.loaded_track_id.is_none() {
-            if let Some(matched) = sub_tracks
-                .iter()
-                .find(|t| t.external == Some(true) && t.title.as_deref() == Some(avail.label.as_str()))
-            {
+            if let Some(matched) = sub_tracks.iter().find(|t| {
+                t.external == Some(true) && t.title.as_deref() == Some(avail.label.as_str())
+            }) {
                 avail.loaded_track_id = Some(matched.id);
                 changed = true;
             }
@@ -2215,14 +2226,10 @@ pub async fn set_preferred_sub_lang_internal(
             let _ = state.engine.select_track(TrackType::Sub, None).await;
             emit_state_and_rpc(app, state).await;
         } else {
-            let matching_avail = state
-                .overlay
-                .read()
-                .ok()
-                .and_then(|ov| {
-                    select_best_available_subtitle(&ov.available_subtitles, &effective)
-                        .map(|s| s.id.clone())
-                });
+            let matching_avail = state.overlay.read().ok().and_then(|ov| {
+                select_best_available_subtitle(&ov.available_subtitles, &effective)
+                    .map(|s| s.id.clone())
+            });
             if let Some(sub_id) = matching_avail {
                 let _ = load_available_subtitle_internal(app, state, &sub_id).await;
             } else if let Some(track) = snap
@@ -3413,13 +3420,7 @@ pub async fn process_engine_event(
                         let bg_state = Arc::clone(state);
                         tauri::async_runtime::spawn(async move {
                             let _ = fetch_episode_streams_with_options(
-                                None,
-                                &bg_state,
-                                &imdb_id,
-                                season,
-                                episode,
-                                None,
-                                false,
+                                None, &bg_state, &imdb_id, season, episode, None, false,
                             )
                             .await;
                         });
@@ -3683,10 +3684,7 @@ pub fn spawn_auth_prompt_forwarder(app: AppHandle, state: Arc<AppState>) {
     });
 }
 
-fn strip_external_player_option_args(
-    args: &[String],
-    skip_executable_name: bool,
-) -> Vec<String> {
+fn strip_external_player_option_args(args: &[String], skip_executable_name: bool) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let slice: &[String] = if skip_executable_name && !args.is_empty() {
         &args[1..]
@@ -3830,7 +3828,8 @@ pub async fn handle_cli_args(
                         let _ = win.set_focus();
                     }
                 }
-                ParsedFloatPlayUri::Play { mut payload } | ParsedFloatPlayUri::Open { mut payload } => {
+                ParsedFloatPlayUri::Play { mut payload }
+                | ParsedFloatPlayUri::Open { mut payload } => {
                     if let Some(win) = app.get_webview_window("main") {
                         let _ = win.show();
                         let _ = win.unminimize();
@@ -4334,8 +4333,7 @@ pub async fn resolve_user_addons(
                 .stremio_swr_refresh_in_flight
                 .store(false, Ordering::Release);
             if let Ok((refreshed, _)) = res {
-                let dtos: Vec<StremioUserAddonDto> =
-                    refreshed.into_iter().map(|r| r.dto).collect();
+                let dtos: Vec<StremioUserAddonDto> = refreshed.into_iter().map(|r| r.dto).collect();
                 emit_stremio_addons(bg_app.as_ref(), &dtos);
             }
         });
@@ -4688,10 +4686,8 @@ pub async fn fetch_episode_streams_with_options(
             .and_then(|mut c| c.get(&cache_key));
         if let Some(resp) = cached {
             if let Ok(mut ov) = state.overlay.write() {
-                ov.last_episode_streams = Some((
-                    (imdb_id.to_string(), season, episode),
-                    resp.streams.clone(),
-                ));
+                ov.last_episode_streams =
+                    Some(((imdb_id.to_string(), season, episode), resp.streams.clone()));
             }
             emit_stremio_episode_streams_partial(
                 app,
