@@ -1,5 +1,6 @@
 import type {
   ActiveTabVideoState,
+  ContextVideoCaptureResponse,
   ExtensionRuntimeMessage,
   PopOutResult,
   TabInboundMessage,
@@ -17,6 +18,10 @@ import {
 declare global {
   interface Window {
     __floatplayVideoDetectorInstalled?: boolean;
+    __floatplayStremioAdapterInstalled?: boolean;
+    __floatplayLastContextVideo?: HTMLVideoElement | null;
+    __floatplayLastPoppedVideo?: HTMLVideoElement | null;
+    __floatplayContextMenuOpen?: boolean;
   }
 }
 
@@ -171,6 +176,7 @@ function initVideoDetector(): void {
   const trackedVideos = new Set<HTMLVideoElement>();
   let hoveredVideo: HTMLVideoElement | null = null;
   let lastPoppedVideo: HTMLVideoElement | null = null;
+  let lastContextVideo: HTMLVideoElement | null = null;
   let hideTimer: ReturnType<typeof setTimeout> | null = null;
   let rafScheduled = false;
   let pointerInsidePill = false;
@@ -245,6 +251,21 @@ function initVideoDetector(): void {
   const findPrimaryVideo = (): HTMLVideoElement | null => {
     if (lastPoppedVideo && lastPoppedVideo.isConnected) {
       return lastPoppedVideo;
+    }
+    if (
+      window.__floatplayLastPoppedVideo &&
+      window.__floatplayLastPoppedVideo.isConnected
+    ) {
+      return window.__floatplayLastPoppedVideo;
+    }
+    if (lastContextVideo && lastContextVideo.isConnected) {
+      return lastContextVideo;
+    }
+    if (
+      window.__floatplayLastContextVideo &&
+      window.__floatplayLastContextVideo.isConnected
+    ) {
+      return window.__floatplayLastContextVideo;
     }
     if (hoveredVideo && hoveredVideo.isConnected) {
       return hoveredVideo;
@@ -364,6 +385,7 @@ function initVideoDetector(): void {
       return;
     }
     lastPoppedVideo = video;
+    window.__floatplayLastPoppedVideo = video;
     const isLive = detectIsLiveVideo(video);
     const currentTime = !isLive && Number.isFinite(video.currentTime) ? video.currentTime : undefined;
     video.pause();
@@ -439,6 +461,10 @@ function initVideoDetector(): void {
     'mousemove',
     (e) => {
       if (!extensionEnabled) {
+        return;
+      }
+      if (window.__floatplayContextMenuOpen) {
+        pill.host.style.display = 'none';
         return;
       }
       lastPointerX = e.clientX;
@@ -535,6 +561,49 @@ function initVideoDetector(): void {
 
   scanVideos();
 
+  document.addEventListener(
+    'contextmenu',
+    (e) => {
+      if (!extensionEnabled) {
+        return;
+      }
+      if (window.__floatplayContextMenuOpen) {
+        pill.host.style.display = 'none';
+      }
+      scanVideos();
+      let hit: HTMLVideoElement | null = null;
+      if (e.target instanceof HTMLVideoElement) {
+        hit = e.target;
+      } else if (e.target instanceof Element && typeof e.target.closest === 'function') {
+        const closest = e.target.closest('video');
+        if (closest instanceof HTMLVideoElement) {
+          hit = closest;
+        }
+      }
+      if (
+        !hit &&
+        Number.isFinite(e.clientX) &&
+        Number.isFinite(e.clientY) &&
+        typeof document.elementsFromPoint === 'function'
+      ) {
+        for (const el of document.elementsFromPoint(e.clientX, e.clientY)) {
+          if (el instanceof HTMLVideoElement) {
+            hit = el;
+            break;
+          }
+        }
+      }
+      if (!hit && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+        hit = hitTestVideoAtPoint(e.clientX, e.clientY);
+      }
+      if (hit) {
+        lastContextVideo = hit;
+        window.__floatplayLastContextVideo = hit;
+      }
+    },
+    true,
+  );
+
   // Redirect site/player Picture-in-Picture triggers into FloatPlay while extension is enabled.
   let handlingPip = false;
   document.addEventListener(
@@ -610,6 +679,46 @@ function initVideoDetector(): void {
             subtitles: extractVideoTrackSubtitles(target),
           };
           sendResponse(state);
+          return false;
+        }
+
+        case 'floatplay:captureContextVideo': {
+          // On Stremio Web, `stremioWebAdapter.ts` owns context video capture; never shadow it.
+          if (!extensionEnabled || window.__floatplayStremioAdapterInstalled) {
+            return false;
+          }
+          scanVideos();
+          const target = findPrimaryVideo();
+          if (!target) {
+            if (window.top === undefined || window === window.top) {
+              sendResponse({ ok: false } satisfies ContextVideoCaptureResponse);
+            }
+            return false;
+          }
+          const isLive = detectIsLiveVideo(target);
+          const currentTimeSec =
+            !isLive && Number.isFinite(target.currentTime) && target.currentTime >= 0
+              ? target.currentTime
+              : undefined;
+          const durationSec =
+            !isLive && Number.isFinite(target.duration) && target.duration >= 0
+              ? target.duration
+              : undefined;
+          const directSrc = extractDirectVideoSrc(target);
+          if (!target.paused) {
+            target.pause();
+          }
+          lastPoppedVideo = target;
+          window.__floatplayLastPoppedVideo = target;
+          const captured: ContextVideoCaptureResponse = {
+            ok: true,
+            ...(directSrc ? { videoSrc: directSrc } : {}),
+            ...(currentTimeSec !== undefined ? { currentTimeSec } : {}),
+            ...(durationSec !== undefined ? { durationSec } : {}),
+            isLive,
+            pageTitle: getBestPageTitle(),
+          };
+          sendResponse(captured);
           return false;
         }
 

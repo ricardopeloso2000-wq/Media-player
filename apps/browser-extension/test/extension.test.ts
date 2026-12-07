@@ -57,7 +57,12 @@ if (!fs.existsSync(sdkDistUrl)) {
   });
 }
 
-const { createBackgroundController } = await import('../src/background.ts');
+const {
+  createBackgroundController,
+  STREMIO_CONTEXT_MENU_DOCUMENT_URL_PATTERNS,
+  STREMIO_CONTEXT_MENU_ID,
+  STREMIO_CONTEXT_MENU_TITLE,
+} = await import('../src/background.ts');
 
 describe('@floatplay/browser-extension stream sniffer & header extraction', () => {
   it('classifies HLS, DASH, MKV, MP4, WebM, and Stremio local streams while ignoring chunks', () => {
@@ -1454,6 +1459,16 @@ describe('@floatplay/browser-extension background warming & parallel RPC', () =>
     assert.deepEqual(bg, { scripts: ['background.js'], type: 'module' });
     assert.equal('service_worker' in bg, false);
     assert.equal(transformed.version, packageJson.version);
+    assert.ok(
+      Array.isArray(publicManifest.permissions) &&
+        publicManifest.permissions.includes('contextMenus'),
+      'Chrome manifest.json must include contextMenus permission',
+    );
+    assert.ok(
+      Array.isArray(transformed.permissions) &&
+        (transformed.permissions as unknown[]).includes('contextMenus'),
+      'Firefox manifest must preserve contextMenus permission',
+    );
 
     const defaulted = transformManifestForFirefox({ manifest_version: 3, name: 'Test' });
     const defaultedSettings = defaulted.browser_specific_settings as typeof settings;
@@ -1461,5 +1476,652 @@ describe('@floatplay/browser-extension background warming & parallel RPC', () =>
     assert.equal(defaultedSettings.gecko.strict_min_version, '142.0');
     assert.deepEqual(defaultedSettings.gecko.data_collection_permissions.required, ['none']);
     assert.equal(defaultedSettings.gecko_android.strict_min_version, '142.0');
+  });
+});
+
+describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
+  it('registers Stremio-only contextMenus item, captures video on click, and ignores non-Stremio tabs', async () => {
+    const createdMenus: chrome.contextMenus.CreateProperties[] = [];
+    let removeAllCalls = 0;
+    let onClickedListener:
+      | ((info: chrome.contextMenus.OnClickData, tab?: chrome.tabs.Tab) => void)
+      | undefined;
+    const sentMessages: Array<{ tabId: number; message: unknown }> = [];
+
+    const base = createMockChromeApi({
+      tabUrl: 'https://web.stremio.com/#/player/abc',
+      tabTitle: 'Stremio Web',
+    });
+
+    const chromeApi: ChromeApiSubset = {
+      ...base.chromeApi,
+      tabs: {
+        ...base.chromeApi.tabs,
+        sendMessage: (async (tabId: number, message: unknown) => {
+          sentMessages.push({ tabId, message });
+          const typed = message as { type?: string };
+          if (typed.type === 'floatplay:captureContextVideo') {
+            return {
+              ok: true,
+              videoSrc: 'https://cdn.debrid.example/movie.mkv',
+              currentTimeSec: 274.5,
+              durationSec: 5400,
+              isLive: false,
+              pageTitle: 'Example Movie (2024)',
+            };
+          }
+          return base.chromeApi.tabs.sendMessage(tabId, message);
+        }) as unknown as ChromeApiSubset['tabs']['sendMessage'],
+      },
+      contextMenus: {
+        removeAll: (cb?: () => void) => {
+          removeAllCalls += 1;
+          createdMenus.length = 0;
+          cb?.();
+        },
+        create: (props, cb) => {
+          createdMenus.push(props);
+          cb?.();
+          return props.id ?? 'mock-id';
+        },
+        onClicked: {
+          addListener: (fn: typeof onClickedListener) => {
+            onClickedListener = fn;
+          },
+        } as unknown as NonNullable<ChromeApiSubset['contextMenus']>['onClicked'],
+      },
+    };
+
+    const rpc = createMockBackgroundRpc({ available: true });
+    const controller = createBackgroundController({
+      chromeApi,
+      rpcClient: rpc.rpcClient,
+    });
+    controller.registerListeners();
+
+    assert.equal(removeAllCalls, 1);
+    assert.equal(createdMenus.length, 1);
+    const menu = createdMenus[0]!;
+    assert.equal(menu.id, STREMIO_CONTEXT_MENU_ID);
+    assert.equal(menu.id, 'floatplay-stremio-popout');
+    assert.equal(menu.title, STREMIO_CONTEXT_MENU_TITLE);
+    assert.equal(menu.title, 'Pop out to FloatPlay');
+    assert.deepEqual(menu.contexts, ['video', 'page', 'link']);
+    assert.deepEqual(menu.documentUrlPatterns, [...STREMIO_CONTEXT_MENU_DOCUMENT_URL_PATTERNS]);
+    assert.deepEqual(menu.documentUrlPatterns, [
+      '*://web.stremio.com/*',
+      '*://app.stremio.com/*',
+      '*://strem.io/*',
+      '*://*.strem.io/*',
+    ]);
+
+    // Seed Stremio metadata and sniffed playback headers for tab 42
+    controller.stremioCache.set(42, {
+      stremio: {
+        isStremioWeb: true,
+        route: 'player',
+        imdbId: 'tt0133093',
+        title: 'The Matrix',
+        subtitles: [
+          { url: 'https://subs.strem.io/en.vtt', lang: 'eng', label: 'English', source: 'stremio' },
+        ],
+      },
+      payload: {
+        url: 'https://cdn.debrid.example/movie.mkv',
+        title: 'The Matrix',
+        imdbId: 'tt0133093',
+        sourceOrigin: 'stremio-web',
+      },
+      updatedAt: Date.now(),
+    });
+    controller.ringBuffer.record(
+      42,
+      classifyStreamUrl('https://cdn.debrid.example/movie.mkv')!,
+      { Authorization: 'Bearer token-123', Referer: 'https://web.stremio.com/' },
+      1000,
+    );
+
+    // Non-Stremio tabs (e.g., YouTube) and unrelated menu IDs must be ignored completely
+    onClickedListener?.(
+      {
+        menuItemId: 'floatplay-stremio-popout',
+        editable: false,
+        pageUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      },
+      {
+        id: 77,
+        url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        title: 'YouTube',
+      } as chrome.tabs.Tab,
+    );
+    onClickedListener?.(
+      {
+        menuItemId: 'unrelated-menu-id',
+        editable: false,
+        pageUrl: 'https://web.stremio.com/#/player/abc',
+      },
+      {
+        id: 42,
+        url: 'https://web.stremio.com/#/player/abc',
+        title: 'Stremio Web',
+      } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sentMessages.length, 0);
+    assert.equal(rpc.opened.length, 0);
+
+    // Valid Stremio Web click captures video, merges Stremio metadata + sniffed headers, and opens FloatPlay
+    onClickedListener?.(
+      {
+        menuItemId: 'floatplay-stremio-popout',
+        editable: false,
+        pageUrl: 'https://web.stremio.com/#/player/abc',
+      },
+      {
+        id: 42,
+        url: 'https://web.stremio.com/#/player/abc',
+        title: 'Stremio Web',
+      } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.ok(
+      sentMessages.some(
+        (m) =>
+          m.tabId === 42 &&
+          (m.message as { type?: string }).type === 'floatplay:captureContextVideo',
+      ),
+    );
+    assert.equal(rpc.opened.length, 1);
+    const opened = rpc.opened[0]!;
+    assert.equal(opened.resolveWithYtdlp, false);
+    assert.equal(opened.payload.url, 'https://cdn.debrid.example/movie.mkv');
+    assert.equal(opened.payload.startTimeSec, 274.5);
+    assert.equal(opened.payload.imdbId, 'tt0133093');
+    assert.equal(opened.payload.title, 'The Matrix');
+    assert.equal(opened.payload.sourceOrigin, 'stremio-web');
+    assert.deepEqual(opened.payload.headers, {
+      Authorization: 'Bearer token-123',
+      Referer: 'https://web.stremio.com/',
+    });
+    assert.equal(opened.payload.subtitles?.length, 1);
+  });
+
+  it('contextMenus.onClicked falls back to stremioCache and sniffed ringBuffer headers if capture throws', async () => {
+    let onClickedListener:
+      | ((info: chrome.contextMenus.OnClickData, tab?: chrome.tabs.Tab) => void)
+      | undefined;
+
+    const base = createMockChromeApi({
+      tabUrl: 'https://app.stremio.com/#/player/series',
+      tabTitle: 'Stremio App',
+    });
+
+    const chromeApi: ChromeApiSubset = {
+      ...base.chromeApi,
+      tabs: {
+        ...base.chromeApi.tabs,
+        sendMessage: (async (_tabId: number, message: unknown) => {
+          const typed = message as { type?: string };
+          if (typed.type === 'floatplay:captureContextVideo') {
+            throw new Error('Could not establish connection. Receiving end does not exist.');
+          }
+          return null;
+        }) as unknown as ChromeApiSubset['tabs']['sendMessage'],
+      },
+      contextMenus: {
+        removeAll: (cb?: () => void) => cb?.(),
+        create: () => 'floatplay-stremio-popout',
+        onClicked: {
+          addListener: (fn: typeof onClickedListener) => {
+            onClickedListener = fn;
+          },
+        } as unknown as NonNullable<ChromeApiSubset['contextMenus']>['onClicked'],
+      },
+    };
+
+    const rpc = createMockBackgroundRpc({ available: true });
+    const controller = createBackgroundController({
+      chromeApi,
+      rpcClient: rpc.rpcClient,
+    });
+    controller.registerListeners();
+
+    controller.stremioCache.set(55, {
+      stremio: {
+        isStremioWeb: true,
+        route: 'player',
+        imdbId: 'tt0944947',
+        season: 2,
+        episode: 9,
+        title: 'Game of Thrones S02E09',
+        subtitles: [],
+      },
+      payload: {
+        url: 'http://127.0.0.1:11470/abcdef1234567890/0',
+        title: 'Game of Thrones S02E09',
+        imdbId: 'tt0944947',
+        season: 2,
+        episode: 9,
+        startTimeSec: 615,
+        sourceOrigin: 'stremio-web',
+      },
+      updatedAt: Date.now(),
+    });
+    controller.ringBuffer.record(
+      55,
+      classifyStreamUrl('http://127.0.0.1:11470/abcdef1234567890/0')!,
+      { 'User-Agent': 'StremioTest/1.0' },
+      2000,
+    );
+
+    onClickedListener?.(
+      {
+        menuItemId: 'floatplay-stremio-popout',
+        editable: false,
+        pageUrl: 'https://app.stremio.com/#/player/series',
+      },
+      {
+        id: 55,
+        url: 'https://app.stremio.com/#/player/series',
+        title: 'Stremio App',
+      } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(rpc.opened.length, 1);
+    assert.equal(rpc.opened[0]?.payload.url, 'http://127.0.0.1:11470/abcdef1234567890/0');
+    assert.equal(rpc.opened[0]?.payload.startTimeSec, 615);
+    assert.equal(rpc.opened[0]?.payload.imdbId, 'tt0944947');
+    assert.equal(rpc.opened[0]?.payload.season, 2);
+    assert.equal(rpc.opened[0]?.payload.episode, 9);
+    assert.deepEqual(rpc.opened[0]?.payload.headers, { 'User-Agent': 'StremioTest/1.0' });
+  });
+
+  it('stremioWebAdapter captures/pauses right-clicked video and renders Shadow DOM fallback menu when prevented', async () => {
+    class MockHTMLVideoElement {
+      tagName = 'VIDEO';
+      isConnected = true;
+      paused = false;
+      currentTime = 142.25;
+      duration = 2800;
+      currentSrc = '';
+      src = 'https://cdn.example.com/episode.mkv';
+      disablePictureInPicture = false;
+      ownerDocument: { URL: string };
+      private readonly rect: {
+        top: number;
+        left: number;
+        right: number;
+        bottom: number;
+        width: number;
+        height: number;
+      };
+      constructor(
+        url: string,
+        rect = { top: 0, left: 0, right: 1280, bottom: 720, width: 1280, height: 720 },
+      ) {
+        this.ownerDocument = { URL: url };
+        this.rect = rect;
+      }
+      getAttribute(name: string) {
+        return name === 'src' ? this.src : null;
+      }
+      hasAttribute() {
+        return false;
+      }
+      setAttribute() {}
+      removeAttribute() {}
+      querySelectorAll() {
+        return [];
+      }
+      getBoundingClientRect() {
+        return this.rect;
+      }
+      pause() {
+        this.paused = true;
+      }
+    }
+    class MockElement {
+      tagName = 'DIV';
+      closest() {
+        return null;
+      }
+    }
+    class MockMutationObserver {
+      observe() {}
+      disconnect() {}
+    }
+
+    const pageUrl = 'https://web.stremio.com/#/player/https%3A%2F%2Fcdn.example.com%2Fepisode.mkv/series/tt0944947/tt0944947%3A1%3A4';
+    const smallPreviewVideo = new MockHTMLVideoElement(pageUrl, {
+      top: 0,
+      left: 0,
+      right: 320,
+      bottom: 180,
+      width: 320,
+      height: 180,
+    });
+    smallPreviewVideo.src = 'https://cdn.example.com/preview.mp4';
+    smallPreviewVideo.paused = true;
+
+    const mainVideo = new MockHTMLVideoElement(pageUrl);
+    const overlayEl = new MockElement();
+    let activeVideos: MockHTMLVideoElement[] = [smallPreviewVideo, mainVideo];
+
+    interface MockNode {
+      tagName: string;
+      type?: string;
+      role?: string;
+      className?: string;
+      textContent: string;
+      dataset: Record<string, string>;
+      style: Record<string, string>;
+      offsetWidth: number;
+      offsetHeight: number;
+      parentElement: unknown;
+      children: unknown[];
+      attrs: Map<string, string>;
+      listeners: Map<string, Array<(ev: unknown) => void>>;
+      setAttribute: (k: string, v: string) => void;
+      getAttribute: (k: string) => string | null;
+      addEventListener: (name: string, fn: (ev: unknown) => void) => void;
+      append: (...nodes: unknown[]) => void;
+      appendChild: (node: unknown) => void;
+      attachShadow?: (init: { mode: string }) => { append: (...nodes: unknown[]) => void; children: unknown[] };
+    }
+
+    const createdNodes: MockNode[] = [];
+    const makeMockNode = (tagName: string): MockNode => {
+      const node: MockNode = {
+        tagName,
+        textContent: '',
+        dataset: {},
+        style: { cssText: '', display: 'none', top: '0px', left: '0px' },
+        offsetWidth: 208,
+        offsetHeight: 40,
+        parentElement: null,
+        children: [],
+        attrs: new Map(),
+        listeners: new Map(),
+        setAttribute(k, v) {
+          this.attrs.set(k, v);
+        },
+        getAttribute(k) {
+          return this.attrs.get(k) ?? null;
+        },
+        addEventListener(name, fn) {
+          const list = this.listeners.get(name) ?? [];
+          list.push(fn);
+          this.listeners.set(name, list);
+        },
+        append(...items) {
+          this.children.push(...items);
+        },
+        appendChild(child) {
+          this.children.push(child);
+          if (child && typeof child === 'object') {
+            (child as MockNode).parentElement = this;
+          }
+        },
+      };
+      if (tagName === 'div') {
+        node.attachShadow = () => {
+          const shadowRoot = {
+            children: [] as unknown[],
+            append(...items: unknown[]) {
+              shadowRoot.children.push(...items);
+            },
+          };
+          return shadowRoot;
+        };
+      }
+      createdNodes.push(node);
+      return node;
+    };
+
+    const docListeners = new Map<string, Array<(ev: unknown) => void>>();
+    const winListeners = new Map<string, Array<(ev: unknown) => void>>();
+    const runtimeMessageListeners: Array<
+      (msg: unknown, sender: unknown, sendResponse: (res?: unknown) => void) => boolean
+    > = [];
+    const sentRuntimeMessages: unknown[] = [];
+
+    const prevGlobals = {
+      window: globalThis.window,
+      document: globalThis.document,
+      chrome: (globalThis as { chrome?: unknown }).chrome,
+      HTMLVideoElement: (globalThis as { HTMLVideoElement?: unknown }).HTMLVideoElement,
+      Element: (globalThis as { Element?: unknown }).Element,
+      MutationObserver: (globalThis as { MutationObserver?: unknown }).MutationObserver,
+    };
+
+    try {
+      const mockWindow: Record<string, unknown> = {
+        location: {
+          hostname: 'web.stremio.com',
+          href: pageUrl,
+        },
+        innerWidth: 1280,
+        innerHeight: 720,
+        addEventListener: (name: string, fn: (ev: unknown) => void) => {
+          const arr = winListeners.get(name) ?? [];
+          arr.push(fn);
+          winListeners.set(name, arr);
+        },
+        getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      };
+
+      const bodyNode = makeMockNode('body');
+      (globalThis as Record<string, unknown>).HTMLVideoElement = MockHTMLVideoElement;
+      (globalThis as Record<string, unknown>).Element = MockElement;
+      (globalThis as Record<string, unknown>).MutationObserver = MockMutationObserver;
+      (globalThis as Record<string, unknown>).window = mockWindow;
+      (globalThis as Record<string, unknown>).document = {
+        hidden: false,
+        title: 'Game of Thrones S01E04 - Stremio',
+        URL: pageUrl,
+        body: bodyNode,
+        documentElement: bodyNode,
+        createElement: (tag: string) => makeMockNode(tag),
+        createElementNS: (_ns: string, tag: string) => makeMockNode(tag),
+        elementsFromPoint: (x: number, y: number) =>
+          x === 500 && y === 400 ? [overlayEl, mainVideo] : [],
+        querySelector: (sel: string) => (sel === 'video' ? activeVideos[0] ?? null : null),
+        querySelectorAll: (sel: string) => (sel === 'video' ? activeVideos : []),
+        addEventListener: (name: string, fn: (ev: unknown) => void) => {
+          const arr = docListeners.get(name) ?? [];
+          arr.push(fn);
+          docListeners.set(name, arr);
+        },
+      };
+      (globalThis as Record<string, unknown>).chrome = {
+        storage: {
+          local: {
+            get: (_key: string, cb?: (res: Record<string, unknown>) => void) => cb?.({}),
+          },
+          onChanged: {
+            addListener: () => {},
+          },
+        },
+        runtime: {
+          onMessage: {
+            addListener: (
+              fn: (msg: unknown, sender: unknown, sendResponse: (res?: unknown) => void) => boolean,
+            ) => {
+              runtimeMessageListeners.push(fn);
+            },
+          },
+          sendMessage: (msg: unknown) => {
+            sentRuntimeMessages.push(msg);
+            return Promise.resolve({ ok: true });
+          },
+        },
+      };
+
+      const cacheBust = Date.now();
+      await import(`../src/content/videoDetector.ts?stremioTest=${cacheBust}`);
+      await import(`../src/content/stremioWebAdapter.ts?stremioTest=${cacheBust}`);
+
+      assert.equal(mockWindow.__floatplayStremioAdapterInstalled, true);
+      const videoDetectorOnMessage = runtimeMessageListeners[0]!;
+      const stremioOnMessage = runtimeMessageListeners[1]!;
+      assert.ok(videoDetectorOnMessage);
+      assert.ok(stremioOnMessage);
+
+      // videoDetector must yield floatplay:captureContextVideo to stremioWebAdapter on Stremio Web
+      let detectorCaptureRes: unknown = 'UNSET';
+      const detectorRet = videoDetectorOnMessage(
+        { type: 'floatplay:captureContextVideo' },
+        {},
+        (res) => {
+          detectorCaptureRes = res;
+        },
+      );
+      assert.equal(detectorRet, false);
+      assert.equal(detectorCaptureRes, 'UNSET');
+
+      // Right-clicking overlay over mainVideo (native context menu NOT prevented) selects mainVideo via elementsFromPoint
+      const contextHandlers = docListeners.get('contextmenu') ?? [];
+      for (const fn of contextHandlers) {
+        fn({
+          target: overlayEl,
+          clientX: 500,
+          clientY: 400,
+          defaultPrevented: false,
+        });
+      }
+
+      const menuHost = createdNodes.find(
+        (n) => n.getAttribute('data-floatplay-context-menu-host') === 'true',
+      )!;
+      assert.ok(menuHost);
+      assert.equal(menuHost.style.display, 'none', 'Shadow DOM menu must not open when native menu is allowed');
+
+      // floatplay:captureContextVideo captures mainVideo, pauses it, and responds
+      let captureRes: Record<string, unknown> | undefined;
+      stremioOnMessage({ type: 'floatplay:captureContextVideo' }, {}, (res) => {
+        captureRes = res as Record<string, unknown>;
+      });
+      assert.ok(captureRes);
+      assert.equal(captureRes!.ok, true);
+      assert.equal(captureRes!.videoSrc, 'https://cdn.example.com/episode.mkv');
+      assert.equal(captureRes!.currentTimeSec, 142.25);
+      assert.equal(captureRes!.durationSec, 2800);
+      assert.equal(captureRes!.isLive, false);
+      assert.equal(captureRes!.pageTitle, 'Game of Thrones S01E04 - Stremio');
+      assert.equal(mainVideo.paused, true);
+
+      // videoDetector.syncTime coordinates cleanly with the popped mainVideo
+      let syncRes: unknown;
+      videoDetectorOnMessage({ type: 'floatplay:syncTime', timePosSec: 512 }, {}, (res) => {
+        syncRes = res;
+      });
+      assert.deepEqual(syncRes, { ok: true, synced: true });
+      assert.equal(mainVideo.currentTime, 512);
+
+      // Resume video and simulate Stremio calling event.preventDefault() on #/player/...
+      mainVideo.paused = false;
+      for (const fn of contextHandlers) {
+        fn({
+          target: overlayEl,
+          clientX: 320,
+          clientY: 240,
+          defaultPrevented: true,
+        });
+      }
+      assert.equal(menuHost.style.display, 'block');
+      assert.equal(menuHost.style.left, '320px');
+      assert.equal(menuHost.style.top, '240px');
+      assert.equal(mockWindow.__floatplayContextMenuOpen, true);
+
+      // Escape dismisses Shadow DOM menu
+      for (const fn of docListeners.get('keydown') ?? []) {
+        fn({ key: 'Escape', preventDefault: () => {} });
+      }
+      assert.equal(menuHost.style.display, 'none');
+      assert.equal(mockWindow.__floatplayContextMenuOpen, false);
+
+      // Re-open and verify outside click & scroll dismiss
+      for (const fn of contextHandlers) {
+        fn({ target: overlayEl, clientX: 350, clientY: 260, defaultPrevented: true });
+      }
+      assert.equal(menuHost.style.display, 'block');
+      for (const fn of docListeners.get('mousedown') ?? []) {
+        fn({ target: overlayEl });
+      }
+      assert.equal(menuHost.style.display, 'none');
+
+      for (const fn of contextHandlers) {
+        fn({ target: overlayEl, clientX: 360, clientY: 270, defaultPrevented: true });
+      }
+      assert.equal(menuHost.style.display, 'block');
+      for (const fn of winListeners.get('scroll') ?? []) {
+        fn({});
+      }
+      assert.equal(menuHost.style.display, 'none');
+
+      // Re-open and click the Shadow DOM "Pop out to FloatPlay" button -> pauses video & sends floatplay:popOut
+      for (const fn of contextHandlers) {
+        fn({ target: overlayEl, clientX: 410, clientY: 290, defaultPrevented: true });
+      }
+      assert.equal(menuHost.style.display, 'block');
+
+      const menuButton = createdNodes.find(
+        (n) => n.tagName === 'button' && n.getAttribute('role') === 'menuitem',
+      )!;
+      assert.ok(menuButton);
+      const clickHandlers = menuButton.listeners.get('click') ?? [];
+      assert.ok(clickHandlers.length > 0);
+
+      const sentBefore = sentRuntimeMessages.length;
+      for (const fn of clickHandlers) {
+        fn({ preventDefault: () => {}, stopPropagation: () => {} });
+      }
+      assert.equal(menuHost.style.display, 'none');
+      assert.equal(mainVideo.paused, true);
+
+      const popMsg = sentRuntimeMessages
+        .slice(sentBefore)
+        .find((m) => (m as { type?: string }).type === 'floatplay:popOut') as
+        | {
+            type: string;
+            pageUrl: string;
+            videoSrc?: string;
+            startTimeSec?: number;
+            pageTitle?: string;
+          }
+        | undefined;
+      assert.ok(popMsg);
+      assert.equal(popMsg!.pageUrl, pageUrl);
+      assert.equal(popMsg!.videoSrc, 'https://cdn.example.com/episode.mkv');
+      assert.equal(popMsg!.startTimeSec, 512);
+      assert.equal(popMsg!.pageTitle, 'Game of Thrones S01E04 - Stremio');
+
+      // Off player route and NOT over a <video>, defaultPrevented must NOT show Shadow DOM menu
+      (mockWindow.location as { href: string }).href = 'https://web.stremio.com/#/discover';
+      activeVideos = [smallPreviewVideo];
+      for (const fn of contextHandlers) {
+        fn({ target: overlayEl, clientX: 900, clientY: 600, defaultPrevented: true });
+      }
+      assert.equal(menuHost.style.display, 'none');
+
+      // Off player route, right-clicking directly over a visible <video> with preventDefault DOES show Shadow DOM menu
+      for (const fn of contextHandlers) {
+        fn({ target: overlayEl, clientX: 100, clientY: 80, defaultPrevented: true });
+      }
+      assert.equal(menuHost.style.display, 'block');
+      for (const fn of docListeners.get('keydown') ?? []) {
+        fn({ key: 'Escape', preventDefault: () => {} });
+      }
+      assert.equal(menuHost.style.display, 'none');
+    } finally {
+      (globalThis as Record<string, unknown>).window = prevGlobals.window;
+      (globalThis as Record<string, unknown>).document = prevGlobals.document;
+      (globalThis as Record<string, unknown>).chrome = prevGlobals.chrome;
+      (globalThis as Record<string, unknown>).HTMLVideoElement = prevGlobals.HTMLVideoElement;
+      (globalThis as Record<string, unknown>).Element = prevGlobals.Element;
+      (globalThis as Record<string, unknown>).MutationObserver = prevGlobals.MutationObserver;
+    }
   });
 });

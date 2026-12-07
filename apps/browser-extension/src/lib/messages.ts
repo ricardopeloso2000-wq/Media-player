@@ -82,6 +82,15 @@ export type ExtensionRuntimeMessage =
       enabled: boolean;
     };
 
+export interface ContextVideoCaptureResponse {
+  ok: boolean;
+  videoSrc?: string;
+  currentTimeSec?: number;
+  durationSec?: number;
+  isLive?: boolean;
+  pageTitle?: string;
+}
+
 export type TabInboundMessage =
   | {
       type: 'floatplay:syncTime';
@@ -101,6 +110,9 @@ export type TabInboundMessage =
   | {
       type: 'floatplay:collectStremioMedia';
       startTimeSec?: number;
+    }
+  | {
+      type: 'floatplay:captureContextVideo';
     }
   | {
       type: 'floatplay:setExtensionEnabled';
