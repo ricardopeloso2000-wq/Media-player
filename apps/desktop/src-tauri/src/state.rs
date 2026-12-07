@@ -1,22 +1,22 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use local_rpc::{OriginAuthStore, RpcEvent, RpcServerHandle, YtDlpManager};
 use media_intel::{
-    compute_media_key, AniSkipClient, Bookmark, CinemetaClient, OpenSubtitlesRestClient,
-    OpenSubtitlesRestConfig, PersistedSkipPreferences, ProfileStore, SegmentSkipTracker,
-    SilenceSkipper, SponsorBlockClient, StremioAddonDescriptor, StremioAddonStream,
-    StremioApiClient, StremioLocalServerClient, StremioOpenSubtitlesClient,
-    StremioPlayerPreference, TraktClient, TraktConfig, TraktToken, UserPreferences, WindowBounds,
-    DEFAULT_HOLD_BOOST_MULTIPLIER,
+    compute_media_key, detect_system_subtitle_lang, normalize_sub_lang_code, AniSkipClient,
+    Bookmark, CinemetaClient, OpenSubtitlesRestClient, OpenSubtitlesRestConfig,
+    PersistedSkipPreferences, ProfileStore, SegmentSkipTracker, SilenceSkipper, SponsorBlockClient,
+    StremioAddonDescriptor, StremioAddonStream, StremioApiClient, StremioLocalServerClient,
+    StremioOpenSubtitlesClient, StremioPlayerPreference, TraktClient, TraktConfig, TraktToken,
+    UserPreferences, WindowBounds, DEFAULT_HOLD_BOOST_MULTIPLIER,
 };
 use mpv_bridge::{
     AbLoopState, BufferPreset, GameProcessInfo, GraphicsApi as MpvGraphicsApi, MediaEngine,
     OpenMediaPayload, PlaybackBackend, PlaybackState, SkipSegment, SkipSegmentCategory,
-    VideoModifiers, WindowMode,
+    SubtitleSource, VideoModifiers, WindowMode,
 };
 use overlay_win32::{
     GameCandidate, GameHookBackend, GameHookConfig, GraphicsApi as OverlayGraphicsApi,
@@ -24,6 +24,13 @@ use overlay_win32::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
+
+pub use crate::stremio_desktop::StremioDesktopIntegrationStatus;
+
+pub const EPISODE_STREAMS_CACHE_TTL: Duration = Duration::from_secs(300);
+pub const EPISODE_STREAMS_CACHE_MAX_ENTRIES: usize = 24;
+pub const SUBTITLE_CACHE_MAX_FILES: usize = 100;
+pub const STREMIO_ADDONS_DISK_CACHE_STALE_AGE: Duration = Duration::from_secs(15 * 60);
 
 fn default_true() -> bool {
     true
@@ -104,6 +111,26 @@ pub struct UserPreferencesDto {
     pub hold_boost_multiplier: f64,
     pub skip_prefs: SkipPreferences,
     pub buffer_preset: BufferPreset,
+    pub preferred_sub_lang: String,
+    pub system_sub_lang: String,
+}
+
+/// On-demand subtitle entry exposed to the Inspector UI (`floatplay://subtitles` & `get_available_subtitles`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvailableSubtitleDto {
+    pub id: String,
+    pub url: String,
+    pub lang: String,
+    pub label: String,
+    pub source: SubtitleSource,
+    pub is_auto: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addon_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded_track_id: Option<u64>,
 }
 
 /// Payload emitted on `floatplay://auth-required`.
@@ -276,6 +303,110 @@ pub struct StremioEpisodeStreamsResponseDto {
     pub errors: Vec<String>,
 }
 
+/// Incremental addon query progress payload emitted on `floatplay://stremio-episode-streams-partial`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StremioEpisodeStreamsPartialDto {
+    pub imdb_id: String,
+    pub season: u32,
+    pub episode: u32,
+    pub streams: Vec<StremioAddonStreamDto>,
+    pub queried_addons: usize,
+    pub total_addons: usize,
+    pub done: bool,
+    pub errors: Vec<String>,
+}
+
+pub type EpisodeStreamsCacheKey = (String, u32, u32, Vec<String>);
+
+#[derive(Debug, Clone)]
+pub struct CachedEpisodeStreams {
+    pub response: StremioEpisodeStreamsResponseDto,
+    pub cached_at: Instant,
+}
+
+/// Bounded 5-minute TTL cache for episode addon stream queries.
+#[derive(Debug, Default)]
+pub struct EpisodeStreamsCache {
+    entries: HashMap<EpisodeStreamsCacheKey, CachedEpisodeStreams>,
+}
+
+impl EpisodeStreamsCache {
+    pub fn prune_expired(&mut self) {
+        self.entries
+            .retain(|_, v| v.cached_at.elapsed() < EPISODE_STREAMS_CACHE_TTL);
+    }
+
+    pub fn get(&mut self, key: &EpisodeStreamsCacheKey) -> Option<StremioEpisodeStreamsResponseDto> {
+        self.prune_expired();
+        if let Some(entry) = self.entries.get(key) {
+            return Some(entry.response.clone());
+        }
+        // If querying a subset of addons (e.g., locked-addon-first), check whether a larger
+        // superset entry for the same episode is already cached and filter its streams.
+        let (imdb, season, episode, requested_addons) = key;
+        if requested_addons.is_empty() {
+            return None;
+        }
+        for ((c_imdb, c_s, c_e, c_addons), entry) in &self.entries {
+            if c_imdb == imdb
+                && *c_s == *season
+                && *c_e == *episode
+                && requested_addons.iter().all(|req| c_addons.contains(req))
+            {
+                let filtered: Vec<StremioAddonStreamDto> = entry
+                    .response
+                    .streams
+                    .iter()
+                    .filter(|s| {
+                        let norm = s.addon_id.trim().to_ascii_lowercase();
+                        requested_addons.iter().any(|req| req == &norm)
+                    })
+                    .cloned()
+                    .collect();
+                return Some(StremioEpisodeStreamsResponseDto {
+                    imdb_id: entry.response.imdb_id.clone(),
+                    season: *season,
+                    episode: *episode,
+                    streams: filtered,
+                    queried_addons: requested_addons.len(),
+                    errors: Vec::new(),
+                });
+            }
+        }
+        None
+    }
+
+    pub fn insert(&mut self, key: EpisodeStreamsCacheKey, response: StremioEpisodeStreamsResponseDto) {
+        self.prune_expired();
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= EPISODE_STREAMS_CACHE_MAX_ENTRIES {
+                let oldest_key = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.cached_at)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest_key {
+                    self.entries.remove(&k);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.entries.insert(
+            key,
+            CachedEpisodeStreams {
+                response,
+                cached_at: Instant::now(),
+            },
+        );
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 /// Failure category matching `StremioPlayerFallbackReason` in `apps/desktop/src/lib/ipc.ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -368,6 +499,8 @@ pub struct OverlayRuntimeState {
     pub last_episode_streams: Option<((String, u32, u32), Vec<StremioAddonStream>)>,
     pub failed_stream_keys: Vec<String>,
     pub failed_stream_target: Option<(String, u32, u32)>,
+    pub preferred_sub_lang: Option<String>,
+    pub available_subtitles: Vec<AvailableSubtitleDto>,
 }
 
 impl Default for OverlayRuntimeState {
@@ -404,6 +537,8 @@ impl Default for OverlayRuntimeState {
             last_episode_streams: None,
             failed_stream_keys: Vec::new(),
             failed_stream_target: None,
+            preferred_sub_lang: None,
+            available_subtitles: Vec::new(),
         }
     }
 }
@@ -519,6 +654,13 @@ pub struct AppState {
     pub rpc_server: AsyncMutex<Option<RpcServerHandle>>,
     pub last_resume_saved_sec: Mutex<f64>,
     pub last_stremio_sync_at: Mutex<Option<Instant>>,
+    pub system_sub_lang: String,
+    pub subtitle_cache_dir: PathBuf,
+    pub addon_resolve_lock: AsyncMutex<()>,
+    pub episode_streams_cache: Mutex<EpisodeStreamsCache>,
+    pub next_episode_prefetched_key: Mutex<Option<String>>,
+    pub stremio_addons_disk_loaded: Mutex<Option<String>>,
+    pub stremio_swr_refresh_in_flight: AtomicBool,
 }
 
 impl AppState {
@@ -535,7 +677,10 @@ impl AppState {
         fallback_error: Option<String>,
     ) -> anyhow::Result<Self> {
         let http_client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(15))
+            .pool_max_idle_per_host(8)
+            .tcp_nodelay(true)
             .user_agent(format!("FloatPlay/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
         let (rpc_events_tx, _) = broadcast::channel(256);
@@ -581,6 +726,9 @@ impl AppState {
             }
         }
 
+        let system_sub_lang = detect_system_subtitle_lang();
+        let subtitle_cache_dir = app_data_dir.join("subtitle-cache");
+
         let overlay = OverlayRuntimeState {
             window_mode: saved_prefs.window_mode,
             opacity: saved_prefs.opacity,
@@ -591,6 +739,7 @@ impl AppState {
             last_non_fullscreen_bounds: saved_prefs.window_bounds,
             fallback_error,
             exclude_from_capture: profile_store.exclude_from_capture(),
+            preferred_sub_lang: saved_prefs.preferred_sub_lang.clone(),
             ..OverlayRuntimeState::default()
         };
         let (prefs_save_tx, _) = watch::channel(0u64);
@@ -632,6 +781,13 @@ impl AppState {
             rpc_server: AsyncMutex::new(None),
             last_resume_saved_sec: Mutex::new(0.0),
             last_stremio_sync_at: Mutex::new(None),
+            system_sub_lang,
+            subtitle_cache_dir,
+            addon_resolve_lock: AsyncMutex::new(()),
+            episode_streams_cache: Mutex::new(EpisodeStreamsCache::default()),
+            next_episode_prefetched_key: Mutex::new(None),
+            stremio_addons_disk_loaded: Mutex::new(None),
+            stremio_swr_refresh_in_flight: AtomicBool::new(false),
         })
     }
 
@@ -707,6 +863,7 @@ impl AppState {
                 hold_boost_multiplier: ov.hold_boost_multiplier,
                 skip_prefs,
                 buffer_preset: ov.buffer_preset,
+                preferred_sub_lang: ov.preferred_sub_lang.clone(),
             }
         } else {
             UserPreferences {
@@ -718,11 +875,25 @@ impl AppState {
 
     /// Builds the frontend [`UserPreferencesDto`] from current runtime state.
     pub fn user_preferences_dto(&self) -> UserPreferencesDto {
-        let (always_on_top, hold_boost_multiplier, buffer_preset) = self
+        let (always_on_top, hold_boost_multiplier, buffer_preset, preferred_sub_lang) = self
             .overlay
             .read()
-            .map(|ov| (ov.always_on_top, ov.hold_boost_multiplier, ov.buffer_preset))
-            .unwrap_or((true, DEFAULT_HOLD_BOOST_MULTIPLIER, BufferPreset::Balanced));
+            .map(|ov| {
+                (
+                    ov.always_on_top,
+                    ov.hold_boost_multiplier,
+                    ov.buffer_preset,
+                    ov.preferred_sub_lang
+                        .clone()
+                        .unwrap_or_else(|| "system".to_string()),
+                )
+            })
+            .unwrap_or((
+                true,
+                DEFAULT_HOLD_BOOST_MULTIPLIER,
+                BufferPreset::Balanced,
+                "system".to_string(),
+            ));
         let skip_prefs = self
             .skip_prefs
             .read()
@@ -733,6 +904,22 @@ impl AppState {
             hold_boost_multiplier,
             skip_prefs,
             buffer_preset,
+            preferred_sub_lang,
+            system_sub_lang: self.system_sub_lang.clone(),
+        }
+    }
+
+    /// Returns the effective subtitle language code (`"off"`, `"en"`, `"pt-br"`, etc.),
+    /// resolving `"system"` / `None` to [`Self::system_sub_lang`].
+    pub fn effective_sub_lang(&self) -> String {
+        let raw = self
+            .overlay
+            .read()
+            .ok()
+            .and_then(|ov| ov.preferred_sub_lang.clone());
+        match raw.as_deref().map(normalize_sub_lang_code) {
+            Some(ref norm) if !norm.is_empty() && norm != "system" => norm.clone(),
+            _ => self.system_sub_lang.clone(),
         }
     }
 

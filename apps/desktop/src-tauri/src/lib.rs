@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod player;
 pub mod state;
+pub mod stremio_desktop;
 pub mod web_player;
 
 use std::path::Path;
@@ -773,6 +774,13 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             commands::auto_blackbar_crop,
             commands::select_track,
             commands::add_subtitle,
+            commands::get_available_subtitles,
+            commands::load_available_subtitle,
+            commands::set_preferred_sub_lang,
+            commands::open_command_palette,
+            commands::get_stremio_desktop_integration,
+            commands::install_stremio_desktop_integration,
+            commands::uninstall_stremio_desktop_integration,
             commands::toggle_inspector,
             commands::get_bookmarks,
             commands::add_bookmark,
@@ -2638,6 +2646,7 @@ mod tests {
                     auto_skip_categories: vec![mpv_bridge::SkipSegmentCategory::Op],
                 },
                 buffer_preset: mpv_bridge::BufferPreset::LowInternet,
+                preferred_sub_lang: None,
             });
             store.save().unwrap();
         }
@@ -3512,5 +3521,626 @@ mod tests {
             state.overlay.read().unwrap().stremio_context.is_none(),
             "in-flight enrichment must not restore context after disconnect_stremio"
         );
+    }
+
+    #[test]
+    fn subtitle_bytes_decoding_handles_utf8_utf16_and_cp1252() {
+        use crate::player::decode_subtitle_bytes_to_utf8;
+
+        // UTF-8 BOM
+        let utf8_bom = [0xEF, 0xBB, 0xBF, b'W', b'E', b'B', b'V', b'T', b'T'];
+        assert_eq!(decode_subtitle_bytes_to_utf8(&utf8_bom), "WEBVTT");
+
+        // UTF-16 LE BOM ("Hi!")
+        let utf16_le = [0xFF, 0xFE, b'H', 0x00, b'i', 0x00, b'!', 0x00];
+        assert_eq!(decode_subtitle_bytes_to_utf8(&utf16_le), "Hi!");
+
+        // UTF-16 BE BOM ("Hi!")
+        let utf16_be = [0xFE, 0xFF, 0x00, b'H', 0x00, b'i', 0x00, b'!'];
+        assert_eq!(decode_subtitle_bytes_to_utf8(&utf16_be), "Hi!");
+
+        // CP1252 bytes: 0x80 (€), 0x92 (’), 0x97 (—), 0xE9 (é), 0xE7 (ç)
+        let cp1252 = [0x80, b' ', b'i', b't', 0x92, b's', 0x97, b'c', b'a', b'f', 0xE9, b' ', 0xE7];
+        assert_eq!(
+            decode_subtitle_bytes_to_utf8(&cp1252),
+            "€ it’s—café ç"
+        );
+    }
+
+    #[test]
+    fn convert_youtube_xml_to_vtt_parses_transcript_and_timedtext_srv3() {
+        use crate::player::convert_youtube_xml_to_vtt;
+
+        let transcript = r#"<?xml version="1.0" encoding="utf-8" ?>
+<transcript>
+  <text start="1.25" dur="2.5">Hello &amp; welcome&#39;s</text>
+  <text start="5.0">Second line</text>
+</transcript>"#;
+        let vtt1 = convert_youtube_xml_to_vtt(transcript).expect("transcript vtt");
+        assert!(vtt1.starts_with("WEBVTT\n\n"));
+        assert!(vtt1.contains("00:00:01.250 --> 00:00:03.750\nHello & welcome's"));
+        assert!(vtt1.contains("00:00:05.000 --> 00:00:08.000\nSecond line"));
+
+        let srv3 = r#"<?xml version="1.0" encoding="utf-8" ?>
+<timedtext format="3">
+  <body>
+    <p t="1230" d="3450"><s>First </s><s>word</s></p>
+    <p t="5000" d="1000"/>
+    <p t="6500">Next<br/>cue</p>
+  </body>
+</timedtext>"#;
+        let vtt2 = convert_youtube_xml_to_vtt(srv3).expect("srv3 vtt");
+        assert!(vtt2.contains("00:00:01.230 --> 00:00:04.680\nFirst word"));
+        assert!(vtt2.contains("00:00:06.500 --> 00:00:09.500\nNext\ncue"));
+        assert!(!vtt2.contains("00:00:05.000"));
+    }
+
+    #[tokio::test]
+    async fn download_and_prepare_subtitle_cleans_headers_transcodes_caches_and_prunes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_cnt = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap();
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let lower = req.to_ascii_lowercase();
+                    assert!(lower.contains("accept-encoding: identity"));
+                    assert!(!lower.contains("referer:"));
+                    assert!(!lower.contains("cookie:"));
+                    assert!(!lower.contains("visionos"));
+
+                    if path == "/sub.xml" {
+                        hits_cnt.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"<transcript><text start="0.5" dur="1.5">Cached line</text></transcript>"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        stream.write_all(resp.as_bytes()).await.unwrap();
+                    } else if path == "/cp1252.srt" {
+                        let mut body = b"1\r\n00:00:01,000 --> 00:00:02,000\r\nCaf".to_vec();
+                        body.push(0xE9);
+                        body.extend_from_slice(b" ");
+                        body.push(0x80);
+                        body.extend_from_slice(b"\r\n");
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        stream.write_all(hdr.as_bytes()).await.unwrap();
+                        stream.write_all(&body).await.unwrap();
+                    } else {
+                        let body = "<!DOCTYPE html><html><body>Cloudflare blocked</body></html>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        stream.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let state = unique_test_app_state(None, None);
+        // Pre-populate 101 dummy cache files so pruning to 100 is verified.
+        tokio::fs::create_dir_all(&state.subtitle_cache_dir)
+            .await
+            .unwrap();
+        for i in 0..101 {
+            let p = state.subtitle_cache_dir.join(format!("old_{i:03}.srt"));
+            tokio::fs::write(&p, b"old").await.unwrap();
+        }
+
+        let xml_url = format!("http://{addr}/sub.xml");
+        let cached_path = crate::player::download_and_prepare_subtitle(&state, &xml_url)
+            .await
+            .expect("xml subtitle download");
+        assert!(cached_path.ends_with(".vtt"));
+        let vtt_text = tokio::fs::read_to_string(&cached_path).await.unwrap();
+        assert!(vtt_text.starts_with("WEBVTT\n\n"));
+        assert!(vtt_text.contains("Cached line"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second call must hit disk cache without hitting HTTP server again.
+        let cached_path2 = crate::player::download_and_prepare_subtitle(&state, &xml_url)
+            .await
+            .expect("cached hit");
+        assert_eq!(cached_path2, cached_path);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // CP1252 download transcodes cleanly to UTF-8.
+        let cp_url = format!("http://{addr}/cp1252.srt");
+        let cp_path = crate::player::download_and_prepare_subtitle(&state, &cp_url)
+            .await
+            .expect("cp1252 download");
+        let cp_text = tokio::fs::read_to_string(&cp_path).await.unwrap();
+        assert!(cp_text.contains("Café €"));
+
+        // HTML page must be rejected.
+        let html_url = format!("http://{addr}/error.html");
+        assert!(crate::player::download_and_prepare_subtitle(&state, &html_url)
+            .await
+            .is_err());
+
+        // Cache directory must be pruned to at most 100 files.
+        let mut count = 0usize;
+        let mut rd = tokio::fs::read_dir(&state.subtitle_cache_dir).await.unwrap();
+        while let Some(ent) = rd.next_entry().await.unwrap() {
+            if ent.metadata().await.unwrap().is_file() {
+                count += 1;
+            }
+        }
+        assert!(count <= crate::state::SUBTITLE_CACHE_MAX_FILES);
+    }
+
+    #[tokio::test]
+    async fn open_media_clears_engine_subtitles_populates_catalog_and_auto_loads_single_best() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let body = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nOlá\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/vtt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let mock = Arc::new(MockMpvEngine::new());
+        let engine: Arc<dyn MediaEngine> = Arc::clone(&mock) as Arc<dyn MediaEngine>;
+        let state = unique_test_app_state_with_engine(engine, None, None);
+
+        // Set preferred subtitle language to Portuguese (Brazil).
+        crate::player::set_preferred_sub_lang_internal(None, &state, "pt-br")
+            .await
+            .expect("set preferred sub lang");
+        assert_eq!(state.user_preferences_dto().preferred_sub_lang, "pt-br");
+
+        let subs = vec![
+            mpv_bridge::SubtitleInput {
+                url: format!("http://{addr}/en.vtt"),
+                lang: "en".to_string(),
+                label: "English".to_string(),
+                is_default: None,
+                source: Some(mpv_bridge::SubtitleSource::Ytdlp),
+            },
+            mpv_bridge::SubtitleInput {
+                url: format!("http://{addr}/pt-auto.vtt"),
+                lang: "pt-BR".to_string(),
+                label: "Portuguese (Brazil) (Auto)".to_string(),
+                is_default: None,
+                source: Some(mpv_bridge::SubtitleSource::Ytdlp),
+            },
+            mpv_bridge::SubtitleInput {
+                url: format!("http://{addr}/pt-manual.vtt"),
+                lang: "pt-br".to_string(),
+                label: "Portuguese (Brazil)".to_string(),
+                is_default: None,
+                source: Some(mpv_bridge::SubtitleSource::Ytdlp),
+            },
+        ];
+
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://cdn.example.com/yt.mp4".to_string(),
+                subtitles: Some(subs),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("open media");
+
+        // Verify engine load_media received subtitles = None (no 100+ sub-add flood).
+        let load_cmd = mock
+            .command_history()
+            .into_iter()
+            .find_map(|c| match c {
+                mpv_bridge::MockCommand::LoadMedia(p) => Some(p),
+                _ => None,
+            })
+            .expect("LoadMedia recorded");
+        assert!(load_cmd.subtitles.is_none());
+
+        // Catalog must retain all 3 tracks.
+        assert_eq!(state.overlay.read().unwrap().available_subtitles.len(), 3);
+
+        // Background enrichment auto-loads ONLY the manual pt-br track.
+        for _ in 0..100 {
+            if mock
+                .command_history()
+                .iter()
+                .any(|c| matches!(c, mpv_bridge::MockCommand::AddSubtitle(_)))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        let added: Vec<_> = mock
+            .command_history()
+            .into_iter()
+            .filter_map(|c| match c {
+                mpv_bridge::MockCommand::AddSubtitle(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].label, "Portuguese (Brazil)");
+        assert!(added[0].url.ends_with(".vtt"));
+    }
+
+    #[tokio::test]
+    async fn addon_coalescing_disk_cache_ttl_cache_and_locked_addon_first_work() {
+        use media_intel::StremioPlayerPreference;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let collection_hits = Arc::new(AtomicUsize::new(0));
+        let addon_a_hits = Arc::new(AtomicUsize::new(0));
+        let addon_b_hits = Arc::new(AtomicUsize::new(0));
+
+        let ch = Arc::clone(&collection_hits);
+        let ah = Arc::clone(&addon_a_hits);
+        let bh = Arc::clone(&addon_b_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_a = format!("http://{addr}/addon-a");
+        let base_b = format!("http://{addr}/addon-b");
+        let base_a_srv = base_a.clone();
+        let base_b_srv = base_b.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ch = Arc::clone(&ch);
+                let ah = Arc::clone(&ah);
+                let bh = Arc::clone(&bh);
+                let ba = base_a_srv.clone();
+                let bb = base_b_srv.clone();
+                tokio::spawn(async move {
+                    let req = read_mock_http_request(&mut stream).await;
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path.contains("addonCollectionGet") {
+                        ch.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        format!(
+                            r#"{{"result":{{"addons":[{{"transportUrl":"{ba}/manifest.json","manifest":{{"id":"addon.a","name":"AddonA","resources":["stream"],"types":["series"]}}}},{{"transportUrl":"{bb}/manifest.json","manifest":{{"id":"addon.b","name":"AddonB","resources":["stream"],"types":["series"]}}}}]}}}}"#
+                        )
+                    } else if path.starts_with("/addon-a/stream/series/tt0903747:1:2.json") {
+                        ah.fetch_add(1, Ordering::SeqCst);
+                        r#"{"streams":[{"name":"AddonA 1080p","title":"Show.S01E02.1080p","url":"https://a.example/ep2.mp4","behaviorHints":{"bingeGroup":"a-1080p"}}]}"#.to_string()
+                    } else if path.starts_with("/addon-b/stream/series/tt0903747:1:2.json") {
+                        bh.fetch_add(1, Ordering::SeqCst);
+                        r#"{"streams":[{"name":"AddonB 1080p","title":"Show.S01E02.1080p","url":"https://b.example/ep2.mp4","behaviorHints":{"bingeGroup":"b-1080p"}}]}"#.to_string()
+                    } else {
+                        r#"{"streams":[]}"#.to_string()
+                    };
+                    write_mock_http_json(&mut stream, &body).await;
+                });
+            }
+        });
+
+        let stremio_base = format!("http://{addr}");
+        let state = unique_test_app_state(Some(&stremio_base), None);
+        {
+            let mut store = state.profile_store.lock().await;
+            store.set_stremio_session(media_intel::StremioSession {
+                auth_key: "key-1".to_string(),
+                email: "u@example.com".to_string(),
+                user_id: None,
+                sync_progress_enabled: true,
+            });
+        }
+
+        // 1. Concurrent resolve_user_addons calls coalesce to 1 addonCollectionGet request.
+        let (r1, r2, r3) = tokio::join!(
+            crate::player::resolve_user_addons(None, &state, false),
+            crate::player::resolve_user_addons(None, &state, false),
+            crate::player::resolve_user_addons(None, &state, false),
+        );
+        assert_eq!(r1.unwrap().len(), 2);
+        assert_eq!(r2.unwrap().len(), 2);
+        assert_eq!(r3.unwrap().len(), 2);
+        assert_eq!(collection_hits.load(Ordering::SeqCst), 1);
+
+        // Disk cache exists and hydrates a fresh AppState without hitting network.
+        let disk_loaded = media_intel::load_stremio_addons_cache_async(&state.app_data_dir)
+            .await
+            .unwrap()
+            .expect("disk cache written");
+        assert_eq!(disk_loaded.account_addons.len(), 2);
+
+        // 2. Locked-addon-first in play_next_stremio_episode_internal only queries AddonA!
+        {
+            let pref = StremioPlayerPreference {
+                addon_id: base_a.clone(),
+                addon_name: "AddonA".to_string(),
+                binge_group: Some("a-1080p".to_string()),
+                stream_name: Some("AddonA 1080p".to_string()),
+                player_signature: None,
+                resolution: Some("1080p".to_string()),
+                release_group: None,
+                prefer_direct_http: true,
+            };
+            let mut ov = state.overlay.write().unwrap();
+            ov.active_player = Some(pref.clone());
+            ov.stremio_context = Some(crate::state::StremioSeriesContextDto {
+                imdb_id: "tt0903747".to_string(),
+                series_title: "Breaking Bad".to_string(),
+                active_info_hash: None,
+                active_file_index: None,
+                active_season: Some(1),
+                active_episode: Some(1),
+                seasons: vec![1],
+                addon_streams_available: true,
+                active_binge_group: Some("a-1080p".to_string()),
+                active_player: Some(pref),
+                episodes: vec![
+                    crate::state::StremioEpisodeItemDto {
+                        id: "tt0903747:1:1".to_string(),
+                        season: 1,
+                        episode: 1,
+                        title: "Ep 1".to_string(),
+                        thumbnail: None,
+                        released: None,
+                        local_file_index: None,
+                        is_current: true,
+                        watched: false,
+                    },
+                    crate::state::StremioEpisodeItemDto {
+                        id: "tt0903747:1:2".to_string(),
+                        season: 1,
+                        episode: 2,
+                        title: "Ep 2".to_string(),
+                        thumbnail: None,
+                        released: None,
+                        local_file_index: None,
+                        is_current: false,
+                        watched: false,
+                    },
+                ],
+            });
+        }
+
+        let next_res = crate::player::play_next_stremio_episode_internal(None, &state)
+            .await
+            .expect("next episode");
+        assert!(next_res.switched);
+        assert_eq!(addon_a_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(addon_b_hits.load(Ordering::SeqCst), 0);
+
+        // 3. TTL episode_streams_cache hits on repeat call and skips on force_refresh=true.
+        let s1 = crate::player::fetch_episode_streams_with_options(
+            None, &state, "tt0903747", 1, 2, None, false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s1.streams.len(), 2);
+        assert_eq!(addon_a_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(addon_b_hits.load(Ordering::SeqCst), 1);
+
+        let s2 = crate::player::fetch_episode_streams_with_options(
+            None, &state, "tt0903747", 1, 2, None, false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s2.streams.len(), 2);
+        assert_eq!(addon_a_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(addon_b_hits.load(Ordering::SeqCst), 1);
+
+        let _ = crate::player::fetch_episode_streams_with_options(
+            None, &state, "tt0903747", 1, 2, None, true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(addon_a_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(addon_b_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn search_opensubtitles_falls_back_to_stremio_context_and_queries_user_addons() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_srv = base_url.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let base_srv = base_srv.clone();
+                tokio::spawn(async move {
+                    let req = read_mock_http_request(&mut stream).await;
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path.contains("addonCollectionGet") {
+                        format!(
+                            r#"{{"result":{{"addons":[{{"transportUrl":"{base_srv}/subaddon/manifest.json","manifest":{{"id":"sub.addon","name":"CustomSubs","resources":["subtitles"],"types":["series"]}}}}]}}}}"#
+                        )
+                    } else if path.contains("/subaddon/subtitles/series/tt0903747%3A2%3A5") {
+                        r#"{"subtitles":[{"id":42,"url":"https://subs.example/ptbr.srt","lang":"pt-BR","title":"PT-BR Release"}]}"#.to_string()
+                    } else if path.contains("/subtitles/series/tt0903747%3A2%3A5") {
+                        r#"{"subtitles":[{"id":"osv3-1","url":"https://subs.example/en.srt","lang":"eng"}]}"#.to_string()
+                    } else {
+                        r#"{"data":[]}"#.to_string()
+                    };
+                    write_mock_http_json(&mut stream, &body).await;
+                });
+            }
+        });
+
+        let state = unique_test_app_state(Some(&base_url), None);
+        // Set stremio_subs and opensubs_rest to point to the local mock server.
+        let mut state_mut = Arc::try_unwrap(state).ok().unwrap();
+        state_mut.stremio_subs = media_intel::StremioOpenSubtitlesClient::with_base_url_and_client(
+            &base_url,
+            state_mut.http_client.clone(),
+        );
+        state_mut.opensubs_rest = media_intel::OpenSubtitlesRestClient::with_client(
+            state_mut.http_client.clone(),
+            media_intel::OpenSubtitlesRestConfig::default().with_base_url(&base_url),
+        );
+        let state = Arc::new(state_mut);
+
+        {
+            let mut store = state.profile_store.lock().await;
+            store.set_stremio_session(media_intel::StremioSession {
+                auth_key: "sub-key".to_string(),
+                email: "sub@example.com".to_string(),
+                user_id: None,
+                sync_progress_enabled: true,
+            });
+        }
+        // Populate only ov.stremio_context (media itself has opaque URL & no imdb_id).
+        {
+            let mut ov = state.overlay.write().unwrap();
+            ov.stremio_context = Some(crate::state::StremioSeriesContextDto {
+                imdb_id: "tt0903747".to_string(),
+                series_title: "Breaking Bad".to_string(),
+                active_info_hash: None,
+                active_file_index: None,
+                active_season: Some(2),
+                active_episode: Some(5),
+                seasons: vec![2],
+                addon_streams_available: true,
+                active_binge_group: None,
+                active_player: None,
+                episodes: Vec::new(),
+            });
+        }
+
+        let results = crate::commands::search_opensubtitles_internal(
+            &state,
+            None,
+            Some("pt-br".to_string()),
+            None,
+        )
+        .await
+        .expect("search_opensubtitles_internal");
+        assert!(results.len() >= 2);
+        assert_eq!(results[0].lang, "pt-br");
+        assert_eq!(results[0].url, "https://subs.example/ptbr.srt");
+    }
+
+    #[test]
+    fn ipc_dtos_serialize_with_exact_camel_case_contract() {
+        let prefs_json = serde_json::to_value(crate::state::UserPreferencesDto {
+            always_on_top: true,
+            hold_boost_multiplier: 2.0,
+            skip_prefs: crate::state::SkipPreferences::default(),
+            buffer_preset: mpv_bridge::BufferPreset::Balanced,
+            preferred_sub_lang: "system".to_string(),
+            system_sub_lang: "en".to_string(),
+        })
+        .unwrap();
+        assert_eq!(prefs_json["preferredSubLang"], "system");
+        assert_eq!(prefs_json["systemSubLang"], "en");
+
+        let sub_json = serde_json::to_value(crate::state::AvailableSubtitleDto {
+            id: "yt:en:1".to_string(),
+            url: "https://example.com/cap.vtt".to_string(),
+            lang: "en".to_string(),
+            label: "English (Auto)".to_string(),
+            source: mpv_bridge::SubtitleSource::Ytdlp,
+            is_auto: true,
+            addon_name: Some("OpenSubtitles".to_string()),
+            encoding: Some("UTF-8".to_string()),
+            loaded_track_id: Some(4),
+        })
+        .unwrap();
+        assert_eq!(sub_json["isAuto"], true);
+        assert_eq!(sub_json["addonName"], "OpenSubtitles");
+        assert_eq!(sub_json["loadedTrackId"], 4);
+
+        let partial_json = serde_json::to_value(crate::state::StremioEpisodeStreamsPartialDto {
+            imdb_id: "tt0903747".to_string(),
+            season: 1,
+            episode: 2,
+            streams: Vec::new(),
+            queried_addons: 1,
+            total_addons: 3,
+            done: false,
+            errors: vec!["slow".to_string()],
+        })
+        .unwrap();
+        assert_eq!(partial_json["imdbId"], "tt0903747");
+        assert_eq!(partial_json["queriedAddons"], 1);
+        assert_eq!(partial_json["totalAddons"], 3);
+        assert_eq!(partial_json["done"], false);
+
+        let status_json = serde_json::to_value(crate::state::StremioDesktopIntegrationStatus {
+            stremio_installed: true,
+            server_js_paths: vec!["/tmp/server.js".to_string()],
+            installed: true,
+            m3u_associated: true,
+            needs_stremio_restart: false,
+            message: Some("Ready".to_string()),
+        })
+        .unwrap();
+        assert_eq!(status_json["stremioInstalled"], true);
+        assert_eq!(status_json["serverJsPaths"][0], "/tmp/server.js");
+        assert_eq!(status_json["m3uAssociated"], true);
+        assert_eq!(status_json["needsStremioRestart"], false);
+
+        let playback_json = serde_json::to_value(mpv_bridge::PlaybackState {
+            buffering: true,
+            buffering_reason: Some("Seeking…".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(playback_json["bufferingReason"], "Seeking…");
     }
 }

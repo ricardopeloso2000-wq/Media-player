@@ -1,0 +1,997 @@
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+pub const FLOATPLAY_EXTERNAL_PLAYER_START: &str = "/* FLOATPLAY_EXTERNAL_PLAYER_START */";
+pub const FLOATPLAY_EXTERNAL_PLAYER_END: &str = "/* FLOATPLAY_EXTERNAL_PLAYER_END */";
+
+static SERVER_JS_MODIFIED_THIS_SESSION: AtomicBool = AtomicBool::new(false);
+
+/// Status of FloatPlay's Stremio Desktop right-click external-player integration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StremioDesktopIntegrationStatus {
+    pub stremio_installed: bool,
+    pub server_js_paths: Vec<String>,
+    pub installed: bool,
+    pub m3u_associated: bool,
+    pub needs_stremio_restart: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Builds candidate `server.js` paths from explicit environment directory inputs (pure, testable).
+pub fn candidate_server_js_paths_from_env(
+    local_app_data: Option<&Path>,
+    app_data: Option<&Path>,
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+    home: Option<&Path>,
+    os: &str,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    match os {
+        "windows" => {
+            if let Some(lad) = local_app_data {
+                out.push(lad.join("Programs").join("LNV").join("Stremio-4").join("server.js"));
+                out.push(lad.join("Programs").join("Stremio").join("server.js"));
+                out.push(lad.join("Programs").join("stremio-service").join("server.js"));
+                out.push(lad.join("Programs").join("Stremio Service").join("server.js"));
+                out.push(lad.join("Programs").join("StremioService").join("server.js"));
+                out.push(lad.join("Stremio").join("server.js"));
+                out.push(lad.join("stremio-service").join("server.js"));
+            }
+            if let Some(ad) = app_data {
+                out.push(ad.join("stremio").join("stremio-server").join("server.js"));
+                out.push(ad.join("stremio-server").join("server.js"));
+            }
+            if let Some(pf) = program_files {
+                out.push(pf.join("LNV").join("Stremio-4").join("server.js"));
+                out.push(pf.join("Stremio").join("server.js"));
+                out.push(pf.join("Stremio Service").join("server.js"));
+            }
+            if let Some(pf86) = program_files_x86 {
+                out.push(pf86.join("LNV").join("Stremio-4").join("server.js"));
+                out.push(pf86.join("Stremio").join("server.js"));
+            }
+        }
+        "macos" => {
+            out.push(PathBuf::from("/Applications/Stremio.app/Contents/MacOS/server.js"));
+            out.push(PathBuf::from("/Applications/Stremio.app/Contents/Resources/server.js"));
+            out.push(PathBuf::from("/Applications/StremioService.app/Contents/MacOS/server.js"));
+            out.push(PathBuf::from("/Applications/StremioService.app/Contents/Resources/server.js"));
+            if let Some(h) = home {
+                out.push(h.join("Applications/Stremio.app/Contents/MacOS/server.js"));
+                out.push(h.join("Applications/Stremio.app/Contents/Resources/server.js"));
+                out.push(h.join("Library/Application Support/stremio-server/server.js"));
+            }
+        }
+        _ => {
+            out.push(PathBuf::from("/opt/stremio/server.js"));
+            out.push(PathBuf::from("/usr/lib/stremio/server.js"));
+            out.push(PathBuf::from("/usr/share/stremio/server.js"));
+            out.push(PathBuf::from("/app/extra/stremio/server.js"));
+            if let Some(h) = home {
+                out.push(h.join(".local/share/stremio/server.js"));
+                out.push(h.join(".local/share/stremio-server/server.js"));
+                out.push(h.join(".var/app/com.stremio.Stremio/data/stremio/server.js"));
+            }
+        }
+    }
+    out
+}
+
+/// Builds candidate Stremio Desktop install directories from explicit env paths (pure, testable).
+pub fn candidate_stremio_install_dirs_from_env(
+    local_app_data: Option<&Path>,
+    app_data: Option<&Path>,
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+    home: Option<&Path>,
+    os: &str,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    match os {
+        "windows" => {
+            if let Some(lad) = local_app_data {
+                out.push(lad.join("Programs").join("LNV").join("Stremio-4"));
+                out.push(lad.join("Programs").join("Stremio"));
+                out.push(lad.join("Programs").join("stremio-service"));
+                out.push(lad.join("Programs").join("Stremio Service"));
+                out.push(lad.join("Stremio"));
+            }
+            if let Some(ad) = app_data {
+                out.push(ad.join("stremio"));
+            }
+            if let Some(pf) = program_files {
+                out.push(pf.join("LNV").join("Stremio-4"));
+                out.push(pf.join("Stremio"));
+            }
+            if let Some(pf86) = program_files_x86 {
+                out.push(pf86.join("LNV").join("Stremio-4"));
+                out.push(pf86.join("Stremio"));
+            }
+        }
+        "macos" => {
+            out.push(PathBuf::from("/Applications/Stremio.app"));
+            out.push(PathBuf::from("/Applications/StremioService.app"));
+            if let Some(h) = home {
+                out.push(h.join("Applications/Stremio.app"));
+            }
+        }
+        _ => {
+            out.push(PathBuf::from("/opt/stremio"));
+            out.push(PathBuf::from("/usr/lib/stremio"));
+            if let Some(h) = home {
+                out.push(h.join(".local/share/stremio"));
+                out.push(h.join(".var/app/com.stremio.Stremio"));
+            }
+        }
+    }
+    out
+}
+
+/// Filters candidate paths to existing `server.js` files and deduplicates them.
+pub fn discover_stremio_server_js_paths_in(candidates: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
+    for cand in candidates {
+        if !cand.is_file() {
+            continue;
+        }
+        let canonical = std::fs::canonicalize(cand).unwrap_or_else(|_| cand.clone());
+        let key = if cfg!(target_os = "windows") {
+            canonical
+                .to_string_lossy()
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&canonical.to_string_lossy())
+                .replace('/', "\\")
+                .to_ascii_lowercase()
+        } else {
+            canonical.to_string_lossy().to_string()
+        };
+        if seen.insert(key) {
+            found.push(cand.clone());
+        }
+    }
+    found
+}
+
+fn env_path(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn current_os_tag() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+pub fn discover_stremio_server_js_paths() -> Vec<PathBuf> {
+    let lad = env_path("LOCALAPPDATA");
+    let ad = env_path("APPDATA");
+    let pf = env_path("ProgramFiles");
+    let pf86 = env_path("ProgramFiles(x86)");
+    let home = env_path("HOME").or_else(|| env_path("USERPROFILE"));
+    let candidates = candidate_server_js_paths_from_env(
+        lad.as_deref(),
+        ad.as_deref(),
+        pf.as_deref(),
+        pf86.as_deref(),
+        home.as_deref(),
+        current_os_tag(),
+    );
+    discover_stremio_server_js_paths_in(&candidates)
+}
+
+fn detect_stremio_installed(server_js_paths: &[PathBuf]) -> bool {
+    if !server_js_paths.is_empty() {
+        return true;
+    }
+    let lad = env_path("LOCALAPPDATA");
+    let ad = env_path("APPDATA");
+    let pf = env_path("ProgramFiles");
+    let pf86 = env_path("ProgramFiles(x86)");
+    let home = env_path("HOME").or_else(|| env_path("USERPROFILE"));
+    let dirs = candidate_stremio_install_dirs_from_env(
+        lad.as_deref(),
+        ad.as_deref(),
+        pf.as_deref(),
+        pf86.as_deref(),
+        home.as_deref(),
+        current_os_tag(),
+    );
+    dirs.into_iter().any(|d| d.exists())
+}
+
+/// Finds the byte offset of the `vlc` key in Stremio's external-players dictionary.
+/// Supports unquoted `vlc:`, double-quoted `"vlc":`, single-quoted `'vlc':`, and
+/// both formatted and minified JS.
+pub fn find_vlc_entry_insertion_index(content: &str) -> Option<usize> {
+    let bytes = content.as_bytes();
+    let mut best: Option<(i32, usize)> = None;
+    let mut i = 0usize;
+
+    while i + 4 < bytes.len() {
+        // Match either `vlc` or `"vlc"` or `'vlc'`
+        let (key_start, key_end) = if bytes[i..].starts_with(b"\"vlc\"") {
+            (i, i + 5)
+        } else if bytes[i..].starts_with(b"'vlc'") {
+            (i, i + 5)
+        } else if bytes[i..].starts_with(b"vlc") {
+            let before_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'$');
+            let after_ident = bytes
+                .get(i + 3)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$');
+            if before_ident || after_ident {
+                i += 1;
+                continue;
+            }
+            (i, i + 3)
+        } else {
+            i += 1;
+            continue;
+        };
+
+        // Must be preceded by `{` or `,` (or end of a block comment `*/`) ignoring ASCII whitespace.
+        let mut back = key_start;
+        while back > 0 && bytes[back - 1].is_ascii_whitespace() {
+            back -= 1;
+        }
+        let valid_prefix = back > 0
+            && (bytes[back - 1] == b'{'
+                || bytes[back - 1] == b','
+                || (back >= 2 && bytes[back - 2] == b'*' && bytes[back - 1] == b'/'));
+
+        if !valid_prefix {
+            i = key_end;
+            continue;
+        }
+
+        // Must be followed by optional whitespace, `:`, optional whitespace, `{`.
+        let mut fwd = key_end;
+        while fwd < bytes.len() && bytes[fwd].is_ascii_whitespace() {
+            fwd += 1;
+        }
+        if bytes.get(fwd) != Some(&b':') {
+            i = key_end;
+            continue;
+        }
+        fwd += 1;
+        while fwd < bytes.len() && bytes[fwd].is_ascii_whitespace() {
+            fwd += 1;
+        }
+        if bytes.get(fwd) != Some(&b'{') {
+            i = key_end;
+            continue;
+        }
+
+        let lookahead_end = (fwd + 1200).min(content.len());
+        let snippet = &content[fwd..lookahead_end];
+        let mut score = 0i32;
+        if snippet.contains("subArg") {
+            score += 4;
+        }
+        if snippet.contains("timeArg") {
+            score += 4;
+        }
+        if snippet.contains("args") {
+            score += 2;
+        }
+        if snippet.contains("win32") || snippet.contains("darwin") || snippet.contains("linux") {
+            score += 2;
+        }
+        if snippet.contains("title") {
+            score += 1;
+        }
+        if snippet.contains("VLC") || snippet.contains("--no-video-title-show") {
+            score += 2;
+        }
+
+        match best {
+            Some((best_score, _)) if score <= best_score => {}
+            _ => best = Some((score, key_start)),
+        }
+
+        i = key_end;
+    }
+
+    best.map(|(_, idx)| idx)
+}
+
+fn build_floatplay_external_player_snippet(exe_path: &Path, indent: Option<&str>) -> Result<String, String> {
+    let exe_str = exe_path.to_string_lossy();
+    let exe_json = serde_json::to_string(exe_str.as_ref())
+        .map_err(|e| format!("failed to serialize executable path: {e}"))?;
+
+    if let Some(ind) = indent {
+        let inner = format!("{ind}    ");
+        Ok(format!(
+            "{FLOATPLAY_EXTERNAL_PLAYER_START}floatplay: {{\n\
+{inner}title: \"FloatPlay\",\n\
+{inner}args: [\"--stremio-desktop\"],\n\
+{inner}subArg: \"--sub-file=\",\n\
+{inner}timeArg: \"--start-time=\",\n\
+{inner}playArg: \"\",\n\
+{inner}darwin: {{ path: [{exe_json}] }},\n\
+{inner}linux: {{ path: [{exe_json}] }},\n\
+{inner}win32: {{ path: [{exe_json}] }}\n\
+{ind}}},\n\
+{ind}{FLOATPLAY_EXTERNAL_PLAYER_END}"
+        ))
+    } else {
+        Ok(format!(
+            "{FLOATPLAY_EXTERNAL_PLAYER_START}floatplay:{{title:\"FloatPlay\",args:[\"--stremio-desktop\"],subArg:\"--sub-file=\",timeArg:\"--start-time=\",playArg:\"\",darwin:{{path:[{exe_json}]}},linux:{{path:[{exe_json}]}},win32:{{path:[{exe_json}]}}}},{FLOATPLAY_EXTERNAL_PLAYER_END}"
+        ))
+    }
+}
+
+fn line_indent_at(content: &str, idx: usize) -> Option<&str> {
+    let prefix = &content[..idx];
+    let line_start = prefix.rfind('\n').map(|pos| pos + 1)?;
+    let between = &content[line_start..idx];
+    if between.bytes().all(|b| b == b' ' || b == b'\t') {
+        Some(between)
+    } else {
+        None
+    }
+}
+
+/// Inserts FloatPlay into Stremio's external-players dictionary right before `vlc:`.
+/// Re-patching strips any prior delimited FloatPlay block first.
+pub fn patch_stremio_server_js(content: &str, exe_path: &Path) -> Result<String, String> {
+    let clean = unpatch_stremio_server_js(content);
+    let insert_idx = find_vlc_entry_insertion_index(&clean)
+        .ok_or_else(|| "Could not find external players (`vlc:`) definition in server.js".to_string())?;
+    let indent = line_indent_at(&clean, insert_idx);
+    let snippet = build_floatplay_external_player_snippet(exe_path, indent)?;
+
+    let mut out = String::with_capacity(clean.len() + snippet.len());
+    out.push_str(&clean[..insert_idx]);
+    out.push_str(&snippet);
+    out.push_str(&clean[insert_idx..]);
+    Ok(out)
+}
+
+/// Removes any FloatPlay delimited external-player block from `server.js`.
+pub fn unpatch_stremio_server_js(content: &str) -> String {
+    let mut current = content.to_string();
+    loop {
+        let Some(start) = current.find(FLOATPLAY_EXTERNAL_PLAYER_START) else {
+            break;
+        };
+        let search_from = start + FLOATPLAY_EXTERNAL_PLAYER_START.len();
+        let Some(rel_end) = current[search_from..].find(FLOATPLAY_EXTERNAL_PLAYER_END) else {
+            break;
+        };
+        let end = search_from + rel_end + FLOATPLAY_EXTERNAL_PLAYER_END.len();
+        current.replace_range(start..end, "");
+    }
+    current
+}
+
+/// Returns `true` when `content` contains the FloatPlay external-player block matching `exe_path`.
+pub fn is_stremio_server_js_patched(content: &str, exe_path: &Path) -> bool {
+    let Some(start) = content.find(FLOATPLAY_EXTERNAL_PLAYER_START) else {
+        return false;
+    };
+    let search_from = start + FLOATPLAY_EXTERNAL_PLAYER_START.len();
+    let Some(rel_end) = content[search_from..].find(FLOATPLAY_EXTERNAL_PLAYER_END) else {
+        return false;
+    };
+    let block = &content[search_from..search_from + rel_end];
+    if !block.contains("floatplay") || !block.contains("FloatPlay") {
+        return false;
+    }
+    let Ok(exe_json) = serde_json::to_string(exe_path.to_string_lossy().as_ref()) else {
+        return false;
+    };
+    if cfg!(target_os = "windows") {
+        block
+            .to_ascii_lowercase()
+            .contains(&exe_json.to_ascii_lowercase())
+    } else {
+        block.contains(&exe_json)
+    }
+}
+
+fn backup_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".floatplay.bak");
+    PathBuf::from(os)
+}
+
+fn write_file_atomic(target: &Path, content: &str) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("server.js");
+    let unique = format!(
+        "{file_name}.floatplay.tmp.{}",
+        std::process::id()
+    );
+    let tmp_path = parent.join(unique);
+
+    {
+        let mut file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("failed to create temp file {}: {e}", tmp_path.display()))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("failed to write temp file {}: {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("failed to sync temp file {}: {e}", tmp_path.display()))?;
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to replace {}: {err}", target.display()));
+    }
+    Ok(())
+}
+
+/// Applies the FloatPlay patch to a `server.js` file on disk, creating `.floatplay.bak` first.
+/// Returns `Ok(true)` if the file was updated or `Ok(false)` if already up-to-date.
+pub fn patch_server_js_file(path: &Path, exe_path: &Path) -> Result<bool, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if is_stremio_server_js_patched(&content, exe_path) {
+        return Ok(false);
+    }
+
+    let bak_path = backup_path_for(path);
+    if !bak_path.exists() {
+        let clean_backup = unpatch_stremio_server_js(&content);
+        write_file_atomic(&bak_path, &clean_backup)?;
+    }
+
+    let patched = patch_stremio_server_js(&content, exe_path)?;
+    write_file_atomic(path, &patched)?;
+    Ok(true)
+}
+
+/// Removes the FloatPlay patch from a `server.js` file on disk.
+/// Returns `Ok(true)` if the file was modified.
+pub fn unpatch_server_js_file(path: &Path) -> Result<bool, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if !content.contains(FLOATPLAY_EXTERNAL_PLAYER_START) {
+        return Ok(false);
+    }
+    let clean = unpatch_stremio_server_js(&content);
+    write_file_atomic(path, &clean)?;
+    Ok(true)
+}
+
+#[cfg(target_os = "windows")]
+mod win_m3u_registry {
+    use std::path::Path;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW,
+        RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE,
+        REG_NONE, REG_SZ, RRF_RT_ANY, RRF_RT_REG_SZ,
+    };
+
+    const PROG_ID: &str = "FloatPlay.M3U";
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_reg_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
+        let subkey_w = to_wide_null(subkey);
+        let value_w = value_name.map(to_wide_null);
+        let mut buf = [0u16; 1024];
+        let mut byte_len = (buf.len() * std::mem::size_of::<u16>()) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                value_w
+                    .as_ref()
+                    .map(|v| PCWSTR(v.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut byte_len),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let wchar_len = (byte_len as usize) / std::mem::size_of::<u16>();
+        let slice = &buf[..wchar_len.min(buf.len())];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        Some(String::from_utf16_lossy(&slice[..end]))
+    }
+
+    fn reg_value_exists(subkey: &str, value_name: &str) -> bool {
+        let subkey_w = to_wide_null(subkey);
+        let value_w = to_wide_null(value_name);
+        let mut byte_len = 0u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                PCWSTR(value_w.as_ptr()),
+                RRF_RT_ANY,
+                None,
+                None,
+                Some(&mut byte_len),
+            )
+        };
+        status == ERROR_SUCCESS
+    }
+
+    fn write_reg_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(), String> {
+        let subkey_w = to_wide_null(subkey);
+        let value_w = value_name.map(to_wide_null);
+        let data_w = to_wide_null(data);
+        let byte_slice: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                data_w.as_ptr().cast::<u8>(),
+                data_w.len() * std::mem::size_of::<u16>(),
+            )
+        };
+
+        let mut hkey = HKEY::default();
+        let status = unsafe {
+            RegCreateKeyW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                &mut hkey,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!("RegCreateKeyW({subkey}) failed: {:?}", status));
+        }
+
+        let set_status = unsafe {
+            RegSetValueExW(
+                hkey,
+                value_w
+                    .as_ref()
+                    .map(|v| PCWSTR(v.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
+                0,
+                REG_SZ,
+                Some(byte_slice),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        if set_status != ERROR_SUCCESS {
+            return Err(format!("RegSetValueExW({subkey}) failed: {:?}", set_status));
+        }
+        Ok(())
+    }
+
+    fn write_reg_none(subkey: &str, value_name: &str) -> Result<(), String> {
+        let subkey_w = to_wide_null(subkey);
+        let value_w = to_wide_null(value_name);
+        let mut hkey = HKEY::default();
+        let status = unsafe {
+            RegCreateKeyW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                &mut hkey,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!("RegCreateKeyW({subkey}) failed: {:?}", status));
+        }
+        let set_status = unsafe {
+            RegSetValueExW(hkey, PCWSTR(value_w.as_ptr()), 0, REG_NONE, Some(&[]))
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        if set_status != ERROR_SUCCESS {
+            return Err(format!("RegSetValueExW({subkey}) failed: {:?}", set_status));
+        }
+        Ok(())
+    }
+
+    fn delete_reg_value(subkey: &str, value_name: Option<&str>) {
+        let subkey_w = to_wide_null(subkey);
+        let value_w = value_name.map(to_wide_null);
+        let mut hkey = HKEY::default();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                0,
+                KEY_READ | KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            unsafe {
+                let _ = RegDeleteValueW(
+                    hkey,
+                    value_w
+                        .as_ref()
+                        .map(|v| PCWSTR(v.as_ptr()))
+                        .unwrap_or(PCWSTR::null()),
+                );
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    }
+
+    fn delete_reg_tree(subkey: &str) {
+        let subkey_w = to_wide_null(subkey);
+        unsafe {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr()));
+        }
+    }
+
+    pub fn is_m3u_associated(exe_path: &Path) -> bool {
+        let Some(cmd) = read_reg_sz(r"Software\Classes\FloatPlay.M3U\shell\open\command", None) else {
+            return false;
+        };
+        if !crate::deep_link_command_matches_exe(&cmd, exe_path) {
+            return false;
+        }
+        reg_value_exists(r"Software\Classes\.m3u\OpenWithProgids", PROG_ID)
+            && reg_value_exists(r"Software\Classes\.m3u8\OpenWithProgids", PROG_ID)
+    }
+
+    pub fn install_m3u_association(exe_path: &Path) -> Result<(), String> {
+        let exe_str = exe_path.to_string_lossy();
+        write_reg_sz(
+            r"Software\Classes\FloatPlay.M3U",
+            None,
+            "FloatPlay M3U Playlist",
+        )?;
+        write_reg_sz(
+            r"Software\Classes\FloatPlay.M3U\DefaultIcon",
+            None,
+            &format!("\"{exe_str}\",0"),
+        )?;
+        write_reg_sz(
+            r"Software\Classes\FloatPlay.M3U\shell\open\command",
+            None,
+            &format!("\"{exe_str}\" \"%1\""),
+        )?;
+        write_reg_none(r"Software\Classes\.m3u\OpenWithProgids", PROG_ID)?;
+        write_reg_none(r"Software\Classes\.m3u8\OpenWithProgids", PROG_ID)?;
+
+        // If the user has no default .m3u/.m3u8 ProgID yet, bind FloatPlay.M3U cleanly
+        // so Stremio v5 M3U handoff works out of the box without clobbering existing players.
+        if read_reg_sz(r"Software\Classes\.m3u", None)
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            write_reg_sz(r"Software\Classes\.m3u", None, PROG_ID)?;
+        }
+        if read_reg_sz(r"Software\Classes\.m3u8", None)
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            write_reg_sz(r"Software\Classes\.m3u8", None, PROG_ID)?;
+        }
+        Ok(())
+    }
+
+    pub fn uninstall_m3u_association() {
+        delete_reg_value(r"Software\Classes\.m3u\OpenWithProgids", Some(PROG_ID));
+        delete_reg_value(r"Software\Classes\.m3u8\OpenWithProgids", Some(PROG_ID));
+        if read_reg_sz(r"Software\Classes\.m3u", None).as_deref() == Some(PROG_ID) {
+            delete_reg_value(r"Software\Classes\.m3u", None);
+        }
+        if read_reg_sz(r"Software\Classes\.m3u8", None).as_deref() == Some(PROG_ID) {
+            delete_reg_value(r"Software\Classes\.m3u8", None);
+        }
+        delete_reg_tree(r"Software\Classes\FloatPlay.M3U");
+    }
+}
+
+fn current_exe_path() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|e| format!("failed to locate current executable: {e}"))
+}
+
+fn check_m3u_associated(exe_path: Option<&Path>) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        exe_path.is_some_and(win_m3u_registry::is_m3u_associated)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = exe_path;
+        false
+    }
+}
+
+/// Queries the current Stremio Desktop integration status on the host.
+pub fn get_status() -> StremioDesktopIntegrationStatus {
+    let exe = current_exe_path().ok();
+    let paths = discover_stremio_server_js_paths();
+    let stremio_installed = detect_stremio_installed(&paths);
+    let m3u_associated = check_m3u_associated(exe.as_deref());
+    let server_js_strings: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
+
+    let all_patched = !paths.is_empty()
+        && exe.as_deref().is_some_and(|exe_path| {
+            paths.iter().all(|p| {
+                std::fs::read_to_string(p)
+                    .map(|c| is_stremio_server_js_patched(&c, exe_path))
+                    .unwrap_or(false)
+            })
+        });
+
+    let installed = if !paths.is_empty() {
+        all_patched
+    } else if stremio_installed {
+        m3u_associated
+    } else {
+        false
+    };
+
+    let needs_stremio_restart = SERVER_JS_MODIFIED_THIS_SESSION.load(Ordering::Relaxed);
+    let message = if !stremio_installed {
+        Some("Stremio Desktop was not detected in default install folders.".to_string())
+    } else if !paths.is_empty() && all_patched {
+        Some("FloatPlay is added to Stremio Desktop's right-click Watch menu.".to_string())
+    } else if paths.is_empty() && m3u_associated {
+        Some("Stremio v5 .m3u/.m3u8 external-player association is registered for FloatPlay.".to_string())
+    } else {
+        None
+    };
+
+    StremioDesktopIntegrationStatus {
+        stremio_installed,
+        server_js_paths: server_js_strings,
+        installed,
+        m3u_associated,
+        needs_stremio_restart,
+        message,
+    }
+}
+
+/// Installs FloatPlay into Stremio Desktop (`server.js` + Windows `.m3u` association).
+pub fn install_integration() -> Result<StremioDesktopIntegrationStatus, String> {
+    let exe_path = current_exe_path()?;
+    let paths = discover_stremio_server_js_paths();
+    let mut modified_server_js = false;
+    let mut errors = Vec::new();
+
+    for path in &paths {
+        match patch_server_js_file(path, &exe_path) {
+            Ok(changed) => {
+                if changed {
+                    modified_server_js = true;
+                }
+            }
+            Err(err) => errors.push(format!("{}: {err}", path.display())),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    win_m3u_registry::install_m3u_association(&exe_path)?;
+
+    if !errors.is_empty() && paths.len() == errors.len() {
+        return Err(errors.join("; "));
+    }
+
+    if modified_server_js {
+        SERVER_JS_MODIFIED_THIS_SESSION.store(true, Ordering::Relaxed);
+    }
+
+    let mut status = get_status();
+    if modified_server_js {
+        status.needs_stremio_restart = true;
+        status.message = Some(
+            "Added \"Watch in FloatPlay\" to Stremio Desktop. Restart Stremio Desktop for the menu item to appear."
+                .to_string(),
+        );
+    } else if paths.is_empty() {
+        #[cfg(target_os = "windows")]
+        {
+            status.message = Some(
+                "Registered FloatPlay .m3u/.m3u8 association for Stremio v5 external-player handoff."
+                    .to_string(),
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            return Err("Could not locate Stremio Desktop server.js on this system.".to_string());
+        }
+    }
+    Ok(status)
+}
+
+/// Removes FloatPlay from Stremio Desktop (`server.js` + Windows `.m3u` association).
+pub fn uninstall_integration() -> Result<StremioDesktopIntegrationStatus, String> {
+    let paths = discover_stremio_server_js_paths();
+    let mut modified_server_js = false;
+    let mut errors = Vec::new();
+
+    for path in &paths {
+        match unpatch_server_js_file(path) {
+            Ok(changed) => {
+                if changed {
+                    modified_server_js = true;
+                }
+            }
+            Err(err) => errors.push(format!("{}: {err}", path.display())),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    win_m3u_registry::uninstall_m3u_association();
+
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+
+    if modified_server_js {
+        SERVER_JS_MODIFIED_THIS_SESSION.store(true, Ordering::Relaxed);
+    }
+
+    let mut status = get_status();
+    if modified_server_js {
+        status.needs_stremio_restart = true;
+        status.message = Some(
+            "Removed FloatPlay from Stremio Desktop. Restart Stremio Desktop to apply.".to_string(),
+        );
+    } else {
+        status.message = Some("Removed FloatPlay Stremio Desktop integration.".to_string());
+    }
+    Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_and_unpatch_pretty_server_js_roundtrips_cleanly() {
+        let original = r#"
+var externalPlayers = {
+    vlc: {
+        title: "VLC",
+        args: ["--no-video-title-show"],
+        subArg: "--sub-file=",
+        timeArg: "--start-time=",
+        win32: { path: ["C:\\Program Files\\VideoLAN\\VLC\\vlc.exe"] }
+    },
+    mpv: {
+        title: "MPV"
+    }
+};
+"#;
+        let exe = Path::new(r"C:\Program Files\FloatPlay\floatplay.exe");
+        let patched = patch_stremio_server_js(original, exe).expect("patch pretty");
+        assert!(is_stremio_server_js_patched(&patched, exe));
+        assert!(patched.contains(FLOATPLAY_EXTERNAL_PLAYER_START));
+        assert!(patched.contains(FLOATPLAY_EXTERNAL_PLAYER_END));
+        assert!(patched.contains("title: \"FloatPlay\""));
+        assert!(patched.contains("args: [\"--stremio-desktop\"]"));
+        assert!(patched.contains("subArg: \"--sub-file=\""));
+        assert!(patched.contains("timeArg: \"--start-time=\""));
+        assert!(patched.contains(r"C:\\Program Files\\FloatPlay\\floatplay.exe"));
+
+        let float_pos = patched.find("floatplay:").unwrap();
+        let vlc_pos = patched.find("vlc:").unwrap();
+        assert!(float_pos < vlc_pos, "floatplay entry must precede vlc:");
+
+        let unpatched = unpatch_stremio_server_js(&patched);
+        assert_eq!(unpatched, original);
+        assert!(!is_stremio_server_js_patched(&unpatched, exe));
+    }
+
+    #[test]
+    fn patch_and_unpatch_minified_server_js_with_quoted_vlc_and_false_positives() {
+        let original = r#"function f(){var s="vlc: ignored";switch(x){case "vlc":return 1;}var p={foo:{a:1},"vlc":{title:"VLC",args:["--no-video-title-show"],subArg:"--sub-file=",timeArg:"--start-time="}};return p;}"#;
+        let exe = Path::new("/Applications/FloatPlay.app/Contents/MacOS/FloatPlay");
+
+        let patched = patch_stremio_server_js(original, exe).expect("patch minified");
+        assert!(is_stremio_server_js_patched(&patched, exe));
+        assert!(patched.contains(r#"{foo:{a:1},/* FLOATPLAY_EXTERNAL_PLAYER_START */floatplay:{"#));
+        assert!(patched.contains(r#"/* FLOATPLAY_EXTERNAL_PLAYER_END */"vlc":{"#));
+        assert!(patched.contains(r#"title:"FloatPlay""#));
+        assert!(patched.contains(r#"args:["--stremio-desktop"]"#));
+
+        // Re-patching with a new exe path replaces the existing block rather than duplicating it.
+        let exe2 = Path::new("/usr/local/bin/floatplay");
+        let repatched = patch_stremio_server_js(&patched, exe2).expect("repatch");
+        assert_eq!(
+            repatched.matches(FLOATPLAY_EXTERNAL_PLAYER_START).count(),
+            1
+        );
+        assert!(is_stremio_server_js_patched(&repatched, exe2));
+        assert!(!is_stremio_server_js_patched(&repatched, exe));
+
+        let unpatched = unpatch_stremio_server_js(&repatched);
+        assert_eq!(unpatched, original);
+    }
+
+    #[test]
+    fn patch_server_js_returns_error_when_vlc_entry_is_missing() {
+        let err = patch_stremio_server_js("var x = { foo: 1 };", Path::new("floatplay.exe"))
+            .expect_err("missing vlc must error");
+        assert!(err.contains("vlc"));
+    }
+
+    #[test]
+    fn file_patch_creates_clean_backup_and_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "floatplay_stremio_desktop_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server_js = dir.join("server.js");
+        let original = "var players={vlc:{title:\"VLC\",subArg:\"--sub-file=\",timeArg:\"--start-time=\"}};";
+        std::fs::write(&server_js, original).unwrap();
+
+        let exe = Path::new(r"C:\Tools\FloatPlay\floatplay.exe");
+        assert!(patch_server_js_file(&server_js, exe).expect("first patch"));
+        assert!(!patch_server_js_file(&server_js, exe).expect("idempotent second patch"));
+
+        let bak_path = backup_path_for(&server_js);
+        assert!(bak_path.is_file());
+        assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), original);
+
+        assert!(unpatch_server_js_file(&server_js).expect("unpatch"));
+        assert!(!unpatch_server_js_file(&server_js).expect("idempotent unpatch"));
+        assert_eq!(std::fs::read_to_string(&server_js).unwrap(), original);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn candidate_discovery_finds_existing_files_and_deduplicates() {
+        let dir = std::env::temp_dir().join(format!(
+            "floatplay_stremio_discovery_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let lad = dir.join("LocalAppData");
+        let stremio_dir = lad.join("Programs").join("LNV").join("Stremio-4");
+        std::fs::create_dir_all(&stremio_dir).unwrap();
+        let server_js = stremio_dir.join("server.js");
+        std::fs::write(&server_js, "// stub").unwrap();
+
+        let mut candidates = candidate_server_js_paths_from_env(
+            Some(&lad),
+            None,
+            None,
+            None,
+            None,
+            "windows",
+        );
+        // Push duplicate path to verify deduplication.
+        candidates.push(server_js.clone());
+        let found = discover_stremio_server_js_paths_in(&candidates);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0], server_js);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

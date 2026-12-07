@@ -4,7 +4,8 @@ use std::sync::Arc;
 use local_rpc::{AuthDecisionRequest, RpcEvent};
 use media_intel::profiles::{HOLD_BOOST_MAX, HOLD_BOOST_MIN};
 use media_intel::{
-    compute_media_key, generate_id, normalize_lang_code, parse_release_info, rank_subtitles,
+    compute_hash_for_url_fast, compute_media_key, fetch_subtitles_from_addons, generate_id,
+    normalize_sub_lang_code, parse_release_info, rank_subtitles, stremio_addons_cache_path,
     Bookmark, OpenSubtitlesSearchQuery, StremioSubtitleQuery, TraktDevicePollOutcome,
 };
 use mpv_bridge::{
@@ -17,20 +18,23 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 use crate::player::{
-    apply_always_on_top, apply_buffer_preset, apply_hold_boost_multiplier, apply_opacity,
-    apply_skip_preferences, apply_window_mode, clear_stremio_playback_state,
-    emit_bookmarks_changed, emit_prefs_changed, emit_state_and_rpc, emit_stremio_addons,
-    emit_stremio_auth, emit_stremio_context, emit_stremio_player_fallback,
-    fetch_episode_streams_internal, normalize_stremio_addon_id, open_media_unified,
+    add_subtitle_prepared, apply_always_on_top, apply_buffer_preset, apply_hold_boost_multiplier,
+    apply_opacity, apply_skip_preferences, apply_window_mode, clear_stremio_playback_state,
+    collect_enabled_subtitle_addon_bases, emit_available_subtitles, emit_bookmarks_changed,
+    emit_prefs_changed, emit_state_and_rpc, emit_stremio_addons, emit_stremio_auth,
+    emit_stremio_context, emit_stremio_player_fallback, fetch_episode_streams_with_options,
+    load_available_subtitle_internal, normalize_stremio_addon_id, open_media_unified,
     play_next_stremio_episode_internal, play_stremio_addon_stream_internal,
     play_stremio_local_episode_internal, refresh_stremio_context_for_active_media,
-    resolve_user_addons, session_to_auth_dto, spawn_stremio_progress_sync, sync_inspector_window,
+    resolve_user_addons, session_to_auth_dto, set_preferred_sub_lang_internal,
+    spawn_stremio_progress_sync, sync_inspector_window,
 };
 use crate::state::{
-    candidate_to_game_info, AppState, NextStremioEpisodeResultDto, OpenSubtitlesCandidateDto,
-    SkipPreferences, StremioAddonStreamDto, StremioAuthStateDto, StremioEpisodeStreamsResponseDto,
-    StremioPlayerFallbackDto, StremioSeriesContextDto, StremioUserAddonDto, TraktAuthStateDto,
-    TraktDeviceCodeInfoDto, UserPreferencesDto,
+    candidate_to_game_info, AppState, AvailableSubtitleDto, NextStremioEpisodeResultDto,
+    OpenSubtitlesCandidateDto, SkipPreferences, StremioAddonStreamDto, StremioAuthStateDto,
+    StremioDesktopIntegrationStatus, StremioEpisodeStreamsResponseDto, StremioPlayerFallbackDto,
+    StremioSeriesContextDto, StremioUserAddonDto, TraktAuthStateDto, TraktDeviceCodeInfoDto,
+    UserPreferencesDto,
 };
 use crate::web_player::{
     apply_capture_affinity_to_tauri_windows, close_web_player as close_web_player_window,
@@ -105,6 +109,7 @@ pub async fn close_media(app: AppHandle, state: State<'_, Arc<AppState>>) -> Res
     if let Ok(mut tracker) = state.segment_tracker.lock() {
         tracker.reset(Vec::new());
     }
+    emit_available_subtitles(Some(&app), &[]);
     emit_stremio_context(Some(&app), None);
     emit_stremio_player_fallback(Some(&app), None);
     emit_state_and_rpc(Some(&app), &state).await;
@@ -408,13 +413,69 @@ pub async fn add_subtitle(
     state: State<'_, Arc<AppState>>,
     subtitle: SubtitleInput,
 ) -> Result<(), String> {
-    state
-        .engine
-        .add_subtitle(subtitle)
-        .await
-        .map_err(|e| e.to_string())?;
-    emit_state_and_rpc(Some(&app), &state).await;
+    add_subtitle_prepared(Some(&app), &state, subtitle).await
+}
+
+#[tauri::command]
+pub async fn get_available_subtitles(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<AvailableSubtitleDto>, String> {
+    Ok(state
+        .overlay
+        .read()
+        .map(|ov| ov.available_subtitles.clone())
+        .unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn load_available_subtitle(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    sub_id: String,
+) -> Result<PlaybackState, String> {
+    load_available_subtitle_internal(Some(&app), &state, &sub_id).await
+}
+
+#[tauri::command]
+pub async fn set_preferred_sub_lang(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    lang: String,
+) -> Result<UserPreferencesDto, String> {
+    set_preferred_sub_lang_internal(Some(&app), &state, &lang).await
+}
+
+#[tauri::command]
+pub async fn open_command_palette(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        let _ = win.emit("floatplay://open-command-palette", ());
+    } else {
+        let _ = app.emit_to("main", "floatplay://open-command-palette", ());
+    }
     Ok(())
+}
+
+#[tauri::command]
+pub fn get_stremio_desktop_integration() -> StremioDesktopIntegrationStatus {
+    crate::stremio_desktop::get_status()
+}
+
+#[tauri::command]
+pub async fn install_stremio_desktop_integration() -> Result<StremioDesktopIntegrationStatus, String> {
+    tauri::async_runtime::spawn_blocking(crate::stremio_desktop::install_integration)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn uninstall_stremio_desktop_integration(
+) -> Result<StremioDesktopIntegrationStatus, String> {
+    tauri::async_runtime::spawn_blocking(crate::stremio_desktop::uninstall_integration)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -626,9 +687,8 @@ pub async fn respond_rpc_auth(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub async fn search_opensubtitles(
-    state: State<'_, Arc<AppState>>,
+pub async fn search_opensubtitles_internal(
+    state: &Arc<AppState>,
     query: Option<String>,
     lang: Option<String>,
     imdb_id: Option<String>,
@@ -636,23 +696,51 @@ pub async fn search_opensubtitles(
     let snap = state.engine.state().await;
     let media = snap.media.as_ref();
 
-    let norm_lang = normalize_lang_code(lang.as_deref().unwrap_or("en"));
+    let raw_lang = lang
+        .as_deref()
+        .map(normalize_sub_lang_code)
+        .filter(|s| !s.is_empty() && s != "system")
+        .unwrap_or_else(|| state.effective_sub_lang());
+    let norm_lang = if raw_lang.is_empty() || raw_lang == "off" {
+        state.system_sub_lang.clone()
+    } else {
+        raw_lang
+    };
+
+    let (ctx_imdb, ctx_season, ctx_episode, ctx_title) = state
+        .overlay
+        .read()
+        .ok()
+        .and_then(|ov| {
+            ov.stremio_context.as_ref().map(|c| {
+                (
+                    Some(c.imdb_id.clone()),
+                    c.active_season,
+                    c.active_episode,
+                    Some(c.series_title.clone()),
+                )
+            })
+        })
+        .unwrap_or((None, None, None, None));
+
     let query_text = query
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| media.and_then(|m| m.title.clone()));
+        .or_else(|| media.and_then(|m| m.title.clone()))
+        .or(ctx_title);
 
     let mut resolved_imdb = imdb_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| media.and_then(|m| m.imdb_id.clone()));
+        .or_else(|| media.and_then(|m| m.imdb_id.clone()))
+        .or(ctx_imdb);
 
-    let mut season = media.and_then(|m| m.season);
-    let mut episode = media.and_then(|m| m.episode);
+    let mut season = media.and_then(|m| m.season).or(ctx_season);
+    let mut episode = media.and_then(|m| m.episode).or(ctx_episode);
 
     if resolved_imdb.is_none() {
         if let Some(ref q) = query_text {
@@ -672,32 +760,62 @@ pub async fn search_opensubtitles(
         }
     }
 
-    let mut combined = Vec::new();
-    if let Some(ref imdb) = resolved_imdb {
+    let hash_fut = async {
+        match media {
+            Some(m) => {
+                compute_hash_for_url_fast(&state.http_client, &m.url, m.headers.as_ref()).await
+            }
+            None => (None, None),
+        }
+    };
+    let ((video_hash, video_size), addon_bases) = tokio::join!(
+        hash_fut,
+        collect_enabled_subtitle_addon_bases(None, state),
+    );
+
+    let stremio_video_hash = video_hash.clone();
+    let stremio_fut = async {
+        let Some(ref imdb) = resolved_imdb else {
+            return Vec::new();
+        };
         let stremio_query = StremioSubtitleQuery {
             imdb_id: imdb.clone(),
             season,
             episode,
-            video_hash: None,
-            video_size: None,
+            video_hash: stremio_video_hash,
+            video_size,
             filename: query_text.clone(),
         };
-        if let Ok(list) = state.stremio_subs.fetch_subtitles(&stremio_query).await {
-            combined.extend(list);
+        let (os_v3, user_addons) = tokio::join!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                state.stremio_subs.fetch_subtitles(&stremio_query)
+            ),
+            fetch_subtitles_from_addons(&state.http_client, &addon_bases, &stremio_query),
+        );
+        let mut list = Vec::new();
+        if let Ok(Ok(v3_list)) = os_v3 {
+            list.extend(v3_list);
         }
-    }
+        list.extend(user_addons);
+        list
+    };
 
     let rest_query = OpenSubtitlesSearchQuery {
-        moviehash: None,
-        moviebytesize: None,
-        imdb_id: resolved_imdb,
+        moviehash: video_hash,
+        moviebytesize: video_size,
+        imdb_id: resolved_imdb.clone(),
         season_number: season,
         episode_number: episode,
         query: query_text.clone(),
         languages: vec![norm_lang.clone()],
     };
-    if let Ok(list) = state.opensubs_rest.search(&rest_query).await {
-        combined.extend(list);
+    let rest_fut = state.opensubs_rest.search(&rest_query);
+
+    let (stremio_list, rest_res) = tokio::join!(stremio_fut, rest_fut);
+    let mut combined = stremio_list;
+    if let Ok(rest_list) = rest_res {
+        combined.extend(rest_list);
     }
 
     rank_subtitles(
@@ -706,8 +824,9 @@ pub async fn search_opensubtitles(
         query_text.as_deref(),
     );
 
+    let mut seen_urls = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for cand in combined.into_iter().take(25) {
+    for cand in combined.into_iter().take(40) {
         let url = match cand.url {
             Some(u) if !u.trim().is_empty() => u,
             _ => {
@@ -721,6 +840,9 @@ pub async fn search_opensubtitles(
                 }
             }
         };
+        if !seen_urls.insert(url.trim().to_string()) {
+            continue;
+        }
         out.push(OpenSubtitlesCandidateDto {
             id: cand.id,
             title: cand.release_name.unwrap_or_else(|| cand.label.clone()),
@@ -730,9 +852,22 @@ pub async fn search_opensubtitles(
             downloads: cand.download_count,
             hash_matched: cand.moviehash_match,
         });
+        if out.len() >= 25 {
+            break;
+        }
     }
 
     Ok(out)
+}
+
+#[tauri::command]
+pub async fn search_opensubtitles(
+    state: State<'_, Arc<AppState>>,
+    query: Option<String>,
+    lang: Option<String>,
+    imdb_id: Option<String>,
+) -> Result<Vec<OpenSubtitlesCandidateDto>, String> {
+    search_opensubtitles_internal(&state, query, lang, imdb_id).await
 }
 
 #[tauri::command]
@@ -1127,6 +1262,12 @@ pub async fn get_stremio_auth_state(
 }
 
 async fn finish_stremio_sign_in(app: &AppHandle, state: &Arc<AppState>, dto: &StremioAuthStateDto) {
+    if let Ok(mut cache) = state.episode_streams_cache.lock() {
+        cache.clear();
+    }
+    if let Ok(mut loaded) = state.stremio_addons_disk_loaded.lock() {
+        *loaded = None;
+    }
     emit_stremio_auth(Some(app), dto);
     if let Ok(resolved) = resolve_user_addons(None, state, true).await {
         let dtos: Vec<StremioUserAddonDto> = resolved.into_iter().map(|r| r.dto).collect();
@@ -1246,6 +1387,16 @@ pub async fn disconnect_stremio(
     if let Ok(mut guard) = state.stremio_account_addons.write() {
         guard.clear();
     }
+    if let Ok(mut loaded) = state.stremio_addons_disk_loaded.lock() {
+        *loaded = None;
+    }
+    if let Ok(mut cache) = state.episode_streams_cache.lock() {
+        cache.clear();
+    }
+    if let Ok(mut prefetched) = state.next_episode_prefetched_key.lock() {
+        *prefetched = None;
+    }
+    let _ = tokio::fs::remove_file(stremio_addons_cache_path(&state.app_data_dir)).await;
     if let Ok(mut ov) = state.overlay.write() {
         ov.stremio_context = None;
         ov.active_player = None;
@@ -1288,7 +1439,13 @@ pub async fn list_stremio_addons(
     state: State<'_, Arc<AppState>>,
     refresh: Option<bool>,
 ) -> Result<Vec<StremioUserAddonDto>, String> {
-    let resolved = resolve_user_addons(None, &state, refresh.unwrap_or(false)).await?;
+    let do_refresh = refresh.unwrap_or(false);
+    if do_refresh {
+        if let Ok(mut cache) = state.episode_streams_cache.lock() {
+            cache.clear();
+        }
+    }
+    let resolved = resolve_user_addons(None, &state, do_refresh).await?;
     let dtos: Vec<StremioUserAddonDto> = resolved.into_iter().map(|r| r.dto).collect();
     emit_stremio_addons(Some(&app), &dtos);
     update_context_addon_availability(&app, &state, &dtos);
@@ -1310,6 +1467,9 @@ pub async fn set_stremio_addon_enabled(
     media_intel::write_snapshot_bytes_async(save_path, save_bytes)
         .await
         .map_err(|e| e.to_string())?;
+    if let Ok(mut cache) = state.episode_streams_cache.lock() {
+        cache.clear();
+    }
 
     let resolved = resolve_user_addons(None, &state, false).await?;
     let dtos: Vec<StremioUserAddonDto> = resolved.into_iter().map(|r| r.dto).collect();
@@ -1351,6 +1511,9 @@ pub async fn add_stremio_addon(
     media_intel::write_snapshot_bytes_async(save_path, save_bytes)
         .await
         .map_err(|e| e.to_string())?;
+    if let Ok(mut cache) = state.episode_streams_cache.lock() {
+        cache.clear();
+    }
 
     emit_stremio_auth(Some(&app), &dto);
     if let Ok(resolved) = resolve_user_addons(None, &state, false).await {
@@ -1385,6 +1548,9 @@ pub async fn remove_stremio_addon(
     media_intel::write_snapshot_bytes_async(save_path, save_bytes)
         .await
         .map_err(|e| e.to_string())?;
+    if let Ok(mut cache) = state.episode_streams_cache.lock() {
+        cache.clear();
+    }
 
     emit_stremio_auth(Some(&app), &dto);
     if let Ok(resolved) = resolve_user_addons(None, &state, false).await {
@@ -1492,13 +1658,24 @@ pub async fn play_stremio_local_episode(
 
 #[tauri::command]
 pub async fn fetch_stremio_episode_streams(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     imdb_id: String,
     season: u32,
     episode: u32,
     addon_ids: Option<Vec<String>>,
+    force_refresh: Option<bool>,
 ) -> Result<StremioEpisodeStreamsResponseDto, String> {
-    fetch_episode_streams_internal(&state, &imdb_id, season, episode, addon_ids.as_deref()).await
+    fetch_episode_streams_with_options(
+        Some(&app),
+        &state,
+        &imdb_id,
+        season,
+        episode,
+        addon_ids.as_deref(),
+        force_refresh.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]
