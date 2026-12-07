@@ -1738,6 +1738,135 @@ describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
     assert.deepEqual(rpc.opened[0]?.payload.headers, { 'User-Agent': 'StremioTest/1.0' });
   });
 
+  it('contextMenus.onClicked queries collectStremioMedia when stremioCache is empty even if captureContextVideo returns videoSrc', async () => {
+    let onClickedListener:
+      | ((info: chrome.contextMenus.OnClickData, tab?: chrome.tabs.Tab) => void)
+      | undefined;
+    const sentMessages: Array<{ tabId: number; message: unknown }> = [];
+
+    const base = createMockChromeApi({
+      tabUrl: 'https://web.stremio.com/#/player/series',
+      tabTitle: 'Stremio Web',
+    });
+
+    const chromeApi: ChromeApiSubset = {
+      ...base.chromeApi,
+      tabs: {
+        ...base.chromeApi.tabs,
+        sendMessage: (async (tabId: number, message: unknown) => {
+          sentMessages.push({ tabId, message });
+          const typed = message as { type?: string; startTimeSec?: number };
+          if (typed.type === 'floatplay:captureContextVideo') {
+            return {
+              ok: true,
+              videoSrc: 'https://cdn.debrid.example/s03e05.mkv',
+              currentTimeSec: 912.5,
+              durationSec: 3200,
+              isLive: false,
+              pageTitle: 'Stremio Web',
+            };
+          }
+          if (typed.type === 'floatplay:collectStremioMedia') {
+            return {
+              stremio: {
+                isStremioWeb: true,
+                route: 'player',
+                imdbId: 'tt0944947',
+                season: 3,
+                episode: 5,
+                title: 'The Rains of Castamere',
+                subtitles: [
+                  {
+                    url: 'https://subs.strem.io/en-s03e05.vtt',
+                    lang: 'eng',
+                    label: 'English',
+                    source: 'stremio',
+                  },
+                ],
+              },
+              payload: {
+                url: 'https://cdn.debrid.example/s03e05.mkv',
+                title: 'The Rains of Castamere',
+                imdbId: 'tt0944947',
+                season: 3,
+                episode: 5,
+                startTimeSec: typed.startTimeSec,
+                sourceOrigin: 'stremio-web',
+                subtitles: [
+                  {
+                    url: 'https://subs.strem.io/en-s03e05.vtt',
+                    lang: 'eng',
+                    label: 'English',
+                    source: 'stremio',
+                  },
+                ],
+              },
+            };
+          }
+          return null;
+        }) as unknown as ChromeApiSubset['tabs']['sendMessage'],
+      },
+      contextMenus: {
+        removeAll: (cb?: () => void) => cb?.(),
+        create: () => 'floatplay-stremio-popout',
+        onClicked: {
+          addListener: (fn: typeof onClickedListener) => {
+            onClickedListener = fn;
+          },
+        } as unknown as NonNullable<ChromeApiSubset['contextMenus']>['onClicked'],
+      },
+    };
+
+    const rpc = createMockBackgroundRpc({ available: true });
+    const controller = createBackgroundController({
+      chromeApi,
+      rpcClient: rpc.rpcClient,
+    });
+    controller.registerListeners();
+
+    assert.equal(controller.stremioCache.size, 0);
+
+    onClickedListener?.(
+      {
+        menuItemId: 'floatplay-stremio-popout',
+        editable: false,
+        pageUrl: 'https://web.stremio.com/#/player/series',
+      },
+      {
+        id: 66,
+        url: 'https://web.stremio.com/#/player/series',
+        title: 'Stremio Web',
+      } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.ok(
+      sentMessages.some(
+        (m) =>
+          m.tabId === 66 &&
+          (m.message as { type?: string }).type === 'floatplay:captureContextVideo',
+      ),
+    );
+    assert.ok(
+      sentMessages.some(
+        (m) =>
+          m.tabId === 66 &&
+          (m.message as { type?: string }).type === 'floatplay:collectStremioMedia',
+      ),
+    );
+    assert.equal(rpc.opened.length, 1);
+    const opened = rpc.opened[0]!;
+    assert.equal(opened.resolveWithYtdlp, false);
+    assert.equal(opened.payload.url, 'https://cdn.debrid.example/s03e05.mkv');
+    assert.equal(opened.payload.startTimeSec, 912.5);
+    assert.equal(opened.payload.imdbId, 'tt0944947');
+    assert.equal(opened.payload.season, 3);
+    assert.equal(opened.payload.episode, 5);
+    assert.equal(opened.payload.title, 'The Rains of Castamere');
+    assert.equal(opened.payload.sourceOrigin, 'stremio-web');
+    assert.equal(opened.payload.subtitles?.length, 1);
+  });
+
   it('stremioWebAdapter captures/pauses right-clicked video and renders Shadow DOM fallback menu when prevented', async () => {
     class MockHTMLVideoElement {
       tagName = 'VIDEO';

@@ -1039,7 +1039,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         const pageTitle =
           (captured?.ok && captured.pageTitle ? captured.pageTitle : undefined) ?? tab.title;
 
-        if (!stremioCache.has(tabId) && !videoSrc) {
+        if (!stremioCache.has(tabId)) {
           await queryStremioMedia(tabId, startTimeSec);
         }
 
