@@ -293,6 +293,10 @@ export function EdgeGestureZone({
       ref={containerRef}
       className="relative h-full w-full overflow-hidden bg-transparent"
       onPointerMove={(event) => {
+        if (isInsideHudControl(event.target)) {
+          setHoveredZone(null);
+          return;
+        }
         const rect = event.currentTarget.getBoundingClientRect();
         const hit = detectEdgeZone(event.clientX, event.clientY, {
           left: rect.left,

@@ -57,6 +57,8 @@ export interface UserPreferencesDto {
   holdBoostMultiplier: number;
   skipPrefs: SkipPreferences;
   bufferPreset: BufferPreset;
+  preferredSubLang: string;
+  systemSubLang: string;
 }
 
 export interface RpcAuthPrompt {
@@ -79,6 +81,27 @@ export interface OpenSubtitlesCandidate {
   url: string;
   downloads: number;
   hashMatched: boolean;
+}
+
+export interface AvailableSubtitleDto {
+  id: string;
+  url: string;
+  lang: string;
+  label: string;
+  source: string;
+  isAuto: boolean;
+  addonName?: string | null;
+  encoding?: string | null;
+  loadedTrackId?: number | null;
+}
+
+export interface StremioDesktopIntegrationStatus {
+  stremioInstalled: boolean;
+  serverJsPaths: string[];
+  installed: boolean;
+  m3uAssociated: boolean;
+  needsStremioRestart: boolean;
+  message?: string | null;
 }
 
 export interface TraktDeviceCodeInfo {
@@ -179,6 +202,17 @@ export interface StremioEpisodeStreamsResponse {
   errors: string[];
 }
 
+export interface StremioEpisodeStreamsPartialDto {
+  imdbId: string;
+  season: number;
+  episode: number;
+  streams: StremioAddonStream[];
+  queriedAddons: number;
+  totalAddons: number;
+  done: boolean;
+  errors: string[];
+}
+
 export type StremioPlayerFallbackReason =
   | 'path_not_found'
   | 'addon_disabled'
@@ -224,6 +258,10 @@ export interface DesktopBridgeSnapshot {
   undoSkipToast: SkipUndoToast | null;
   openSubtitlesResults: OpenSubtitlesCandidate[];
   openSubtitlesLoading: boolean;
+  preferredSubLang: string;
+  systemSubLang: string;
+  availableSubtitles: AvailableSubtitleDto[];
+  stremioDesktopIntegration: StremioDesktopIntegrationStatus | null;
   trakt: TraktAuthState;
   stremioAuth: StremioAuthState;
   stremioAddons: StremioUserAddon[];
@@ -274,6 +312,37 @@ function clamp(value: number, min: number, max: number): number {
 function roundTo(value: number, decimals: number): number {
   const factor = 10 ** decimals;
   return Math.round(value * factor) / factor;
+}
+
+export function detectBrowserSubtitleLang(): string {
+  if (typeof navigator !== 'undefined') {
+    const raw = (navigator.language || navigator.languages?.[0] || '')
+      .trim()
+      .toLowerCase();
+    if (raw) {
+      if (raw.startsWith('pt-br') || raw === 'pt_br') {
+        return 'pt-br';
+      }
+      const base = raw.split(/[-_]/)[0];
+      if (base && /^[a-z]{2,3}$/.test(base)) {
+        return base;
+      }
+    }
+  }
+  return 'en';
+}
+
+export function resolveEffectiveSubLang(
+  preferredSubLang: string,
+  systemSubLang: string,
+  overrideLang?: string,
+): string {
+  const candidate = (overrideLang ?? preferredSubLang ?? '').trim().toLowerCase();
+  if (!candidate || candidate === 'system' || candidate === 'off') {
+    const sys = (systemSubLang || '').trim().toLowerCase();
+    return sys && sys !== 'system' && sys !== 'off' ? sys : 'en';
+  }
+  return candidate;
 }
 
 export function isTauriRuntime(): boolean {
@@ -455,6 +524,40 @@ export function createDemoPlaybackState(): PlaybackState {
     attachedGame: null,
     error: null,
   };
+}
+
+export function createDemoAvailableSubtitles(): AvailableSubtitleDto[] {
+  return [
+    {
+      id: 'demo-sub-en-1',
+      url: 'https://subs.example.org/demo/edgerunners-en.srt',
+      lang: 'en',
+      label: 'English [ASS Signs & Songs]',
+      source: 'embedded',
+      isAuto: false,
+      loadedTrackId: 4,
+    },
+    {
+      id: 'demo-sub-ptbr-1',
+      url: 'https://subs.example.org/demo/edgerunners-pt-br.srt',
+      lang: 'pt-br',
+      label: 'Português (Brasil) · OpenSubtitles v3',
+      source: 'stremio',
+      isAuto: false,
+      addonName: 'OpenSubtitles v3',
+      encoding: 'utf-8',
+      loadedTrackId: null,
+    },
+    {
+      id: 'demo-sub-ja-auto',
+      url: 'https://subs.example.org/demo/edgerunners-ja-auto.vtt',
+      lang: 'ja',
+      label: 'Japanese (Auto)',
+      source: 'ytdlp',
+      isAuto: true,
+      loadedTrackId: null,
+    },
+  ];
 }
 
 export function createDemoBookmarks(): Bookmark[] {
@@ -841,6 +944,10 @@ export function computeEffectiveSpeed(state: PlaybackState, holdMultiplier: numb
 export class FloatPlayDesktopBridge {
   private snapshot: DesktopBridgeSnapshot;
   private listeners = new Set<(snap: DesktopBridgeSnapshot) => void>();
+  private openCommandPaletteListeners = new Set<() => void>();
+  private stremioEpisodeStreamsPartialListeners = new Set<
+    (partial: StremioEpisodeStreamsPartialDto) => void
+  >();
   private ws: WebSocket | null = null;
   private wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private demoTimer: ReturnType<typeof setInterval> | null = null;
@@ -893,6 +1000,12 @@ export class FloatPlayDesktopBridge {
       undoSkipToast: null,
       openSubtitlesResults: [],
       openSubtitlesLoading: false,
+      preferredSubLang: 'system',
+      systemSubLang: detectBrowserSubtitleLang(),
+      availableSubtitles: this.options.seedDemoMedia
+        ? createDemoAvailableSubtitles()
+        : [],
+      stremioDesktopIntegration: null,
       trakt: { connected: false, pendingCode: null },
       stremioAuth: {
         connected: false,
@@ -937,6 +1050,10 @@ export class FloatPlayDesktopBridge {
         this.broadcast = new BroadcastChannel('floatplay-desktop-sync');
         this.broadcast.onmessage = (event) => {
           const msg = event.data as { type?: string; snapshot?: DesktopBridgeSnapshot } | undefined;
+          if (msg?.type === 'openCommandPalette') {
+            this.emitOpenCommandPalette();
+            return;
+          }
           if (msg?.type === 'sync' && msg.snapshot) {
             this.snapshot = {
               ...this.snapshot,
@@ -956,6 +1073,16 @@ export class FloatPlayDesktopBridge {
                   }
                 : this.snapshot.skipPrefs,
               bufferPreset: msg.snapshot.bufferPreset ?? this.snapshot.bufferPreset,
+              preferredSubLang:
+                msg.snapshot.preferredSubLang ?? this.snapshot.preferredSubLang,
+              systemSubLang:
+                msg.snapshot.systemSubLang ?? this.snapshot.systemSubLang,
+              availableSubtitles:
+                msg.snapshot.availableSubtitles ?? this.snapshot.availableSubtitles,
+              stremioDesktopIntegration:
+                msg.snapshot.stremioDesktopIntegration !== undefined
+                  ? msg.snapshot.stremioDesktopIntegration
+                  : this.snapshot.stremioDesktopIntegration,
               trakt: msg.snapshot.trakt,
               stremioAuth: msg.snapshot.stremioAuth,
               stremioAddons: msg.snapshot.stremioAddons,
@@ -1014,6 +1141,38 @@ export class FloatPlayDesktopBridge {
       }
     }
     this.unlistenTauri = [];
+    this.openCommandPaletteListeners.clear();
+    this.stremioEpisodeStreamsPartialListeners.clear();
+  }
+
+  private emitOpenCommandPalette(): void {
+    for (const cb of this.openCommandPaletteListeners) {
+      cb();
+    }
+  }
+
+  private emitStremioEpisodeStreamsPartial(
+    partial: StremioEpisodeStreamsPartialDto,
+  ): void {
+    for (const cb of this.stremioEpisodeStreamsPartialListeners) {
+      cb(partial);
+    }
+  }
+
+  onOpenCommandPalette(cb: () => void): () => void {
+    this.openCommandPaletteListeners.add(cb);
+    return () => {
+      this.openCommandPaletteListeners.delete(cb);
+    };
+  }
+
+  onStremioEpisodeStreamsPartial(
+    cb: (partial: StremioEpisodeStreamsPartialDto) => void,
+  ): () => void {
+    this.stremioEpisodeStreamsPartialListeners.add(cb);
+    return () => {
+      this.stremioEpisodeStreamsPartialListeners.delete(cb);
+    };
   }
 
   private emit(broadcast = true): void {
@@ -1077,6 +1236,8 @@ export class FloatPlayDesktopBridge {
         stremioAddons,
         stremioContext,
         stremioPlayerFallback,
+        availableSubtitles,
+        stremioDesktopIntegration,
       ] = await Promise.all([
         Promise.all([
           listen<PlaybackState>('floatplay://state', (ev) => {
@@ -1121,6 +1282,9 @@ export class FloatPlayDesktopBridge {
                 holdBoostMultiplier: nextHold,
                 skipPrefs: nextSkipPrefs,
                 bufferPreset: ev.payload.bufferPreset ?? prev.bufferPreset,
+                preferredSubLang:
+                  ev.payload.preferredSubLang ?? prev.preferredSubLang,
+                systemSubLang: ev.payload.systemSubLang ?? prev.systemSubLang,
                 state: nextState,
               };
             }, false);
@@ -1208,6 +1372,26 @@ export class FloatPlayDesktopBridge {
               }), false);
             },
           ),
+          listen<AvailableSubtitleDto[]>('floatplay://subtitles', (ev) => {
+            this.updateSnapshot(
+              (prev) => ({
+                ...prev,
+                availableSubtitles: Array.isArray(ev.payload) ? ev.payload : [],
+              }),
+              false,
+            );
+          }),
+          listen<void>('floatplay://open-command-palette', () => {
+            this.emitOpenCommandPalette();
+          }),
+          listen<StremioEpisodeStreamsPartialDto>(
+            'floatplay://stremio-episode-streams-partial',
+            (ev) => {
+              if (ev.payload) {
+                this.emitStremioEpisodeStreamsPartial(ev.payload);
+              }
+            },
+          ),
         ]),
         this.invokeTauri<PlaybackState>('get_playback_state'),
         this.invokeTauri<UserPreferencesDto>('get_user_preferences'),
@@ -1218,6 +1402,10 @@ export class FloatPlayDesktopBridge {
         this.invokeTauri<StremioUserAddon[]>('list_stremio_addons', { refresh: false }),
         this.invokeTauri<StremioSeriesContext | null>('get_stremio_series_context'),
         this.invokeTauri<StremioPlayerFallback | null>('get_stremio_player_fallback'),
+        this.invokeTauri<AvailableSubtitleDto[]>('get_available_subtitles'),
+        this.invokeTauri<StremioDesktopIntegrationStatus>(
+          'get_stremio_desktop_integration',
+        ),
       ]);
 
       if (this.disposed) {
@@ -1242,7 +1430,9 @@ export class FloatPlayDesktopBridge {
         stremioAuth ||
         stremioAddons ||
         stremioContext !== null ||
-        stremioPlayerFallback !== null
+        stremioPlayerFallback !== null ||
+        Array.isArray(availableSubtitles) ||
+        stremioDesktopIntegration
       ) {
         this.updateSnapshot(
           (prev) => {
@@ -1271,6 +1461,14 @@ export class FloatPlayDesktopBridge {
               holdBoostMultiplier: nextHold,
               skipPrefs: nextSkipPrefs,
               bufferPreset: userPrefs?.bufferPreset ?? prev.bufferPreset,
+              preferredSubLang:
+                userPrefs?.preferredSubLang ?? prev.preferredSubLang,
+              systemSubLang: userPrefs?.systemSubLang ?? prev.systemSubLang,
+              availableSubtitles: Array.isArray(availableSubtitles)
+                ? availableSubtitles
+                : prev.availableSubtitles,
+              stremioDesktopIntegration:
+                stremioDesktopIntegration ?? prev.stremioDesktopIntegration,
               bookmarks: bookmarks ?? prev.bookmarks,
               keybinds: savedKeybinds ? mergeKeybinds(savedKeybinds) : prev.keybinds,
               platformCapabilities: platformCaps ?? prev.platformCapabilities,
@@ -1461,6 +1659,7 @@ export class FloatPlayDesktopBridge {
               loading: false,
               buffering: false,
               bufferingPercent: undefined,
+              bufferingReason: undefined,
             },
           }),
           false,
@@ -1551,12 +1750,24 @@ export class FloatPlayDesktopBridge {
     this.updateSnapshot((prev) => ({
       ...prev,
       undoSkipToast: null,
+      availableSubtitles: !tauriActive && payload.subtitles
+        ? payload.subtitles.map((sub, idx) => ({
+            id: `sub-${idx}-${sub.lang}`,
+            url: sub.url,
+            lang: sub.lang,
+            label: sub.label,
+            source: sub.source ?? 'external',
+            isAuto: false,
+            loadedTrackId: null,
+          }))
+        : [],
       state: {
         ...prev.state,
         idle: false,
         loading: true,
         buffering: true,
         bufferingPercent: undefined,
+        bufferingReason: undefined,
         bufferedSec: 0,
         isLive: Boolean(payload.isLive),
         media: payload,
@@ -1598,12 +1809,14 @@ export class FloatPlayDesktopBridge {
       ...prev,
       undoSkipToast: null,
       stremioPlayerFallback: null,
+      availableSubtitles: [],
       state: {
         ...prev.state,
         idle: true,
         loading: false,
         buffering: false,
         bufferingPercent: undefined,
+        bufferingReason: undefined,
         isLive: false,
         bufferedSec: 0,
         paused: true,
@@ -2158,17 +2371,167 @@ export class FloatPlayDesktopBridge {
     }
   }
 
+  async openCommandPalette(): Promise<void> {
+    if (this.isTauriActive()) {
+      await this.invokeTauriStrict<void>('open_command_palette');
+      return;
+    }
+    this.emitOpenCommandPalette();
+    if (this.broadcast) {
+      try {
+        this.broadcast.postMessage({ type: 'openCommandPalette' });
+      } catch {
+        // ignore serialization errors
+      }
+    }
+  }
+
+  async setPreferredSubLang(lang: string): Promise<UserPreferencesDto> {
+    const normalized = lang.trim().toLowerCase() || 'system';
+    if (this.isTauriActive()) {
+      const prefs = await this.invokeTauriStrict<UserPreferencesDto>(
+        'set_preferred_sub_lang',
+        { lang: normalized },
+      );
+      if (prefs) {
+        this.updateSnapshot((prev) => ({
+          ...prev,
+          alwaysOnTop: prefs.alwaysOnTop ?? prev.alwaysOnTop,
+          holdBoostMultiplier:
+            prefs.holdBoostMultiplier ?? prev.holdBoostMultiplier,
+          skipPrefs: prefs.skipPrefs ?? prev.skipPrefs,
+          bufferPreset: prefs.bufferPreset ?? prev.bufferPreset,
+          preferredSubLang: prefs.preferredSubLang ?? normalized,
+          systemSubLang: prefs.systemSubLang ?? prev.systemSubLang,
+        }));
+        return prefs;
+      }
+    }
+
+    this.updateSnapshot((prev) => {
+      if (normalized === 'off') {
+        return {
+          ...prev,
+          preferredSubLang: normalized,
+          state: {
+            ...prev.state,
+            tracks: prev.state.tracks.map((tr) =>
+              tr.type === 'sub' ? { ...tr, selected: false } : tr,
+            ),
+          },
+        };
+      }
+      return {
+        ...prev,
+        preferredSubLang: normalized,
+      };
+    });
+    return {
+      alwaysOnTop: this.snapshot.alwaysOnTop,
+      holdBoostMultiplier: this.snapshot.holdBoostMultiplier,
+      skipPrefs: this.snapshot.skipPrefs,
+      bufferPreset: this.snapshot.bufferPreset,
+      preferredSubLang: this.snapshot.preferredSubLang,
+      systemSubLang: this.snapshot.systemSubLang,
+    };
+  }
+
+  async getAvailableSubtitles(): Promise<AvailableSubtitleDto[]> {
+    if (this.isTauriActive()) {
+      const list = await this.invokeTauri<AvailableSubtitleDto[]>(
+        'get_available_subtitles',
+      );
+      if (Array.isArray(list)) {
+        this.updateSnapshot((prev) => ({
+          ...prev,
+          availableSubtitles: list,
+        }));
+        return list;
+      }
+    }
+    return this.snapshot.availableSubtitles;
+  }
+
+  async loadAvailableSubtitle(subId: string): Promise<PlaybackState> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<PlaybackState>(
+        'load_available_subtitle',
+        { subId },
+      );
+      if (next) {
+        this.updateSnapshot((prev) => ({
+          ...prev,
+          state: next,
+        }));
+        return next;
+      }
+      return this.snapshot.state;
+    }
+
+    const sub = this.snapshot.availableSubtitles.find((item) => item.id === subId);
+    if (!sub) {
+      return this.snapshot.state;
+    }
+
+    this.updateSnapshot((prev) => {
+      const existingTrack =
+        sub.loadedTrackId != null
+          ? prev.state.tracks.find(
+              (tr) => tr.type === 'sub' && tr.id === sub.loadedTrackId,
+            )
+          : undefined;
+      const targetTrackId =
+        existingTrack?.id ??
+        prev.state.tracks.reduce((max, t) => Math.max(max, t.id), 0) + 1;
+      const nextTracks = prev.state.tracks.map((tr) =>
+        tr.type === 'sub'
+          ? { ...tr, selected: tr.id === targetTrackId }
+          : tr,
+      );
+      if (!existingTrack) {
+        nextTracks.push({
+          id: targetTrackId,
+          type: 'sub',
+          title: sub.label,
+          lang: sub.lang,
+          external: true,
+          selected: true,
+        });
+      }
+      return {
+        ...prev,
+        availableSubtitles: prev.availableSubtitles.map((item) =>
+          item.id === subId ? { ...item, loadedTrackId: targetTrackId } : item,
+        ),
+        state: {
+          ...prev.state,
+          tracks: nextTracks,
+        },
+      };
+    });
+    return this.snapshot.state;
+  }
+
   async searchOpenSubtitles(
     query?: string,
-    lang = 'eng',
+    lang?: string,
   ): Promise<OpenSubtitlesCandidate[]> {
+    const effectiveLang = resolveEffectiveSubLang(
+      this.snapshot.preferredSubLang,
+      this.snapshot.systemSubLang,
+      lang,
+    );
     this.updateSnapshot((prev) => ({ ...prev, openSubtitlesLoading: true }));
-    if (isTauriRuntime()) {
+    if (this.isTauriActive()) {
       const results = await this.invokeTauri<OpenSubtitlesCandidate[]>(
         'search_opensubtitles',
-        { query, lang, imdbId: this.snapshot.state.media?.imdbId },
+        {
+          query,
+          lang: effectiveLang,
+          imdbId: this.snapshot.state.media?.imdbId,
+        },
       );
-      if (results) {
+      if (Array.isArray(results)) {
         this.updateSnapshot((prev) => ({
           ...prev,
           openSubtitlesLoading: false,
@@ -2186,8 +2549,8 @@ export class FloatPlayDesktopBridge {
       {
         id: 'os-hash-1',
         title: `${mediaTitle} (64KB Hash Match)`,
-        lang,
-        label: `${lang.toUpperCase()} · Verified Hash Match`,
+        lang: effectiveLang,
+        label: `${effectiveLang.toUpperCase()} · Verified Hash Match`,
         url: 'https://opensubtitles.example.org/subtitles/hash-match.srt',
         downloads: 18420,
         hashMatched: true,
@@ -2195,8 +2558,8 @@ export class FloatPlayDesktopBridge {
       {
         id: 'os-rel-2',
         title: `${mediaTitle} [WEB-DL 1080p]`,
-        lang,
-        label: `${lang.toUpperCase()} · WEB-DL Sync`,
+        lang: effectiveLang,
+        label: `${effectiveLang.toUpperCase()} · WEB-DL Sync`,
         url: 'https://opensubtitles.example.org/subtitles/webdl-sync.srt',
         downloads: 6310,
         hashMatched: false,
@@ -2819,6 +3182,7 @@ export class FloatPlayDesktopBridge {
       loading: false,
       buffering: false,
       bufferingPercent: undefined,
+      bufferingReason: undefined,
       isLive: false,
       paused: false,
       eofReached: false,
@@ -2857,16 +3221,104 @@ export class FloatPlayDesktopBridge {
     return nextState;
   }
 
+  async getStremioDesktopIntegration(): Promise<StremioDesktopIntegrationStatus> {
+    if (this.isTauriActive()) {
+      const status = await this.invokeTauri<StremioDesktopIntegrationStatus>(
+        'get_stremio_desktop_integration',
+      );
+      if (status) {
+        this.updateSnapshot((prev) => ({
+          ...prev,
+          stremioDesktopIntegration: status,
+        }));
+        return status;
+      }
+    }
+
+    const fallback: StremioDesktopIntegrationStatus =
+      this.snapshot.stremioDesktopIntegration ?? {
+        stremioInstalled: false,
+        serverJsPaths: [],
+        installed: false,
+        m3uAssociated: false,
+        needsStremioRestart: false,
+        message: 'Stremio Desktop integration is available in the desktop app.',
+      };
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      stremioDesktopIntegration: fallback,
+    }));
+    return fallback;
+  }
+
+  async installStremioDesktopIntegration(): Promise<StremioDesktopIntegrationStatus> {
+    if (this.isTauriActive()) {
+      const status = await this.invokeTauriStrict<StremioDesktopIntegrationStatus>(
+        'install_stremio_desktop_integration',
+      );
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        stremioDesktopIntegration: status,
+      }));
+      return status;
+    }
+
+    const demoInstalled: StremioDesktopIntegrationStatus = {
+      stremioInstalled: true,
+      serverJsPaths: ['demo/stremio/server.js'],
+      installed: true,
+      m3uAssociated: true,
+      needsStremioRestart: true,
+      message: 'Added "Watch in FloatPlay" to Stremio Desktop (demo).',
+    };
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      stremioDesktopIntegration: demoInstalled,
+    }));
+    return demoInstalled;
+  }
+
+  async uninstallStremioDesktopIntegration(): Promise<StremioDesktopIntegrationStatus> {
+    if (this.isTauriActive()) {
+      const status = await this.invokeTauriStrict<StremioDesktopIntegrationStatus>(
+        'uninstall_stremio_desktop_integration',
+      );
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        stremioDesktopIntegration: status,
+      }));
+      return status;
+    }
+
+    const demoRemoved: StremioDesktopIntegrationStatus = {
+      stremioInstalled: true,
+      serverJsPaths: ['demo/stremio/server.js'],
+      installed: false,
+      m3uAssociated: false,
+      needsStremioRestart: true,
+      message: 'Removed "Watch in FloatPlay" from Stremio Desktop (demo).',
+    };
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      stremioDesktopIntegration: demoRemoved,
+    }));
+    return demoRemoved;
+  }
+
   async fetchStremioEpisodeStreams(
     imdbId: string,
     season: number,
     episode: number,
     addonIds?: string[],
+    forceRefresh?: boolean,
   ): Promise<StremioEpisodeStreamsResponse> {
     if (this.isTauriActive()) {
       const args: Record<string, unknown> = { imdbId, season, episode };
       if (addonIds && addonIds.length > 0) {
         args.addonIds = addonIds;
+      }
+      if (forceRefresh !== undefined) {
+        args.forceRefresh = forceRefresh;
       }
       return await this.invokeTauriStrict<StremioEpisodeStreamsResponse>(
         'fetch_stremio_episode_streams',
@@ -2894,6 +3346,17 @@ export class FloatPlayDesktopBridge {
     for (const addon of targetAddons) {
       streams.push(...this.buildDemoStreamsForAddon(addon, imdbId, season, episode));
     }
+
+    this.emitStremioEpisodeStreamsPartial({
+      imdbId,
+      season,
+      episode,
+      streams,
+      queriedAddons: targetAddons.length,
+      totalAddons: targetAddons.length,
+      done: true,
+      errors: [],
+    });
 
     return {
       imdbId,
@@ -2956,6 +3419,7 @@ export class FloatPlayDesktopBridge {
       loading: false,
       buffering: false,
       bufferingPercent: undefined,
+      bufferingReason: undefined,
       isLive: false,
       paused: false,
       eofReached: false,
