@@ -488,6 +488,152 @@ where
         .collect()
 }
 
+/// Optional launch overrides parsed from external player CLI flags (e.g., when launched
+/// from Stremio Desktop's `"Watch in FloatPlay"` external-player menu).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalPlayerCliOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtitle_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub from_stremio_desktop: bool,
+}
+
+fn parse_cli_start_time_sec(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_s = trimmed
+        .strip_suffix('s')
+        .or_else(|| trimmed.strip_suffix('S'))
+        .unwrap_or(trimmed)
+        .trim();
+    if let Ok(val) = without_s.parse::<f64>() {
+        return (val.is_finite() && val >= 0.0).then_some(val);
+    }
+    let parts: Vec<&str> = without_s.split(':').collect();
+    if parts.len() == 2 || parts.len() == 3 {
+        let mut total = 0.0f64;
+        for (idx, part) in parts.iter().enumerate() {
+            let num: f64 = part.trim().parse().ok()?;
+            if !num.is_finite() || num < 0.0 {
+                return None;
+            }
+            let mult = match parts.len() - 1 - idx {
+                0 => 1.0,
+                1 => 60.0,
+                2 => 3600.0,
+                _ => return None,
+            };
+            total += num * mult;
+        }
+        return total.is_finite().then_some(total);
+    }
+    None
+}
+
+/// Extracts external player launch flags (`--start-time`/`--start`, `--sub-file`/`--sub`,
+/// `--title`/`--meta-title`, `--stremio-desktop`) from CLI arguments.
+#[must_use]
+pub fn parse_external_player_cli_options<I, S>(
+    args: I,
+    skip_executable_name: bool,
+) -> ExternalPlayerCliOptions
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut opts = ExternalPlayerCliOptions::default();
+    let collected: Vec<String> = args
+        .into_iter()
+        .skip(usize::from(skip_executable_name))
+        .map(|s| s.as_ref().to_string())
+        .collect();
+
+    let mut idx = 0usize;
+    while idx < collected.len() {
+        let trimmed = collected[idx].trim();
+        if trimmed.is_empty() {
+            idx += 1;
+            continue;
+        }
+
+        if trimmed.eq_ignore_ascii_case("--stremio-desktop") {
+            opts.from_stremio_desktop = true;
+            idx += 1;
+            continue;
+        }
+
+        if let Some((flag, value)) = trimmed.split_once('=') {
+            let flag_lower = flag.trim().to_ascii_lowercase();
+            let val = value.trim();
+            match flag_lower.as_str() {
+                "--start-time" | "--start" => {
+                    if let Some(sec) = parse_cli_start_time_sec(val) {
+                        opts.start_time_sec = Some(sec);
+                    }
+                }
+                "--sub-file" | "--sub" => {
+                    if !val.is_empty() && !opts.subtitle_urls.iter().any(|s| s == val) {
+                        opts.subtitle_urls.push(val.to_string());
+                    }
+                }
+                "--title" | "--meta-title" => {
+                    if !val.is_empty() {
+                        opts.title = Some(val.to_string());
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+            continue;
+        }
+
+        let flag_lower = trimmed.to_ascii_lowercase();
+        if matches!(
+            flag_lower.as_str(),
+            "--start-time" | "--start" | "--sub-file" | "--sub" | "--title" | "--meta-title"
+        ) {
+            if let Some(next_raw) = collected.get(idx + 1) {
+                let next_val = next_raw.trim();
+                if !next_val.is_empty() && !next_val.starts_with('-') {
+                    match flag_lower.as_str() {
+                        "--start-time" | "--start" => {
+                            if let Some(sec) = parse_cli_start_time_sec(next_val) {
+                                opts.start_time_sec = Some(sec);
+                                idx += 2;
+                                continue;
+                            }
+                        }
+                        "--sub-file" | "--sub" => {
+                            if !opts.subtitle_urls.iter().any(|s| s == next_val) {
+                                opts.subtitle_urls.push(next_val.to_string());
+                            }
+                            idx += 2;
+                            continue;
+                        }
+                        "--title" | "--meta-title" => {
+                            opts.title = Some(next_val.to_string());
+                            idx += 2;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        idx += 1;
+    }
+
+    opts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,5 +829,57 @@ mod tests {
         // Webpage deep link trying to sneak file:// is rejected when allow_file_url_in_deep_link = false
         let sneaky = classify_cli_arg("floatplay://play?url=file:///C:/secret.mp4", false);
         assert!(matches!(sneaky, Err(LocalRpcError::FileUrlForbidden(_))));
+    }
+
+    #[test]
+    fn parses_external_player_cli_options_for_stremio_desktop_and_standard_flags() {
+        let opts = parse_external_player_cli_options(
+            [
+                "floatplay.exe",
+                "--stremio-desktop",
+                "--start-time=142.5",
+                "--sub-file=https://subs.strem.io/en.vtt",
+                "--sub-file=C:\\Subs\\movie.pt-br.srt",
+                "--title=Breaking Bad S01E01",
+                "http://127.0.0.1:11470/0123456789abcdef/0",
+            ],
+            true,
+        );
+        assert!(opts.from_stremio_desktop);
+        assert_eq!(opts.start_time_sec, Some(142.5));
+        assert_eq!(
+            opts.subtitle_urls,
+            vec![
+                "https://subs.strem.io/en.vtt".to_string(),
+                "C:\\Subs\\movie.pt-br.srt".to_string(),
+            ]
+        );
+        assert_eq!(opts.title.as_deref(), Some("Breaking Bad S01E01"));
+
+        let spaced = parse_external_player_cli_options(
+            [
+                "--start",
+                "01:02:03.5",
+                "--sub",
+                "https://subs.example/es.srt",
+                "--sub",
+                "https://subs.example/es.srt",
+                "--meta-title",
+                "Frieren E05",
+                "--start-time=-10",
+                "--start-time=NaN",
+            ],
+            false,
+        );
+        assert!(!spaced.from_stremio_desktop);
+        assert_eq!(spaced.start_time_sec, Some(3723.5));
+        assert_eq!(
+            spaced.subtitle_urls,
+            vec!["https://subs.example/es.srt".to_string()]
+        );
+        assert_eq!(spaced.title.as_deref(), Some("Frieren E05"));
+
+        let empty = parse_external_player_cli_options(["floatplay.exe", "D:\\video.mkv"], true);
+        assert_eq!(empty, ExternalPlayerCliOptions::default());
     }
 }

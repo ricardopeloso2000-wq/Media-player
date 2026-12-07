@@ -15,11 +15,14 @@ use mpv_bridge::{
 use serde::{Deserialize, Serialize};
 
 use crate::silence_skipper::DEFAULT_HOLD_BOOST_MULTIPLIER;
-use crate::stremio_api::StremioSession;
+use crate::stremio_api::{StremioAddonDescriptor, StremioSession};
 use crate::{MediaIntelError, Result};
 
 /// Store filename written inside the application data directory.
 pub const STORE_FILE_NAME: &str = "floatplay_store.json";
+
+/// Disk cache filename for resolved Stremio addons written inside the application data directory.
+pub const STREMIO_ADDONS_CACHE_FILE_NAME: &str = "stremio_addons_cache.json";
 
 /// Current on-disk JSON schema version.
 pub const STORE_SCHEMA_VERSION: u32 = 1;
@@ -124,6 +127,8 @@ pub struct UserPreferences {
     pub skip_prefs: PersistedSkipPreferences,
     #[serde(default)]
     pub buffer_preset: BufferPreset,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_sub_lang: Option<String>,
 }
 
 impl Default for UserPreferences {
@@ -137,7 +142,17 @@ impl Default for UserPreferences {
             hold_boost_multiplier: DEFAULT_HOLD_BOOST_MULTIPLIER,
             skip_prefs: PersistedSkipPreferences::default(),
             buffer_preset: BufferPreset::Balanced,
+            preferred_sub_lang: None,
         }
+    }
+}
+
+fn normalize_preferred_sub_lang(raw: &str) -> Option<String> {
+    let norm = crate::subtitles::normalize_sub_lang_code(raw);
+    if norm.is_empty() || norm == "system" {
+        None
+    } else {
+        Some(norm)
     }
 }
 
@@ -179,6 +194,10 @@ impl UserPreferences {
             ),
             skip_prefs: self.skip_prefs.clone(),
             buffer_preset: self.buffer_preset,
+            preferred_sub_lang: self
+                .preferred_sub_lang
+                .as_deref()
+                .and_then(normalize_preferred_sub_lang),
         }
     }
 }
@@ -369,32 +388,8 @@ impl ProfileStore {
 
     /// Atomically writes the store JSON to disk using a sibling temp file + `sync_all` + `rename`.
     pub fn save(&self) -> Result<()> {
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-
         let payload = serde_json::to_vec_pretty(&self.data)?;
-        let tmp_path = self.sibling_temp_path(parent);
-
-        let write_result = (|| -> std::io::Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(&payload)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&tmp_path, &self.path)?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_result {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(MediaIntelError::Io(err));
-        }
-
-        Ok(())
+        write_bytes_atomic_sync(&self.path, &payload)
     }
 
     /// Serializes the current snapshot into pretty JSON bytes along with the target store path,
@@ -409,10 +404,6 @@ impl ProfileStore {
     pub async fn save_async(&self) -> Result<()> {
         let (path, bytes) = self.prepare_save_bytes()?;
         write_snapshot_bytes_async(path, bytes).await
-    }
-
-    fn sibling_temp_path(&self, parent: &Path) -> PathBuf {
-        sibling_temp_path_for(&self.path, parent)
     }
 
     pub fn path(&self) -> &Path {
@@ -729,6 +720,102 @@ impl ProfileStore {
     pub fn clear_disabled_stremio_addons(&mut self) {
         self.data.disabled_stremio_addons.clear();
     }
+
+    pub fn preferred_sub_lang(&self) -> Option<&str> {
+        self.data.preferences.preferred_sub_lang.as_deref()
+    }
+
+    pub fn set_preferred_sub_lang(&mut self, lang: Option<&str>) {
+        self.data.preferences.preferred_sub_lang = lang.and_then(normalize_preferred_sub_lang);
+    }
+}
+
+/// Persisted stale-while-revalidate disk cache of resolved Stremio account and custom addons.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StremioAddonsDiskCache {
+    #[serde(default)]
+    pub account_addons: Vec<StremioAddonDescriptor>,
+    #[serde(default)]
+    pub custom_addons: HashMap<String, StremioAddonDescriptor>,
+    #[serde(default)]
+    pub fetched_at_unix_sec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key: Option<String>,
+}
+
+impl StremioAddonsDiskCache {
+    /// Returns `true` when the cache has no valid timestamp or has reached `max_age`.
+    #[must_use]
+    pub fn is_stale(&self, max_age: std::time::Duration) -> bool {
+        if self.fetched_at_unix_sec == 0 {
+            return true;
+        }
+        let now = Utc::now().timestamp().max(0) as u64;
+        now.saturating_sub(self.fetched_at_unix_sec) >= max_age.as_secs()
+    }
+}
+
+/// Resolves `<app_data>/stremio_addons_cache.json` (accepting either an app-data directory or file path).
+#[must_use]
+pub fn stremio_addons_cache_path(app_data_dir_or_file: &Path) -> PathBuf {
+    if app_data_dir_or_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(STREMIO_ADDONS_CACHE_FILE_NAME))
+    {
+        app_data_dir_or_file.to_path_buf()
+    } else {
+        app_data_dir_or_file.join(STREMIO_ADDONS_CACHE_FILE_NAME)
+    }
+}
+
+/// Loads `<app_data>/stremio_addons_cache.json` synchronously, returning `Ok(None)` if missing or empty.
+pub fn load_stremio_addons_cache(app_data_dir: &Path) -> Result<Option<StremioAddonsDiskCache>> {
+    let path = stremio_addons_cache_path(app_data_dir);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(MediaIntelError::Io(err)),
+    };
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let cache: StremioAddonsDiskCache = serde_json::from_slice(&bytes)?;
+    Ok(Some(cache))
+}
+
+/// Atomically writes `<app_data>/stremio_addons_cache.json` synchronously via sibling temp file + `sync_all` + `rename`.
+pub fn save_stremio_addons_cache(
+    app_data_dir: &Path,
+    cache: &StremioAddonsDiskCache,
+) -> Result<()> {
+    let path = stremio_addons_cache_path(app_data_dir);
+    let bytes = serde_json::to_vec_pretty(cache)?;
+    write_bytes_atomic_sync(&path, &bytes)
+}
+
+/// Loads `<app_data>/stremio_addons_cache.json` asynchronously, returning `Ok(None)` if missing or empty.
+pub async fn load_stremio_addons_cache_async(
+    app_data_dir: &Path,
+) -> Result<Option<StremioAddonsDiskCache>> {
+    let path = stremio_addons_cache_path(app_data_dir);
+    match tokio::fs::read(&path).await {
+        Ok(bytes) if bytes.is_empty() => Ok(None),
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(MediaIntelError::Io(err)),
+    }
+}
+
+/// Atomically writes `<app_data>/stremio_addons_cache.json` asynchronously via [`write_snapshot_bytes_async`].
+pub async fn save_stremio_addons_cache_async(
+    app_data_dir: &Path,
+    cache: &StremioAddonsDiskCache,
+) -> Result<()> {
+    let path = stremio_addons_cache_path(app_data_dir);
+    let bytes = serde_json::to_vec_pretty(cache)?;
+    write_snapshot_bytes_async(path, bytes).await
 }
 
 fn normalize_stremio_addon_id(addon_id: &str) -> String {
@@ -795,6 +882,33 @@ fn sibling_temp_path_for(target: &Path, parent: &Path) -> PathBuf {
         .and_then(|n| n.to_str())
         .unwrap_or(STORE_FILE_NAME);
     parent.join(format!("{base_name}.tmp.{}.{seq}", std::process::id()))
+}
+
+/// Atomically writes `payload` to `path` synchronously using a sibling temp file, `sync_all`, and `rename`.
+fn write_bytes_atomic_sync(path: &Path, payload: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let tmp_path = sibling_temp_path_for(path, parent);
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(payload)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(MediaIntelError::Io(err));
+    }
+    Ok(())
 }
 
 /// Atomically writes pre-serialized snapshot bytes to `path` using a sibling temp file,
@@ -1291,6 +1405,7 @@ mod tests {
                 ],
             },
             buffer_preset: BufferPreset::LowInternet,
+            preferred_sub_lang: Some("pt-br".to_string()),
         };
         custom.modifiers.color.brightness = 8.0;
         custom.modifiers.audio.volume = 65.0;
@@ -1352,6 +1467,7 @@ mod tests {
                 auto_skip_categories: vec![SkipSegmentCategory::Op],
             },
             buffer_preset: BufferPreset::LowInternet,
+            preferred_sub_lang: Some("pt-BR".to_string()),
         };
         dirty.modifiers.color.contrast = 20.0;
         dirty.modifiers.audio.volume = 65.0;
@@ -1365,6 +1481,7 @@ mod tests {
         assert!((clean.hold_boost_multiplier - HOLD_BOOST_MAX).abs() < f64::EPSILON);
         assert_eq!(clean.buffer_preset, BufferPreset::LowInternet);
         assert_eq!(clean.skip_prefs, dirty.skip_prefs);
+        assert_eq!(clean.preferred_sub_lang.as_deref(), Some("pt-br"));
 
         // Transient per-video framing fields reset to neutral.
         assert!((clean.modifiers.zoom - 0.0).abs() < f64::EPSILON);
@@ -1481,5 +1598,87 @@ mod tests {
         reloaded.clear_disabled_stremio_addons();
         assert!(reloaded.disabled_stremio_addons().is_empty());
         assert!(reloaded.is_stremio_addon_enabled("https://comet.elfhosted.com"));
+    }
+
+    #[test]
+    fn preferred_sub_lang_getter_setter_normalizes_and_persists() {
+        let temp = TempDirGuard::new("preferred_sub_lang");
+        let store_path = store_path_in_app_data(&temp.path);
+
+        let mut store = ProfileStore::load_or_init(&store_path).unwrap();
+        assert_eq!(store.preferred_sub_lang(), None);
+
+        store.set_preferred_sub_lang(Some("pt_BR.UTF-8"));
+        assert_eq!(store.preferred_sub_lang(), Some("pt-br"));
+        store.save().unwrap();
+
+        let mut reloaded = ProfileStore::load_or_init(&store_path).unwrap();
+        assert_eq!(reloaded.preferred_sub_lang(), Some("pt-br"));
+
+        reloaded.set_preferred_sub_lang(Some("OFF"));
+        assert_eq!(reloaded.preferred_sub_lang(), Some("off"));
+        reloaded.set_preferred_sub_lang(Some("system"));
+        assert_eq!(reloaded.preferred_sub_lang(), None);
+    }
+
+    #[tokio::test]
+    async fn stremio_addons_disk_cache_roundtrip_atomic_and_staleness() {
+        use crate::stremio_api::{StremioAddonManifest, StremioAddonResource};
+
+        let temp = TempDirGuard::new("stremio_addons_cache");
+        assert!(load_stremio_addons_cache(&temp.path).unwrap().is_none());
+        assert!(load_stremio_addons_cache_async(&temp.path)
+            .await
+            .unwrap()
+            .is_none());
+
+        let desc = StremioAddonDescriptor {
+            transport_url: "https://torrentio.example/manifest.json".to_string(),
+            transport_name: Some("Torrentio".to_string()),
+            manifest: StremioAddonManifest {
+                id: "com.stremio.torrentio".to_string(),
+                name: "Torrentio".to_string(),
+                resources: vec![StremioAddonResource::Name("stream".to_string())],
+                types: vec!["series".to_string()],
+                ..Default::default()
+            },
+        };
+        let mut custom = HashMap::new();
+        custom.insert("https://custom.example".to_string(), desc.clone());
+
+        let now_sec = Utc::now().timestamp().max(0) as u64;
+        let cache = StremioAddonsDiskCache {
+            account_addons: vec![desc],
+            custom_addons: custom,
+            fetched_at_unix_sec: now_sec,
+            account_key: Some("user-1".to_string()),
+        };
+
+        assert!(!cache.is_stale(std::time::Duration::from_secs(900)));
+        let old_cache = StremioAddonsDiskCache {
+            fetched_at_unix_sec: now_sec.saturating_sub(1000),
+            ..cache.clone()
+        };
+        assert!(old_cache.is_stale(std::time::Duration::from_secs(900)));
+
+        save_stremio_addons_cache(&temp.path, &cache).unwrap();
+        let loaded_sync = load_stremio_addons_cache(&temp.path).unwrap().unwrap();
+        assert_eq!(loaded_sync, cache);
+
+        save_stremio_addons_cache_async(&temp.path, &old_cache)
+            .await
+            .unwrap();
+        let loaded_async = load_stremio_addons_cache_async(&temp.path)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded_async, old_cache);
+
+        let entries: Vec<_> = std::fs::read_dir(&temp.path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file_name(), STREMIO_ADDONS_CACHE_FILE_NAME);
     }
 }

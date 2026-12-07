@@ -26,6 +26,8 @@ const VISIONOS_INNERTUBE_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const IOS_INNERTUBE_UA: &str =
     "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+const ANDROID_INNERTUBE_UA: &str =
+    "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip";
 /// Maximum number of resolved `yt-dlp` extraction entries retained in memory.
 pub const YTDLP_CACHE_MAX_ENTRIES: usize = 64;
 /// Default in-memory TTL for VOD `yt-dlp` extractions (5 minutes).
@@ -1046,6 +1048,31 @@ impl YtDlpManager {
 
     async fn extract_youtube_innertube(&self, video_id: &str) -> Result<YtDlpMediaInfo, String> {
         let mut visitor_id = self.get_or_fetch_visitor_data(false).await;
+        let mut info = self
+            .extract_youtube_innertube_primary(video_id, &mut visitor_id)
+            .await?;
+
+        if !info.is_live && info.subtitles.is_empty() {
+            let fallback_subs = self
+                .fetch_innertube_captions_only(
+                    video_id,
+                    InnerTubeClientProfile::android(),
+                    visitor_id.as_deref(),
+                )
+                .await;
+            if !fallback_subs.is_empty() {
+                info.subtitles = fallback_subs;
+            }
+        }
+
+        Ok(info)
+    }
+
+    async fn extract_youtube_innertube_primary(
+        &self,
+        video_id: &str,
+        visitor_id: &mut Option<String>,
+    ) -> Result<YtDlpMediaInfo, String> {
         let visionos = InnerTubeClientProfile::visionos();
         let first_err = match self
             .fetch_innertube_client(video_id, visionos, visitor_id.as_deref())
@@ -1055,7 +1082,7 @@ impl YtDlpManager {
             Err(err) if err.contains("LOGIN_REQUIRED") && visitor_id.is_some() => {
                 let refreshed = self.get_or_fetch_visitor_data(true).await;
                 if refreshed.as_deref() != visitor_id.as_deref() && refreshed.is_some() {
-                    visitor_id = refreshed;
+                    *visitor_id = refreshed;
                     match self
                         .fetch_innertube_client(video_id, visionos, visitor_id.as_deref())
                         .await
@@ -1085,12 +1112,12 @@ impl YtDlpManager {
         .map_err(|ios_err| format!("{first_err}; IOS fallback failed: {ios_err}"))
     }
 
-    async fn fetch_innertube_client(
+    async fn send_innertube_player_request(
         &self,
         video_id: &str,
         profile: InnerTubeClientProfile,
         visitor_id: Option<&str>,
-    ) -> Result<YtDlpMediaInfo, String> {
+    ) -> Result<InnerTubePlayerResponse, String> {
         let body = profile.request_body(video_id);
         let mut req = self
             .http_client
@@ -1106,22 +1133,67 @@ impl YtDlpManager {
             req = req.header("X-Goog-Visitor-Id", vid);
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("{} request failed: {e}", profile.client_name))?;
+        let fut = async {
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("{} request failed: {e}", profile.client_name))?;
 
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(format!("{} HTTP {status}", profile.client_name));
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(format!("{} HTTP {status}", profile.client_name));
+            }
+
+            resp.json::<InnerTubePlayerResponse>()
+                .await
+                .map_err(|e| format!("{} JSON parse failed: {e}", profile.client_name))
+        };
+
+        match tokio::time::timeout(INNERTUBE_REQUEST_TIMEOUT, fut).await {
+            Ok(res) => res,
+            Err(_) => Err(format!(
+                "{} request timed out after {}ms",
+                profile.client_name,
+                INNERTUBE_REQUEST_TIMEOUT.as_millis()
+            )),
         }
+    }
 
-        let raw: InnerTubePlayerResponse = resp
-            .json()
-            .await
-            .map_err(|e| format!("{} JSON parse failed: {e}", profile.client_name))?;
-
+    async fn fetch_innertube_client(
+        &self,
+        video_id: &str,
+        profile: InnerTubeClientProfile,
+        visitor_id: Option<&str>,
+    ) -> Result<YtDlpMediaInfo, String> {
+        let raw = self
+            .send_innertube_player_request(video_id, profile, visitor_id)
+            .await?;
         parse_innertube_player_response(video_id, raw, profile.user_agent)
+    }
+
+    /// Bounded (2.5s) caption-only InnerTube probe used when the primary player client
+    /// returns playable streams without `captionTracks`. Never fails video playback.
+    async fn fetch_innertube_captions_only(
+        &self,
+        video_id: &str,
+        profile: InnerTubeClientProfile,
+        visitor_id: Option<&str>,
+    ) -> Vec<SubtitleInput> {
+        match self
+            .send_innertube_player_request(video_id, profile, visitor_id)
+            .await
+        {
+            Ok(raw) => parse_innertube_captions(raw.captions),
+            Err(err) => {
+                tracing::debug!(
+                    video_id = %video_id,
+                    client = profile.client_name,
+                    error = %err,
+                    "InnerTube caption-only probe failed; continuing without captions"
+                );
+                Vec::new()
+            }
+        }
     }
 
     async fn extract_via_ytdlp_subprocess(
@@ -1239,6 +1311,20 @@ impl InnerTubeClientProfile {
             device_model: Some("iPhone16,2"),
             os_name: Some("iPhone"),
             os_version: Some("18.3.2.22D82"),
+        }
+    }
+
+    const fn android() -> Self {
+        Self {
+            client_name: "ANDROID",
+            client_id: "3",
+            client_version: "19.44.38",
+            user_agent: ANDROID_INNERTUBE_UA,
+            android_sdk_version: Some(34),
+            device_make: Some("Google"),
+            device_model: Some("Pixel 8"),
+            os_name: Some("Android"),
+            os_version: Some("14"),
         }
     }
 
@@ -1422,18 +1508,40 @@ fn parse_innertube_duration(val: Option<&serde_json::Value>) -> Option<f64> {
 }
 
 fn ensure_vtt_caption_url(raw_url: &str) -> String {
-    if let Ok(mut parsed) = Url::parse(raw_url) {
-        let has_fmt = parsed.query_pairs().any(|(k, _)| k == "fmt");
-        if !has_fmt {
-            parsed.query_pairs_mut().append_pair("fmt", "vtt");
+    let trimmed = raw_url.trim();
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        let kept_pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("fmt"))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        {
+            let mut qp = parsed.query_pairs_mut();
+            qp.clear();
+            for (k, v) in kept_pairs {
+                qp.append_pair(&k, &v);
+            }
+            qp.append_pair("fmt", "vtt");
         }
         parsed.to_string()
-    } else if raw_url.contains("fmt=") {
-        raw_url.to_string()
-    } else if raw_url.contains('?') {
-        format!("{raw_url}&fmt=vtt")
+    } else if let Some((base, query)) = trimmed.split_once('?') {
+        let mut parts: Vec<String> = query
+            .split('&')
+            .filter(|p| !p.is_empty() && !p.to_ascii_lowercase().starts_with("fmt="))
+            .map(ToString::to_string)
+            .collect();
+        parts.push("fmt=vtt".to_string());
+        format!("{base}?{}", parts.join("&"))
     } else {
-        format!("{raw_url}?fmt=vtt")
+        format!("{trimmed}?fmt=vtt")
+    }
+}
+
+fn format_auto_caption_label(base_label: String) -> String {
+    if base_label.trim_end().to_ascii_lowercase().ends_with("(auto)") {
+        base_label
+    } else {
+        format!("{base_label} (Auto)")
     }
 }
 
@@ -1470,7 +1578,7 @@ fn parse_innertube_captions(captions: Option<InnerTubeCaptions>) -> Vec<Subtitle
                 auto_out.push(SubtitleInput {
                     url,
                     lang,
-                    label: format!("{label} (Auto)"),
+                    label: format_auto_caption_label(label),
                     is_default: None,
                     source: Some(SubtitleSource::Ytdlp),
                 });
@@ -2033,7 +2141,7 @@ fn parse_subtitles(
             out.push(SubtitleInput {
                 url: best.url.clone().expect("checked non-empty"),
                 lang,
-                label: format!("{base_label} (Auto)"),
+                label: format_auto_caption_label(base_label),
                 is_default: None,
                 source: Some(SubtitleSource::Ytdlp),
             });
@@ -3206,5 +3314,200 @@ mod tests {
         );
 
         server_task.abort();
+    }
+
+    #[test]
+    fn ensure_vtt_caption_url_replaces_existing_fmt_params_with_vtt() {
+        assert_eq!(
+            ensure_vtt_caption_url("https://www.youtube.com/api/timedtext?v=abc&lang=en&fmt=srv3"),
+            "https://www.youtube.com/api/timedtext?v=abc&lang=en&fmt=vtt"
+        );
+        assert_eq!(
+            ensure_vtt_caption_url("https://www.youtube.com/api/timedtext?fmt=json3&v=abc"),
+            "https://www.youtube.com/api/timedtext?v=abc&fmt=vtt"
+        );
+        assert_eq!(
+            ensure_vtt_caption_url("https://www.youtube.com/api/timedtext?v=abc&FMT=srv1"),
+            "https://www.youtube.com/api/timedtext?v=abc&fmt=vtt"
+        );
+        assert_eq!(
+            ensure_vtt_caption_url("https://www.youtube.com/api/timedtext?v=abc&lang=pt-BR"),
+            "https://www.youtube.com/api/timedtext?v=abc&lang=pt-BR&fmt=vtt"
+        );
+        assert_eq!(
+            ensure_vtt_caption_url("/relative/timedtext?fmt=srv2&lang=es"),
+            "/relative/timedtext?lang=es&fmt=vtt"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_innertube_probes_android_captions_when_primary_omits_them() {
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let clients_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let clients_seen_clone = Arc::clone(&clients_seen);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/youtubei/v1/player",
+            post(move |Json(req): Json<serde_json::Value>| {
+                let clients_seen = Arc::clone(&clients_seen_clone);
+                async move {
+                    let client_name = req["context"]["client"]["clientName"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    clients_seen.lock().unwrap().push(client_name.clone());
+
+                    if client_name == "VISIONOS" {
+                        Json(serde_json::json!({
+                            "playabilityStatus": { "status": "OK" },
+                            "videoDetails": {
+                                "videoId": "dQw4w9WgXcQ",
+                                "title": "Video Without VisionOS Captions",
+                                "lengthSeconds": "212",
+                                "isLive": false
+                            },
+                            "streamingData": {
+                                "adaptiveFormats": [
+                                    {
+                                        "url": "https://rr1.googlevideo.com/v.mp4",
+                                        "mimeType": "video/mp4",
+                                        "height": 1080
+                                    },
+                                    {
+                                        "url": "https://rr1.googlevideo.com/a.m4a",
+                                        "mimeType": "audio/mp4",
+                                        "averageBitrate": 128000
+                                    }
+                                ]
+                            }
+                        }))
+                    } else {
+                        assert_eq!(client_name, "ANDROID");
+                        Json(serde_json::json!({
+                            "playabilityStatus": { "status": "OK" },
+                            "captions": {
+                                "playerCaptionsTracklistRenderer": {
+                                    "captionTracks": [
+                                        {
+                                            "baseUrl": "https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en&fmt=srv3",
+                                            "languageCode": "en",
+                                            "name": { "simpleText": "English" }
+                                        },
+                                        {
+                                            "baseUrl": "https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=pt&kind=asr&fmt=json3",
+                                            "languageCode": "pt",
+                                            "kind": "asr",
+                                            "name": { "simpleText": "Portuguese" }
+                                        }
+                                    ]
+                                }
+                            }
+                        }))
+                    }
+                }
+            }),
+        );
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let missing_bin =
+            std::env::temp_dir().join(format!("floatplay_no_ytdlp_{}", Uuid::new_v4().simple()));
+        let manager = YtDlpManager::system_only()
+            .with_binary_path(&missing_bin)
+            .with_innertube_api_url(format!("http://{addr}/youtubei/v1/player"));
+
+        let info = manager
+            .extract("https://www.youtube.com/watch?v=dQw4w9WgXcQ", None)
+            .await
+            .unwrap();
+        assert_eq!(info.video_url, "https://rr1.googlevideo.com/v.mp4");
+        assert_eq!(info.subtitles.len(), 2);
+        assert_eq!(info.subtitles[0].lang, "en");
+        assert_eq!(info.subtitles[0].is_default, None);
+        assert!(info.subtitles[0].url.ends_with("fmt=vtt"));
+        assert!(!info.subtitles[0].url.contains("srv3"));
+        assert_eq!(info.subtitles[1].lang, "pt");
+        assert_eq!(info.subtitles[1].label, "Portuguese (Auto)");
+        assert_eq!(info.subtitles[1].is_default, None);
+        assert!(info.subtitles[1].url.ends_with("fmt=vtt"));
+        assert!(!info.subtitles[1].url.contains("json3"));
+        assert_eq!(
+            *clients_seen.lock().unwrap(),
+            vec!["VISIONOS".to_string(), "ANDROID".to_string()]
+        );
+
+        server_task.abort();
+
+        // When ANDROID caption probe errors out, video playback still succeeds cleanly.
+        let fail_hits = Arc::new(AtomicUsize::new(0));
+        let fail_hits_clone = Arc::clone(&fail_hits);
+        let fail_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fail_addr = fail_listener.local_addr().unwrap();
+        let fail_app = Router::new().route(
+            "/youtubei/v1/player",
+            post(move |Json(req): Json<serde_json::Value>| {
+                let fail_hits = Arc::clone(&fail_hits_clone);
+                async move {
+                    fail_hits.fetch_add(1, Ordering::SeqCst);
+                    let client_name = req["context"]["client"]["clientName"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if client_name == "VISIONOS" {
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(serde_json::json!({
+                                "playabilityStatus": { "status": "OK" },
+                                "videoDetails": {
+                                    "videoId": "dQw4w9WgXcQ",
+                                    "title": "No Captions Fallback",
+                                    "lengthSeconds": "60",
+                                    "isLive": false
+                                },
+                                "streamingData": {
+                                    "adaptiveFormats": [
+                                        {
+                                            "url": "https://rr1.googlevideo.com/v2.mp4",
+                                            "mimeType": "video/mp4",
+                                            "height": 720
+                                        },
+                                        {
+                                            "url": "https://rr1.googlevideo.com/a2.m4a",
+                                            "mimeType": "audio/mp4",
+                                            "averageBitrate": 128000
+                                        }
+                                    ]
+                                }
+                            })),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "error": "probe failed" })),
+                        )
+                    }
+                }
+            }),
+        );
+        let fail_server = tokio::spawn(async move {
+            let _ = axum::serve(fail_listener, fail_app).await;
+        });
+
+        let fail_mgr = YtDlpManager::system_only()
+            .with_binary_path(&missing_bin)
+            .with_innertube_api_url(format!("http://{fail_addr}/youtubei/v1/player"));
+        let info_no_subs = fail_mgr
+            .extract("https://www.youtube.com/watch?v=dQw4w9WgXcQ", None)
+            .await
+            .unwrap();
+        assert_eq!(info_no_subs.video_url, "https://rr1.googlevideo.com/v2.mp4");
+        assert!(info_no_subs.subtitles.is_empty());
+        assert_eq!(fail_hits.load(Ordering::SeqCst), 2);
+
+        fail_server.abort();
     }
 }

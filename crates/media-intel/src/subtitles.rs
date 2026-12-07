@@ -24,6 +24,12 @@ pub const OPENSUBTITLES_HASH_CHUNK_BYTES: usize = 65_536;
 /// Maximum fallback download size when a server ignores `Range` and responds with `200 OK`.
 const MAX_UNRANGED_FALLBACK_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Per-addon Stremio subtitle query timeout (`6s`).
+const SUBTITLE_ADDON_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Maximum timeout (`1.5s`) for HTTP 64KB moviehash computation on non-local streams.
+const FAST_HTTP_HASH_TIMEOUT: Duration = Duration::from_millis(1500);
+
 /// Default Stremio OpenSubtitles v3 addon base URL.
 pub const STREMIO_OPENSUBTITLES_V3_BASE_URL: &str = "https://opensubtitles-v3.strem.io";
 
@@ -308,6 +314,10 @@ pub struct SubtitleCandidate {
     pub download_count: u64,
     pub rating: f64,
     pub score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addon_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
 }
 
 impl SubtitleCandidate {
@@ -343,22 +353,56 @@ pub struct StremioSubtitleQuery {
     pub filename: Option<String>,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+fn deserialize_optional_string_or_number<'de, D>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match opt {
+        Some(serde_json::Value::String(s)) => s,
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(serde_json::Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    })
+}
+
 #[derive(Debug, Deserialize)]
 struct StremioSubtitlesResponse {
-    #[serde(default)]
-    subtitles: Vec<StremioSubtitleEntry>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    subtitles: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct StremioSubtitleEntry {
+    #[serde(default, deserialize_with = "deserialize_optional_string_or_number")]
     id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     lang: String,
-    #[serde(default, rename = "SubEncoding")]
+    #[serde(
+        default,
+        alias = "SubEncoding",
+        alias = "subEncoding",
+        alias = "encoding"
+    )]
     sub_encoding: Option<String>,
+    #[serde(default, alias = "title", alias = "label")]
+    title: Option<String>,
     #[serde(default)]
     m: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, alias = "hearingImpaired")]
     hearing_impaired: Option<bool>,
 }
 
@@ -407,6 +451,16 @@ impl StremioOpenSubtitlesClient {
         &self,
         query: &StremioSubtitleQuery,
     ) -> Result<Vec<SubtitleCandidate>> {
+        self.fetch_subtitles_with_addon_name_and_timeout(query, None, None)
+            .await
+    }
+
+    async fn fetch_subtitles_with_addon_name_and_timeout(
+        &self,
+        query: &StremioSubtitleQuery,
+        addon_name: Option<&str>,
+        request_timeout: Option<Duration>,
+    ) -> Result<Vec<SubtitleCandidate>> {
         let imdb = query.imdb_id.trim();
         if imdb.is_empty() {
             return Err(MediaIntelError::InvalidInput(
@@ -451,7 +505,11 @@ impl StremioOpenSubtitlesClient {
             )
         };
 
-        let resp = self.http.get(&url).send().await?;
+        let mut req = self.http.get(&url);
+        if let Some(timeout) = request_timeout {
+            req = req.timeout(timeout);
+        }
+        let resp = req.send().await?;
         let status = resp.status();
         if status == StatusCode::NOT_FOUND {
             return Ok(Vec::new());
@@ -467,45 +525,245 @@ impl StremioOpenSubtitlesClient {
 
         let payload = resp.json::<StremioSubtitlesResponse>().await?;
         let has_hash_query = query.video_hash.is_some();
+        let clean_addon_name = addon_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
 
         Ok(payload
             .subtitles
             .into_iter()
-            .map(|entry| {
+            .enumerate()
+            .filter_map(|(idx, raw_val)| {
+                let entry: StremioSubtitleEntry = serde_json::from_value(raw_val).ok()?;
+                let url = entry.url.trim().to_string();
+                if url.is_empty() {
+                    return None;
+                }
+                let raw_id = entry.id.trim().to_string();
+                let id = if raw_id.is_empty() {
+                    format!("stremio-sub-{idx}")
+                } else {
+                    raw_id
+                };
                 let hash_matched = match entry.m {
                     Some(serde_json::Value::Bool(b)) => b,
                     Some(serde_json::Value::String(ref s)) => {
                         s == "1" || s.eq_ignore_ascii_case("true")
                     }
                     Some(serde_json::Value::Number(ref n)) => n.as_u64() == Some(1),
-                    _ => has_hash_query && entry.id.contains("hash"),
+                    _ => has_hash_query && id.contains("hash"),
                 };
-                let norm_lang = normalize_lang_code(&entry.lang);
-                let encoding_suffix = entry
+                let raw_lang = entry.lang.trim();
+                let mut norm_lang = normalize_sub_lang_code(raw_lang);
+                if norm_lang.is_empty() || norm_lang == "off" || norm_lang == "system" {
+                    norm_lang = "und".to_string();
+                }
+                let encoding = entry
                     .sub_encoding
                     .as_deref()
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let encoding_suffix = encoding
+                    .as_deref()
                     .map(|e| format!(" ({e})"))
                     .unwrap_or_default();
-                let label = format!("Stremio {} [{}]{}", entry.lang, norm_lang, encoding_suffix);
+                let title_text = entry
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let lang_display = if raw_lang.is_empty() { "und" } else { raw_lang };
+                let label = if let Some(title) = title_text {
+                    format!("{title} [{norm_lang}]{encoding_suffix}")
+                } else if let Some(ref addon) = clean_addon_name {
+                    format!("{addon} {lang_display} [{norm_lang}]{encoding_suffix}")
+                } else {
+                    format!("Stremio {lang_display} [{norm_lang}]{encoding_suffix}")
+                };
 
-                SubtitleCandidate {
-                    id: entry.id,
-                    url: Some(entry.url),
+                Some(SubtitleCandidate {
+                    id,
+                    url: Some(url),
                     file_id: None,
                     lang: norm_lang,
                     label,
                     source: SubtitleSourceKind::StremioOpenSubtitles,
                     moviehash_match: hash_matched,
                     hearing_impaired: entry.hearing_impaired.unwrap_or(false),
-                    release_name: None,
+                    release_name: title_text.map(ToString::to_string),
                     download_count: 0,
                     rating: 0.0,
                     score: 0.0,
-                }
+                    addon_name: clean_addon_name.clone(),
+                    encoding,
+                })
             })
             .collect())
     }
+}
+
+fn normalize_subtitle_addon_base(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let http = if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("stremio://") {
+        format!("https://{}", &trimmed[10..])
+    } else {
+        trimmed.to_string()
+    };
+    let without_manifest = if http.len() >= 14
+        && http[http.len() - 14..].eq_ignore_ascii_case("/manifest.json")
+    {
+        &http[..http.len() - 14]
+    } else {
+        http.as_str()
+    };
+    without_manifest.trim_end_matches('/').to_string()
+}
+
+/// Queries OpenSubtitles v3 and enabled user Stremio subtitle addons concurrently via
+/// `tokio::task::JoinSet` (6s timeout per addon) and deduplicates candidates by URL.
+///
+/// Each element of `addon_bases` is `(base_url, addon_name)`.
+pub async fn fetch_subtitles_from_addons(
+    client: &reqwest::Client,
+    addon_bases: &[(String, String)],
+    query: &StremioSubtitleQuery,
+) -> Vec<SubtitleCandidate> {
+    if query.imdb_id.trim().is_empty() || addon_bases.is_empty() {
+        return Vec::new();
+    }
+
+    let mut seen_bases = HashSet::new();
+    let mut deduped: Vec<(String, String)> = Vec::new();
+    for (base, name) in addon_bases {
+        let norm_base = normalize_subtitle_addon_base(base);
+        if norm_base.is_empty() {
+            continue;
+        }
+        if seen_bases.insert(norm_base.to_ascii_lowercase()) {
+            let clean_name = name.trim();
+            let display_name = if clean_name.is_empty() {
+                norm_base.clone()
+            } else {
+                clean_name.to_string()
+            };
+            deduped.push((norm_base, display_name));
+        }
+    }
+
+    if deduped.is_empty() {
+        return Vec::new();
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, (base, name)) in deduped.into_iter().enumerate() {
+        let client = client.clone();
+        let query_owned = query.clone();
+        set.spawn(async move {
+            let sub_client = StremioOpenSubtitlesClient::with_base_url_and_client(base, client);
+            let res = tokio::time::timeout(
+                SUBTITLE_ADDON_TIMEOUT,
+                sub_client.fetch_subtitles_with_addon_name_and_timeout(
+                    &query_owned,
+                    Some(&name),
+                    Some(SUBTITLE_ADDON_TIMEOUT),
+                ),
+            )
+            .await;
+            let items = match res {
+                Ok(Ok(list)) => list,
+                _ => Vec::new(),
+            };
+            (idx, items)
+        });
+    }
+
+    let mut buckets: Vec<(usize, Vec<SubtitleCandidate>)> = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((idx, items)) = joined {
+            if !items.is_empty() {
+                buckets.push((idx, items));
+            }
+        }
+    }
+    buckets.sort_by_key(|(idx, _)| *idx);
+
+    let mut seen_urls = HashSet::new();
+    let mut out = Vec::new();
+    for (_, items) in buckets {
+        for cand in items {
+            if let Some(ref url) = cand.url {
+                let key = url.trim().to_string();
+                if key.is_empty() || !seen_urls.insert(key) {
+                    continue;
+                }
+            }
+            out.push(cand);
+        }
+    }
+    out
+}
+
+/// Returns `true` when `url` points to Stremio Desktop's local P2P streaming server
+/// (`127.0.0.1:11470`, `localhost:11470`, or `[::1]:11470`).
+#[must_use]
+pub fn is_local_stremio_stream_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    let scheme_ok =
+        parsed.scheme().eq_ignore_ascii_case("http") || parsed.scheme().eq_ignore_ascii_case("https");
+    let host_ok = parsed.host_str().is_some_and(|h| {
+        h.eq_ignore_ascii_case("127.0.0.1")
+            || h.eq_ignore_ascii_case("localhost")
+            || h == "[::1]"
+            || h == "::1"
+    });
+    let port_ok = parsed.port() == Some(crate::stremio::STREMIO_STREAM_PORT);
+    scheme_ok && host_ok && port_ok
+}
+
+/// Computes the OpenSubtitles 64KB MovieHash for a local file or external HTTP stream while
+/// skipping 64KB tail-range probing on local Stremio P2P stream URLs (`127.0.0.1:11470` /
+/// `localhost:11470`) and capping external HTTP Range hashing at 1.5s.
+pub async fn compute_hash_for_url_fast(
+    client: &reqwest::Client,
+    url: &str,
+    headers: Option<&std::collections::BTreeMap<String, String>>,
+) -> (Option<String>, Option<u64>) {
+    let trimmed = url.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return (None, None);
+    };
+    if parsed.scheme().eq_ignore_ascii_case("file") {
+        if let Ok(path) = parsed.to_file_path() {
+            if let Ok((h, sz)) = compute_opensubtitles_hash_file(&path).await {
+                return (Some(h), Some(sz));
+            }
+        }
+        return (None, None);
+    }
+    if is_local_stremio_stream_url(trimmed) {
+        return (None, None);
+    }
+    if parsed.scheme().eq_ignore_ascii_case("http") || parsed.scheme().eq_ignore_ascii_case("https")
+    {
+        let custom: Option<HashMap<String, String>> =
+            headers.map(|h| h.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        if let Ok(Ok((h, sz))) = tokio::time::timeout(
+            FAST_HTTP_HASH_TIMEOUT,
+            compute_opensubtitles_hash_http(client, trimmed, custom.as_ref()),
+        )
+        .await
+        {
+            return (Some(h), Some(sz));
+        }
+    }
+    (None, None)
 }
 
 /// Configuration for [`OpenSubtitlesRestClient`].
@@ -756,6 +1014,8 @@ impl OpenSubtitlesRestClient {
                     download_count: attr.download_count.unwrap_or(0),
                     rating: attr.ratings.unwrap_or(0.0),
                     score: 0.0,
+                    addon_name: None,
+                    encoding: None,
                 }
             })
             .collect())
@@ -786,27 +1046,144 @@ impl OpenSubtitlesRestClient {
     }
 }
 
+fn map_base_lang_subtag(subtag: &str) -> Option<&'static str> {
+    match subtag {
+        "eng" | "en" => Some("en"),
+        "spa" | "es" => Some("es"),
+        "pob" | "pb" | "ptb" => Some("pt-br"),
+        "por" | "pt" => Some("pt"),
+        "fre" | "fra" | "fr" => Some("fr"),
+        "ger" | "deu" | "de" => Some("de"),
+        "jpn" | "ja" => Some("ja"),
+        "kor" | "ko" => Some("ko"),
+        "chi" | "zho" | "zh" => Some("zh"),
+        "ita" | "it" => Some("it"),
+        "rus" | "ru" => Some("ru"),
+        "ara" | "ar" => Some("ar"),
+        "dut" | "nld" | "nl" => Some("nl"),
+        "pol" | "pl" => Some("pl"),
+        "tur" | "tr" => Some("tr"),
+        "swe" | "sv" => Some("sv"),
+        "nor" | "nob" | "nno" | "no" | "nb" | "nn" => Some("no"),
+        "dan" | "da" => Some("da"),
+        "fin" | "fi" => Some("fi"),
+        "cze" | "ces" | "cs" => Some("cs"),
+        "gre" | "ell" | "el" => Some("el"),
+        "heb" | "he" | "iw" => Some("he"),
+        "hin" | "hi" => Some("hi"),
+        "hun" | "hu" => Some("hu"),
+        "ind" | "id" | "in" => Some("id"),
+        "rum" | "ron" | "ro" => Some("ro"),
+        "tha" | "th" => Some("th"),
+        "ukr" | "uk" => Some("uk"),
+        "vie" | "vi" => Some("vi"),
+        "bul" | "bg" => Some("bg"),
+        "hrv" | "scr" | "hr" => Some("hr"),
+        "srp" | "scc" | "sr" => Some("sr"),
+        "slo" | "slk" | "sk" => Some("sk"),
+        "slv" | "sl" => Some("sl"),
+        "cat" | "ca" => Some("ca"),
+        "fas" | "per" | "fa" => Some("fa"),
+        "msa" | "may" | "ms" => Some("ms"),
+        "tgl" | "tl" | "fil" => Some("tl"),
+        "und" => Some("und"),
+        _ => None,
+    }
+}
+
+/// Normalizes subtitle language codes, BCP-47 locale tags, and preference keywords while
+/// preserving `pt-br` vs `pt`, mapping ISO-639-1/2/B/T & regional codes, `"off"`, and `"system"`.
+#[must_use]
+pub fn normalize_sub_lang_code(raw: &str) -> String {
+    let stripped_mod = raw.trim().split('@').next().unwrap_or("");
+    let stripped_enc = stripped_mod.split('.').next().unwrap_or("").trim();
+    if stripped_enc.is_empty() {
+        return String::new();
+    }
+
+    let lower = stripped_enc.to_ascii_lowercase().replace('_', "-");
+    match lower.as_str() {
+        "off" | "none" | "disabled" => return "off".to_string(),
+        "system" | "auto" => return "system".to_string(),
+        "c" | "posix" => return String::new(),
+        "pob" | "pt-br" | "pb" | "ptb" => return "pt-br".to_string(),
+        "por" | "pt" | "pt-pt" => return "pt".to_string(),
+        _ => {}
+    }
+
+    if let Some(mapped) = map_base_lang_subtag(&lower) {
+        return mapped.to_string();
+    }
+
+    if lower.contains('-') {
+        let parts: Vec<&str> = lower.split('-').filter(|p| !p.is_empty()).collect();
+        if parts.len() >= 2 && (parts[0] == "pt" || parts[0] == "por") && parts.last() == Some(&"br")
+        {
+            return "pt-br".to_string();
+        }
+        if let Some(first) = parts.first().copied() {
+            if let Some(mapped) = map_base_lang_subtag(first) {
+                return mapped.to_string();
+            }
+            return first.to_string();
+        }
+    }
+
+    lower
+}
+
 /// Normalizes common ISO-639-2/B/T language codes into lowercase ISO-639-1 where known.
 pub fn normalize_lang_code(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase().replace('_', "-");
-    match lower.as_str() {
-        "eng" | "en" | "en-us" | "en-gb" => "en".to_string(),
-        "spa" | "es" | "es-la" | "es-es" => "es".to_string(),
-        "pob" | "pt-br" => "pt-br".to_string(),
-        "por" | "pt" | "pt-pt" => "pt".to_string(),
-        "fre" | "fra" | "fr" => "fr".to_string(),
-        "ger" | "deu" | "de" => "de".to_string(),
-        "jpn" | "ja" => "ja".to_string(),
-        "kor" | "ko" => "ko".to_string(),
-        "chi" | "zho" | "zh" => "zh".to_string(),
-        "ita" | "it" => "it".to_string(),
-        "rus" | "ru" => "ru".to_string(),
-        "ara" | "ar" => "ar".to_string(),
-        "dut" | "nld" | "nl" => "nl".to_string(),
-        "pol" | "pl" => "pl".to_string(),
-        "tur" | "tr" => "tr".to_string(),
-        _ => lower,
+    normalize_sub_lang_code(raw)
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn detect_system_subtitle_lang_from_candidates<'a, I>(candidates: I) -> String
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    for raw in candidates {
+        let norm = normalize_sub_lang_code(raw);
+        if !norm.is_empty() && norm != "off" && norm != "system" {
+            return norm;
+        }
     }
+    "en".to_string()
+}
+
+/// Detects the user's OS default subtitle language (`pt-br`, `pt`, `es`, `en`, etc.),
+/// falling back to `"en"` when the locale is unavailable or unrecognized.
+#[cfg(target_os = "windows")]
+#[must_use]
+pub fn detect_system_subtitle_lang() -> String {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetUserDefaultLocaleName(lpLocaleName: *mut u16, cchLocaleName: i32) -> i32;
+    }
+    let mut buf = [0u16; 85];
+    // SAFETY: `buf` is a writable UTF-16 buffer of `LOCALE_NAME_MAX_LENGTH` (85) code units.
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if len > 1 {
+        let end = ((len as usize) - 1).min(buf.len());
+        let raw = String::from_utf16_lossy(&buf[..end]);
+        let norm = normalize_sub_lang_code(&raw);
+        if !norm.is_empty() && norm != "off" && norm != "system" {
+            return norm;
+        }
+    }
+    "en".to_string()
+}
+
+/// Detects the user's OS default subtitle language from `LC_ALL` / `LC_MESSAGES` / `LANG`,
+/// falling back to `"en"`.
+#[cfg(not(target_os = "windows"))]
+#[must_use]
+pub fn detect_system_subtitle_lang() -> String {
+    let vals: Vec<String> = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .collect();
+    detect_system_subtitle_lang_from_candidates(vals.iter().map(String::as_str))
 }
 
 /// Scores and sorts subtitle candidates in-place (highest score first).
@@ -817,18 +1194,28 @@ pub fn rank_subtitles(
 ) {
     let norm_prefs: Vec<String> = preferred_langs
         .iter()
-        .map(|l| normalize_lang_code(l))
+        .map(|l| normalize_sub_lang_code(l))
+        .filter(|l| !l.is_empty() && l != "off" && l != "system")
         .collect();
     let hint_tokens = tokenize_release(release_hint.unwrap_or_default());
 
     for candidate in candidates.iter_mut() {
         let mut score = 0.0;
+        let cand_lang = normalize_sub_lang_code(&candidate.lang);
+        let cand_base = cand_lang.split('-').next().unwrap_or(cand_lang.as_str());
 
-        // 1. Language priority (earlier preferred language gets higher score).
-        if let Some(pos) = norm_prefs.iter().position(|p| p == &candidate.lang) {
-            score += 1000.0 - (pos as f64 * 50.0);
-        } else if norm_prefs.is_empty() {
+        // 1. Language priority: exact match (+1200) beats base-language fallback (+600).
+        if norm_prefs.is_empty() {
             score += 100.0;
+        } else if let Some(pos) = norm_prefs.iter().position(|p| p == &cand_lang) {
+            score += (1200.0 - (pos as f64 * 50.0)).max(200.0);
+        } else if !cand_base.is_empty() {
+            if let Some(pos) = norm_prefs
+                .iter()
+                .position(|p| p.split('-').next().unwrap_or(p.as_str()) == cand_base)
+            {
+                score += (600.0 - (pos as f64 * 50.0)).max(100.0);
+            }
         }
 
         // 2. Exact 64KB moviehash match is the strongest sync signal.
@@ -1116,6 +1503,8 @@ mod tests {
             download_count: 10,
             rating: 5.0,
             score: 0.0,
+            addon_name: None,
+            encoding: None,
         });
 
         let best = select_best_subtitle(
@@ -1127,5 +1516,239 @@ mod tests {
         assert_eq!(best.lang, "en");
         assert!(best.moviehash_match);
         assert_eq!(best.id, "os1");
+    }
+
+    #[tokio::test]
+    async fn stremio_subtitle_entry_tolerates_numeric_missing_ids_encodings_and_titles() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let body = r#"{
+                "subtitles": [
+                    {"id": 98765, "url": "https://subs.example/ptbr.srt", "lang": "pob", "SubEncoding": "CP1252", "title": "Portuguese (Brazil)"},
+                    {"id": null, "url": "https://subs.example/pt.srt", "lang": "por", "encoding": "UTF-8", "label": "Portuguese (Portugal)"},
+                    {"url": "https://subs.example/und.srt"},
+                    {"id": "bad-no-url", "lang": "eng"}
+                ]
+            }"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let client = StremioOpenSubtitlesClient::with_base_url(format!("http://{addr}")).unwrap();
+        let list = client
+            .fetch_subtitles(&StremioSubtitleQuery {
+                imdb_id: "tt0903747".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].id, "98765");
+        assert_eq!(list[0].lang, "pt-br");
+        assert_eq!(list[0].encoding.as_deref(), Some("CP1252"));
+        assert!(list[0].label.contains("Portuguese (Brazil)"));
+
+        assert!(!list[1].id.is_empty());
+        assert_eq!(list[1].lang, "pt");
+        assert_eq!(list[1].encoding.as_deref(), Some("UTF-8"));
+        assert!(list[1].label.contains("Portuguese (Portugal)"));
+
+        assert!(!list[2].id.is_empty());
+        assert_eq!(list[2].lang, "und");
+    }
+
+    #[tokio::test]
+    async fn fetch_subtitles_from_addons_queries_concurrently_and_deduplicates_urls() {
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let l3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a3 = l3.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut stream, _) = l1.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"subtitles":[{"id":"a1-1","url":"https://subs.example/shared.srt","lang":"eng"},{"id":"a1-2","url":"https://subs.example/only-a1.srt","lang":"pob"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        tokio::spawn(async move {
+            let (mut stream, _) = l2.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"subtitles":[{"id":"a2-dup","url":"https://subs.example/shared.srt","lang":"eng"},{"id":"a2-unique","url":"https://subs.example/only-a2.vtt","lang":"spa","SubEncoding":"UTF-8"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        tokio::spawn(async move {
+            let (mut stream, _) = l3.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let client = reqwest::Client::new();
+        let addons = vec![
+            (format!("http://{a1}"), "OpenSubtitles v3".to_string()),
+            (format!("http://{a2}/manifest.json"), "CommunitySubs".to_string()),
+            (format!("http://{a3}"), "BrokenSubs".to_string()),
+        ];
+        let cands = fetch_subtitles_from_addons(
+            &client,
+            &addons,
+            &StremioSubtitleQuery {
+                imdb_id: "tt0903747".to_string(),
+                season: Some(1),
+                episode: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(cands.len(), 3);
+        assert_eq!(cands[0].id, "a1-1");
+        assert_eq!(cands[0].addon_name.as_deref(), Some("OpenSubtitles v3"));
+        assert_eq!(cands[1].id, "a1-2");
+        assert_eq!(cands[1].lang, "pt-br");
+        assert_eq!(cands[2].id, "a2-unique");
+        assert_eq!(cands[2].addon_name.as_deref(), Some("CommunitySubs"));
+        assert_eq!(cands[2].encoding.as_deref(), Some("UTF-8"));
+    }
+
+    #[tokio::test]
+    async fn local_stremio_stream_urls_skip_range_hash_and_external_timeout_caps_at_1500ms() {
+        assert!(is_local_stremio_stream_url("http://127.0.0.1:11470/abcdef/0"));
+        assert!(is_local_stremio_stream_url("http://localhost:11470/abcdef/1"));
+        assert!(is_local_stremio_stream_url("http://[::1]:11470/abcdef/0"));
+        assert!(!is_local_stremio_stream_url("http://127.0.0.1:8080/video.mkv"));
+        assert!(!is_local_stremio_stream_url("https://debrid.example/movie.mkv"));
+        assert!(!is_local_stremio_stream_url("file:///C:/movie.mkv"));
+
+        let client = reqwest::Client::new();
+        let t_local = std::time::Instant::now();
+        let local_hash = compute_hash_for_url_fast(
+            &client,
+            "http://127.0.0.1:11470/0123456789abcdef0123456789abcdef01234567/0",
+            None,
+        )
+        .await;
+        assert_eq!(local_hash, (None, None));
+        assert!(t_local.elapsed() < Duration::from_millis(100));
+
+        // External server that stalls must be aborted by the 1.5s fast timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        });
+
+        let t_ext = std::time::Instant::now();
+        let stalled_hash =
+            compute_hash_for_url_fast(&client, &format!("http://{addr}/slow.mkv"), None).await;
+        let elapsed = t_ext.elapsed();
+        assert_eq!(stalled_hash, (None, None));
+        assert!(
+            elapsed >= Duration::from_millis(1300) && elapsed < Duration::from_secs(3),
+            "expected ~1.5s fast hash timeout, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn normalize_sub_lang_code_and_system_locale_and_pt_br_ranking() {
+        assert_eq!(normalize_sub_lang_code("pt-BR"), "pt-br");
+        assert_eq!(normalize_sub_lang_code("pt_BR.UTF-8"), "pt-br");
+        assert_eq!(normalize_sub_lang_code("pob"), "pt-br");
+        assert_eq!(normalize_sub_lang_code("pt-PT"), "pt");
+        assert_eq!(normalize_sub_lang_code("por"), "pt");
+        assert_eq!(normalize_sub_lang_code("pt"), "pt");
+        assert_eq!(normalize_sub_lang_code("en_US.UTF-8"), "en");
+        assert_eq!(normalize_sub_lang_code("eng"), "en");
+        assert_eq!(normalize_sub_lang_code("es-419"), "es");
+        assert_eq!(normalize_sub_lang_code("fra"), "fr");
+        assert_eq!(normalize_sub_lang_code("fre"), "fr");
+        assert_eq!(normalize_sub_lang_code("zh-Hans-CN"), "zh");
+        assert_eq!(normalize_sub_lang_code("off"), "off");
+        assert_eq!(normalize_sub_lang_code("SYSTEM"), "system");
+        assert_eq!(normalize_sub_lang_code("C.UTF-8"), "");
+        assert_eq!(normalize_sub_lang_code(""), "");
+
+        assert_eq!(
+            detect_system_subtitle_lang_from_candidates(["C", "pt_BR.UTF-8"]),
+            "pt-br"
+        );
+        assert_eq!(
+            detect_system_subtitle_lang_from_candidates(["POSIX", "es_ES@euro"]),
+            "es"
+        );
+        assert_eq!(
+            detect_system_subtitle_lang_from_candidates(["", "off", "system"]),
+            "en"
+        );
+
+        let detected = detect_system_subtitle_lang();
+        assert!(!detected.is_empty());
+        assert_ne!(detected, "off");
+        assert_ne!(detected, "system");
+
+        let make_cand = |id: &str, lang: &str, hash: bool| SubtitleCandidate {
+            id: id.to_string(),
+            url: Some(format!("https://subs.example/{id}.srt")),
+            file_id: None,
+            lang: lang.to_string(),
+            label: id.to_string(),
+            source: SubtitleSourceKind::StremioOpenSubtitles,
+            moviehash_match: hash,
+            hearing_impaired: false,
+            release_name: None,
+            download_count: 0,
+            rating: 0.0,
+            score: 0.0,
+            addon_name: None,
+            encoding: None,
+        };
+
+        // Even when `pt` has a moviehash match (+500), exact `pt-br` (+1200) beats `pt` (+600+500=1100),
+        // and `pt` (+600) beats unrelated `en` (+500).
+        let mut cands = vec![
+            make_cand("en_hash", "en", true),
+            make_cand("pt_hash", "pt", true),
+            make_cand("ptbr_exact", "pt-br", false),
+        ];
+        rank_subtitles(&mut cands, &["pt-br".to_string()], None);
+        assert_eq!(cands[0].id, "ptbr_exact");
+        assert_eq!(cands[1].id, "pt_hash");
+        assert_eq!(cands[2].id, "en_hash");
+        assert!(cands[0].score > cands[1].score);
+        assert!(cands[1].score > cands[2].score);
     }
 }

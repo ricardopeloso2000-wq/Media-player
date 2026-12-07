@@ -22,9 +22,10 @@ pub use server::{
 };
 pub use uri::{
     build_open_uri, build_play_uri, build_wake_uri, classify_cli_arg, classify_cli_args,
-    parse_floatplay_uri, path_to_file_url, validate_open_media_payload, CliTarget,
-    ParsedFloatPlayUri, FLOATPLAY_RPC_HOST, FLOATPLAY_RPC_PORT, FLOATPLAY_URI_PREFIX,
-    FLOATPLAY_URI_SCHEME, FLOATPLAY_URI_WAKE, STREMIO_STREAM_PORT,
+    parse_external_player_cli_options, parse_floatplay_uri, path_to_file_url,
+    validate_open_media_payload, CliTarget, ExternalPlayerCliOptions, ParsedFloatPlayUri,
+    FLOATPLAY_RPC_HOST, FLOATPLAY_RPC_PORT, FLOATPLAY_URI_PREFIX, FLOATPLAY_URI_SCHEME,
+    FLOATPLAY_URI_WAKE, STREMIO_STREAM_PORT,
 };
 pub use ytdlp::{
     extract_youtube_id_from_url, find_ytdlp_binary, find_ytdlp_in_dirs, is_direct_stream_url,

@@ -12,11 +12,13 @@ pub mod trakt;
 use thiserror::Error;
 
 pub use profiles::{
-    compute_media_key, extract_domain_from_url, generate_id, normalize_profile_key,
-    normalize_stremio_addon_url, now_rfc3339, store_path_in_app_data, write_snapshot_bytes_async,
-    Bookmark, ContextProfile, ContextProfileKeyType, PersistedSkipPreferences, ProfileStore,
-    QueueItem, ResumeEntry, StoreSnapshot, UserPreferences, WindowBounds, STORE_FILE_NAME,
-    STORE_SCHEMA_VERSION,
+    compute_media_key, extract_domain_from_url, generate_id, load_stremio_addons_cache,
+    load_stremio_addons_cache_async, normalize_profile_key, normalize_stremio_addon_url,
+    now_rfc3339, save_stremio_addons_cache, save_stremio_addons_cache_async,
+    store_path_in_app_data, stremio_addons_cache_path, write_snapshot_bytes_async, Bookmark,
+    ContextProfile, ContextProfileKeyType, PersistedSkipPreferences, ProfileStore, QueueItem,
+    ResumeEntry, StoreSnapshot, StremioAddonsDiskCache, UserPreferences, WindowBounds,
+    STORE_FILE_NAME, STORE_SCHEMA_VERSION, STREMIO_ADDONS_CACHE_FILE_NAME,
 };
 pub use segments::{
     aniskip_label, chapters_to_skip_segments, merge_and_sort_segments, sponsorblock_label,
@@ -39,15 +41,18 @@ pub use stremio_api::{
     StremioAddonDescriptor, StremioAddonManifest, StremioAddonQueryReport, StremioAddonResource,
     StremioAddonStream, StremioApiClient, StremioLibraryItem, StremioLibraryItemState,
     StremioLocalServerClient, StremioPlayerPreference, StremioSession, StremioTorrentFile,
-    StremioTorrentStats, STREMIO_API_BASE_URL, STREMIO_LOCAL_BASE_URL,
+    StremioTorrentStats, ADDON_META_TIMEOUT, ADDON_QUERY_TIMEOUT, STREMIO_API_BASE_URL,
+    STREMIO_LOCAL_BASE_URL,
 };
 pub use subtitles::{
-    compute_opensubtitles_hash, compute_opensubtitles_hash_file,
-    compute_opensubtitles_hash_file_sync, compute_opensubtitles_hash_http, normalize_lang_code,
-    rank_subtitles, select_best_subtitle, OpenSubtitlesDownloadResponse, OpenSubtitlesRestClient,
-    OpenSubtitlesRestConfig, OpenSubtitlesSearchQuery, StremioOpenSubtitlesClient,
-    StremioSubtitleQuery, SubtitleCandidate, SubtitleSourceKind, OPENSUBTITLES_HASH_CHUNK_BYTES,
-    OPENSUBTITLES_REST_BASE_URL, STREMIO_OPENSUBTITLES_V3_BASE_URL,
+    compute_hash_for_url_fast, compute_opensubtitles_hash, compute_opensubtitles_hash_file,
+    compute_opensubtitles_hash_file_sync, compute_opensubtitles_hash_http,
+    detect_system_subtitle_lang, fetch_subtitles_from_addons, is_local_stremio_stream_url,
+    normalize_lang_code, normalize_sub_lang_code, rank_subtitles, select_best_subtitle,
+    OpenSubtitlesDownloadResponse, OpenSubtitlesRestClient, OpenSubtitlesRestConfig,
+    OpenSubtitlesSearchQuery, StremioOpenSubtitlesClient, StremioSubtitleQuery, SubtitleCandidate,
+    SubtitleSourceKind, OPENSUBTITLES_HASH_CHUNK_BYTES, OPENSUBTITLES_REST_BASE_URL,
+    STREMIO_OPENSUBTITLES_V3_BASE_URL,
 };
 pub use trakt::{
     compute_progress_percent, progress_percent_to_seconds, ScrobbleAction, TraktClient,
@@ -244,6 +249,8 @@ mod tests {
             download_count: 100,
             rating: 9.0,
             score: 0.0,
+            addon_name: None,
+            encoding: None,
         };
         let sub_input = candidate.to_subtitle_input(Some(true)).unwrap();
         assert_eq!(sub_input.source, Some(SubtitleSource::Stremio));

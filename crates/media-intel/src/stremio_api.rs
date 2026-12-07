@@ -18,7 +18,11 @@ pub const STREMIO_API_BASE_URL: &str = "https://api.strem.io";
 /// Default Stremio Desktop local streaming server base URL.
 pub const STREMIO_LOCAL_BASE_URL: &str = "http://127.0.0.1:11470";
 
-const ADDON_QUERY_TIMEOUT: Duration = Duration::from_secs(25);
+/// Per-addon stream query timeout (`8s`) so slow/unreachable addons don't stall episode expansion.
+pub const ADDON_QUERY_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Per-addon metadata lookup timeout (`6s`).
+pub const ADDON_META_TIMEOUT: Duration = Duration::from_secs(6);
 
 const VIDEO_EXTENSIONS: &[&str] = &[".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts"];
 
@@ -161,6 +165,10 @@ fn resource_name_is_stream(name: &str) -> bool {
 
 fn resource_name_is_meta(name: &str) -> bool {
     name.eq_ignore_ascii_case("meta")
+}
+
+fn resource_name_is_subtitles(name: &str) -> bool {
+    name.eq_ignore_ascii_case("subtitles") || name.eq_ignore_ascii_case("subtitle")
 }
 
 impl StremioAddonDescriptor {
@@ -327,6 +335,22 @@ impl StremioAddonDescriptor {
         }
 
         false
+    }
+
+    /// Returns `true` when this addon declares `"subtitles"` resource support.
+    #[must_use]
+    pub fn supports_subtitles(&self) -> bool {
+        self.manifest.resources.iter().any(|resource| match resource {
+            StremioAddonResource::Name(name) => resource_name_is_subtitles(name),
+            StremioAddonResource::Detailed { name, .. } => resource_name_is_subtitles(name),
+            StremioAddonResource::Unknown(val) => val
+                .as_str()
+                .is_some_and(resource_name_is_subtitles)
+                || val
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(resource_name_is_subtitles),
+        })
     }
 
     fn declared_series_and_anime_for_resource(
@@ -1297,11 +1321,12 @@ impl StremioApiClient {
         Ok(())
     }
 
-    /// Fetches the user's installed Stremio addons (`POST /api/addonCollectionGet`),
-    /// resiliently skipping individual malformed addon entries rather than failing the whole list.
-    pub async fn get_addon_collection(
+    /// Fetches the user's installed Stremio addons (`POST /api/addonCollectionGet`) with an
+    /// explicit `"update"` flag, resiliently skipping individual malformed addon entries.
+    pub async fn get_addon_collection_with_update(
         &self,
         auth_key: &str,
+        force_update: bool,
     ) -> Result<Vec<StremioAddonDescriptor>> {
         if auth_key.trim().is_empty() {
             return Ok(Vec::new());
@@ -1313,7 +1338,7 @@ impl StremioApiClient {
                 &json!({
                     "type": "AddonCollectionGet",
                     "authKey": auth_key.trim(),
-                    "update": true,
+                    "update": force_update,
                 }),
             )
             .await?;
@@ -1325,6 +1350,15 @@ impl StremioApiClient {
             }
         }
         Ok(parsed)
+    }
+
+    /// Fetches the user's installed Stremio addons (`POST /api/addonCollectionGet` with `"update": false`),
+    /// resiliently skipping individual malformed addon entries rather than failing the whole list.
+    pub async fn get_addon_collection(
+        &self,
+        auth_key: &str,
+    ) -> Result<Vec<StremioAddonDescriptor>> {
+        self.get_addon_collection_with_update(auth_key, false).await
     }
 
     /// Fetches and validates an external Stremio addon `manifest.json` URL (e.g. Torrentio)
@@ -1358,8 +1392,8 @@ impl StremioApiClient {
         })
     }
 
-    /// Queries installed meta addons supporting `series_id` (`GET {base}/meta/{type}/{series_id}.json`),
-    /// handling both `"series"` and `"anime"` media types for `kitsu:` IDs.
+    /// Queries installed meta addons supporting `series_id` concurrently (`GET {base}/meta/{type}/{series_id}.json`),
+    /// returning the first non-empty episode list immediately and aborting remaining slow addons.
     pub async fn fetch_addon_series_meta(
         &self,
         addons: &[StremioAddonDescriptor],
@@ -1371,7 +1405,7 @@ impl StremioApiClient {
         }
 
         let is_kitsu = trimmed.to_ascii_lowercase().starts_with("kitsu:");
-        let mut fallback_empty_videos: Option<CinemetaSeriesMeta> = None;
+        let mut set = tokio::task::JoinSet::new();
 
         for addon in addons {
             if !addon.supports_series_meta(trimmed) {
@@ -1384,7 +1418,7 @@ impl StremioApiClient {
 
             let (has_series, has_anime) =
                 addon.declared_series_and_anime_for_resource(resource_name_is_meta, trimmed);
-            let mut media_types: Vec<&str> = Vec::with_capacity(2);
+            let mut media_types: Vec<&'static str> = Vec::with_capacity(2);
             if is_kitsu {
                 if has_anime {
                     media_types.push("anime");
@@ -1401,30 +1435,40 @@ impl StremioApiClient {
 
             for media_type in media_types {
                 let url = format!("{base}/meta/{media_type}/{trimmed}.json");
-                let req_fut = async {
-                    let resp = self
-                        .http
-                        .get(&url)
-                        .timeout(ADDON_QUERY_TIMEOUT)
-                        .header(reqwest::header::ACCEPT, "application/json")
-                        .send()
+                let http = self.http.clone();
+                set.spawn(async move {
+                    let req_fut = async {
+                        let resp = http
+                            .get(&url)
+                            .timeout(ADDON_META_TIMEOUT)
+                            .header(reqwest::header::ACCEPT, "application/json")
+                            .send()
+                            .await
+                            .ok()?;
+                        if !resp.status().is_success() {
+                            return None;
+                        }
+                        let text = resp.text().await.ok()?;
+                        let parsed: RawAddonSeriesMetaResponse = serde_json::from_str(&text).ok()?;
+                        parsed.meta
+                    };
+                    tokio::time::timeout(ADDON_META_TIMEOUT, req_fut)
                         .await
-                        .ok()?;
-                    if !resp.status().is_success() {
-                        return None;
-                    }
-                    let text = resp.text().await.ok()?;
-                    let parsed: RawAddonSeriesMetaResponse = serde_json::from_str(&text).ok()?;
-                    parsed.meta
-                };
+                        .ok()
+                        .flatten()
+                });
+            }
+        }
 
-                if let Ok(Some(meta)) = tokio::time::timeout(ADDON_QUERY_TIMEOUT, req_fut).await {
-                    if !meta.videos.is_empty() {
-                        return Some(meta);
-                    }
-                    if fallback_empty_videos.is_none() {
-                        fallback_empty_videos = Some(meta);
-                    }
+        let mut fallback_empty_videos: Option<CinemetaSeriesMeta> = None;
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some(meta)) = res {
+                if !meta.videos.is_empty() {
+                    set.abort_all();
+                    return Some(meta);
+                }
+                if fallback_empty_videos.is_none() {
+                    fallback_empty_videos = Some(meta);
                 }
             }
         }
@@ -1432,22 +1476,29 @@ impl StremioApiClient {
         fallback_empty_videos
     }
 
-    /// Queries all installed series-stream addons concurrently (with a per-addon timeout)
-    /// and returns normalized [`StremioAddonStream`] results plus per-addon diagnostic errors.
-    pub async fn fetch_episode_streams_with_report(
+    /// Queries all installed series-stream addons concurrently with a `tokio::task::JoinSet`,
+    /// invoking `on_addon_done` immediately as each addon finishes so fast addons stream results
+    /// without waiting for slow/unreachable addons.
+    pub async fn fetch_episode_streams_streaming<F>(
         &self,
         addons: &[StremioAddonDescriptor],
         imdb_id: &str,
         season: u32,
         episode: u32,
-    ) -> StremioAddonQueryReport {
+        mut on_addon_done: F,
+    ) -> StremioAddonQueryReport
+    where
+        F: FnMut(&StremioAddonDescriptor, std::result::Result<&[StremioAddonStream], &str>),
+    {
         let trimmed_imdb = imdb_id.trim();
         if trimmed_imdb.is_empty() {
             return StremioAddonQueryReport::default();
         }
         let is_kitsu = trimmed_imdb.to_ascii_lowercase().starts_with("kitsu:");
 
-        let mut handles = Vec::new();
+        let mut eligible: Vec<&StremioAddonDescriptor> = Vec::new();
+        let mut set = tokio::task::JoinSet::new();
+
         for addon in addons {
             if !addon.supports_series_stream(trimmed_imdb) {
                 continue;
@@ -1456,6 +1507,9 @@ impl StremioApiClient {
             if base.is_empty() {
                 continue;
             }
+            let addon_idx = eligible.len();
+            eligible.push(addon);
+
             let addon_id = addon.canonical_id();
             let addon_name = addon.display_name();
             let (has_series, has_anime) =
@@ -1468,7 +1522,7 @@ impl StremioApiClient {
             let url = format!("{base}/stream/{stream_type}/{trimmed_imdb}:{season}:{episode}.json");
             let http = self.http.clone();
 
-            handles.push(tokio::spawn(async move {
+            set.spawn(async move {
                 let fut = async {
                     let resp = http
                         .get(&url)
@@ -1503,31 +1557,52 @@ impl StremioApiClient {
                         .collect::<Vec<_>>())
                 };
 
-                match tokio::time::timeout(ADDON_QUERY_TIMEOUT, fut).await {
+                let res = match tokio::time::timeout(ADDON_QUERY_TIMEOUT, fut).await {
                     Ok(res) => res,
                     Err(_) => Err(format!(
                         "{addon_name}: request timed out after {}s",
                         ADDON_QUERY_TIMEOUT.as_secs()
                     )),
-                }
-            }));
+                };
+                (addon_idx, res)
+            });
         }
 
-        let queried_addons = handles.len();
+        let queried_addons = eligible.len();
         let mut out = Vec::new();
         let mut errors = Vec::new();
-        for handle in handles {
-            match handle.await {
-                Ok(Ok(mut streams)) => out.append(&mut streams),
-                Ok(Err(err)) => errors.push(err),
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((addon_idx, Ok(mut streams))) => {
+                    on_addon_done(eligible[addon_idx], Ok(&streams));
+                    out.append(&mut streams);
+                }
+                Ok((addon_idx, Err(err))) => {
+                    on_addon_done(eligible[addon_idx], Err(&err));
+                    errors.push(err);
+                }
                 Err(join_err) => errors.push(format!("addon task failed: {join_err}")),
             }
         }
+
         StremioAddonQueryReport {
             streams: out,
             queried_addons,
             errors,
         }
+    }
+
+    /// Queries all installed series-stream addons concurrently (with a per-addon timeout)
+    /// and returns normalized [`StremioAddonStream`] results plus per-addon diagnostic errors.
+    pub async fn fetch_episode_streams_with_report(
+        &self,
+        addons: &[StremioAddonDescriptor],
+        imdb_id: &str,
+        season: u32,
+        episode: u32,
+    ) -> StremioAddonQueryReport {
+        self.fetch_episode_streams_streaming(addons, imdb_id, season, episode, |_, _| {})
+            .await
     }
 
     /// Queries all installed series-stream addons concurrently and returns normalized [`StremioAddonStream`] results.
@@ -2445,5 +2520,241 @@ mod tests {
             .await;
         eprintln!("[torrentio-smoke] fetched {} streams", streams.len());
         assert!(!streams.is_empty(), "expected non-empty Torrentio streams");
+    }
+
+    #[test]
+    fn addon_timeouts_and_supports_subtitles_cover_manifest_variants() {
+        assert_eq!(ADDON_QUERY_TIMEOUT, Duration::from_secs(8));
+        assert_eq!(ADDON_META_TIMEOUT, Duration::from_secs(6));
+
+        let sub_name = StremioAddonDescriptor {
+            transport_url: "https://subs.example/manifest.json".to_string(),
+            transport_name: None,
+            manifest: StremioAddonManifest {
+                id: "subs-name".to_string(),
+                resources: vec![StremioAddonResource::Name("subtitles".to_string())],
+                ..Default::default()
+            },
+        };
+        assert!(sub_name.supports_subtitles());
+
+        let sub_detailed = StremioAddonDescriptor {
+            transport_url: "https://subs2.example/manifest.json".to_string(),
+            transport_name: None,
+            manifest: StremioAddonManifest {
+                id: "subs-detailed".to_string(),
+                resources: vec![StremioAddonResource::Detailed {
+                    name: "subtitles".to_string(),
+                    types: vec!["movie".to_string(), "series".to_string()],
+                    id_prefixes: Some(vec!["tt".to_string()]),
+                }],
+                ..Default::default()
+            },
+        };
+        assert!(sub_detailed.supports_subtitles());
+
+        let stream_only = StremioAddonDescriptor {
+            transport_url: "https://stream.example/manifest.json".to_string(),
+            transport_name: None,
+            manifest: StremioAddonManifest {
+                id: "stream-only".to_string(),
+                resources: vec![
+                    StremioAddonResource::Name("stream".to_string()),
+                    StremioAddonResource::Name("meta".to_string()),
+                ],
+                ..Default::default()
+            },
+        };
+        assert!(!stream_only.supports_subtitles());
+    }
+
+    #[tokio::test]
+    async fn addon_collection_with_update_sends_requested_flag_and_defaults_false() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if idx == 0 {
+                    assert!(req.contains("\"update\":false"));
+                } else {
+                    assert!(req.contains("\"update\":true"));
+                }
+                let body = r#"{"result":{"addons":[]}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let api = StremioApiClient::with_base_url(format!("http://{addr}")).unwrap();
+        assert!(api.get_addon_collection("auth-1").await.unwrap().is_empty());
+        assert!(api
+            .get_addon_collection_with_update("auth-1", true)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_addon_series_meta_returns_first_non_empty_and_aborts_slow_addons() {
+        let fast_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_addr = fast_listener.local_addr().unwrap();
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut stream, _) = slow_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        });
+
+        tokio::spawn(async move {
+            let (mut stream, _) = fast_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"meta":{"id":"tt0903747","name":"Breaking Bad","videos":[{"id":"tt0903747:1:1","season":1,"episode":1,"name":"Pilot"}]}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let slow_addon = StremioAddonDescriptor {
+            transport_url: format!("http://{slow_addr}/manifest.json"),
+            transport_name: None,
+            manifest: StremioAddonManifest {
+                id: "slow-meta".to_string(),
+                name: "SlowMeta".to_string(),
+                resources: vec![StremioAddonResource::Name("meta".to_string())],
+                types: vec!["series".to_string()],
+                ..Default::default()
+            },
+        };
+        let fast_addon = StremioAddonDescriptor {
+            transport_url: format!("http://{fast_addr}/manifest.json"),
+            transport_name: None,
+            manifest: StremioAddonManifest {
+                id: "fast-meta".to_string(),
+                name: "FastMeta".to_string(),
+                resources: vec![StremioAddonResource::Name("meta".to_string())],
+                types: vec!["series".to_string()],
+                ..Default::default()
+            },
+        };
+
+        let api = StremioApiClient::new().unwrap();
+        let started = std::time::Instant::now();
+        // Put slow addon FIRST to prove parallel JoinSet does not wait sequentially for it.
+        let meta = api
+            .fetch_addon_series_meta(&[slow_addon, fast_addon], "tt0903747")
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(meta.videos.len(), 1);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "parallel meta lookup stalled for {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_episode_streams_streaming_delivers_fast_addon_before_slow_addon() {
+        let fast_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_addr = fast_listener.local_addr().unwrap();
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut stream, _) = fast_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"streams":[{"name":"Fast 1080p","url":"https://fast.example/ep1.mp4"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        tokio::spawn(async move {
+            let (mut stream, _) = slow_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let body = r#"{"streams":[{"name":"Slow 720p","url":"https://slow.example/ep1.mp4"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let slow_addon = StremioAddonDescriptor {
+            transport_url: format!("http://{slow_addr}/manifest.json"),
+            transport_name: None,
+            manifest: StremioAddonManifest {
+                id: "slow".to_string(),
+                name: "SlowAddon".to_string(),
+                resources: vec![StremioAddonResource::Name("stream".to_string())],
+                types: vec!["series".to_string()],
+                ..Default::default()
+            },
+        };
+        let fast_addon = StremioAddonDescriptor {
+            transport_url: format!("http://{fast_addr}/manifest.json"),
+            transport_name: None,
+            manifest: StremioAddonManifest {
+                id: "fast".to_string(),
+                name: "FastAddon".to_string(),
+                resources: vec![StremioAddonResource::Name("stream".to_string())],
+                types: vec!["series".to_string()],
+                ..Default::default()
+            },
+        };
+
+        let api = StremioApiClient::new().unwrap();
+        let started = std::time::Instant::now();
+        let mut events: Vec<(String, std::time::Duration, usize)> = Vec::new();
+        let report = api
+            .fetch_episode_streams_streaming(
+                &[slow_addon, fast_addon],
+                "tt0903747",
+                1,
+                1,
+                |desc, res| {
+                    let count = res.map(|s| s.len()).unwrap_or(0);
+                    events.push((desc.display_name(), started.elapsed(), count));
+                },
+            )
+            .await;
+
+        assert_eq!(report.queried_addons, 2);
+        assert!(report.errors.is_empty());
+        assert_eq!(report.streams.len(), 2);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, "FastAddon");
+        assert_eq!(events[0].2, 1);
+        assert!(events[0].1 < Duration::from_millis(400));
+        assert_eq!(events[1].0, "SlowAddon");
+        assert_eq!(events[1].2, 1);
+        assert!(events[1].1 >= Duration::from_millis(500));
     }
 }
