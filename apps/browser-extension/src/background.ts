@@ -11,6 +11,7 @@ import {
 } from '@floatplay/web-sdk';
 import type {
   ActiveTabVideoState,
+  ContextVideoCaptureResponse,
   ControlAction,
   ExtensionRuntimeMessage,
   PopOutResult,
@@ -86,6 +87,7 @@ export interface ChromeApiSubset {
     'onBeforeSendHeaders' | 'onHeadersReceived' | 'onCompleted' | 'onErrorOccurred'
   >;
   commands?: Pick<typeof chrome.commands, 'onCommand'>;
+  contextMenus?: Pick<typeof chrome.contextMenus, 'create' | 'removeAll' | 'onClicked'>;
   storage?: {
     local?: {
       get: (
@@ -128,6 +130,15 @@ const DEFAULT_WARM_PROBE_TIMEOUT_MS = 150;
 const DEFAULT_PREFETCH_COOLDOWN_MS = 90_000;
 const MAX_PREFETCHED_VIDEOS = 50;
 
+export const STREMIO_CONTEXT_MENU_ID = 'floatplay-stremio-popout';
+export const STREMIO_CONTEXT_MENU_TITLE = 'Pop out to FloatPlay';
+export const STREMIO_CONTEXT_MENU_DOCUMENT_URL_PATTERNS = [
+  '*://web.stremio.com/*',
+  '*://app.stremio.com/*',
+  '*://strem.io/*',
+  '*://*.strem.io/*',
+] as const;
+
 function resolveExtensionOrigin(chromeApi?: ChromeApiSubset): string {
   try {
     if (chromeApi?.runtime?.getURL) {
@@ -159,6 +170,55 @@ export function createBackgroundController(options: BackgroundControllerOptions)
   let lastWarmFailureAt = -Infinity;
   let extensionEnabled = true;
   let hasExplicitEnabledUpdate = false;
+  let contextMenuSyncSeq = 0;
+
+  const syncContextMenus = (): void => {
+    const menus = chromeApi.contextMenus;
+    if (!menus) {
+      return;
+    }
+    const seq = ++contextMenuSyncSeq;
+    let created = false;
+    const createMenuItem = (): void => {
+      if (created || seq !== contextMenuSyncSeq) {
+        return;
+      }
+      created = true;
+      try {
+        menus.create(
+          {
+            id: STREMIO_CONTEXT_MENU_ID,
+            title: STREMIO_CONTEXT_MENU_TITLE,
+            contexts: ['video', 'page', 'link'],
+            documentUrlPatterns: [...STREMIO_CONTEXT_MENU_DOCUMENT_URL_PATTERNS],
+          },
+          () => {
+            void (chromeApi.runtime as { lastError?: unknown }).lastError;
+          },
+        );
+      } catch {
+        // Ignore context menu registration errors in restricted contexts.
+      }
+    };
+
+    try {
+      if (typeof menus.removeAll === 'function') {
+        const maybePromise = menus.removeAll(() => {
+          createMenuItem();
+        }) as unknown;
+        if (
+          maybePromise &&
+          typeof (maybePromise as Promise<unknown>).then === 'function'
+        ) {
+          void (maybePromise as Promise<unknown>).then(createMenuItem, createMenuItem);
+        }
+      } else {
+        createMenuItem();
+      }
+    } catch {
+      createMenuItem();
+    }
+  };
 
   const updateActionBadge = (enabled: boolean): void => {
     try {
@@ -935,7 +995,70 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       })();
     });
 
+    syncContextMenus();
+
+    chromeApi.contextMenus?.onClicked.addListener((info, tab) => {
+      if (
+        info.menuItemId !== STREMIO_CONTEXT_MENU_ID ||
+        !extensionEnabled ||
+        typeof tab?.id !== 'number' ||
+        tab.id < 0 ||
+        !tab.url ||
+        !isStremioWebUrl(tab.url)
+      ) {
+        return;
+      }
+
+      void (async () => {
+        const tabId = tab.id!;
+        const tabUrl = tab.url!;
+        let captured: ContextVideoCaptureResponse | null = null;
+        try {
+          const res = await chromeApi.tabs.sendMessage(tabId, {
+            type: 'floatplay:captureContextVideo',
+          } satisfies TabInboundMessage);
+          if (res && typeof res === 'object' && 'ok' in res) {
+            captured = res as ContextVideoCaptureResponse;
+          }
+        } catch {
+          // Content script may be unavailable; fall back to cached Stremio state and sniffed headers.
+        }
+
+        const fallbackSrc =
+          info.srcUrl && /^https?:\/\//i.test(info.srcUrl) ? info.srcUrl : undefined;
+        const videoSrc = captured?.ok ? captured.videoSrc ?? fallbackSrc : fallbackSrc;
+        const isLive = captured?.ok ? Boolean(captured.isLive) : false;
+        const startTimeSec =
+          captured?.ok &&
+          !isLive &&
+          typeof captured.currentTimeSec === 'number' &&
+          Number.isFinite(captured.currentTimeSec) &&
+          captured.currentTimeSec >= 0
+            ? captured.currentTimeSec
+            : undefined;
+        const pageTitle =
+          (captured?.ok && captured.pageTitle ? captured.pageTitle : undefined) ?? tab.title;
+
+        if (!stremioCache.has(tabId)) {
+          await queryStremioMedia(tabId, startTimeSec);
+        }
+
+        await handlePopOut(
+          {
+            type: 'floatplay:popOut',
+            pageUrl: tabUrl,
+            ...(pageTitle ? { pageTitle } : {}),
+            ...(videoSrc ? { videoSrc } : {}),
+            ...(startTimeSec !== undefined ? { startTimeSec } : {}),
+            ...(isLive ? { isLive: true } : {}),
+          },
+          tab,
+        );
+      })();
+    });
+
     chromeApi.runtime.onStartup?.addListener(() => {
+      syncContextMenus();
       void initialHydrationPromise.then(() => {
         updateActionBadge(extensionEnabled);
         if (extensionEnabled) {
@@ -944,6 +1067,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       });
     });
     chromeApi.runtime.onInstalled?.addListener(() => {
+      syncContextMenus();
       void initialHydrationPromise.then(() => {
         updateActionBadge(extensionEnabled);
         if (extensionEnabled) {
