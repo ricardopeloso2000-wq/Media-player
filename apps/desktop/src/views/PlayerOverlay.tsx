@@ -1,6 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Command,
   Film,
   Gamepad2,
   Layers,
@@ -183,6 +182,14 @@ export function PlayerOverlay({
       setPointerActive(false);
     }, IDLE_HIDE_TIMEOUT_MS);
   }, []);
+
+  useEffect(() => {
+    return bridge.onOpenCommandPalette(() => {
+      registerActivity();
+      setContextMenu(null);
+      openCommandPalette(true);
+    });
+  }, [bridge, openCommandPalette, registerActivity]);
 
   useEffect(() => {
     registerActivity();
@@ -538,7 +545,7 @@ export function PlayerOverlay({
         panY={mods.panY}
         holdBoostMultiplier={snapshot.holdBoostMultiplier}
         holdBoostActive={state.holdBoostActive}
-        showZoneGuides={hudVisible && !state.idle}
+        showZoneGuides={hudVisible}
         disableKeyboardGestures={paletteOpen}
         onAction={handleGestureAction}
         onTogglePause={() => void bridge.togglePause()}
@@ -655,11 +662,15 @@ export function PlayerOverlay({
             <div className="flex max-w-[260px] flex-col items-center gap-2 rounded-2xl border border-white/12 bg-zinc-950/85 px-5 py-3.5 text-center shadow-2xl backdrop-blur-xl">
               <Loader2 className="h-6 w-6 animate-spin text-cyan-300" />
               <div className="text-xs font-semibold text-zinc-100">
-                {state.loading
-                  ? 'Loading video…'
-                  : state.bufferingPercent !== undefined
-                    ? `Buffering… ${state.bufferingPercent}%`
-                    : 'Buffering…'}
+                {state.bufferingReason
+                  ? state.bufferingPercent !== undefined && !state.loading
+                    ? `${state.bufferingReason} ${state.bufferingPercent}%`
+                    : state.bufferingReason
+                  : state.loading
+                    ? 'Loading video…'
+                    : state.bufferingPercent !== undefined
+                      ? `Buffering… ${state.bufferingPercent}%`
+                      : 'Buffering…'}
               </div>
               {(state.media?.title || state.media?.url) && (
                 <div className="max-w-[220px] truncate text-[10px] text-zinc-400">
@@ -771,6 +782,22 @@ export function PlayerOverlay({
               <Gamepad2 className="h-3 w-3" />
               <span className="hidden md:inline">Attach to Game</span>
             </button>
+
+            {stremioSeriesReady && stremioContext && (
+              <button
+                type="button"
+                title={`Episodes (${stremioContext.seriesTitle})`}
+                aria-label="Open Episodes"
+                onClick={() => {
+                  onOpenInspectorTab?.('episodes');
+                  void bridge.toggleInspector(true, 'episodes');
+                }}
+                className="flex items-center gap-1 rounded-full bg-cyan-500/15 px-2 py-1 text-[10px] font-semibold text-cyan-200 transition-colors hover:bg-cyan-500/25"
+              >
+                <ListVideo className="h-3 w-3" />
+                <span className="hidden sm:inline">Episodes</span>
+              </button>
+            )}
 
             <div className="mx-0.5 h-3.5 w-px bg-white/12" />
 
@@ -1088,23 +1115,6 @@ export function PlayerOverlay({
               )}
             </div>
 
-            {/* Fine Speed Badge */}
-            <button
-              type="button"
-              title="Playback Speed (click to open Speed controls)"
-              onClick={() => {
-                onOpenInspectorTab?.('speed');
-                void bridge.toggleInspector(true, 'speed');
-              }}
-              className={`shrink-0 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold transition-colors ${
-                Math.abs(mods.speed - 1.0) > 0.01
-                  ? 'border-cyan-400/40 bg-cyan-400/15 text-cyan-200'
-                  : 'border-white/10 bg-white/5 text-zinc-200 hover:bg-white/10'
-              }`}
-            >
-              {state.effectiveSpeed.toFixed(2)}×
-            </button>
-
             {/* Silence-Skip Active Pulse Badge */}
             {mods.silenceSkip.enabled && (
               <button
@@ -1188,34 +1198,6 @@ export function PlayerOverlay({
                 className="fp-slider w-14"
               />
             </div>
-
-            {/* Stremio Episodes Shortcut */}
-            {stremioSeriesReady && stremioContext && (
-              <button
-                type="button"
-                title={`Episodes (${stremioContext.seriesTitle})`}
-                aria-label="Open Episodes"
-                onClick={() => {
-                  onOpenInspectorTab?.('episodes');
-                  void bridge.toggleInspector(true, 'episodes');
-                }}
-                className="flex shrink-0 items-center gap-1 rounded-full border border-cyan-400/30 bg-cyan-500/15 px-2 py-1 text-[10px] font-semibold text-cyan-200 transition-colors hover:bg-cyan-500/25"
-              >
-                <ListVideo className="h-3 w-3" />
-                <span className="hidden sm:inline">Episodes</span>
-              </button>
-            )}
-
-            {/* Command Palette Button */}
-            <button
-              type="button"
-              title={`Command Palette (${primaryMod}+K)`}
-              aria-label="Open Command Palette"
-              onClick={() => openCommandPalette(true)}
-              className="shrink-0 rounded-full border border-white/10 bg-white/5 p-1.5 text-zinc-300 hover:bg-white/12 hover:text-white"
-            >
-              <Command className="h-3.5 w-3.5" />
-            </button>
 
             {/* Inspector Popover Toggle */}
             <button

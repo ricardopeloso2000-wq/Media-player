@@ -26,9 +26,14 @@ import {
   findNextStremioEpisode,
   matchStremioPlayerPath,
   pickBestStremioAddonStream,
+  resolveEffectiveSubLang,
+  type AvailableSubtitleDto,
   type NextStremioEpisodeResult,
+  type OpenSubtitlesCandidate,
   type StremioAddonStream,
   type StremioAuthState,
+  type StremioDesktopIntegrationStatus,
+  type StremioEpisodeStreamsPartialDto,
   type StremioEpisodeStreamsResponse,
   type StremioPlayerFallback,
   type StremioSeriesContext,
@@ -200,6 +205,27 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
         autoSkipCategories: ['sponsor', 'op'],
       },
       bufferPreset: 'low_internet',
+      preferredSubLang: 'pt-br',
+      systemSubLang: 'en',
+    };
+    const hydratedSubtitles: AvailableSubtitleDto[] = [
+      {
+        id: 'sub-ptbr-1',
+        url: 'https://subs.example.org/pt-br.vtt',
+        lang: 'pt-br',
+        label: 'Portuguese (Brazil)',
+        source: 'stremio',
+        isAuto: false,
+        addonName: 'OpenSubtitles v3',
+        loadedTrackId: null,
+      },
+    ];
+    const desktopIntegration: StremioDesktopIntegrationStatus = {
+      stremioInstalled: true,
+      serverJsPaths: ['C:\\Users\\Test\\AppData\\Local\\Programs\\LNV\\Stremio-4\\server.js'],
+      installed: false,
+      m3uAssociated: false,
+      needsStremioRestart: false,
     };
     const gameList: GameProcessInfo[] = createDemoGames();
 
@@ -214,6 +240,10 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
               resolve(hydratedPrefs as unknown as T);
             } else if (command === 'get_bookmarks') {
               resolve(hydratedBookmarks as unknown as T);
+            } else if (command === 'get_available_subtitles') {
+              resolve(hydratedSubtitles as unknown as T);
+            } else if (command === 'get_stremio_desktop_integration') {
+              resolve(desktopIntegration as unknown as T);
             } else if (command === 'list_game_processes') {
               resolve(gameList as unknown as T);
             } else {
@@ -248,13 +278,16 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     // Yield a microtask tick so all parallel calls inside initTauri() have started
     await Promise.resolve();
 
-    // All 12 listeners + initial state/prefs/settings/stremio fetches must be dispatched in parallel before any resolve
-    assert.equal(listenedEvents.length, 12);
+    // All 15 listeners + initial state/prefs/settings/stremio/subtitle fetches must be dispatched in parallel before any resolve
+    assert.equal(listenedEvents.length, 15);
     assert.ok(listenedEvents.includes('floatplay://prefs-changed'));
     assert.ok(listenedEvents.includes('floatplay://stremio-auth'));
     assert.ok(listenedEvents.includes('floatplay://stremio-addons'));
     assert.ok(listenedEvents.includes('floatplay://stremio-context'));
     assert.ok(listenedEvents.includes('floatplay://stremio-player-fallback'));
+    assert.ok(listenedEvents.includes('floatplay://subtitles'));
+    assert.ok(listenedEvents.includes('floatplay://open-command-palette'));
+    assert.ok(listenedEvents.includes('floatplay://stremio-episode-streams-partial'));
     assert.deepEqual(invokedCommands, [
       'get_playback_state',
       'get_user_preferences',
@@ -265,6 +298,8 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       'list_stremio_addons',
       'get_stremio_series_context',
       'get_stremio_player_fallback',
+      'get_available_subtitles',
+      'get_stremio_desktop_integration',
     ]);
     assert.equal(invokedCommands.includes('list_game_processes'), false);
 
@@ -282,6 +317,10 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     assert.equal(bridge.getSnapshot().skipPrefs.autoSkipEnabled, true);
     assert.equal(bridge.getSnapshot().skipPrefs.aniSkipEnabled, false);
     assert.equal(bridge.getSnapshot().bufferPreset, 'low_internet');
+    assert.equal(bridge.getSnapshot().preferredSubLang, 'pt-br');
+    assert.equal(bridge.getSnapshot().systemSubLang, 'en');
+    assert.equal(bridge.getSnapshot().availableSubtitles.length, 1);
+    assert.deepEqual(bridge.getSnapshot().stremioDesktopIntegration, desktopIntegration);
     assert.equal(bridge.getSnapshot().bookmarks.length, 1);
     assert.equal(bridge.getSnapshot().games.length, 0);
 
@@ -298,6 +337,8 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       'list_stremio_addons',
       'get_stremio_series_context',
       'get_stremio_player_fallback',
+      'get_available_subtitles',
+      'get_stremio_desktop_integration',
       'list_game_processes',
     ]);
     while (deferredResolvers.length > 0) {
@@ -1215,6 +1256,8 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
           autoSkipCategories: ['op'],
         },
         bufferPreset: 'low_internet',
+        preferredSubLang: 'es',
+        systemSubLang: 'en',
       } satisfies UserPreferencesDto,
     });
     assert.equal(bridge.getSnapshot().alwaysOnTop, false);
@@ -1222,6 +1265,7 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     assert.equal(bridge.getSnapshot().skipPrefs.autoSkipEnabled, false);
     assert.equal(bridge.getSnapshot().skipPrefs.sponsorBlockEnabled, false);
     assert.equal(bridge.getSnapshot().bufferPreset, 'low_internet');
+    assert.equal(bridge.getSnapshot().preferredSubLang, 'es');
 
     bridge.dispose();
   });
@@ -1264,5 +1308,303 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
         delete g.window;
       }
     }
+  });
+
+  it('validates bufferingReason on PlaybackState', () => {
+    const initial = createInitialPlaybackState();
+    assert.equal(
+      isPlaybackState({
+        ...initial,
+        buffering: true,
+        bufferingReason: 'Seeking…',
+      }),
+      true,
+    );
+    assert.equal(
+      isPlaybackState({
+        ...initial,
+        bufferingReason: 42,
+      }),
+      false,
+    );
+  });
+
+  it('supports setPreferredSubLang, loadAvailableSubtitle, openCommandPalette, and searchOpenSubtitles lang parameter', async () => {
+    const tauriCalls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+    const eventHandlers = new Map<string, (ev: { payload: unknown }) => void>();
+
+    const mockSubtitles: AvailableSubtitleDto[] = [
+      {
+        id: 'sub-pt-br',
+        url: 'https://subs.example.org/pt-br.vtt',
+        lang: 'pt-br',
+        label: 'Portuguese (Brazil)',
+        source: 'stremio',
+        isAuto: false,
+        addonName: 'OpenSubtitles v3',
+        loadedTrackId: null,
+      },
+      {
+        id: 'sub-ja-auto',
+        url: 'https://subs.example.org/ja-auto.vtt',
+        lang: 'ja',
+        label: 'Japanese (Auto)',
+        source: 'ytdlp',
+        isAuto: true,
+        loadedTrackId: null,
+      },
+    ];
+
+    const mockTauriApi: TauriApiAdapter = {
+      invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+        tauriCalls.push({ command, args });
+        if (command === 'get_playback_state') {
+          return {
+            ...createInitialPlaybackState(),
+            idle: false,
+            media: { url: 'https://example.com/movie.mkv', title: 'Movie', imdbId: 'tt1234567' },
+          } as unknown as T;
+        }
+        if (command === 'get_user_preferences') {
+          return {
+            alwaysOnTop: true,
+            holdBoostMultiplier: 2.5,
+            skipPrefs: {
+              sponsorBlockEnabled: true,
+              aniSkipEnabled: true,
+              chapterAutoSkipEnabled: false,
+              autoSkipEnabled: false,
+              autoSkipCategories: ['sponsor', 'op', 'intro'],
+            },
+            bufferPreset: 'balanced',
+            preferredSubLang: 'system',
+            systemSubLang: 'fr',
+          } satisfies UserPreferencesDto as unknown as T;
+        }
+        if (command === 'set_preferred_sub_lang') {
+          return {
+            alwaysOnTop: true,
+            holdBoostMultiplier: 2.5,
+            skipPrefs: {
+              sponsorBlockEnabled: true,
+              aniSkipEnabled: true,
+              chapterAutoSkipEnabled: false,
+              autoSkipEnabled: false,
+              autoSkipCategories: ['sponsor', 'op', 'intro'],
+            },
+            bufferPreset: 'balanced',
+            preferredSubLang: String(args?.lang ?? 'system'),
+            systemSubLang: 'fr',
+          } satisfies UserPreferencesDto as unknown as T;
+        }
+        if (command === 'load_available_subtitle') {
+          return {
+            ...createInitialPlaybackState(),
+            idle: false,
+            tracks: [
+              {
+                id: 9,
+                type: 'sub',
+                title: 'Portuguese (Brazil)',
+                lang: 'pt-br',
+                external: true,
+                selected: true,
+              },
+            ],
+          } as unknown as T;
+        }
+        if (command === 'search_opensubtitles') {
+          const usedLang = String(args?.lang ?? 'en');
+          const candidates: OpenSubtitlesCandidate[] = [
+            {
+              id: `os-${usedLang}`,
+              title: `Movie (${usedLang})`,
+              lang: usedLang,
+              label: `${usedLang.toUpperCase()} Subtitle`,
+              url: `https://opensubtitles.example.org/${usedLang}.srt`,
+              downloads: 420,
+              hashMatched: false,
+            },
+          ];
+          return candidates as unknown as T;
+        }
+        if (command === 'install_stremio_desktop_integration') {
+          return {
+            stremioInstalled: true,
+            serverJsPaths: ['C:\\Stremio\\server.js'],
+            installed: true,
+            m3uAssociated: true,
+            needsStremioRestart: true,
+            message: 'Installed',
+          } satisfies StremioDesktopIntegrationStatus as unknown as T;
+        }
+        if (command === 'uninstall_stremio_desktop_integration') {
+          return {
+            stremioInstalled: true,
+            serverJsPaths: ['C:\\Stremio\\server.js'],
+            installed: false,
+            m3uAssociated: false,
+            needsStremioRestart: true,
+            message: 'Removed',
+          } satisfies StremioDesktopIntegrationStatus as unknown as T;
+        }
+        if (command === 'fetch_stremio_episode_streams') {
+          return {
+            imdbId: String(args?.imdbId ?? 'tt1234567'),
+            season: Number(args?.season ?? 1),
+            episode: Number(args?.episode ?? 1),
+            streams: [],
+            queriedAddons: 0,
+            errors: [],
+          } satisfies StremioEpisodeStreamsResponse as unknown as T;
+        }
+        return undefined as unknown as T;
+      },
+      listen: async <T>(event: string, handler: (ev: { payload: T }) => void) => {
+        eventHandlers.set(event, handler as (ev: { payload: unknown }) => void);
+        return () => undefined;
+      },
+    };
+
+    const bridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: mockTauriApi,
+    });
+    await bridge.start();
+
+    assert.equal(resolveEffectiveSubLang('system', 'fr'), 'fr');
+    assert.equal(resolveEffectiveSubLang('pt-br', 'fr'), 'pt-br');
+    assert.equal(resolveEffectiveSubLang('off', 'fr'), 'fr');
+    assert.equal(resolveEffectiveSubLang('pt-br', 'fr', 'ja'), 'ja');
+
+    // searchOpenSubtitles defaults to systemSubLang ('fr') instead of hardcoded 'eng'
+    const defaultLangResults = await bridge.searchOpenSubtitles('Movie');
+    assert.equal(defaultLangResults[0]?.lang, 'fr');
+    assert.ok(
+      tauriCalls.some(
+        (c) => c.command === 'search_opensubtitles' && c.args?.lang === 'fr',
+      ),
+    );
+
+    // setPreferredSubLang updates preference and searchOpenSubtitles honors it
+    const updatedPrefs = await bridge.setPreferredSubLang('pt-br');
+    assert.equal(updatedPrefs.preferredSubLang, 'pt-br');
+    assert.equal(bridge.getSnapshot().preferredSubLang, 'pt-br');
+    assert.ok(
+      tauriCalls.some(
+        (c) => c.command === 'set_preferred_sub_lang' && c.args?.lang === 'pt-br',
+      ),
+    );
+
+    const prefLangResults = await bridge.searchOpenSubtitles('Movie');
+    assert.equal(prefLangResults[0]?.lang, 'pt-br');
+
+    // Explicit lang parameter overrides preferredSubLang
+    const explicitLangResults = await bridge.searchOpenSubtitles('Movie', 'ja');
+    assert.equal(explicitLangResults[0]?.lang, 'ja');
+    assert.ok(
+      tauriCalls.some(
+        (c) => c.command === 'search_opensubtitles' && c.args?.lang === 'ja',
+      ),
+    );
+
+    // floatplay://subtitles populates availableSubtitles and loadAvailableSubtitle loads by subId
+    eventHandlers.get('floatplay://subtitles')?.({ payload: mockSubtitles });
+    assert.equal(bridge.getSnapshot().availableSubtitles.length, 2);
+
+    const loadedState = await bridge.loadAvailableSubtitle('sub-pt-br');
+    assert.ok(loadedState.tracks.some((t) => t.id === 9 && t.selected));
+    assert.ok(
+      tauriCalls.some(
+        (c) => c.command === 'load_available_subtitle' && c.args?.subId === 'sub-pt-br',
+      ),
+    );
+
+    // openCommandPalette invokes IPC and onOpenCommandPalette fires on Tauri event
+    let paletteCalls = 0;
+    const unsubPalette = bridge.onOpenCommandPalette(() => {
+      paletteCalls += 1;
+    });
+    await bridge.openCommandPalette();
+    assert.ok(tauriCalls.some((c) => c.command === 'open_command_palette'));
+    assert.equal(paletteCalls, 0);
+    eventHandlers.get('floatplay://open-command-palette')?.({ payload: undefined });
+    assert.equal(paletteCalls, 1);
+    unsubPalette();
+
+    // Progressive episode stream partial listener + forceRefresh argument
+    const partials: StremioEpisodeStreamsPartialDto[] = [];
+    const unsubPartial = bridge.onStremioEpisodeStreamsPartial((p) => {
+      partials.push(p);
+    });
+    eventHandlers.get('floatplay://stremio-episode-streams-partial')?.({
+      payload: {
+        imdbId: 'tt1234567',
+        season: 1,
+        episode: 2,
+        streams: [],
+        queriedAddons: 1,
+        totalAddons: 2,
+        done: false,
+        errors: [],
+      } satisfies StremioEpisodeStreamsPartialDto,
+    });
+    assert.equal(partials.length, 1);
+    assert.equal(partials[0]?.queriedAddons, 1);
+    assert.equal(partials[0]?.done, false);
+    unsubPartial();
+
+    await bridge.fetchStremioEpisodeStreams('tt1234567', 1, 2, undefined, true);
+    assert.ok(
+      tauriCalls.some(
+        (c) =>
+          c.command === 'fetch_stremio_episode_streams' &&
+          c.args?.forceRefresh === true,
+      ),
+    );
+
+    // Stremio Desktop integration install & uninstall
+    const installedStatus = await bridge.installStremioDesktopIntegration();
+    assert.equal(installedStatus.installed, true);
+    assert.equal(bridge.getSnapshot().stremioDesktopIntegration?.installed, true);
+    const removedStatus = await bridge.uninstallStremioDesktopIntegration();
+    assert.equal(removedStatus.installed, false);
+    assert.equal(bridge.getSnapshot().stremioDesktopIntegration?.installed, false);
+
+    bridge.dispose();
+
+    // Demo mode checks for openCommandPalette, setPreferredSubLang, loadAvailableSubtitle, searchOpenSubtitles
+    const demoBridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: true,
+    });
+    let demoPaletteCount = 0;
+    demoBridge.onOpenCommandPalette(() => {
+      demoPaletteCount += 1;
+    });
+    await demoBridge.openCommandPalette();
+    assert.equal(demoPaletteCount, 1);
+
+    await demoBridge.setPreferredSubLang('es');
+    const demoSubResults = await demoBridge.searchOpenSubtitles('Edgerunners');
+    assert.equal(demoSubResults[0]?.lang, 'es');
+
+    await demoBridge.loadAvailableSubtitle('demo-sub-ptbr-1');
+    assert.ok(
+      demoBridge
+        .getSnapshot()
+        .state.tracks.some((t) => t.type === 'sub' && t.lang === 'pt-br' && t.selected),
+    );
+
+    await demoBridge.setPreferredSubLang('off');
+    assert.equal(
+      demoBridge.getSnapshot().state.tracks.some((t) => t.type === 'sub' && t.selected),
+      false,
+    );
+
+    demoBridge.dispose();
   });
 });

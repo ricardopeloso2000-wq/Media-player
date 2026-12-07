@@ -331,6 +331,7 @@ export interface PlaybackState {
   isLive?: boolean;
   bufferedSec?: number;
   bufferingPercent?: number;
+  bufferingReason?: string;
   eofReached: boolean;
   windowMode: WindowMode;
   opacity: number;
@@ -1471,6 +1472,9 @@ export function isPlaybackState(value: unknown): value is PlaybackState {
     return false;
   }
   if (value.bufferingPercent !== undefined && !isFiniteInRange(value.bufferingPercent, 0, 100)) {
+    return false;
+  }
+  if (value.bufferingReason !== undefined && typeof value.bufferingReason !== 'string') {
     return false;
   }
   if (!isWindowMode(value.windowMode)) return false;
