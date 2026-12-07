@@ -128,10 +128,9 @@ pub fn build_buffer_options(preset: BufferPreset, is_live: bool) -> Vec<(&'stati
         ("demuxer-max-bytes", max_bytes.to_string()),
         ("demuxer-max-back-bytes", max_back_bytes.to_string()),
         ("cache-pause", "yes".to_string()),
-        // Keep initial start non-blocking (`no`) and unpause threshold short (`0.2`–`1.0s`)
-        // so dual-stream CDN-paced sources (e.g. YouTube video + audio-files) begin playing
-        // immediately while deep `demuxer-readahead-secs` fills in the background.
-        ("cache-pause-initial", "no".to_string()),
+        // Wait briefly at initial start (`yes`) until `cache-pause-wait` (`0.2`–`1.0s`) fills
+        // both video and audio demuxers, preventing silent video starts when audio lags.
+        ("cache-pause-initial", "yes".to_string()),
         ("cache-pause-wait", pause_wait.to_string()),
         ("demuxer-lavf-probesize", probesize.to_string()),
         ("demuxer-lavf-analyzeduration", analyzeduration.to_string()),
@@ -145,7 +144,7 @@ pub fn build_init_options_for_platform(
     wid: Option<i64>,
     target_os: MpvTargetOs,
 ) -> Vec<(&'static str, String)> {
-    let mut opts = Vec::with_capacity(26);
+    let mut opts = Vec::with_capacity(28);
     if let Some(hwnd) = wid {
         opts.push(("wid", hwnd.to_string()));
     }
@@ -170,13 +169,15 @@ pub fn build_init_options_for_platform(
     opts.push(("keep-open", "yes".to_string()));
     opts.push(("volume-max", "300".to_string()));
     opts.push(("sub-ass-override", "scale".to_string()));
+    opts.push(("sub-codepage", "auto".to_string()));
+    opts.push(("sub-visibility", "yes".to_string()));
     opts.push(("idle", "yes".to_string()));
     opts.push(("osc", "no".to_string()));
     opts.push(("input-default-bindings", "no".to_string()));
     opts.push(("input-vo-keyboard", "no".to_string()));
     opts.push(("cache", "yes".to_string()));
     opts.push(("cache-pause", "yes".to_string()));
-    opts.push(("cache-pause-initial", "no".to_string()));
+    opts.push(("cache-pause-initial", "yes".to_string()));
     opts.push(("cache-pause-wait", "0.5".to_string()));
     opts.push(("demuxer-max-bytes", "268435456".to_string()));
     opts.push(("demuxer-max-back-bytes", "67108864".to_string()));
@@ -851,8 +852,10 @@ mod tests {
         assert!(!linux_headless.iter().any(|(k, _)| *k == "wid"));
         assert!(linux_headless.contains(&("gpu-context", "auto".to_string())));
 
+        assert!(win.contains(&("sub-codepage", "auto".to_string())));
+        assert!(win.contains(&("sub-visibility", "yes".to_string())));
         assert!(win.contains(&("cache-pause", "yes".to_string())));
-        assert!(win.contains(&("cache-pause-initial", "no".to_string())));
+        assert!(win.contains(&("cache-pause-initial", "yes".to_string())));
         assert!(win.contains(&("cache-pause-wait", "0.5".to_string())));
         assert!(win.contains(&("demuxer-max-bytes", "268435456".to_string())));
         assert!(win.contains(&("demuxer-max-back-bytes", "67108864".to_string())));
@@ -872,7 +875,7 @@ mod tests {
         assert!(fast.contains(&("demuxer-max-bytes", "134217728".to_string())));
         assert!(fast.contains(&("demuxer-max-back-bytes", "33554432".to_string())));
         assert!(fast.contains(&("cache-pause", "yes".to_string())));
-        assert!(fast.contains(&("cache-pause-initial", "no".to_string())));
+        assert!(fast.contains(&("cache-pause-initial", "yes".to_string())));
         assert!(fast.contains(&("cache-pause-wait", "0.2".to_string())));
         assert!(fast.contains(&("demuxer-lavf-probesize", "262144".to_string())));
         assert!(fast.contains(&("demuxer-lavf-analyzeduration", "0.5".to_string())));
@@ -882,14 +885,14 @@ mod tests {
         assert!(balanced.contains(&("demuxer-readahead-secs", "60".to_string())));
         assert!(balanced.contains(&("demuxer-max-bytes", "268435456".to_string())));
         assert!(balanced.contains(&("demuxer-max-back-bytes", "67108864".to_string())));
-        assert!(balanced.contains(&("cache-pause-initial", "no".to_string())));
+        assert!(balanced.contains(&("cache-pause-initial", "yes".to_string())));
         assert!(balanced.contains(&("cache-pause-wait", "0.5".to_string())));
 
         let low = build_buffer_options(BufferPreset::LowInternet, false);
         assert!(low.contains(&("demuxer-readahead-secs", "120".to_string())));
         assert!(low.contains(&("demuxer-max-bytes", "536870912".to_string())));
         assert!(low.contains(&("demuxer-max-back-bytes", "134217728".to_string())));
-        assert!(low.contains(&("cache-pause-initial", "no".to_string())));
+        assert!(low.contains(&("cache-pause-initial", "yes".to_string())));
         assert!(low.contains(&("cache-pause-wait", "1.0".to_string())));
         assert!(low.contains(&("demuxer-lavf-probesize", "524288".to_string())));
         assert!(low.contains(&("demuxer-lavf-analyzeduration", "1.0".to_string())));
@@ -898,7 +901,7 @@ mod tests {
         assert!(live_bal.contains(&("demuxer-readahead-secs", "15".to_string())));
         assert!(live_bal.contains(&("demuxer-max-bytes", "134217728".to_string())));
         assert!(live_bal.contains(&("demuxer-max-back-bytes", "33554432".to_string())));
-        assert!(live_bal.contains(&("cache-pause-initial", "no".to_string())));
+        assert!(live_bal.contains(&("cache-pause-initial", "yes".to_string())));
         assert!(live_bal.contains(&("cache-pause-wait", "0.5".to_string())));
         assert!(live_bal.contains(&("demuxer-lavf-probesize", "1048576".to_string())));
         assert!(live_bal.contains(&("demuxer-lavf-analyzeduration", "2.0".to_string())));
@@ -906,7 +909,7 @@ mod tests {
 
         let live_low = build_buffer_options(BufferPreset::LowInternet, true);
         assert!(live_low.contains(&("demuxer-readahead-secs", "25".to_string())));
-        assert!(live_low.contains(&("cache-pause-initial", "no".to_string())));
+        assert!(live_low.contains(&("cache-pause-initial", "yes".to_string())));
         assert!(live_low.contains(&("cache-pause-wait", "1.0".to_string())));
         assert!(live_low.contains(&("demuxer-lavf-probesize", "1048576".to_string())));
         assert!(live_low.contains(&("demuxer-lavf-analyzeduration", "2.0".to_string())));

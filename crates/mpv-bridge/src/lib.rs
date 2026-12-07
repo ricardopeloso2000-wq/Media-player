@@ -149,10 +149,23 @@ mod tests {
         assert!(val["abLoop"]["aSec"].is_null());
         assert_eq!(val["modifiers"]["aspectOverride"], "auto");
         assert!(val["modifiers"].get("crop").is_none());
+        assert!(val.get("bufferingReason").is_none());
         assert!(val.get("bufferingPercent").is_none());
 
         let roundtrip: PlaybackState = serde_json::from_value(val).unwrap();
         assert_eq!(roundtrip, state);
+
+        let with_reason = PlaybackState {
+            buffering: true,
+            buffering_reason: Some("Buffering audio…".to_string()),
+            ..PlaybackState::default()
+        };
+        let reason_val = serde_json::to_value(&with_reason).unwrap();
+        assert_eq!(reason_val["bufferingReason"], "Buffering audio…");
+        assert_eq!(
+            serde_json::from_value::<PlaybackState>(reason_val).unwrap(),
+            with_reason
+        );
 
         let webview_payload: OpenMediaPayload = serde_json::from_str(
             r#"{"url":"https://www.netflix.com/watch/123","playbackBackend":"webview"}"#,
@@ -170,6 +183,7 @@ mod tests {
         assert!(live_payload.is_live);
 
         assert!(!state.loading);
+        assert!(state.buffering_reason.is_none());
         assert!(!state.is_live);
         assert!(state.buffered_sec.abs() < f64::EPSILON);
         assert!(state.buffering_percent.is_none());
@@ -273,9 +287,11 @@ mod tests {
         assert!(win_opts.contains(&("keep-open", "yes".to_string())));
         assert!(win_opts.contains(&("volume-max", "300".to_string())));
         assert!(win_opts.contains(&("sub-ass-override", "scale".to_string())));
+        assert!(win_opts.contains(&("sub-codepage", "auto".to_string())));
+        assert!(win_opts.contains(&("sub-visibility", "yes".to_string())));
         assert!(win_opts.contains(&("cache", "yes".to_string())));
         assert!(win_opts.contains(&("cache-pause", "yes".to_string())));
-        assert!(win_opts.contains(&("cache-pause-initial", "no".to_string())));
+        assert!(win_opts.contains(&("cache-pause-initial", "yes".to_string())));
         assert!(win_opts.contains(&("cache-pause-wait", "0.5".to_string())));
         assert!(win_opts.contains(&("demuxer-max-bytes", "268435456".to_string())));
         assert!(win_opts.contains(&("demuxer-max-back-bytes", "67108864".to_string())));

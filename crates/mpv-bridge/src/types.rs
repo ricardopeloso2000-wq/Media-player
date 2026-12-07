@@ -790,6 +790,8 @@ pub struct PlaybackState {
     pub duration_sec: f64,
     pub paused: bool,
     pub buffering: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffering_reason: Option<String>,
     #[serde(default)]
     pub loading: bool,
     #[serde(default)]
@@ -829,6 +831,7 @@ impl Default for PlaybackState {
             duration_sec: 0.0,
             paused: false,
             buffering: false,
+            buffering_reason: None,
             loading: false,
             is_live: false,
             buffered_sec: 0.0,
