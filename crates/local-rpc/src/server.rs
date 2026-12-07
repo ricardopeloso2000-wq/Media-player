@@ -2559,6 +2559,17 @@ mod tests {
                                     "averageBitrate": 128000
                                 }
                             ]
+                        },
+                        "captions": {
+                            "playerCaptionsTracklistRenderer": {
+                                "captionTracks": [
+                                    {
+                                        "baseUrl": "https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en",
+                                        "languageCode": "en",
+                                        "name": { "simpleText": "English" }
+                                    }
+                                ]
+                            }
                         }
                     }))
                 }
