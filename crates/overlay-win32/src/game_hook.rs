@@ -212,6 +212,16 @@ pub trait GameHookBackend: Send + Sync {
 
     /// Returns the currently attached game candidate, if attached.
     fn attached_game(&self) -> Option<&GameCandidate>;
+
+    /// Returns the attached game's primary Win32 window handle (`HWND`), if known.
+    fn target_window_hwnd(&self) -> Option<isize> {
+        None
+    }
+
+    /// Returns `true` while an attached game process/window is still alive.
+    fn is_attached_process_alive(&self) -> bool {
+        self.attached_game().is_some()
+    }
 }
 
 /// Registers the system-wide `Ctrl+Shift+Space` hotkey on Windows for toggling
@@ -312,6 +322,50 @@ pub fn unregister_toggle_cursor_hotkey(
     ))
 }
 
+/// Returns the owning PID of the current Windows foreground window, if any.
+#[cfg(target_os = "windows")]
+pub fn foreground_window_pid() -> Option<u32> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd == HWND::default() {
+        return None;
+    }
+    let mut pid = 0_u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}
+
+/// Non-Windows stub returning `None`.
+#[cfg(not(target_os = "windows"))]
+pub fn foreground_window_pid() -> Option<u32> {
+    None
+}
+
+/// Focuses an arbitrary Win32 `HWND` when it is still a valid window.
+#[cfg(target_os = "windows")]
+pub fn focus_window_hwnd(hwnd_raw: isize) -> bool {
+    use core::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow};
+
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    if !unsafe { IsWindow(hwnd).as_bool() } {
+        return false;
+    }
+    unsafe { SetForegroundWindow(hwnd).as_bool() }
+}
+
+/// Non-Windows stub returning `false`.
+#[cfg(not(target_os = "windows"))]
+pub fn focus_window_hwnd(_hwnd_raw: isize) -> bool {
+    false
+}
+
 /// Windows `asdf-overlay` dynamic DLL bridge and live candidate scanner.
 #[cfg(target_os = "windows")]
 pub use win32_backend::Win32GameHookBackend;
@@ -323,11 +377,16 @@ mod win32_backend {
     use std::path::PathBuf;
 
     use windows::core::{PCSTR, PCWSTR};
-    use windows::Win32::Foundation::{FreeLibrary, BOOL, HMODULE, HWND, LPARAM, RECT, TRUE};
+    use windows::Win32::Foundation::{
+        CloseHandle, FreeLibrary, BOOL, HANDLE, HMODULE, HWND, LPARAM, RECT, TRUE,
+    };
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcessId, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+        IsWindowVisible,
     };
 
     use super::{
@@ -450,24 +509,69 @@ mod win32_backend {
         }
     }
 
+    const STILL_ACTIVE_EXIT_CODE: u32 = 259;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ActiveAttachmentKind {
+        ExternalDll,
+        NativeOverlay,
+    }
+
     struct RawWindowInfo {
         pid: u32,
+        hwnd_raw: isize,
         title: String,
         rect: Rect,
     }
 
-    /// Live Windows backend backed by `asdf-overlay` dynamic DLL loading and
-    /// Win32 anti-cheat verification.
+    /// Live Windows backend supporting both optional `asdf-overlay` DLL hooks
+    /// and built-in native Win32 overlay attachment with anti-cheat gating.
     #[derive(Debug, Default)]
     pub struct Win32GameHookBackend {
         library: Option<AsdfOverlayLibrary>,
         attached: Option<GameCandidate>,
+        attachment_kind: Option<ActiveAttachmentKind>,
+        target_hwnd_raw: Option<isize>,
         input_mode: InGameInputMode,
     }
 
     impl Win32GameHookBackend {
         pub fn new() -> Self {
             Self::default()
+        }
+
+        fn find_primary_window_for_pid(pid: u32) -> Option<RawWindowInfo> {
+            let windows = Self::enumerate_visible_windows().ok()?;
+            windows
+                .into_iter()
+                .filter(|w| w.pid == pid)
+                .max_by_key(|w| w.rect.width.saturating_mul(w.rect.height))
+        }
+
+        fn is_pid_running(pid: u32) -> bool {
+            struct HandleGuard(HANDLE);
+            impl Drop for HandleGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = CloseHandle(self.0);
+                    }
+                }
+            }
+
+            if pid == 0 {
+                return false;
+            }
+            let handle =
+                match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+                    Ok(h) => h,
+                    Err(_) => return false,
+                };
+            let _guard = HandleGuard(handle);
+            let mut exit_code = 0_u32;
+            unsafe { GetExitCodeProcess(handle, &mut exit_code) }
+                .into_unit_result()
+                .is_ok()
+                && exit_code == STILL_ACTIVE_EXIT_CODE
         }
 
         fn enumerate_visible_windows() -> Result<Vec<RawWindowInfo>, OverlayError> {
@@ -506,6 +610,7 @@ mod win32_backend {
                 let list = &mut *(lparam.0 as *mut Vec<RawWindowInfo>);
                 list.push(RawWindowInfo {
                     pid,
+                    hwnd_raw: hwnd.0 as isize,
                     title,
                     rect: bounds,
                 });
@@ -588,15 +693,25 @@ mod win32_backend {
             pid: u32,
             config: &GameHookConfig,
         ) -> Result<GameCandidate, OverlayError> {
-            // Mandatory anti-cheat safety verification BEFORE loading DLL or touching PID.
+            let primary_win = Self::find_primary_window_for_pid(pid);
             let exe_path = query_process_image_path(pid);
+            if primary_win.is_none() && exe_path.is_none() && !Self::is_pid_running(pid) {
+                return Err(OverlayError::ProcessNotFound(pid));
+            }
+
+            // Mandatory anti-cheat safety verification BEFORE loading DLL or touching PID.
             let exe_name = exe_path
                 .as_deref()
                 .and_then(|p| p.rsplit(['\\', '/']).next())
                 .unwrap_or("unknown.exe")
                 .to_string();
+            let window_title = primary_win
+                .as_ref()
+                .map(|w| w.title.clone())
+                .unwrap_or_default();
 
-            let report = evaluate_pid_safety(pid, &exe_name, "", &config.user_exclusions)?;
+            let report =
+                evaluate_pid_safety(pid, &exe_name, &window_title, &config.user_exclusions)?;
             if !report.safe {
                 return Err(OverlayError::BlockedByAntiCheat {
                     target: exe_name,
@@ -606,36 +721,59 @@ mod win32_backend {
                 });
             }
 
+            if self.attached.is_some() {
+                let _ = self.detach();
+            }
+
             let modules = inspect_process_modules(pid).unwrap_or_default();
             let graphics_api = GraphicsApi::detect_from_modules(&modules);
+            let monitors = enumerate_monitors().unwrap_or_default();
+            let is_fullscreen = primary_win.as_ref().is_some_and(|w| {
+                monitors.iter().any(|m| {
+                    w.rect.width >= m.monitor_area.width && w.rect.height >= m.monitor_area.height
+                })
+            });
 
             if self.library.is_none() {
-                self.library = Some(AsdfOverlayLibrary::discover_and_load(
-                    &config.dll_search_paths,
-                )?);
+                match AsdfOverlayLibrary::discover_and_load(&config.dll_search_paths) {
+                    Ok(lib) => self.library = Some(lib),
+                    Err(OverlayError::HookLibraryUnavailable(reason)) => {
+                        tracing::info!(
+                            pid,
+                            exe = %exe_name,
+                            reason = %reason,
+                            "external game hook DLL unavailable; attaching via native Win32 overlay mode"
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
             }
 
-            let lib = self.library.as_ref().ok_or_else(|| {
-                OverlayError::HookLibraryUnavailable("asdf-overlay library not loaded".to_string())
-            })?;
-
-            let params = AsdfOverlayAttachParams::new(pid, graphics_api, config.initial_input_mode);
-            let status = unsafe { (lib.attach_fn)(&params) };
-            if status != 0 {
-                return Err(OverlayError::Win32 {
-                    operation: "asdf_overlay_attach",
-                    code: status as u32,
-                    message: format!("asdf_overlay_attach returned non-zero status {status}"),
-                });
-            }
+            let attachment_kind = if let Some(lib) = self.library.as_ref() {
+                let params =
+                    AsdfOverlayAttachParams::new(pid, graphics_api, config.initial_input_mode);
+                let status = unsafe { (lib.attach_fn)(&params) };
+                if status != 0 {
+                    return Err(OverlayError::Win32 {
+                        operation: "asdf_overlay_attach",
+                        code: status as u32,
+                        message: format!("asdf_overlay_attach returned non-zero status {status}"),
+                    });
+                }
+                ActiveAttachmentKind::ExternalDll
+            } else {
+                ActiveAttachmentKind::NativeOverlay
+            };
 
             self.input_mode = config.initial_input_mode;
+            self.attachment_kind = Some(attachment_kind);
+            self.target_hwnd_raw = primary_win.as_ref().map(|w| w.hwnd_raw);
             let candidate = GameCandidate {
                 pid,
                 exe_name,
-                window_title: String::new(),
+                window_title,
                 graphics_api,
-                is_fullscreen: true,
+                is_fullscreen,
                 blocked_by_anti_cheat: false,
                 anti_cheat_reason: None,
                 attached: true,
@@ -646,9 +784,17 @@ mod win32_backend {
 
         fn detach(&mut self) -> Result<(), OverlayError> {
             let Some(attached) = self.attached.take() else {
+                self.attachment_kind = None;
+                self.target_hwnd_raw = None;
+                self.input_mode = InGameInputMode::PassThrough;
                 return Ok(());
             };
-            if let Some(lib) = self.library.as_ref() {
+            let kind = self.attachment_kind.take();
+            self.target_hwnd_raw = None;
+            self.input_mode = InGameInputMode::PassThrough;
+            if let (Some(ActiveAttachmentKind::ExternalDll), Some(lib)) =
+                (kind, self.library.as_ref())
+            {
                 let status = unsafe { (lib.detach_fn)(attached.pid) };
                 if status != 0 {
                     return Err(OverlayError::Win32 {
@@ -658,7 +804,6 @@ mod win32_backend {
                     });
                 }
             }
-            self.input_mode = InGameInputMode::PassThrough;
             Ok(())
         }
 
@@ -667,6 +812,9 @@ mod win32_backend {
             surface: SharedSurfaceHandle,
         ) -> Result<(), OverlayError> {
             let attached = self.attached.as_ref().ok_or(OverlayError::NotAttached)?;
+            if self.attachment_kind == Some(ActiveAttachmentKind::NativeOverlay) {
+                return Ok(());
+            }
             let lib = self.library.as_ref().ok_or_else(|| {
                 OverlayError::HookLibraryUnavailable("asdf-overlay library not loaded".to_string())
             })?;
@@ -688,18 +836,22 @@ mod win32_backend {
             mode: InGameInputMode,
         ) -> Result<InGameInputMode, OverlayError> {
             let attached = self.attached.as_ref().ok_or(OverlayError::NotAttached)?;
-            let lib = self.library.as_ref().ok_or_else(|| {
-                OverlayError::HookLibraryUnavailable("asdf-overlay library not loaded".to_string())
-            })?;
+            if self.attachment_kind == Some(ActiveAttachmentKind::ExternalDll) {
+                let lib = self.library.as_ref().ok_or_else(|| {
+                    OverlayError::HookLibraryUnavailable(
+                        "asdf-overlay library not loaded".to_string(),
+                    )
+                })?;
 
-            let flag = u8::from(matches!(mode, InGameInputMode::Captured));
-            let status = unsafe { (lib.set_input_capture_fn)(attached.pid, flag) };
-            if status != 0 {
-                return Err(OverlayError::Win32 {
-                    operation: "asdf_overlay_set_input_capture",
-                    code: status as u32,
-                    message: format!("asdf_overlay_set_input_capture returned status {status}"),
-                });
+                let flag = u8::from(matches!(mode, InGameInputMode::Captured));
+                let status = unsafe { (lib.set_input_capture_fn)(attached.pid, flag) };
+                if status != 0 {
+                    return Err(OverlayError::Win32 {
+                        operation: "asdf_overlay_set_input_capture",
+                        code: status as u32,
+                        message: format!("asdf_overlay_set_input_capture returned status {status}"),
+                    });
+                }
             }
             self.input_mode = mode;
             Ok(mode)
@@ -711,6 +863,22 @@ mod win32_backend {
 
         fn attached_game(&self) -> Option<&GameCandidate> {
             self.attached.as_ref()
+        }
+
+        fn target_window_hwnd(&self) -> Option<isize> {
+            self.target_hwnd_raw
+        }
+
+        fn is_attached_process_alive(&self) -> bool {
+            let Some(attached) = self.attached.as_ref() else {
+                return false;
+            };
+            if let Some(hwnd_raw) = self.target_hwnd_raw {
+                if hwnd_raw != 0 && unsafe { IsWindow(HWND(hwnd_raw as *mut c_void)).as_bool() } {
+                    return true;
+                }
+            }
+            Self::is_pid_running(attached.pid)
         }
     }
 }
@@ -977,5 +1145,29 @@ mod tests {
             std::mem::size_of::<AsdfSharedSurfaceDesc>()
         );
         assert_eq!(desc.shared_handle, 99);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn win32_backend_attaches_without_external_dll() {
+        let mut backend = Win32GameHookBackend::new();
+        let pid = std::process::id();
+        match backend.attach(pid, &GameHookConfig::default()) {
+            Ok(candidate) => {
+                assert_eq!(candidate.pid, pid);
+                assert!(candidate.attached);
+                assert!(backend.is_attached_process_alive());
+                assert_eq!(backend.input_mode(), InGameInputMode::PassThrough);
+                assert_eq!(backend.toggle_input_mode().unwrap(), InGameInputMode::Captured);
+                assert_eq!(backend.toggle_input_mode().unwrap(), InGameInputMode::PassThrough);
+                backend.detach().unwrap();
+                assert!(backend.attached_game().is_none());
+                assert!(!backend.is_attached_process_alive());
+            }
+            Err(OverlayError::BlockedByAntiCheat { .. }) => {
+                // Acceptable if the host test runner has an active anti-cheat service.
+            }
+            Err(err) => panic!("unexpected attach error without external DLL: {err:?}"),
+        }
     }
 }

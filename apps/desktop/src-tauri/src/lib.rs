@@ -279,8 +279,15 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let play_item = MenuItem::with_id(app, "toggle_pause", "Play / Pause", true, None::<&str>)?;
+    let detach_game_item = MenuItem::with_id(
+        app,
+        "detach_game",
+        "Detach Game Overlay",
+        true,
+        None::<&str>,
+    )?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit FloatPlay", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &play_item, &quit_item])?;
+    let menu = Menu::with_items(app, &[&show_item, &play_item, &detach_game_item, &quit_item])?;
 
     let mut builder = TrayIconBuilder::new()
         .tooltip("FloatPlay")
@@ -294,6 +301,15 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     tauri::async_runtime::spawn(async move {
                         let _ = st.engine.toggle_pause().await;
                         player::emit_state_and_rpc(Some(&handle), &st).await;
+                    });
+                }
+            }
+            "detach_game" => {
+                if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                    let st = Arc::clone(state.inner());
+                    let handle = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = player::detach_game_overlay_internal(Some(&handle), &st).await;
                     });
                 }
             }
@@ -841,7 +857,10 @@ mod tests {
         OverlayError, ProcessSnapshot, ServiceStatus,
     };
 
-    use crate::player::{apply_opacity, apply_window_mode, open_media_unified, HostRpcBridge};
+    use crate::player::{
+        apply_game_click_through, apply_opacity, apply_window_mode, detach_game_overlay_internal,
+        open_media_unified, HostRpcBridge,
+    };
     use crate::state::AppState;
 
     fn test_app_state(
@@ -955,6 +974,58 @@ mod tests {
         let mut hook = state.game_hook.lock().unwrap();
         let err = hook.attach(2002, &state.game_hook_config).unwrap_err();
         assert!(matches!(err, OverlayError::BlockedByAntiCheat { .. }));
+    }
+
+    #[tokio::test]
+    async fn detach_game_overlay_and_mode_switch_clear_click_through() {
+        let games = vec![MockProcessEntry {
+            snapshot: ProcessSnapshot {
+                pid: 1001,
+                exe_name: "SafeGame.exe".to_string(),
+                exe_path: None,
+                window_title: "Safe Game".to_string(),
+                loaded_modules: vec!["d3d11.dll".to_string()],
+            },
+            is_fullscreen: true,
+        }];
+        let state = test_app_state(games, Vec::new(), None);
+
+        {
+            let mut hook = state.game_hook.lock().unwrap();
+            let attached = hook.attach(1001, &state.game_hook_config).unwrap();
+            let mut ov = state.overlay.write().unwrap();
+            ov.attached_game = Some(crate::state::candidate_to_game_info(&attached));
+            ov.window_mode = WindowMode::GameHook;
+        }
+        apply_game_click_through(None, &state, true);
+        assert!(state.overlay_host.lock().unwrap().is_click_through());
+
+        let detached_state = detach_game_overlay_internal(None, &state).await.unwrap();
+        assert!(detached_state.attached_game.is_none());
+        assert_eq!(detached_state.window_mode, WindowMode::Overlay);
+        assert!(!state.overlay_host.lock().unwrap().is_click_through());
+        assert!(state.game_hook.lock().unwrap().attached_game().is_none());
+
+        // Switching away from GameHook mode via apply_window_mode also detaches
+        // and clears click-through.
+        {
+            let mut hook = state.game_hook.lock().unwrap();
+            let attached = hook.attach(1001, &state.game_hook_config).unwrap();
+            let mut ov = state.overlay.write().unwrap();
+            ov.attached_game = Some(crate::state::candidate_to_game_info(&attached));
+            ov.window_mode = WindowMode::GameHook;
+        }
+        apply_game_click_through(None, &state, true);
+        assert!(state.overlay_host.lock().unwrap().is_click_through());
+
+        apply_window_mode(None, &state, WindowMode::Standard)
+            .await
+            .unwrap();
+        let after_mode = state.compose_playback_state().await;
+        assert!(after_mode.attached_game.is_none());
+        assert_eq!(after_mode.window_mode, WindowMode::Standard);
+        assert!(!state.overlay_host.lock().unwrap().is_click_through());
+        assert!(state.game_hook.lock().unwrap().attached_game().is_none());
     }
 
     #[tokio::test]

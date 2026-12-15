@@ -26,10 +26,10 @@ pub use compositor::{
 #[cfg(target_os = "windows")]
 pub use game_hook::Win32GameHookBackend;
 pub use game_hook::{
-    register_toggle_cursor_hotkey, unregister_toggle_cursor_hotkey, AsdfOverlayAttachParams,
-    AsdfSharedSurfaceDesc, GameCandidate, GameHookBackend, GameHookConfig, GraphicsApi,
-    InGameInputMode, MockGameHookBackend, MockProcessEntry, SharedSurfaceHandle,
-    GAME_CURSOR_HOTKEY_ID, HOTKEY_TOGGLE_GAME_CURSOR,
+    focus_window_hwnd, foreground_window_pid, register_toggle_cursor_hotkey,
+    unregister_toggle_cursor_hotkey, AsdfOverlayAttachParams, AsdfSharedSurfaceDesc, GameCandidate,
+    GameHookBackend, GameHookConfig, GraphicsApi, InGameInputMode, MockGameHookBackend,
+    MockProcessEntry, SharedSurfaceHandle, GAME_CURSOR_HOTKEY_ID, HOTKEY_TOGGLE_GAME_CURSOR,
 };
 #[cfg(target_os = "linux")]
 pub use linux::LinuxX11OverlayHost;

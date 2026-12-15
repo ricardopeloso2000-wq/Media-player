@@ -2488,6 +2488,24 @@ pub async fn apply_window_mode(
     state: &Arc<AppState>,
     mode: WindowMode,
 ) -> Result<(), String> {
+    if !matches!(mode, WindowMode::GameHook) {
+        let had_attached_game = state
+            .game_hook
+            .lock()
+            .ok()
+            .is_some_and(|hook| hook.attached_game().is_some());
+        if had_attached_game {
+            state.bump_game_watch_seq();
+            if let Ok(mut hook) = state.game_hook.lock() {
+                let _ = hook.detach();
+            }
+            if let Ok(mut ov) = state.overlay.write() {
+                ov.attached_game = None;
+            }
+        }
+        apply_game_click_through(app, state, false);
+    }
+
     {
         let mut host = state
             .overlay_host
@@ -2903,9 +2921,15 @@ pub fn toggle_main_visibility(app: &AppHandle) {
                 let _ = web_win.hide();
             }
         } else {
+            let click_through = app
+                .try_state::<Arc<AppState>>()
+                .and_then(|s| s.overlay_host.lock().ok().map(|h| h.is_click_through()))
+                .unwrap_or(false);
             let _ = win.show();
             let _ = win.unminimize();
-            let _ = win.set_focus();
+            if !click_through {
+                let _ = win.set_focus();
+            }
             let is_webview = app
                 .try_state::<Arc<AppState>>()
                 .and_then(|s| {
@@ -2928,13 +2952,133 @@ pub fn toggle_main_visibility(app: &AppHandle) {
     }
 }
 
+/// Applies or clears click-through input routing on both the backing video surface
+/// and the overlay WebView windows (`main` and `web-player`).
+pub fn apply_game_click_through(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    click_through: bool,
+) {
+    if let Ok(mut host) = state.overlay_host.lock() {
+        let _ = host.set_click_through(click_through);
+    }
+    if let Some(app_handle) = app {
+        for label in ["main", "web-player"] {
+            if let Some(win) = app_handle.get_webview_window(label) {
+                let _ = win.set_ignore_cursor_events(click_through);
+            }
+        }
+    }
+}
+
+/// Detaches any attached game overlay, restores cursor input & `Overlay` window mode,
+/// and broadcasts updated playback state across Tauri windows and local RPC clients.
+pub async fn detach_game_overlay_internal(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+) -> Result<PlaybackState, String> {
+    state.bump_game_watch_seq();
+    {
+        let mut hook = state
+            .game_hook
+            .lock()
+            .map_err(|_| "game hook lock poisoned".to_string())?;
+        hook.detach().map_err(|e| e.to_string())?;
+    }
+    apply_game_click_through(app, state, false);
+    {
+        let mut host = state
+            .overlay_host
+            .lock()
+            .map_err(|_| "overlay host lock poisoned".to_string())?;
+        let _ = host.set_window_mode(to_overlay_window_mode(WindowMode::Overlay));
+    }
+    if let Some(app_handle) = app {
+        if let Some(win) = app_handle.get_webview_window("main") {
+            let _ = win.set_always_on_top(true);
+            let _ = win.set_decorations(false);
+        }
+    }
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.attached_game = None;
+        if ov.window_mode == WindowMode::GameHook {
+            ov.window_mode = WindowMode::Overlay;
+        }
+        ov.last_error = None;
+    }
+    state.broadcast_rpc(RpcEvent::WindowModeChanged {
+        mode: WindowMode::Overlay,
+    });
+    let composed = state.compose_playback_state().await;
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit("floatplay://state", &composed);
+    }
+    state.broadcast_rpc(RpcEvent::State {
+        state: composed.clone(),
+    });
+    Ok(composed)
+}
+
+/// Watches the attached game process and keeps the FloatPlay overlay above the
+/// focused game window, automatically detaching if the game closes.
+pub fn spawn_game_overlay_watcher(
+    app: AppHandle,
+    state: Arc<AppState>,
+    attached_pid: u32,
+    watch_seq: u64,
+) {
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(750));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+
+        loop {
+            interval.tick().await;
+            if state.current_game_watch_seq() != watch_seq {
+                break;
+            }
+
+            let still_alive = state
+                .game_hook
+                .lock()
+                .map(|hook| {
+                    hook.attached_game().is_some_and(|g| g.pid == attached_pid)
+                        && hook.is_attached_process_alive()
+                })
+                .unwrap_or(false);
+
+            if !still_alive {
+                info!(pid = attached_pid, "attached game exited; detaching game overlay");
+                let _ = detach_game_overlay_internal(Some(&app), &state).await;
+                break;
+            }
+
+            let main_visible = app
+                .get_webview_window("main")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            if main_visible && overlay_win32::foreground_window_pid() == Some(attached_pid) {
+                if let Ok(mut host) = state.overlay_host.lock() {
+                    let _ = host.reassert_topmost();
+                }
+                if let Some(web_win) = app.get_webview_window("web-player") {
+                    let _ = web_win.set_always_on_top(true);
+                    crate::web_player::sync_web_player_bounds(&app, &state);
+                }
+            }
+        }
+    });
+}
+
 /// Toggles in-game cursor/HUD input capture when attached via `overlay_win32`,
 /// or toggles main overlay focus/visibility when not attached.
 pub fn handle_game_cursor_hotkey(app: &AppHandle, state: &Arc<AppState>) {
-    let toggled_mode = {
+    let toggled = {
         if let Ok(mut hook) = state.game_hook.lock() {
             if hook.attached_game().is_some() {
-                hook.toggle_input_mode().ok()
+                hook.toggle_input_mode()
+                    .ok()
+                    .map(|mode| (mode, hook.target_window_hwnd()))
             } else {
                 None
             }
@@ -2943,12 +3087,22 @@ pub fn handle_game_cursor_hotkey(app: &AppHandle, state: &Arc<AppState>) {
         }
     };
 
-    if let Some(mode) = toggled_mode {
-        info!(?mode, "Toggled in-game overlay input mode");
+    if let Some((mode, target_hwnd)) = toggled {
+        let pass_through = matches!(mode, overlay_win32::InGameInputMode::PassThrough);
+        apply_game_click_through(Some(app), state, pass_through);
+        info!(?mode, pass_through, "Toggled in-game overlay input mode");
         if let Some(win) = app.get_webview_window("main") {
-            if matches!(mode, overlay_win32::InGameInputMode::Captured) {
+            if !pass_through {
                 let _ = win.show();
                 let _ = win.set_focus();
+            }
+        }
+        if pass_through {
+            if let Some(hwnd) = target_hwnd {
+                let _ = overlay_win32::focus_window_hwnd(hwnd);
+            }
+            if let Ok(mut host) = state.overlay_host.lock() {
+                let _ = host.reassert_topmost();
             }
         }
         return;

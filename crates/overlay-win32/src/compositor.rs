@@ -95,6 +95,25 @@ pub trait OverlayHost: Send + Sync {
     fn is_screen_share_mode(&self) -> bool {
         false
     }
+
+    /// Enables or disables click-through (`WS_EX_TRANSPARENT` on Windows) on the
+    /// backing video surface so mouse events pass through to an attached game.
+    fn set_click_through(&mut self, _enabled: bool) -> Result<(), OverlayError> {
+        Ok(())
+    }
+
+    /// Whether the backing video surface is currently click-through.
+    fn is_click_through(&self) -> bool {
+        false
+    }
+
+    /// Re-asserts topmost Z-order without stealing focus when topmost is active.
+    fn reassert_topmost(&mut self) -> Result<(), OverlayError> {
+        if self.is_topmost() {
+            self.set_always_on_top(true)?;
+        }
+        Ok(())
+    }
 }
 
 /// Applies `SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE` when `excluded` is
@@ -123,6 +142,7 @@ pub struct NoopOverlayHost {
     sync_count: u64,
     exclude_from_capture: bool,
     screen_share_mode: bool,
+    click_through: bool,
 }
 
 impl Default for NoopOverlayHost {
@@ -143,6 +163,7 @@ impl NoopOverlayHost {
             sync_count: 0,
             exclude_from_capture: false,
             screen_share_mode: false,
+            click_through: false,
         }
     }
 
@@ -224,6 +245,15 @@ impl OverlayHost for NoopOverlayHost {
     fn is_screen_share_mode(&self) -> bool {
         self.screen_share_mode
     }
+
+    fn set_click_through(&mut self, enabled: bool) -> Result<(), OverlayError> {
+        self.click_through = enabled;
+        Ok(())
+    }
+
+    fn is_click_through(&self) -> bool {
+        self.click_through
+    }
 }
 
 /// Native Win32/DWM compositor host managing a `WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS`
@@ -238,6 +268,7 @@ pub struct Win32OverlayHost {
     topmost: bool,
     exclude_from_capture: bool,
     screen_share_mode: bool,
+    click_through: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -262,7 +293,7 @@ mod win32_impl {
         LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WNDCLASSEXW,
         WNDCLASS_STYLES, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_POPUP, WS_VISIBLE,
+        WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
     };
 
     use super::{opacity_to_alpha_u8, OverlayHost, Win32OverlayHost, WindowMode};
@@ -428,6 +459,7 @@ mod win32_impl {
                 topmost: true,
                 exclude_from_capture: false,
                 screen_share_mode: false,
+                click_through: false,
             };
             host.apply_corner_preference(WindowMode::Overlay);
             host.set_always_on_top(true)?;
@@ -452,6 +484,7 @@ mod win32_impl {
                 topmost: false,
                 exclude_from_capture: false,
                 screen_share_mode: false,
+                click_through: false,
             })
         }
 
@@ -700,6 +733,39 @@ mod win32_impl {
         fn is_screen_share_mode(&self) -> bool {
             self.screen_share_mode
         }
+
+        fn set_click_through(&mut self, enabled: bool) -> Result<(), OverlayError> {
+            let child_hwnd = self.child_hwnd_win32();
+            let ex_style = unsafe { GetWindowLongW(child_hwnd, GWL_EXSTYLE) } as u32;
+            let new_style = if enabled {
+                ex_style | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0
+            } else {
+                ex_style & !WS_EX_TRANSPARENT.0
+            };
+
+            unsafe { SetWindowLongW(child_hwnd, GWL_EXSTYLE, new_style as i32) };
+
+            unsafe {
+                SetWindowPos(
+                    child_hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            }
+            .into_win32_result()
+            .map_err(|e| OverlayError::win32("SetWindowPos(click_through)", e))?;
+
+            self.click_through = enabled;
+            Ok(())
+        }
+
+        fn is_click_through(&self) -> bool {
+            self.click_through
+        }
     }
 }
 
@@ -773,6 +839,21 @@ mod tests {
         host.set_screen_share_mode(false).unwrap();
         assert!(!host.is_excluded_from_capture());
         assert!(!host.is_screen_share_mode());
+    }
+
+    #[test]
+    fn noop_overlay_host_tracks_click_through_and_reasserts_topmost() {
+        let mut host = NoopOverlayHost::new(Some(0x1234));
+        assert!(!host.is_click_through());
+
+        host.set_click_through(true).unwrap();
+        assert!(host.is_click_through());
+
+        host.reassert_topmost().unwrap();
+        assert!(host.is_topmost());
+
+        host.set_click_through(false).unwrap();
+        assert!(!host.is_click_through());
     }
 
     #[test]

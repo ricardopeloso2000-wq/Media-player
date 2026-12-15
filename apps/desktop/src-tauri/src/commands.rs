@@ -18,16 +18,17 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 use crate::player::{
-    add_subtitle_prepared, apply_always_on_top, apply_buffer_preset, apply_hold_boost_multiplier,
-    apply_opacity, apply_skip_preferences, apply_window_mode, clear_stremio_playback_state,
-    collect_enabled_subtitle_addon_bases, emit_available_subtitles, emit_bookmarks_changed,
+    add_subtitle_prepared, apply_always_on_top, apply_buffer_preset, apply_game_click_through,
+    apply_hold_boost_multiplier, apply_opacity, apply_skip_preferences, apply_window_mode,
+    clear_stremio_playback_state, collect_enabled_subtitle_addon_bases,
+    detach_game_overlay_internal, emit_available_subtitles, emit_bookmarks_changed,
     emit_prefs_changed, emit_state_and_rpc, emit_stremio_addons, emit_stremio_auth,
     emit_stremio_context, emit_stremio_player_fallback, fetch_episode_streams_with_options,
     load_available_subtitle_internal, normalize_stremio_addon_id, open_media_unified,
     play_next_stremio_episode_internal, play_stremio_addon_stream_internal,
     play_stremio_local_episode_internal, refresh_stremio_context_for_active_media,
     resolve_user_addons, session_to_auth_dto, set_preferred_sub_lang_internal,
-    spawn_stremio_progress_sync, sync_inspector_window,
+    spawn_game_overlay_watcher, spawn_stremio_progress_sync, sync_inspector_window,
 };
 use crate::state::{
     candidate_to_game_info, AppState, AvailableSubtitleDto, NextStremioEpisodeResultDto,
@@ -976,10 +977,11 @@ pub async fn attach_game_overlay(
             .lock()
             .map_err(|_| "game hook lock poisoned".to_string())?;
         hook.attach(pid, &state.game_hook_config)
+            .map(|c| (c, hook.input_mode()))
     };
 
     match attach_res {
-        Ok(candidate) => {
+        Ok((candidate, initial_mode)) => {
             let game_info = candidate_to_game_info(&candidate);
             {
                 let mut host = state
@@ -988,12 +990,20 @@ pub async fn attach_game_overlay(
                     .map_err(|_| "overlay host lock poisoned".to_string())?;
                 let _ = host.set_window_mode(OverlayWindowMode::GameHook);
             }
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.set_always_on_top(true);
+                let _ = win.set_decorations(false);
+            }
+            let pass_through = matches!(initial_mode, overlay_win32::InGameInputMode::PassThrough);
+            apply_game_click_through(Some(&app), &state, pass_through);
             if let Ok(mut ov) = state.overlay.write() {
                 ov.attached_game = Some(game_info);
                 ov.window_mode = WindowMode::GameHook;
                 ov.always_on_top = true;
                 ov.last_error = None;
             }
+            let watch_seq = state.bump_game_watch_seq();
+            spawn_game_overlay_watcher(app.clone(), Arc::clone(&state), candidate.pid, watch_seq);
             state.broadcast_rpc(RpcEvent::WindowModeChanged {
                 mode: WindowMode::GameHook,
             });
@@ -1020,36 +1030,7 @@ pub async fn detach_game_overlay(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<PlaybackState, String> {
-    {
-        let mut hook = state
-            .game_hook
-            .lock()
-            .map_err(|_| "game hook lock poisoned".to_string())?;
-        hook.detach().map_err(|e| e.to_string())?;
-    }
-    {
-        let mut host = state
-            .overlay_host
-            .lock()
-            .map_err(|_| "overlay host lock poisoned".to_string())?;
-        let _ = host.set_window_mode(OverlayWindowMode::Overlay);
-    }
-    if let Ok(mut ov) = state.overlay.write() {
-        ov.attached_game = None;
-        if ov.window_mode == WindowMode::GameHook {
-            ov.window_mode = WindowMode::Overlay;
-        }
-        ov.last_error = None;
-    }
-    state.broadcast_rpc(RpcEvent::WindowModeChanged {
-        mode: WindowMode::Overlay,
-    });
-    let composed = state.compose_playback_state().await;
-    let _ = app.emit("floatplay://state", &composed);
-    state.broadcast_rpc(RpcEvent::State {
-        state: composed.clone(),
-    });
-    Ok(composed)
+    detach_game_overlay_internal(Some(&app), &state).await
 }
 
 #[tauri::command]

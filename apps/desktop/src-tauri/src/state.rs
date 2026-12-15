@@ -636,6 +636,7 @@ pub struct AppState {
     pub overlay_host: Mutex<Box<dyn OverlayHost>>,
     pub game_hook: Mutex<Box<dyn GameHookBackend>>,
     pub game_hook_config: GameHookConfig,
+    pub game_watch_seq: AtomicU64,
     pub silence_skipper: Mutex<SilenceSkipper>,
     pub segment_tracker: Mutex<SegmentSkipTracker>,
     pub skip_prefs: RwLock<SkipPreferences>,
@@ -763,6 +764,7 @@ impl AppState {
                 dll_search_paths,
                 ..GameHookConfig::default()
             },
+            game_watch_seq: AtomicU64::new(0),
             silence_skipper: Mutex::new(silence_skipper),
             segment_tracker: Mutex::new(tracker),
             skip_prefs: RwLock::new(skip_prefs),
@@ -999,6 +1001,16 @@ impl AppState {
     /// Returns the current Stremio enrichment sequence counter.
     pub fn current_stremio_enrich_seq(&self) -> u64 {
         self.stremio_enrich_seq.load(Ordering::SeqCst)
+    }
+
+    /// Bumps and returns the monotonic attached-game watcher sequence counter.
+    pub fn bump_game_watch_seq(&self) -> u64 {
+        self.game_watch_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Returns the current attached-game watcher sequence counter.
+    pub fn current_game_watch_seq(&self) -> u64 {
+        self.game_watch_seq.load(Ordering::SeqCst)
     }
 }
 

@@ -250,11 +250,20 @@ pub fn open_web_player(
         let _ = web_win.eval(format!("window.__floatplayInitialSeekSec = {sec:.3};"));
     }
 
+    let click_through = state
+        .overlay_host
+        .lock()
+        .map(|h| h.is_click_through())
+        .unwrap_or(false);
+
     sync_web_player_bounds(app, state);
     apply_window_affinity_by_label(app, "web-player", excluded);
     let _ = web_win.set_always_on_top(always_on_top);
+    let _ = web_win.set_ignore_cursor_events(click_through);
     let _ = web_win.show();
-    let _ = web_win.set_focus();
+    if !click_through {
+        let _ = web_win.set_focus();
+    }
 
     Ok(())
 }
