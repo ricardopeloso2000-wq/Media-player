@@ -719,6 +719,7 @@ pub struct AppState {
     pub segment_tracker: Mutex<SegmentSkipTracker>,
     pub skip_prefs: RwLock<SkipPreferences>,
     pub profile_store: AsyncMutex<ProfileStore>,
+    pub profile_store_write_lock: AsyncMutex<()>,
     pub auth_store: OriginAuthStore,
     pub ytdlp: Arc<YtDlpManager>,
     pub trakt_client: Option<TraktClient>,
@@ -855,6 +856,7 @@ impl AppState {
             segment_tracker: Mutex::new(tracker),
             skip_prefs: RwLock::new(skip_prefs),
             profile_store: AsyncMutex::new(profile_store),
+            profile_store_write_lock: AsyncMutex::new(()),
             auth_store,
             ytdlp,
             trakt_client,
@@ -1095,16 +1097,46 @@ impl AppState {
         });
     }
 
-    /// Asynchronously persists the latest [`UserPreferences`] snapshot via `profile_store`.
-    pub async fn save_preferences_async(&self) -> anyhow::Result<()> {
-        let prefs = self.snapshot_user_preferences();
+    /// Serializes `profile_store` disk writes so older background snapshots cannot
+    /// overwrite newer ones, without holding `profile_store` across disk I/O.
+    /// Always acquires `profile_store_write_lock` before `profile_store`.
+    pub async fn persist_profile_store_async(&self) -> anyhow::Result<()> {
+        let _write_guard = self.profile_store_write_lock.lock().await;
         let (save_path, save_bytes) = {
-            let mut store = self.profile_store.lock().await;
-            store.set_preferences(prefs);
+            let store = self.profile_store.lock().await;
             store.prepare_save_bytes()?
         };
         media_intel::write_snapshot_bytes_async(save_path, save_bytes).await?;
         Ok(())
+    }
+
+    /// Acquires `profile_store_write_lock` synchronously from shutdown handlers to avoid
+    /// racing an in-flight background write, without panicking on a `current_thread` runtime.
+    pub fn try_or_lock_profile_store_write_sync(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        match self.profile_store_write_lock.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(_) => match tokio::runtime::Handle::try_current() {
+                Ok(handle)
+                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+                {
+                    Some(tokio::task::block_in_place(|| {
+                        handle.block_on(self.profile_store_write_lock.lock())
+                    }))
+                }
+                Ok(_) => None,
+                Err(_) => Some(self.profile_store_write_lock.blocking_lock()),
+            },
+        }
+    }
+
+    /// Asynchronously persists the latest [`UserPreferences`] snapshot via `profile_store`.
+    pub async fn save_preferences_async(&self) -> anyhow::Result<()> {
+        let prefs = self.snapshot_user_preferences();
+        {
+            let mut store = self.profile_store.lock().await;
+            store.set_preferences(prefs);
+        }
+        self.persist_profile_store_async().await
     }
 
     /// Acquires `profile_store` synchronously from shutdown/close handlers, yielding across
@@ -1125,6 +1157,7 @@ impl AppState {
     /// Synchronously flushes the latest [`UserPreferences`] snapshot to disk.
     pub fn save_preferences_now(&self) -> anyhow::Result<()> {
         let prefs = self.snapshot_user_preferences();
+        let _write_guard = self.try_or_lock_profile_store_write_sync();
         let mut store = self.lock_profile_store_sync();
         store.set_preferences(prefs);
         store.save()?;

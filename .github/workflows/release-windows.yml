@@ -81,7 +81,7 @@ jobs:
           projectPath: apps/desktop
           tagName: ${{ github.ref_name }}
           releaseName: "FloatPlay ${{ github.ref_name }}"
-          releaseBody: "Cross-platform FloatPlay desktop installers (Windows x64/x86, macOS Apple Silicon/Intel, Linux .deb/.rpm/.AppImage) and MV3 browser companion extensions (Chrome .zip, Firefox .zip & .xpi)."
+          releaseBody: "Cross-platform FloatPlay desktop installers (Windows x64/x86, macOS Apple Silicon, Linux .deb/.rpm/.AppImage) and MV3 browser companion extensions (Chrome .zip, Firefox .zip & .xpi)."
           releaseDraft: false
           prerelease: false
           updaterJsonPreferNsis: true

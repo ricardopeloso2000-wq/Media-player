@@ -518,6 +518,7 @@ pub fn unpatch_server_js_file(path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn resolve_m3u_user_choice_prog_id(
     user_choice_latest: Option<&str>,
     user_choice: Option<&str>,
@@ -529,6 +530,7 @@ fn resolve_m3u_user_choice_prog_id(
         .map(str::to_string)
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn is_external_m3u_user_choice(prog_id: Option<&str>) -> bool {
     prog_id.is_some_and(|prog| {
         let p = prog.trim();

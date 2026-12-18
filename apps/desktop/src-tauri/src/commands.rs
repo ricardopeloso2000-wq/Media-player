@@ -7,9 +7,8 @@ use media_intel::profiles::{HOLD_BOOST_MAX, HOLD_BOOST_MIN};
 use media_intel::{
     compute_hash_for_url_fast, extract_youtube_video_id, fetch_subtitles_from_addons, generate_id,
     normalize_sub_lang_code, parse_release_info, parse_stremio_local_url, rank_subtitles,
-    stremio_addons_cache_path, write_snapshot_bytes_async, Bookmark, OpenSubtitlesSearchQuery,
-    ResumeEntry, StremioSubtitleQuery, TraktDevicePollOutcome, MAX_RESUME_ENTRIES,
-    STREMIO_STREAM_PORT,
+    stremio_addons_cache_path, Bookmark, OpenSubtitlesSearchQuery, ResumeEntry,
+    StremioSubtitleQuery, TraktDevicePollOutcome, MAX_RESUME_ENTRIES, STREMIO_STREAM_PORT,
 };
 use mpv_bridge::{
     AbLoopState, BufferPreset, FrameStepDirection, GameProcessInfo, OpenMediaPayload,
@@ -1744,25 +1743,19 @@ async fn remove_resume_and_persist(
         }
     }
 
-    let (changed, prepared, recent) = {
+    let (changed, recent) = {
         let mut store = state.profile_store.lock().await;
         let removed = store.remove_resume(trimmed_key);
         let pruned = prune_ephemeral && store.prune_ephemeral_resumes();
         let changed = removed || pruned;
-        let prepared = if changed {
-            Some(store.prepare_save_bytes().map_err(|e| e.to_string())?)
-        } else {
-            None
-        };
         let recent: Vec<ResumeEntry> = store.recent_resumes(1).into_iter().cloned().collect();
-        (changed, prepared, recent)
+        (changed, recent)
     };
-    if let Some((save_path, save_bytes)) = prepared {
-        write_snapshot_bytes_async(save_path, save_bytes)
+    if changed {
+        state
+            .persist_profile_store_async()
             .await
             .map_err(|e| e.to_string())?;
-    }
-    if changed {
         emit_resumes_changed(app, &recent);
     }
     Ok((changed, recent))
@@ -1885,12 +1878,12 @@ pub async fn clear_resumes_internal(
         }
     }
 
-    let (save_path, save_bytes) = {
+    {
         let mut store = state.profile_store.lock().await;
         store.clear_resumes();
-        store.prepare_save_bytes().map_err(|e| e.to_string())?
-    };
-    write_snapshot_bytes_async(save_path, save_bytes)
+    }
+    state
+        .persist_profile_store_async()
         .await
         .map_err(|e| e.to_string())?;
     emit_resumes_changed(app, &[]);
@@ -1906,12 +1899,12 @@ pub async fn set_auto_restore_last_media_internal(
     if let Ok(mut ov) = state.overlay.write() {
         ov.auto_restore_last_media = enabled;
     }
-    let (save_path, save_bytes) = {
+    {
         let mut store = state.profile_store.lock().await;
         store.preferences_mut().auto_restore_last_media = enabled;
-        store.prepare_save_bytes().map_err(|e| e.to_string())?
-    };
-    write_snapshot_bytes_async(save_path, save_bytes)
+    }
+    state
+        .persist_profile_store_async()
         .await
         .map_err(|e| e.to_string())?;
     emit_prefs_changed(app, state);

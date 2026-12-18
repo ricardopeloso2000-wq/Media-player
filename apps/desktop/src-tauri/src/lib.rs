@@ -1002,7 +1002,11 @@ mod tests {
         services: Vec<ServiceStatus>,
         fallback_error: Option<String>,
     ) -> Arc<AppState> {
-        let dir = std::env::temp_dir().join(format!("floatplay_tauri_test_{}", std::process::id()));
+        static TEST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = TEST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("floatplay_tauri_test_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let engine: Arc<dyn MediaEngine> = Arc::new(MockMpvEngine::new());
         let host = Box::new(NoopOverlayHost::default());

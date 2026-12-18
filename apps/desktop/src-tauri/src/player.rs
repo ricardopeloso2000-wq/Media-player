@@ -230,6 +230,7 @@ pub fn flush_active_resume_sync(
     let new_key = entry.media_key.clone();
 
     let recent = {
+        let _write_guard = state.try_or_lock_profile_store_write_sync();
         let mut store = state.lock_profile_store_sync();
         if let Some(ref old_key) = snap.last_saved_key {
             if old_key != &new_key {
@@ -259,20 +260,16 @@ pub fn flush_active_resume_sync(
     Some(recent)
 }
 
-/// Asynchronously snapshots and atomically persists `state.active_resume` without holding
-/// the `profile_store` mutex across disk I/O, optionally emitting `floatplay://resumes-changed`.
-pub async fn flush_active_resume_async(
-    app: Option<&AppHandle>,
+async fn record_active_resume_in_memory(
     state: &Arc<AppState>,
     mark_completed: Option<bool>,
-    emit_event: bool,
-) -> Option<Vec<ResumeEntry>> {
+) -> Option<(bool, Vec<ResumeEntry>)> {
     let snap = state.active_resume.lock().ok().and_then(|g| g.clone())?;
     let (entry, completed) = build_resume_entry(&snap, mark_completed)?;
     let new_key = entry.media_key.clone();
     let key_changed = snap.last_saved_key.as_deref() != Some(new_key.as_str());
 
-    let (prepared, recent) = {
+    let recent = {
         let mut store = state.profile_store.lock().await;
         if let Some(ref old_key) = snap.last_saved_key {
             if old_key != &new_key {
@@ -280,22 +277,12 @@ pub async fn flush_active_resume_async(
             }
         }
         store.upsert_resume(entry);
-        let prepared = store.prepare_save_bytes();
-        let recent = store
+        store
             .recent_resumes(1)
             .into_iter()
             .cloned()
-            .collect::<Vec<_>>();
-        (prepared, recent)
+            .collect::<Vec<_>>()
     };
-
-    let Ok((save_path, save_bytes)) = prepared else {
-        return None;
-    };
-    if let Err(err) = write_snapshot_bytes_async(save_path, save_bytes).await {
-        warn!(error = %err, "failed to persist active resume asynchronously");
-        return None;
-    }
 
     if let Ok(mut guard) = state.active_resume.lock() {
         if let Some(ref mut current) = *guard {
@@ -305,10 +292,41 @@ pub async fn flush_active_resume_async(
             }
         }
     }
+    Some((key_changed, recent))
+}
+
+/// Asynchronously snapshots and atomically persists `state.active_resume` without holding
+/// the `profile_store` mutex across disk I/O, optionally emitting `floatplay://resumes-changed`.
+pub async fn flush_active_resume_async(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    mark_completed: Option<bool>,
+    emit_event: bool,
+) -> Option<Vec<ResumeEntry>> {
+    let (key_changed, recent) = record_active_resume_in_memory(state, mark_completed).await?;
+    if let Err(err) = state.persist_profile_store_async().await {
+        warn!(error = %err, "failed to persist active resume asynchronously");
+        return None;
+    }
     if emit_event || key_changed {
         emit_resumes_changed(app, &recent);
     }
     Some(recent)
+}
+
+/// Records `state.active_resume` in memory, emits `floatplay://resumes-changed`, and queues
+/// serialized background disk persistence so media open never waits on `sync_all`.
+async fn queue_active_resume_flush_async(app: Option<&AppHandle>, state: &Arc<AppState>) {
+    let Some((_, recent)) = record_active_resume_in_memory(state, None).await else {
+        return;
+    };
+    emit_resumes_changed(app, &recent);
+    let state_bg = Arc::clone(state);
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = state_bg.persist_profile_store_async().await {
+            warn!(error = %err, "failed to persist active resume in background");
+        }
+    });
 }
 
 /// Broadcasts `RpcEvent::Closed` once for the active `mpv` media snapshot using its canonical
@@ -555,7 +573,7 @@ async fn open_media_unified_impl(
         false
     };
     if should_flush_prev {
-        flush_active_resume_async(app, state, None, true).await;
+        queue_active_resume_flush_async(app, state).await;
         let next_origin_ref = (!origin_url.is_empty() && !is_ephemeral_stream_url(&origin_url))
             .then_some(origin_url.as_str());
         emit_closed_for_active_resume_if_needed(state, next_origin_ref);
@@ -679,7 +697,7 @@ async fn open_media_unified_impl(
                 return Err(err);
             }
         }
-        flush_active_resume_async(app, state, None, true).await;
+        queue_active_resume_flush_async(app, state).await;
         let composed = state.compose_playback_state().await;
         if let Some(app_handle) = app {
             let _ = app_handle.emit("floatplay://state", &composed);
@@ -1174,7 +1192,7 @@ async fn open_media_unified_impl(
                 closed_emitted: false,
             });
         }
-        flush_active_resume_async(app, state, None, true).await;
+        queue_active_resume_flush_async(app, state).await;
     } else if let Ok(mut guard) = state.active_resume.lock() {
         *guard = None;
     }
