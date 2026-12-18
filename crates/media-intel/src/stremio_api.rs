@@ -9,7 +9,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::stremio::{parse_release_info, CinemetaSeriesMeta};
+use crate::stremio::{
+    encode_path_param, fuzzy_series_title_score, parse_release_info, CinemetaMeta,
+    CinemetaSeriesMeta,
+};
 use crate::{MediaIntelError, Result};
 
 /// Default Stremio cloud API base URL.
@@ -23,6 +26,9 @@ pub const ADDON_QUERY_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Per-addon metadata lookup timeout (`6s`).
 pub const ADDON_META_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Per-addon catalog search timeout (`3s`) for series/anime fallback lookups.
+pub const ADDON_CATALOG_SEARCH_TIMEOUT: Duration = Duration::from_secs(3);
 
 const VIDEO_EXTENSIONS: &[&str] = &[".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts"];
 
@@ -116,7 +122,51 @@ pub enum StremioAddonResource {
     Unknown(serde_json::Value),
 }
 
-/// Subset of a Stremio addon manifest needed to route stream and metadata queries.
+/// Extra parameter entry advertised inside a Stremio addon [`StremioAddonCatalog`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StremioAddonCatalogExtra {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default)]
+    pub is_required: bool,
+}
+
+/// Catalog entry advertised in a Stremio addon manifest (`manifest.catalogs`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StremioAddonCatalog {
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub media_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub extra: Vec<StremioAddonCatalogExtra>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub extra_supported: Vec<String>,
+}
+
+impl StremioAddonCatalog {
+    /// Returns `true` when this catalog supports `search=<query>` queries.
+    #[must_use]
+    pub fn supports_search(&self) -> bool {
+        self.extra
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case("search"))
+            || self
+                .extra_supported
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("search"))
+    }
+}
+
+/// Subset of a Stremio addon manifest needed to route stream, metadata, and catalog queries.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StremioAddonManifest {
@@ -136,6 +186,8 @@ pub struct StremioAddonManifest {
     pub types: Vec<String>,
     #[serde(default)]
     pub id_prefixes: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub catalogs: Vec<StremioAddonCatalog>,
 }
 
 /// Installed Stremio addon descriptor returned by `addonCollectionGet`.
@@ -169,6 +221,10 @@ fn resource_name_is_meta(name: &str) -> bool {
 
 fn resource_name_is_subtitles(name: &str) -> bool {
     name.eq_ignore_ascii_case("subtitles") || name.eq_ignore_ascii_case("subtitle")
+}
+
+fn resource_name_is_catalog(name: &str) -> bool {
+    name.eq_ignore_ascii_case("catalog") || name.eq_ignore_ascii_case("catalogs")
 }
 
 impl StremioAddonDescriptor {
@@ -354,6 +410,70 @@ impl StremioAddonDescriptor {
                             .is_some_and(resource_name_is_subtitles)
                 }
             })
+    }
+
+    /// Returns `true` when this addon declares `"catalog"` resource support.
+    #[must_use]
+    pub fn declares_catalog_resource(&self) -> bool {
+        self.manifest
+            .resources
+            .iter()
+            .any(|resource| match resource {
+                StremioAddonResource::Name(name) => resource_name_is_catalog(name),
+                StremioAddonResource::Detailed { name, .. } => resource_name_is_catalog(name),
+                StremioAddonResource::Unknown(val) => {
+                    val.as_str().is_some_and(resource_name_is_catalog)
+                        || val
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(resource_name_is_catalog)
+                }
+            })
+    }
+
+    /// Returns `(media_type, catalog_id)` pairs for searchable `"anime"` / `"series"` catalogs
+    /// advertised by non-Cinemeta user addons.
+    #[must_use]
+    pub fn searchable_series_catalogs(&self) -> Vec<(String, String)> {
+        let addon_id = self.manifest.id.trim().to_ascii_lowercase();
+        if matches!(
+            addon_id.as_str(),
+            "com.linvo.cinemeta" | "com.linvo.stremiochannels"
+        ) {
+            return Vec::new();
+        }
+        if !self.declares_catalog_resource() {
+            return Vec::new();
+        }
+
+        let mut out: Vec<(String, String)> = self
+            .manifest
+            .catalogs
+            .iter()
+            .filter(|cat| {
+                !cat.id.trim().is_empty()
+                    && (cat.media_type.eq_ignore_ascii_case("anime")
+                        || cat.media_type.eq_ignore_ascii_case("series"))
+                    && cat.supports_search()
+            })
+            .map(|cat| {
+                (
+                    cat.media_type.trim().to_ascii_lowercase(),
+                    cat.id.trim().to_string(),
+                )
+            })
+            .collect();
+
+        // Pre-upgrade stremio_addons_cache.json files omit `manifest.catalogs`; provide the
+        // well-known Kitsu search catalog immediately until background SWR refreshes manifests.
+        if out.is_empty()
+            && self.manifest.catalogs.is_empty()
+            && (addon_id == "community.anime.kitsu"
+                || self.base_url().to_ascii_lowercase().contains("anime-kitsu"))
+        {
+            out.push(("anime".to_string(), "kitsu-anime-list".to_string()));
+        }
+        out
     }
 
     fn declared_series_and_anime_for_resource(
@@ -1480,6 +1600,169 @@ impl StremioApiClient {
         fallback_empty_videos
     }
 
+    /// Searches enabled user catalog addons (`anime`/`series` searchable catalogs, e.g. Anime Kitsu)
+    /// concurrently with bounded per-request timeouts and fuzzy token matching.
+    pub async fn search_catalog_addons(
+        &self,
+        addons: &[StremioAddonDescriptor],
+        title_queries: &[String],
+    ) -> Option<AddonCatalogSearchHit> {
+        #[derive(Debug, Deserialize)]
+        struct RawAddonCatalogSearchResponse {
+            #[serde(default)]
+            metas: Vec<CinemetaMeta>,
+        }
+
+        let clean_queries: Vec<String> = title_queries
+            .iter()
+            .map(|q| q.trim().to_string())
+            .filter(|q| !q.is_empty() && q.chars().any(|c| c.is_alphabetic()))
+            .collect();
+        if clean_queries.is_empty() {
+            return None;
+        }
+
+        let targets: Vec<(String, String, String)> = addons
+            .iter()
+            .filter_map(|addon| {
+                let base = addon.base_url();
+                if base.is_empty() {
+                    return None;
+                }
+                Some(
+                    addon
+                        .searchable_series_catalogs()
+                        .into_iter()
+                        .map(move |(media_type, cat_id)| (base.clone(), media_type, cat_id)),
+                )
+            })
+            .flatten()
+            .collect();
+        if targets.is_empty() {
+            return None;
+        }
+
+        async fn run_search_pass(
+            http: &reqwest::Client,
+            targets: &[(String, String, String)],
+            fetch_queries: &[String],
+            compare_queries: &[String],
+        ) -> Option<AddonCatalogSearchHit> {
+            let mut set = tokio::task::JoinSet::new();
+            for query in fetch_queries {
+                let encoded_q = encode_path_param(query);
+                for (base, media_type, cat_id) in targets {
+                    let encoded_cat = encode_path_param(cat_id);
+                    let url = format!(
+                        "{base}/catalog/{media_type}/{encoded_cat}/search={encoded_q}.json"
+                    );
+                    let http = http.clone();
+                    set.spawn(async move {
+                        let req_fut = async {
+                            let resp = http
+                                .get(&url)
+                                .timeout(ADDON_CATALOG_SEARCH_TIMEOUT)
+                                .header(reqwest::header::ACCEPT, "application/json")
+                                .send()
+                                .await
+                                .ok()?;
+                            if !resp.status().is_success() {
+                                return None;
+                            }
+                            let text = resp.text().await.ok()?;
+                            let parsed: RawAddonCatalogSearchResponse =
+                                serde_json::from_str(&text).ok()?;
+                            Some(parsed.metas)
+                        };
+                        tokio::time::timeout(ADDON_CATALOG_SEARCH_TIMEOUT, req_fut)
+                            .await
+                            .ok()
+                            .flatten()
+                    });
+                }
+            }
+
+            let mut best: Option<AddonCatalogSearchHit> = None;
+            while let Some(joined) = set.join_next().await {
+                let Ok(Some(metas)) = joined else {
+                    continue;
+                };
+                for meta in metas {
+                    if meta.media_type.eq_ignore_ascii_case("movie") {
+                        continue;
+                    }
+                    let id_trimmed = meta.id.trim();
+                    if id_trimmed.is_empty() {
+                        continue;
+                    }
+                    let score = compare_queries
+                        .iter()
+                        .map(|q| fuzzy_series_title_score(&meta.name, q))
+                        .max()
+                        .unwrap_or(0);
+                    if score < 60 {
+                        continue;
+                    }
+                    let imdb_id = meta
+                        .imdb_id
+                        .as_deref()
+                        .or_else(|| {
+                            id_trimmed
+                                .to_ascii_lowercase()
+                                .starts_with("tt")
+                                .then_some(id_trimmed)
+                        })
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| s.starts_with("tt") && s.len() > 2);
+                    let kitsu_id = id_trimmed
+                        .to_ascii_lowercase()
+                        .starts_with("kitsu:")
+                        .then(|| id_trimmed.to_string());
+                    let resolved_id = imdb_id.clone().unwrap_or_else(|| id_trimmed.to_string());
+                    let candidate = AddonCatalogSearchHit {
+                        resolved_id,
+                        imdb_id,
+                        kitsu_id,
+                        title: meta.name,
+                        score,
+                    };
+                    let replace = best.as_ref().is_none_or(|cur| {
+                        (candidate.score, candidate.imdb_id.is_some())
+                            > (cur.score, cur.imdb_id.is_some())
+                    });
+                    if replace {
+                        best = Some(candidate);
+                    }
+                }
+            }
+            best
+        }
+
+        if let Some(hit) =
+            run_search_pass(&self.http, &targets, &clean_queries, &clean_queries).await
+        {
+            return Some(hit);
+        }
+
+        // Fallback pass for hyphenated anime titles (`Tempal - Item no Chikara` -> `Tempal`).
+        let prefix_queries: Vec<String> = clean_queries
+            .iter()
+            .filter_map(|q| {
+                let prefix = q.split(" - ").next()?.trim();
+                (prefix.len() >= 4
+                    && !prefix.eq_ignore_ascii_case(q)
+                    && !clean_queries
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(prefix)))
+                .then(|| prefix.to_string())
+            })
+            .collect();
+        if prefix_queries.is_empty() {
+            return None;
+        }
+        run_search_pass(&self.http, &targets, &prefix_queries, &clean_queries).await
+    }
+
     /// Queries all installed series-stream addons concurrently with a `tokio::task::JoinSet`,
     /// invoking `on_addon_done` immediately as each addon finishes so fast addons stream results
     /// without waiting for slow/unreachable addons.
@@ -1629,6 +1912,16 @@ struct LocalStatsResponse {
     name: Option<String>,
     #[serde(default)]
     files: Vec<LocalStatsFile>,
+}
+
+/// Result returned by [`StremioApiClient::search_catalog_addons`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddonCatalogSearchHit {
+    pub resolved_id: String,
+    pub imdb_id: Option<String>,
+    pub kitsu_id: Option<String>,
+    pub title: String,
+    pub score: i32,
 }
 
 /// Top-level torrent metadata plus parsed video files from Stremio's `/<info_hash>/stats.json`.
@@ -2124,6 +2417,7 @@ mod tests {
                 ],
                 types: vec!["anime".to_string()],
                 id_prefixes: None,
+                catalogs: vec![],
             },
         };
 
@@ -2761,5 +3055,89 @@ mod tests {
         assert_eq!(events[1].0, "SlowAddon");
         assert_eq!(events[1].2, 1);
         assert!(events[1].1 >= Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn search_catalog_addons_matches_fuzzy_anime_titles_and_prefers_imdb_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line
+                        .contains("/kitsu/catalog/anime/kitsu-anime-list/search=Tempal")
+                    {
+                        r#"{"metas":[{"id":"kitsu:10381","type":"movie","name":"Chikara Bashi"},{"id":"kitsu:50743","imdb_id":"tt43691353","type":"series","name":"Temppal: Item no Chikara"}]}"#
+                    } else {
+                        r#"{"metas":[]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let kitsu_addon = StremioAddonDescriptor {
+            transport_url: format!("http://{addr}/kitsu/manifest.json"),
+            transport_name: None,
+            manifest: StremioAddonManifest {
+                id: "community.anime.kitsu".to_string(),
+                name: "Anime Kitsu".to_string(),
+                resources: vec![StremioAddonResource::Name("catalog".to_string())],
+                types: vec!["anime".to_string(), "series".to_string()],
+                catalogs: vec![StremioAddonCatalog {
+                    media_type: "anime".to_string(),
+                    id: "kitsu-anime-list".to_string(),
+                    name: Some("Kitsu".to_string()),
+                    extra: vec![StremioAddonCatalogExtra {
+                        name: "search".to_string(),
+                        is_required: true,
+                    }],
+                    extra_supported: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        };
+
+        // Pre-upgrade cache omission fallback also yields kitsu-anime-list.
+        let legacy_kitsu = StremioAddonDescriptor {
+            manifest: StremioAddonManifest {
+                catalogs: Vec::new(),
+                ..kitsu_addon.manifest.clone()
+            },
+            ..kitsu_addon.clone()
+        };
+        assert_eq!(
+            legacy_kitsu.searchable_series_catalogs(),
+            vec![("anime".to_string(), "kitsu-anime-list".to_string())]
+        );
+
+        let api = StremioApiClient::new().unwrap();
+        let hit = api
+            .search_catalog_addons(&[kitsu_addon], &["Tempal - Item no Chikara".to_string()])
+            .await
+            .expect("kitsu catalog hit");
+        assert_eq!(hit.resolved_id, "tt43691353");
+        assert_eq!(hit.imdb_id.as_deref(), Some("tt43691353"));
+        assert_eq!(hit.kitsu_id.as_deref(), Some("kitsu:50743"));
+        assert!(hit.score >= 80);
+
+        let miss = api
+            .search_catalog_addons(&[legacy_kitsu], &["Completely Unrelated".to_string()])
+            .await;
+        assert!(miss.is_none());
     }
 }

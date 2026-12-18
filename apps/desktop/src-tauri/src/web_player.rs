@@ -276,6 +276,10 @@ pub fn close_web_player(app: Option<&AppHandle>, state: &Arc<AppState>) {
         }
     }
     if let Ok(mut ov) = state.overlay.write() {
+        if ov.playback_backend == PlaybackBackend::Webview {
+            ov.origin_media_url = None;
+            ov.active_media_is_live = false;
+        }
         ov.playback_backend = PlaybackBackend::Mpv;
         ov.web_player_url = None;
         ov.web_player_payload = None;

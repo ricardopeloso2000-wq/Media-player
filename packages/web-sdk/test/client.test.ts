@@ -871,4 +871,54 @@ describe('@floatplay/web-sdk FloatPlayClient', () => {
       null,
     );
   });
+
+  it('emits disconnected on unexpected close after handshake, but not on failed handshake or explicit disconnect()', async () => {
+    const sockets: MockWebSocket[] = [];
+    let shouldFailHandshake = true;
+
+    const client = new FloatPlayClient({
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        queueMicrotask(() => {
+          if (shouldFailHandshake) {
+            ws.simulateFail('ECONNREFUSED');
+          } else {
+            ws.simulateOpen();
+            queueMicrotask(() => {
+              ws.simulateServerEvent({
+                type: 'ready',
+                version: '0.1.0',
+                rpcPort: FLOATPLAY_RPC_PORT,
+                authenticated: true,
+              });
+            });
+          }
+        });
+        return ws;
+      },
+    });
+
+    const disconnectedEvents: Array<{ code?: number; reason?: string }> = [];
+    client.on('disconnected', (ev) => {
+      disconnectedEvents.push({ code: ev.code, reason: ev.reason });
+    });
+
+    // Closing before handshake completes must reject connect() without emitting 'disconnected'.
+    await assert.rejects(() => client.connect(), FloatPlayError);
+    assert.equal(disconnectedEvents.length, 0);
+
+    // Unexpected server close after handshake completes emits 'disconnected' once.
+    shouldFailHandshake = false;
+    await client.connect();
+    assert.equal(client.isConnected(), true);
+    sockets.at(-1)!.close(1001, 'Desktop closed');
+    assert.equal(client.isConnected(), false);
+    assert.deepEqual(disconnectedEvents, [{ code: 1001, reason: 'Desktop closed' }]);
+
+    // Explicit client.disconnect() must not emit 'disconnected'.
+    await client.connect();
+    client.disconnect();
+    assert.equal(disconnectedEvents.length, 1);
+  });
 });

@@ -27,6 +27,9 @@ pub const STREMIO_ADDONS_CACHE_FILE_NAME: &str = "stremio_addons_cache.json";
 /// Current on-disk JSON schema version.
 pub const STORE_SCHEMA_VERSION: u32 = 1;
 
+/// Maximum number of watch resume entries retained in `floatplay_store.json`.
+pub const MAX_RESUME_ENTRIES: usize = 50;
+
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -57,6 +60,10 @@ fn default_auto_skip_categories() -> Vec<SkipSegmentCategory> {
         SkipSegmentCategory::Sponsor,
         SkipSegmentCategory::Op,
         SkipSegmentCategory::Intro,
+        SkipSegmentCategory::Recap,
+        SkipSegmentCategory::Outro,
+        SkipSegmentCategory::Ed,
+        SkipSegmentCategory::Credits,
     ]
 }
 
@@ -87,12 +94,18 @@ pub struct PersistedSkipPreferences {
     pub sponsor_block_enabled: bool,
     #[serde(default = "default_true")]
     pub ani_skip_enabled: bool,
+    #[serde(default = "default_true")]
+    pub intro_db_enabled: bool,
     #[serde(default)]
     pub chapter_auto_skip_enabled: bool,
     #[serde(default)]
     pub auto_skip_enabled: bool,
     #[serde(default = "default_auto_skip_categories")]
     pub auto_skip_categories: Vec<SkipSegmentCategory>,
+    #[serde(default = "default_true")]
+    pub next_episode_prompt_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_play_next_episode: bool,
 }
 
 impl Default for PersistedSkipPreferences {
@@ -100,9 +113,12 @@ impl Default for PersistedSkipPreferences {
         Self {
             sponsor_block_enabled: true,
             ani_skip_enabled: true,
+            intro_db_enabled: true,
             chapter_auto_skip_enabled: false,
             auto_skip_enabled: false,
             auto_skip_categories: default_auto_skip_categories(),
+            next_episode_prompt_enabled: true,
+            auto_play_next_episode: true,
         }
     }
 }
@@ -129,6 +145,8 @@ pub struct UserPreferences {
     pub buffer_preset: BufferPreset,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_sub_lang: Option<String>,
+    #[serde(default)]
+    pub auto_restore_last_media: bool,
 }
 
 impl Default for UserPreferences {
@@ -143,6 +161,7 @@ impl Default for UserPreferences {
             skip_prefs: PersistedSkipPreferences::default(),
             buffer_preset: BufferPreset::Balanced,
             preferred_sub_lang: None,
+            auto_restore_last_media: false,
         }
     }
 }
@@ -198,6 +217,7 @@ impl UserPreferences {
                 .preferred_sub_lang
                 .as_deref()
                 .and_then(normalize_preferred_sub_lang),
+            auto_restore_last_media: self.auto_restore_last_media,
         }
     }
 }
@@ -287,6 +307,14 @@ pub struct ResumeEntry {
     pub time_pos_sec: f64,
     pub duration_sec: f64,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_origin: Option<String>,
+    #[serde(default)]
+    pub resolve_with_ytdlp: bool,
+    #[serde(default)]
+    pub completed: bool,
 }
 
 /// On-disk JSON snapshot serialized to `floatplay_store.json`.
@@ -367,7 +395,9 @@ impl ProfileStore {
             return Ok(Self::new(path));
         }
         let data: StoreSnapshot = serde_json::from_slice(&bytes)?;
-        Ok(Self { path, data })
+        let mut store = Self { path, data };
+        store.prune_ephemeral_resumes();
+        Ok(store)
     }
 
     /// Loads `path` asynchronously if it exists, or initializes an empty store if missing.
@@ -379,7 +409,9 @@ impl ProfileStore {
                     return Ok(Self::new(path));
                 }
                 let data: StoreSnapshot = serde_json::from_slice(&bytes)?;
-                Ok(Self { path, data })
+                let mut store = Self { path, data };
+                store.prune_ephemeral_resumes();
+                Ok(store)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::new(path)),
             Err(err) => Err(MediaIntelError::Io(err)),
@@ -567,8 +599,13 @@ impl ProfileStore {
     // Local Watch Resume Positions
     // -----------------------------------------------------------------------
 
-    /// Inserts or updates a [`ResumeEntry`] keyed by `media_key`.
+    /// Inserts or updates a [`ResumeEntry`] keyed by `media_key`, prunes ephemeral/empty
+    /// entries, sorts newest-first, and retains at most [`MAX_RESUME_ENTRIES`].
     pub fn upsert_resume(&mut self, mut entry: ResumeEntry) {
+        if entry.url.trim().is_empty() || is_ephemeral_stream_url(&entry.url) {
+            return;
+        }
+        self.prune_ephemeral_resumes();
         if entry.updated_at.trim().is_empty() {
             entry.updated_at = now_rfc3339();
         }
@@ -588,6 +625,10 @@ impl ProfileStore {
         } else {
             self.data.resumes.push(entry);
         }
+        self.data
+            .resumes
+            .sort_by(|a, b| compare_resume_updated_desc(&a.updated_at, &b.updated_at));
+        self.data.resumes.truncate(MAX_RESUME_ENTRIES);
     }
 
     pub fn get_resume(&self, media_key: &str) -> Option<&ResumeEntry> {
@@ -600,17 +641,29 @@ impl ProfileStore {
         self.data.resumes.len() != before
     }
 
-    /// Returns up to `limit` most recently updated resume entries (newest first).
+    /// Removes all saved resume entries whose URL is empty or an ephemeral stream link.
+    pub fn prune_ephemeral_resumes(&mut self) -> bool {
+        let before = self.data.resumes.len();
+        self.data
+            .resumes
+            .retain(|r| !r.url.trim().is_empty() && !is_ephemeral_stream_url(&r.url));
+        self.data.resumes.len() != before
+    }
+
+    /// Removes all saved resume entries.
+    pub fn clear_resumes(&mut self) {
+        self.data.resumes.clear();
+    }
+
+    /// Returns up to `limit` most recently updated non-ephemeral resume entries (newest first).
     pub fn recent_resumes(&self, limit: usize) -> Vec<&ResumeEntry> {
-        let mut entries: Vec<&ResumeEntry> = self.data.resumes.iter().collect();
-        entries.sort_by(|a, b| {
-            let ta = chrono::DateTime::parse_from_rfc3339(&a.updated_at).ok();
-            let tb = chrono::DateTime::parse_from_rfc3339(&b.updated_at).ok();
-            match (tb, ta) {
-                (Some(tb_dt), Some(ta_dt)) => tb_dt.cmp(&ta_dt),
-                _ => b.updated_at.cmp(&a.updated_at),
-            }
-        });
+        let mut entries: Vec<&ResumeEntry> = self
+            .data
+            .resumes
+            .iter()
+            .filter(|r| !r.url.trim().is_empty() && !is_ephemeral_stream_url(&r.url))
+            .collect();
+        entries.sort_by(|a, b| compare_resume_updated_desc(&a.updated_at, &b.updated_at));
         entries.truncate(limit);
         entries
     }
@@ -945,6 +998,42 @@ pub async fn write_snapshot_bytes_async(path: PathBuf, bytes: Vec<u8>) -> Result
     Ok(())
 }
 
+/// Returns `true` when `url` is a transient local chunked-proxy, `blob:` URL, or
+/// expiring CDN video stream (e.g. `*.googlevideo.com`) that must never be persisted
+/// as a reopenable origin URL or emitted to external RPC clients.
+pub fn is_ephemeral_stream_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("blob:") {
+        return true;
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        if parsed.scheme().eq_ignore_ascii_case("blob") {
+            return true;
+        }
+        if let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) {
+            if (host == "127.0.0.1" || host == "localhost")
+                && parsed
+                    .path()
+                    .to_ascii_lowercase()
+                    .contains("/v1/proxy/stream/")
+            {
+                return true;
+            }
+            if host == "googlevideo.com" || host.ends_with(".googlevideo.com") {
+                return true;
+            }
+        }
+    }
+    let is_local_proxy = (lower.starts_with("http://127.0.0.1:")
+        || lower.starts_with("http://localhost:"))
+        && lower.contains("/v1/proxy/stream/");
+    is_local_proxy || lower.contains(".googlevideo.com/")
+}
+
 /// Normalizes a profile key for lookup (`domain` strips `www.` and lowercases; `imdb` lowercases).
 pub fn normalize_profile_key(key_type: ContextProfileKeyType, key: &str) -> String {
     let trimmed = key.trim().to_ascii_lowercase();
@@ -959,6 +1048,98 @@ pub fn normalize_profile_key(key_type: ContextProfileKeyType, key: &str) -> Stri
         }
         ContextProfileKeyType::Imdb | ContextProfileKeyType::Preset => trimmed,
     }
+}
+
+fn compare_resume_updated_desc(a: &str, b: &str) -> std::cmp::Ordering {
+    let ta = chrono::DateTime::parse_from_rfc3339(a).ok();
+    let tb = chrono::DateTime::parse_from_rfc3339(b).ok();
+    match (tb, ta) {
+        (Some(tb_dt), Some(ta_dt)) => tb_dt.cmp(&ta_dt),
+        _ => b.cmp(a),
+    }
+}
+
+fn is_valid_youtube_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_youtube_host(host: &str) -> bool {
+    matches!(
+        host,
+        "youtube.com"
+            | "www.youtube.com"
+            | "m.youtube.com"
+            | "music.youtube.com"
+            | "youtu.be"
+            | "youtube-nocookie.com"
+            | "www.youtube-nocookie.com"
+    )
+}
+
+/// Extracts an 11-character YouTube video ID from standard watch, `youtu.be`, Shorts,
+/// embed, or live URLs.
+pub fn extract_youtube_video_id(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !is_youtube_host(&host) {
+        return None;
+    }
+
+    if host == "youtu.be" {
+        let seg = parsed.path_segments()?.find(|s| !s.is_empty())?;
+        return is_valid_youtube_video_id(seg).then(|| seg.to_string());
+    }
+
+    if let Some((_, v)) = parsed
+        .query_pairs()
+        .find(|(k, v)| k == "v" && is_valid_youtube_video_id(v))
+    {
+        return Some(v.into_owned());
+    }
+
+    let mut segments = parsed.path_segments()?.filter(|s| !s.is_empty());
+    let first = segments.next()?;
+    if matches!(first, "shorts" | "embed" | "live" | "v") {
+        if let Some(id) = segments.next() {
+            if is_valid_youtube_video_id(id) {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Canonicalizes YouTube URLs (`https://www.youtube.com/watch?v=<id>` or `/shorts/<id>`,
+/// stripping transient `t`/`start`/`feature`/`si`/`pp` params) and removes URL `#fragment`s.
+pub fn canonicalize_resume_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if let Some(yt_id) = extract_youtube_video_id(trimmed) {
+        let is_shorts = url::Url::parse(trimmed)
+            .ok()
+            .and_then(|u| {
+                u.path_segments()
+                    .and_then(|mut s| s.next().map(|p| p == "shorts"))
+            })
+            .unwrap_or(false);
+        return if is_shorts {
+            format!("https://www.youtube.com/shorts/{yt_id}")
+        } else {
+            format!("https://www.youtube.com/watch?v={yt_id}")
+        };
+    }
+
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        parsed.set_fragment(None);
+        return parsed.to_string();
+    }
+
+    trimmed.to_string()
 }
 
 /// Extracts normalized hostname (without leading `www.`) from a stream or page URL.
@@ -981,6 +1162,10 @@ pub fn compute_media_key(
             (Some(s), Some(e)) => format!("imdb:{norm_imdb}:s{s:02}e{e:02}"),
             _ => format!("imdb:{norm_imdb}"),
         };
+    }
+
+    if let Some(yt_id) = extract_youtube_video_id(url) {
+        return format!("youtube:{yt_id}");
     }
 
     if let Ok(mut parsed) = url::Url::parse(url.trim()) {
@@ -1130,6 +1315,10 @@ mod tests {
             time_pos_sec: 785.5,
             duration_sec: 2880.0,
             updated_at: "2026-11-30T12:30:00Z".to_string(),
+            playback_backend: None,
+            source_origin: None,
+            resolve_with_ytdlp: false,
+            completed: false,
         });
 
         store.save().unwrap();
@@ -1187,6 +1376,10 @@ mod tests {
             time_pos_sec: 42.0,
             duration_sec: 1200.0,
             updated_at: "2026-11-30T15:00:00Z".to_string(),
+            playback_backend: None,
+            source_origin: None,
+            resolve_with_ytdlp: false,
+            completed: false,
         });
         store.save_async().await.unwrap();
 
@@ -1211,6 +1404,10 @@ mod tests {
             time_pos_sec: 1234.5,
             duration_sec: 9900.0,
             updated_at: "2026-12-01T08:00:00Z".to_string(),
+            playback_backend: None,
+            source_origin: None,
+            resolve_with_ytdlp: false,
+            completed: false,
         });
 
         let (prepared_path, bytes) = store.prepare_save_bytes().unwrap();
@@ -1340,6 +1537,10 @@ mod tests {
                 SkipSegmentCategory::Sponsor,
                 SkipSegmentCategory::Op,
                 SkipSegmentCategory::Intro,
+                SkipSegmentCategory::Recap,
+                SkipSegmentCategory::Outro,
+                SkipSegmentCategory::Ed,
+                SkipSegmentCategory::Credits,
             ]
         );
         assert_eq!(prefs.buffer_preset, BufferPreset::Balanced);
@@ -1357,7 +1558,10 @@ mod tests {
         assert!((partial.hold_boost_multiplier - 2.5).abs() < f64::EPSILON);
         assert!(partial.skip_prefs.sponsor_block_enabled);
         assert!(partial.skip_prefs.ani_skip_enabled);
+        assert!(partial.skip_prefs.intro_db_enabled);
         assert!(partial.skip_prefs.auto_skip_enabled);
+        assert!(partial.skip_prefs.next_episode_prompt_enabled);
+        assert!(partial.skip_prefs.auto_play_next_episode);
         assert_eq!(partial.buffer_preset, BufferPreset::Balanced);
     }
 
@@ -1397,8 +1601,11 @@ mod tests {
             skip_prefs: PersistedSkipPreferences {
                 sponsor_block_enabled: true,
                 ani_skip_enabled: false,
+                intro_db_enabled: false,
                 chapter_auto_skip_enabled: true,
                 auto_skip_enabled: true,
+                next_episode_prompt_enabled: false,
+                auto_play_next_episode: false,
                 auto_skip_categories: vec![
                     SkipSegmentCategory::Sponsor,
                     SkipSegmentCategory::Outro,
@@ -1406,6 +1613,7 @@ mod tests {
             },
             buffer_preset: BufferPreset::LowInternet,
             preferred_sub_lang: Some("pt-br".to_string()),
+            auto_restore_last_media: true,
         };
         custom.modifiers.color.brightness = 8.0;
         custom.modifiers.audio.volume = 65.0;
@@ -1462,12 +1670,16 @@ mod tests {
             skip_prefs: PersistedSkipPreferences {
                 sponsor_block_enabled: true,
                 ani_skip_enabled: true,
+                intro_db_enabled: true,
                 chapter_auto_skip_enabled: false,
                 auto_skip_enabled: true,
                 auto_skip_categories: vec![SkipSegmentCategory::Op],
+                next_episode_prompt_enabled: true,
+                auto_play_next_episode: true,
             },
             buffer_preset: BufferPreset::LowInternet,
             preferred_sub_lang: Some("pt-BR".to_string()),
+            auto_restore_last_media: true,
         };
         dirty.modifiers.color.contrast = 20.0;
         dirty.modifiers.audio.volume = 65.0;
@@ -1680,5 +1892,206 @@ mod tests {
             .collect();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].file_name(), STREMIO_ADDONS_CACHE_FILE_NAME);
+    }
+
+    #[test]
+    fn resume_entry_backward_compat_cap_clear_and_youtube_canonicalization() {
+        let temp = TempDirGuard::new("resume_lifecycle");
+        let store_path = store_path_in_app_data(&temp.path);
+
+        // Legacy ResumeEntry JSON without the 4 new fields must deserialize cleanly.
+        std::fs::write(
+            &store_path,
+            r#"{
+              "version": 1,
+              "resumes": [{
+                "mediaKey": "youtube:dQw4w9WgXcQ",
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "title": "Legacy Video",
+                "timePosSec": 15.0,
+                "durationSec": 212.0,
+                "updatedAt": "2026-12-01T00:00:00Z"
+              }]
+            }"#,
+        )
+        .unwrap();
+        let mut store = ProfileStore::load_or_init(&store_path).unwrap();
+        assert!(!store.preferences().auto_restore_last_media);
+        let legacy = store.get_resume("youtube:dQw4w9WgXcQ").unwrap();
+        assert_eq!(legacy.playback_backend, None);
+        assert_eq!(legacy.source_origin, None);
+        assert!(!legacy.resolve_with_ytdlp);
+        assert!(!legacy.completed);
+
+        // Insert > MAX_RESUME_ENTRIES entries and verify newest-first cap.
+        for idx in 0..55u32 {
+            store.upsert_resume(ResumeEntry {
+                media_key: format!("url:https://example.com/v/{idx}"),
+                url: format!("https://example.com/v/{idx}"),
+                title: Some(format!("Video {idx}")),
+                imdb_id: None,
+                season: None,
+                episode: None,
+                time_pos_sec: f64::from(idx),
+                duration_sec: 100.0,
+                updated_at: format!("2026-12-10T00:00:{idx:02}Z"),
+                playback_backend: Some("mpv".to_string()),
+                source_origin: Some("desktop-input".to_string()),
+                resolve_with_ytdlp: false,
+                completed: false,
+            });
+        }
+        assert_eq!(store.snapshot().resumes.len(), MAX_RESUME_ENTRIES);
+        assert_eq!(
+            store.recent_resumes(1)[0].media_key,
+            "url:https://example.com/v/54"
+        );
+        assert!(store.get_resume("youtube:dQw4w9WgXcQ").is_none());
+
+        store.clear_resumes();
+        assert!(store.snapshot().resumes.is_empty());
+
+        // YouTube URL extraction, canonicalization, and media_key normalization.
+        for yt_url in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=45s&feature=youtu.be",
+            "https://m.youtube.com/watch?v=dQw4w9WgXcQ&si=abc&pp=xyz",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ&start=12",
+            "https://youtu.be/dQw4w9WgXcQ?t=99",
+            "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?start=10",
+            "https://youtube.com/live/dQw4w9WgXcQ?si=123",
+        ] {
+            assert_eq!(
+                extract_youtube_video_id(yt_url).as_deref(),
+                Some("dQw4w9WgXcQ")
+            );
+            assert_eq!(
+                canonicalize_resume_url(yt_url),
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            );
+            assert_eq!(
+                compute_media_key(None, None, None, yt_url),
+                "youtube:dQw4w9WgXcQ"
+            );
+        }
+
+        let shorts = "https://www.youtube.com/shorts/abcdefghijk?si=123&t=5";
+        assert_eq!(
+            canonicalize_resume_url(shorts),
+            "https://www.youtube.com/shorts/abcdefghijk"
+        );
+        assert_eq!(
+            compute_media_key(None, None, None, shorts),
+            "youtube:abcdefghijk"
+        );
+        assert_eq!(
+            compute_media_key(
+                Some("TT0903747"),
+                Some(1),
+                Some(2),
+                "https://youtu.be/dQw4w9WgXcQ"
+            ),
+            "imdb:tt0903747:s01e02"
+        );
+    }
+
+    #[tokio::test]
+    async fn prunes_legacy_ephemeral_resume_urls_on_load_upsert_and_recent() {
+        let temp = TempDirGuard::new("prune_ephemeral_resumes");
+        let store_path = store_path_in_app_data(&temp.path);
+
+        let payload = r#"{
+          "version": 1,
+          "resumes": [
+            {
+              "mediaKey": "url:https://rr3---sn-oxunxg8pjvn-cncs.googlevideo.com/videoplayback?itag=271",
+              "url": "https://rr3---sn-oxunxg8pjvn-cncs.googlevideo.com/videoplayback?itag=271",
+              "title": "Silent Video Only",
+              "timePosSec": 120.0,
+              "durationSec": 600.0,
+              "updatedAt": "2026-12-17T12:00:00Z"
+            },
+            {
+              "mediaKey": "url:https://manifest.googlevideo.com/api/manifest/hls_variant/index.m3u8",
+              "url": "https://manifest.googlevideo.com/api/manifest/hls_variant/index.m3u8",
+              "title": "Manifest HLS",
+              "timePosSec": 30.0,
+              "durationSec": 0.0,
+              "updatedAt": "2026-12-17T11:00:00Z"
+            },
+            {
+              "mediaKey": "url:http://127.0.0.1:21470/v1/proxy/stream/abc",
+              "url": "http://127.0.0.1:21470/v1/proxy/stream/abc",
+              "title": "Proxy Stream",
+              "timePosSec": 15.0,
+              "durationSec": 300.0,
+              "updatedAt": "2026-12-17T10:00:00Z"
+            },
+            {
+              "mediaKey": "url:blob:https://www.youtube.com/1234",
+              "url": "blob:https://www.youtube.com/1234",
+              "title": "Blob Stream",
+              "timePosSec": 5.0,
+              "durationSec": 100.0,
+              "updatedAt": "2026-12-17T09:00:00Z"
+            },
+            {
+              "mediaKey": "youtube:dQw4w9WgXcQ",
+              "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+              "title": "Valid Canonical YouTube",
+              "timePosSec": 45.0,
+              "durationSec": 212.0,
+              "updatedAt": "2026-12-17T08:00:00Z"
+            }
+          ]
+        }"#;
+        std::fs::write(&store_path, payload).unwrap();
+
+        let sync_loaded = ProfileStore::load_or_init(&store_path).unwrap();
+        assert_eq!(sync_loaded.snapshot().resumes.len(), 1);
+        assert_eq!(
+            sync_loaded.snapshot().resumes[0].media_key,
+            "youtube:dQw4w9WgXcQ"
+        );
+
+        let mut async_loaded = ProfileStore::load_or_init_async(&store_path).await.unwrap();
+        assert_eq!(async_loaded.snapshot().resumes.len(), 1);
+        assert_eq!(
+            async_loaded.recent_resumes(10)[0].url,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+
+        // Upserting ephemeral or empty URLs must be ignored without dropping the canonical entry.
+        for bad_url in [
+            "",
+            "https://rr1---sn.googlevideo.com/videoplayback?itag=400",
+            "https://manifest.googlevideo.com/api/manifest/live.m3u8",
+            "http://localhost:21470/v1/proxy/stream/xyz",
+            "blob:https://player.vimeo.com/abcd",
+        ] {
+            assert!(
+                bad_url.is_empty() || is_ephemeral_stream_url(bad_url),
+                "expected ephemeral classification for {bad_url}"
+            );
+            async_loaded.upsert_resume(ResumeEntry {
+                media_key: format!("url:{bad_url}"),
+                url: bad_url.to_string(),
+                title: Some("Should Skip".to_string()),
+                imdb_id: None,
+                season: None,
+                episode: None,
+                time_pos_sec: 12.0,
+                duration_sec: 60.0,
+                updated_at: "2026-12-17T23:59:59Z".to_string(),
+                playback_backend: None,
+                source_origin: None,
+                resolve_with_ytdlp: false,
+                completed: false,
+            });
+        }
+        assert_eq!(async_loaded.snapshot().resumes.len(), 1);
+        assert_eq!(
+            async_loaded.recent_resumes(5)[0].media_key,
+            "youtube:dQw4w9WgXcQ"
+        );
     }
 }

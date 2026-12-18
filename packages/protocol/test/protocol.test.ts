@@ -238,6 +238,7 @@ describe('@floatplay/protocol runtime validators', () => {
       autoSkip: true,
     };
     assert.equal(isSkipSegment(segment), true);
+    assert.equal(isSkipSegment({ ...segment, id: 'idb-1', source: 'introdb' }), true);
     assert.equal(isSkipSegment({ ...segment, endSec: 5 }), false);
 
     const track = {

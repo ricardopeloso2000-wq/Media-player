@@ -1,7 +1,8 @@
-import type { SubtitleInput } from '@floatplay/protocol';
+import type { OpenMediaPayload, SubtitleInput } from '@floatplay/protocol';
 import type {
   ContextVideoCaptureResponse,
   ExtensionRuntimeMessage,
+  PopOutResult,
   TabInboundMessage,
 } from '../lib/messages.ts';
 import {
@@ -9,6 +10,7 @@ import {
   extractStremioDomSnapshot,
   isStremioWebUrl,
   parseStremioWebHash,
+  type StremioParsedState,
 } from '../lib/stremio.ts';
 import {
   extractBestPageTitle,
@@ -211,11 +213,275 @@ function mergeSubtitles(first: SubtitleInput[], second: SubtitleInput[]): Subtit
   return merged;
 }
 
+function parseStreamUrlFromM3uDataUri(rawUri: string): string | undefined {
+  const match = rawUri.match(/^data:([^,]*),(.*)$/is);
+  if (!match) {
+    return undefined;
+  }
+  const meta = match[1] ?? '';
+  const body = match[2] ?? '';
+  let decoded = '';
+  try {
+    if (/;base64/i.test(meta)) {
+      decoded = typeof atob === 'function' ? atob(body) : Buffer.from(body, 'base64').toString('utf8');
+    } else {
+      decoded = decodeURIComponent(body);
+    }
+  } catch {
+    decoded = body;
+  }
+  for (const line of decoded.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed && !trimmed.startsWith('#') && /^https?:\/\//i.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  return undefined;
+}
+
+function normalizeCandidateStreamHref(rawHref: string | null | undefined, pageHref: string): string | null {
+  if (!rawHref) {
+    return null;
+  }
+  const trimmed = rawHref.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (trimmed.includes('#/player/')) {
+    try {
+      return new URL(trimmed, pageHref).href;
+    } catch {
+      return trimmed;
+    }
+  }
+  if (/^data:(?:audio|application)\/(?:x-)?mpegurl/i.test(trimmed)) {
+    return trimmed;
+  }
+  const unwrappedVlc = trimmed.replace(/^vlc:\/\//i, '');
+  if (unwrappedVlc !== trimmed && /^https?:\/\//i.test(unwrappedVlc)) {
+    return unwrappedVlc;
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') {
+        return parsed.href;
+      }
+      if (!isStremioWebUrl(parsed.hostname) && !/(?:^|\.)imdb\.com$/i.test(parsed.hostname)) {
+        return parsed.href;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function getElementClassString(el: unknown): string {
+  if (!el || typeof el !== 'object') {
+    return '';
+  }
+  const cls = (el as { className?: unknown }).className;
+  if (typeof cls === 'string') {
+    return cls;
+  }
+  if (typeof (el as { getAttribute?: (k: string) => string | null }).getAttribute === 'function') {
+    return (el as { getAttribute: (k: string) => string | null }).getAttribute('class') ?? '';
+  }
+  return '';
+}
+
+function findStreamCandidateAtNode(
+  node: unknown,
+  pageHref: string,
+): { href: string | null; isStreamCard: boolean } | null {
+  if (!node || typeof node !== 'object') {
+    return null;
+  }
+  const el = node as {
+    tagName?: unknown;
+    href?: unknown;
+    download?: unknown;
+    getAttribute?: (k: string) => string | null;
+    closest?: (sel: string) => unknown;
+    querySelector?: (sel: string) => unknown;
+    parentElement?: unknown;
+  };
+
+  const inspectSingle = (target: typeof el): { href: string | null; isStreamCard: boolean } | null => {
+    const attrHref =
+      typeof target.getAttribute === 'function' ? target.getAttribute('href') : undefined;
+    const propHref = typeof target.href === 'string' ? target.href : undefined;
+    const dataStreamUrl =
+      typeof target.getAttribute === 'function'
+        ? target.getAttribute('data-stream-url') ?? target.getAttribute('data-url')
+        : undefined;
+    const normalized =
+      normalizeCandidateStreamHref(dataStreamUrl, pageHref) ??
+      normalizeCandidateStreamHref(attrHref ?? propHref, pageHref);
+    if (normalized) {
+      return { href: normalized, isStreamCard: true };
+    }
+
+    const cls = getElementClassString(target);
+    const hasStreamClass = /\bstream(?:-[a-z0-9_-]+)?\b/i.test(cls);
+    const isStremioMenu = /\bmenu(?:-[a-z0-9_-]+)?\b/i.test(cls);
+    if (hasStreamClass || isStremioMenu) {
+      if (typeof target.querySelector === 'function') {
+        const child = target.querySelector(
+          'a[href*="#/player/"], a[data-stream-url], a[download$=".m3u" i], a[download$=".m3u8" i], a[href^="data:"]',
+        ) as typeof el | null;
+        if (child) {
+          const childAttr =
+            typeof child.getAttribute === 'function'
+              ? child.getAttribute('data-stream-url') ?? child.getAttribute('href')
+              : undefined;
+          const childProp = typeof child.href === 'string' ? child.href : undefined;
+          const childNormalized = normalizeCandidateStreamHref(childAttr ?? childProp, pageHref);
+          if (childNormalized) {
+            return { href: childNormalized, isStreamCard: true };
+          }
+        }
+      }
+      if (hasStreamClass) {
+        return { href: null, isStreamCard: true };
+      }
+    }
+    return null;
+  };
+
+  const direct = inspectSingle(el);
+  if (direct) {
+    return direct;
+  }
+
+  if (typeof el.closest === 'function') {
+    const ancestor = el.closest(
+      'a[href*="#/player/"], a[download$=".m3u" i], a[download$=".m3u8" i], [data-stream-url], [class*="stream"], [class*="menu"]',
+    ) as typeof el | null;
+    if (ancestor) {
+      const fromAncestor = inspectSingle(ancestor);
+      if (fromAncestor) {
+        return fromAncestor;
+      }
+    }
+  }
+
+  let parent = el.parentElement as typeof el | null | undefined;
+  for (let depth = 0; parent && depth < 6; depth += 1) {
+    const fromParent = inspectSingle(parent);
+    if (fromParent) {
+      return fromParent;
+    }
+    parent = parent.parentElement as typeof el | null | undefined;
+  }
+
+  return null;
+}
+
+function findStreamContextAtEvent(
+  event: {
+    target?: EventTarget | null;
+    composedPath?: () => EventTarget[];
+    clientX?: number;
+    clientY?: number;
+  },
+  pageHashState: StremioParsedState,
+): { payload: OpenMediaPayload | null } | null {
+  const pageHref = window.location.href;
+  const candidates: unknown[] = [];
+  if (event.target) {
+    candidates.push(event.target);
+  }
+  if (typeof event.composedPath === 'function') {
+    for (const item of event.composedPath()) {
+      if (!candidates.includes(item)) {
+        candidates.push(item);
+      }
+    }
+  }
+  if (
+    typeof event.clientX === 'number' &&
+    Number.isFinite(event.clientX) &&
+    typeof event.clientY === 'number' &&
+    Number.isFinite(event.clientY) &&
+    typeof document.elementsFromPoint === 'function'
+  ) {
+    for (const item of document.elementsFromPoint(event.clientX, event.clientY)) {
+      if (!candidates.includes(item)) {
+        candidates.push(item);
+      }
+    }
+  }
+
+  let matched: { href: string | null; isStreamCard: boolean } | null = null;
+  for (const cand of candidates) {
+    const found = findStreamCandidateAtNode(cand, pageHref);
+    if (found) {
+      matched = found;
+      if (found.href) {
+        break;
+      }
+    }
+  }
+  if (!matched) {
+    return null;
+  }
+
+  if (!matched.href) {
+    return { payload: null };
+  }
+
+  const dom = extractStremioDomSnapshot(document, pageHref);
+  if (matched.href.includes('#/player/')) {
+    const cardHash = parseStremioWebHash(matched.href);
+    const mergedHash: StremioParsedState = {
+      ...cardHash,
+      imdbId: cardHash.imdbId ?? pageHashState.imdbId ?? dom.imdbId,
+      season: cardHash.season ?? pageHashState.season ?? dom.season,
+      episode: cardHash.episode ?? pageHashState.episode ?? dom.episode,
+      title: cardHash.title ?? pageHashState.title ?? dom.title,
+      subtitles: cardHash.subtitles.length > 0 ? cardHash.subtitles : dom.subtitles,
+    };
+    return {
+      payload: buildStremioOpenMediaPayload({
+        hashState: mergedHash,
+        dom,
+      }),
+    };
+  }
+
+  const streamUrl = /^data:/i.test(matched.href)
+    ? parseStreamUrlFromM3uDataUri(matched.href)
+    : matched.href;
+  if (!streamUrl) {
+    return { payload: null };
+  }
+
+  const mergedHash: StremioParsedState = {
+    ...pageHashState,
+    route: 'player',
+    streamUrl,
+    imdbId: pageHashState.imdbId ?? dom.imdbId,
+    season: pageHashState.season ?? dom.season,
+    episode: pageHashState.episode ?? dom.episode,
+    title: pageHashState.title ?? dom.title,
+    subtitles: pageHashState.subtitles.length > 0 ? pageHashState.subtitles : dom.subtitles,
+  };
+  return {
+    payload: buildStremioOpenMediaPayload({
+      hashState: mergedHash,
+      dom,
+    }),
+  };
+}
+
 function createShadowContextMenu(): {
   host: HTMLDivElement;
   menu: HTMLDivElement;
   button: HTMLButtonElement;
   showAt: (clientX: number, clientY: number) => void;
+  showError: (message: string) => void;
   hide: () => void;
   isVisible: () => boolean;
 } {
@@ -280,6 +546,25 @@ function createShadowContextMenu(): {
       color: #38bdf8;
       flex-shrink: 0;
     }
+    .fp-ctx-toast {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 2147483647;
+      max-width: 320px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: 1px solid rgba(244, 63, 94, 0.45);
+      background: rgba(15, 23, 42, 0.96);
+      color: #fecdd3;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1.35;
+      box-shadow: 0 12px 28px rgba(2, 6, 23, 0.58);
+      pointer-events: none;
+      display: none;
+    }
   `;
 
   const menu = document.createElement('div');
@@ -320,17 +605,28 @@ function createShadowContextMenu(): {
   const label = document.createElement('span');
   label.textContent = 'Pop out to FloatPlay';
 
+  const toast = document.createElement('div');
+  toast.setAttribute('role', 'status');
+  toast.className = 'fp-ctx-toast';
+  toast.style.display = 'none';
+
   button.append(icon, label);
   menu.append(button);
-  shadow.append(style, menu);
+  shadow.append(style, menu, toast);
 
   let visible = false;
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const showAt = (clientX: number, clientY: number): void => {
+  const ensureMounted = (): void => {
     const mountTarget = document.fullscreenElement ?? document.body ?? document.documentElement;
-    if (mountTarget && host.parentElement !== mountTarget) {
+    if (mountTarget && host.parentElement !== mountTarget && typeof mountTarget.appendChild === 'function') {
       mountTarget.appendChild(host);
     }
+  };
+
+  const showAt = (clientX: number, clientY: number): void => {
+    ensureMounted();
+    menu.style.display = 'flex';
     host.style.display = 'block';
     visible = true;
     window.__floatplayContextMenuOpen = true;
@@ -347,12 +643,35 @@ function createShadowContextMenu(): {
     host.style.top = `${Math.round(top)}px`;
   };
 
+  const showError = (message: string): void => {
+    ensureMounted();
+    toast.textContent = `FloatPlay: ${message}`;
+    toast.style.display = 'block';
+    if (host.style.display === 'none') {
+      menu.style.display = 'none';
+      host.style.display = 'block';
+    }
+    if (toastTimer !== null) {
+      clearTimeout(toastTimer);
+    }
+    toastTimer = setTimeout(() => {
+      toastTimer = null;
+      toast.style.display = 'none';
+      if (!visible) {
+        host.style.display = 'none';
+      }
+    }, 4000);
+  };
+
   const hide = (): void => {
     if (!visible && host.style.display === 'none') {
       return;
     }
     visible = false;
-    host.style.display = 'none';
+    menu.style.display = 'none';
+    if (toast.style.display !== 'block') {
+      host.style.display = 'none';
+    }
     window.__floatplayContextMenuOpen = false;
   };
 
@@ -361,6 +680,7 @@ function createShadowContextMenu(): {
     menu,
     button,
     showAt,
+    showError,
     hide,
     isVisible: () => visible,
   };
@@ -413,11 +733,13 @@ function initStremioWebAdapter(): void {
   let extensionEnabled = true;
   let lastContextVideo: HTMLVideoElement | null = null;
   let activeMenuVideo: HTMLVideoElement | null = null;
+  let activeMenuStreamPayload: OpenMediaPayload | null = null;
 
   const contextMenu = createShadowContextMenu();
 
   const dismissContextMenu = (): void => {
     activeMenuVideo = null;
+    activeMenuStreamPayload = null;
     contextMenu.hide();
   };
 
@@ -551,7 +873,10 @@ function initStremioWebAdapter(): void {
   contextMenu.button.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
-    const targetVideo = activeMenuVideo ?? resolveActiveContextVideo();
+    const streamPayload = activeMenuStreamPayload;
+    const targetVideo = streamPayload
+      ? null
+      : activeMenuVideo ?? resolveActiveContextVideo();
     dismissContextMenu();
     if (!extensionEnabled) {
       return;
@@ -567,28 +892,68 @@ function initStremioWebAdapter(): void {
     }
 
     reportToBackground();
-    const { stremio, payload } = collectCurrentStremioState(
+    const { stremio, payload: collectedPayload } = collectCurrentStremioState(
       captured?.currentTimeSec,
       targetVideo,
     );
-    const mergedSubtitles = mergeSubtitles(stremio.subtitles, videoSubtitles);
+    const effectivePayload = streamPayload ?? collectedPayload;
+    const mergedSubtitles = mergeSubtitles(
+      streamPayload?.subtitles ?? stremio.subtitles,
+      videoSubtitles,
+    );
 
     const popOutMsg: ExtensionRuntimeMessage = {
       type: 'floatplay:popOut',
       pageUrl: window.location.href,
       pageTitle:
-        captured?.pageTitle ?? extractBestPageTitle(document, window.location.hostname),
-      ...(captured?.videoSrc ? { videoSrc: captured.videoSrc } : {}),
+        streamPayload?.title ??
+        captured?.pageTitle ??
+        extractBestPageTitle(document, window.location.hostname),
+      ...(streamPayload?.url
+        ? { videoSrc: streamPayload.url }
+        : captured?.videoSrc
+          ? { videoSrc: captured.videoSrc }
+          : {}),
       ...(captured?.currentTimeSec !== undefined
         ? { startTimeSec: captured.currentTimeSec }
         : {}),
       ...(captured?.isLive ? { isLive: true } : {}),
       ...(mergedSubtitles.length > 0 ? { subtitles: mergedSubtitles } : {}),
-      ...(payload ? { payload } : {}),
+      ...(effectivePayload ? { payload: effectivePayload } : {}),
     };
-    void chrome.runtime.sendMessage(popOutMsg)?.catch?.(() => {
-      // Service worker may be waking up.
-    });
+
+    try {
+      const responsePromise = Promise.resolve(
+        chrome.runtime.sendMessage(popOutMsg) as unknown,
+      );
+      void responsePromise.then(
+        (rawResult) => {
+          const lastError = (chrome.runtime as { lastError?: { message?: string } })?.lastError;
+          if (lastError?.message) {
+            console.warn('[FloatPlay] Stremio pop-out runtime error:', lastError.message);
+            contextMenu.showError(lastError.message);
+            return;
+          }
+          const result = rawResult as PopOutResult | undefined;
+          if (result && result.ok === false) {
+            const reason = result.error ?? 'Failed to open stream in FloatPlay';
+            console.warn('[FloatPlay] Stremio pop-out failed:', reason);
+            contextMenu.showError(reason);
+          }
+        },
+        (err) => {
+          const reason =
+            err instanceof Error ? err.message : 'Could not reach FloatPlay extension background';
+          console.warn('[FloatPlay] Stremio pop-out sendMessage error:', err);
+          contextMenu.showError(reason);
+        },
+      );
+    } catch (err) {
+      const reason =
+        err instanceof Error ? err.message : 'Could not send pop-out request to FloatPlay';
+      console.warn('[FloatPlay] Stremio pop-out sendMessage threw:', err);
+      contextMenu.showError(reason);
+    }
   });
 
   try {
@@ -671,7 +1036,8 @@ function initStremioWebAdapter(): void {
   );
 
   // Bubble phase fallback: if Stremio Web suppresses the native context menu on its player
-  // surface (#/player/... or over a <video>), render our Shadow DOM "Pop out to FloatPlay" menu.
+  // surface (#/player/... or over a <video>) or on #/detail/... stream cards, render our
+  // Shadow DOM "Pop out to FloatPlay" menu.
   document.addEventListener(
     'contextmenu',
     (event) => {
@@ -680,10 +1046,16 @@ function initStremioWebAdapter(): void {
       }
       const parsedHash = parseStremioWebHash(window.location.href);
       const hitVideo = findVideoAtContextEvent(event);
-      if (parsedHash.route !== 'player' && !hitVideo) {
+      const streamContext =
+        parsedHash.route === 'detail'
+          ? findStreamContextAtEvent(event, parsedHash)
+          : null;
+      if (parsedHash.route !== 'player' && !hitVideo && !streamContext) {
         return;
       }
-      activeMenuVideo = hitVideo ?? resolveActiveContextVideo();
+      activeMenuStreamPayload = streamContext?.payload ?? null;
+      activeMenuVideo =
+        hitVideo ?? (parsedHash.route === 'player' ? resolveActiveContextVideo() : null);
       contextMenu.showAt(event.clientX, event.clientY);
     },
     false,

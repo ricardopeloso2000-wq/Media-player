@@ -20,6 +20,7 @@ import type {
   OpenMediaPayload,
   PartialVideoModifiers,
   PlatformCapabilities,
+  PlaybackBackend,
   PlaybackState,
   RpcEvent,
   RpcRequest,
@@ -47,9 +48,63 @@ export type BridgeMode = 'tauri' | 'ws' | 'demo';
 export interface SkipPreferences {
   sponsorBlockEnabled: boolean;
   aniSkipEnabled: boolean;
+  introDbEnabled: boolean;
   chapterAutoSkipEnabled: boolean;
   autoSkipEnabled: boolean;
   autoSkipCategories: SkipSegmentCategory[];
+  nextEpisodePromptEnabled: boolean;
+  autoPlayNextEpisode: boolean;
+}
+
+export function createDefaultSkipPreferences(): SkipPreferences {
+  return {
+    sponsorBlockEnabled: true,
+    aniSkipEnabled: true,
+    introDbEnabled: true,
+    chapterAutoSkipEnabled: false,
+    autoSkipEnabled: false,
+    autoSkipCategories: ['sponsor', 'op', 'intro', 'recap', 'outro', 'ed', 'credits'],
+    nextEpisodePromptEnabled: true,
+    autoPlayNextEpisode: true,
+  };
+}
+
+export function mergeSkipPreferences(
+  base: SkipPreferences,
+  patch?: Partial<SkipPreferences> | null,
+): SkipPreferences {
+  if (!patch) return base;
+  return {
+    ...base,
+    ...patch,
+    introDbEnabled: patch.introDbEnabled ?? base.introDbEnabled ?? true,
+    autoSkipEnabled:
+      patch.autoSkipEnabled !== undefined
+        ? Boolean(patch.autoSkipEnabled)
+        : base.autoSkipEnabled,
+    autoSkipCategories: Array.isArray(patch.autoSkipCategories)
+      ? [...patch.autoSkipCategories]
+      : [...base.autoSkipCategories],
+    nextEpisodePromptEnabled:
+      patch.nextEpisodePromptEnabled ?? base.nextEpisodePromptEnabled ?? true,
+    autoPlayNextEpisode: patch.autoPlayNextEpisode ?? base.autoPlayNextEpisode ?? true,
+  };
+}
+
+export interface ResumeEntryDto {
+  mediaKey: string;
+  url: string;
+  title?: string;
+  imdbId?: string;
+  season?: number;
+  episode?: number;
+  timePosSec: number;
+  durationSec: number;
+  updatedAt: string;
+  playbackBackend?: PlaybackBackend;
+  sourceOrigin?: string;
+  resolveWithYtdlp?: boolean;
+  completed?: boolean;
 }
 
 export interface UserPreferencesDto {
@@ -59,6 +114,7 @@ export interface UserPreferencesDto {
   bufferPreset: BufferPreset;
   preferredSubLang: string;
   systemSubLang: string;
+  autoRestoreLastMedia: boolean;
 }
 
 export interface RpcAuthPrompt {
@@ -92,6 +148,20 @@ export interface AvailableSubtitleDto {
   isAuto: boolean;
   addonName?: string | null;
   encoding?: string | null;
+  loadedTrackId?: number | null;
+}
+
+export interface AvailableAudioTrackDto {
+  id: string;
+  url: string;
+  lang?: string;
+  label: string;
+  isDefault: boolean;
+  isOriginal: boolean;
+  isAutoDubbed: boolean;
+  codec?: string;
+  bitrateBps?: number;
+  selected: boolean;
   loadedTrackId?: number | null;
 }
 
@@ -260,7 +330,10 @@ export interface DesktopBridgeSnapshot {
   openSubtitlesLoading: boolean;
   preferredSubLang: string;
   systemSubLang: string;
+  autoRestoreLastMedia: boolean;
+  recentResumes: ResumeEntryDto[];
   availableSubtitles: AvailableSubtitleDto[];
+  availableAudioTracks: AvailableAudioTrackDto[];
   stremioDesktopIntegration: StremioDesktopIntegrationStatus | null;
   trakt: TraktAuthState;
   stremioAuth: StremioAuthState;
@@ -356,7 +429,9 @@ export function isTauriRuntime(): boolean {
 const VALID_INSPECTOR_TABS: readonly InspectorTabId[] = [
   'speed',
   'transform',
+  'tracks',
   'sync',
+  'overlay',
   'keys',
   'episodes',
 ];
@@ -941,6 +1016,41 @@ export function computeEffectiveSpeed(state: PlaybackState, holdMultiplier: numb
   return clamp(roundTo(state.modifiers.speed, 2), SPEED_MIN, SPEED_MAX);
 }
 
+type BridgeHydrationDomain =
+  | 'state'
+  | 'timePos'
+  | 'prefs'
+  | 'bookmarks'
+  | 'keybinds'
+  | 'platformCaps'
+  | 'stremioAuth'
+  | 'stremioAddons'
+  | 'stremioContext'
+  | 'stremioFallback'
+  | 'subtitles'
+  | 'audioTracks'
+  | 'stremioDesktop'
+  | 'recentResumes';
+
+function createInitialHydrationDirtyMap(): Record<BridgeHydrationDomain, boolean> {
+  return {
+    state: false,
+    timePos: false,
+    prefs: false,
+    bookmarks: false,
+    keybinds: false,
+    platformCaps: false,
+    stremioAuth: false,
+    stremioAddons: false,
+    stremioContext: false,
+    stremioFallback: false,
+    subtitles: false,
+    audioTracks: false,
+    stremioDesktop: false,
+    recentResumes: false,
+  };
+}
+
 export class FloatPlayDesktopBridge {
   private snapshot: DesktopBridgeSnapshot;
   private listeners = new Set<(snap: DesktopBridgeSnapshot) => void>();
@@ -951,6 +1061,10 @@ export class FloatPlayDesktopBridge {
   private ws: WebSocket | null = null;
   private wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private demoTimer: ReturnType<typeof setInterval> | null = null;
+  private undoToastTimer: ReturnType<typeof setTimeout> | null = null;
+  private initHydrationEpoch = 0;
+  private liveDirty: Record<BridgeHydrationDomain, boolean> =
+    createInitialHydrationDirtyMap();
   private broadcast: BroadcastChannel | null = null;
   private unlistenTauri: Array<() => void> = [];
   private disposed = false;
@@ -988,13 +1102,7 @@ export class FloatPlayDesktopBridge {
       inspectorOpen: false,
       inspectorTab: detectInitialInspectorTab(),
       holdBoostMultiplier: DEFAULT_HOLD_BOOST_MULTIPLIER,
-      skipPrefs: {
-        sponsorBlockEnabled: true,
-        aniSkipEnabled: true,
-        chapterAutoSkipEnabled: false,
-        autoSkipEnabled: false,
-        autoSkipCategories: ['sponsor', 'op', 'intro'],
-      },
+      skipPrefs: createDefaultSkipPreferences(),
       bufferPreset: 'balanced',
       authPrompt: null,
       undoSkipToast: null,
@@ -1002,9 +1110,12 @@ export class FloatPlayDesktopBridge {
       openSubtitlesLoading: false,
       preferredSubLang: 'system',
       systemSubLang: detectBrowserSubtitleLang(),
+      autoRestoreLastMedia: false,
+      recentResumes: [],
       availableSubtitles: this.options.seedDemoMedia
         ? createDemoAvailableSubtitles()
         : [],
+      availableAudioTracks: [],
       stremioDesktopIntegration: null,
       trakt: { connected: false, pendingCode: null },
       stremioAuth: {
@@ -1065,20 +1176,20 @@ export class FloatPlayDesktopBridge {
               inspectorTab: msg.snapshot.inspectorTab,
               holdBoostMultiplier:
                 msg.snapshot.holdBoostMultiplier ?? this.snapshot.holdBoostMultiplier,
-              skipPrefs: msg.snapshot.skipPrefs
-                ? {
-                    ...this.snapshot.skipPrefs,
-                    ...msg.snapshot.skipPrefs,
-                    autoSkipEnabled: Boolean(msg.snapshot.skipPrefs.autoSkipEnabled),
-                  }
-                : this.snapshot.skipPrefs,
+              skipPrefs: mergeSkipPreferences(this.snapshot.skipPrefs, msg.snapshot.skipPrefs),
               bufferPreset: msg.snapshot.bufferPreset ?? this.snapshot.bufferPreset,
               preferredSubLang:
                 msg.snapshot.preferredSubLang ?? this.snapshot.preferredSubLang,
               systemSubLang:
                 msg.snapshot.systemSubLang ?? this.snapshot.systemSubLang,
+              autoRestoreLastMedia:
+                msg.snapshot.autoRestoreLastMedia ?? this.snapshot.autoRestoreLastMedia,
+              recentResumes:
+                msg.snapshot.recentResumes ?? this.snapshot.recentResumes,
               availableSubtitles:
                 msg.snapshot.availableSubtitles ?? this.snapshot.availableSubtitles,
+              availableAudioTracks:
+                msg.snapshot.availableAudioTracks ?? this.snapshot.availableAudioTracks,
               stremioDesktopIntegration:
                 msg.snapshot.stremioDesktopIntegration !== undefined
                   ? msg.snapshot.stremioDesktopIntegration
@@ -1120,6 +1231,10 @@ export class FloatPlayDesktopBridge {
     if (this.demoTimer) {
       clearInterval(this.demoTimer);
       this.demoTimer = null;
+    }
+    if (this.undoToastTimer) {
+      clearTimeout(this.undoToastTimer);
+      this.undoToastTimer = null;
     }
     if (this.ws) {
       try {
@@ -1188,11 +1303,94 @@ export class FloatPlayDesktopBridge {
     }
   }
 
+  private syncUndoToastExpiry(toast: SkipUndoToast | null): void {
+    if (this.undoToastTimer) {
+      clearTimeout(this.undoToastTimer);
+      this.undoToastTimer = null;
+    }
+    if (!toast || this.disposed) {
+      return;
+    }
+    const rawDelay = Number.isFinite(toast.expiresAtMs)
+      ? toast.expiresAtMs - Date.now()
+      : UNDO_TOAST_DURATION_MS;
+    const delayMs = Math.max(0, Math.min(30_000, rawDelay));
+    const timer = setTimeout(() => {
+      this.undoToastTimer = null;
+      if (this.disposed) return;
+      this.updateSnapshot(
+        (prev) => (prev.undoSkipToast === toast ? { ...prev, undoSkipToast: null } : prev),
+        false,
+      );
+    }, delayMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    this.undoToastTimer = timer;
+  }
+
   private updateSnapshot(
     updater: (prev: DesktopBridgeSnapshot) => DesktopBridgeSnapshot,
     broadcast = true,
+    options?: {
+      fromInitHydration?: boolean;
+      timePosOnly?: boolean;
+      touchDomains?: readonly BridgeHydrationDomain[];
+    },
   ): void {
-    this.snapshot = updater(this.snapshot);
+    const prev = this.snapshot;
+    const next = updater(prev);
+    this.snapshot = next;
+
+    if (!options?.fromInitHydration) {
+      if (options?.touchDomains) {
+        for (const domain of options.touchDomains) {
+          this.liveDirty[domain] = true;
+        }
+      }
+      if (next.state !== prev.state) {
+        this.liveDirty.timePos = true;
+        if (!options?.timePosOnly) {
+          this.liveDirty.state = true;
+        }
+      }
+      if (
+        next.skipPrefs !== prev.skipPrefs ||
+        next.alwaysOnTop !== prev.alwaysOnTop ||
+        next.holdBoostMultiplier !== prev.holdBoostMultiplier ||
+        next.bufferPreset !== prev.bufferPreset ||
+        next.preferredSubLang !== prev.preferredSubLang ||
+        next.systemSubLang !== prev.systemSubLang ||
+        next.autoRestoreLastMedia !== prev.autoRestoreLastMedia
+      ) {
+        this.liveDirty.prefs = true;
+      }
+      if (next.recentResumes !== prev.recentResumes) {
+        this.liveDirty.recentResumes = true;
+      }
+      if (next.bookmarks !== prev.bookmarks) this.liveDirty.bookmarks = true;
+      if (next.keybinds !== prev.keybinds) this.liveDirty.keybinds = true;
+      if (next.platformCapabilities !== prev.platformCapabilities) {
+        this.liveDirty.platformCaps = true;
+      }
+      if (next.stremioAuth !== prev.stremioAuth) this.liveDirty.stremioAuth = true;
+      if (next.stremioAddons !== prev.stremioAddons) this.liveDirty.stremioAddons = true;
+      if (next.stremioContext !== prev.stremioContext) this.liveDirty.stremioContext = true;
+      if (next.stremioPlayerFallback !== prev.stremioPlayerFallback) {
+        this.liveDirty.stremioFallback = true;
+      }
+      if (next.availableSubtitles !== prev.availableSubtitles) {
+        this.liveDirty.subtitles = true;
+      }
+      if (next.availableAudioTracks !== prev.availableAudioTracks) {
+        this.liveDirty.audioTracks = true;
+      }
+      if (next.stremioDesktopIntegration !== prev.stremioDesktopIntegration) {
+        this.liveDirty.stremioDesktop = true;
+      }
+    }
+
+    if (next.undoSkipToast !== prev.undoSkipToast) {
+      this.syncUndoToastExpiry(next.undoSkipToast);
+    }
     this.emit(broadcast);
   }
 
@@ -1220,74 +1418,128 @@ export class FloatPlayDesktopBridge {
   }
 
   private async initTauri(): Promise<void> {
+    const epoch = ++this.initHydrationEpoch;
+    this.liveDirty = createInitialHydrationDirtyMap();
+
+    let hydratedAuth: StremioAuthState | null = null;
+    let authFetchDone = false;
+    let hydratedContext: StremioSeriesContext | null = null;
+    let hydratedFallback: StremioPlayerFallback | null = null;
+
+    const canApplyInit = () => !this.disposed && epoch === this.initHydrationEpoch;
+
+    const reconcileStremioInit = () => {
+      if (!canApplyInit()) return;
+      this.updateSnapshot(
+        (prev) => {
+          const resolvedAuth =
+            !this.liveDirty.stremioAuth && hydratedAuth
+              ? hydratedAuth
+              : prev.stremioAuth;
+          const connected = resolvedAuth.connected;
+          let nextContext = prev.stremioContext;
+          if (!this.liveDirty.stremioContext) {
+            if (connected) {
+              nextContext = hydratedContext !== null ? hydratedContext : prev.stremioContext;
+            } else if (authFetchDone || (!this.liveDirty.stremioAuth && hydratedAuth !== null)) {
+              nextContext = null;
+            }
+          }
+          if (nextContext && this.liveDirty.stremioAddons) {
+            nextContext = {
+              ...nextContext,
+              addonStreamsAvailable: prev.stremioAddons.some(
+                (a) => a.enabled && a.supportsSeriesStreams,
+              ),
+            };
+          }
+          let nextFallback = prev.stremioPlayerFallback;
+          if (!this.liveDirty.stremioFallback) {
+            if (connected) {
+              nextFallback =
+                hydratedFallback !== null ? hydratedFallback : prev.stremioPlayerFallback;
+            } else if (authFetchDone || (!this.liveDirty.stremioAuth && hydratedAuth !== null)) {
+              nextFallback = null;
+            }
+          }
+          return {
+            ...prev,
+            mode: 'tauri',
+            stremioAuth: resolvedAuth,
+            stremioContext: nextContext,
+            stremioPlayerFallback: nextFallback,
+          };
+        },
+        false,
+        { fromInitHydration: true },
+      );
+    };
+
     try {
       const listen = this.options.tauriApi
         ? this.options.tauriApi.listen
         : (await import('@tauri-apps/api/event')).listen;
 
-      const [
-        unlisteners,
-        initial,
-        userPrefs,
-        bookmarks,
-        savedKeybinds,
-        platformCaps,
-        stremioAuth,
-        stremioAddons,
-        stremioContext,
-        stremioPlayerFallback,
-        availableSubtitles,
-        stremioDesktopIntegration,
-      ] = await Promise.all([
+      const [unlisteners] = await Promise.all([
         Promise.all([
           listen<PlaybackState>('floatplay://state', (ev) => {
-            this.updateSnapshot((prev) => ({
-              ...prev,
-              mode: 'tauri',
-              state: ev.payload,
-            }), false);
+            this.updateSnapshot(
+              (prev) => ({
+                ...prev,
+                mode: 'tauri',
+                state: ev.payload,
+              }),
+              false,
+              { touchDomains: ['state', 'timePos'] },
+            );
           }),
           listen<{ timePosSec: number; durationSec?: number; bufferedSec?: number }>(
             'floatplay://time-pos',
             (ev) => {
-              this.updateSnapshot((prev) => ({
-                ...prev,
-                state: {
-                  ...prev.state,
-                  timePosSec: ev.payload.timePosSec,
-                  durationSec: ev.payload.durationSec ?? prev.state.durationSec,
-                  bufferedSec:
-                    ev.payload.bufferedSec !== undefined
-                      ? ev.payload.bufferedSec
-                      : prev.state.bufferedSec,
-                },
-              }), false);
+              this.updateSnapshot(
+                (prev) => ({
+                  ...prev,
+                  state: {
+                    ...prev.state,
+                    timePosSec: ev.payload.timePosSec,
+                    durationSec: ev.payload.durationSec ?? prev.state.durationSec,
+                    bufferedSec:
+                      ev.payload.bufferedSec !== undefined
+                        ? ev.payload.bufferedSec
+                        : prev.state.bufferedSec,
+                  },
+                }),
+                false,
+                { timePosOnly: true, touchDomains: ['timePos'] },
+              );
             },
           ),
           listen<UserPreferencesDto>('floatplay://prefs-changed', (ev) => {
-            this.updateSnapshot((prev) => {
-              const nextHold = clamp(roundTo(ev.payload.holdBoostMultiplier, 2), 1.1, 8.0);
-              const nextSkipPrefs: SkipPreferences = {
-                ...prev.skipPrefs,
-                ...ev.payload.skipPrefs,
-                autoSkipEnabled: Boolean(ev.payload.skipPrefs?.autoSkipEnabled),
-              };
-              const nextState = { ...prev.state };
-              if (nextState.holdBoostActive) {
-                nextState.effectiveSpeed = computeEffectiveSpeed(nextState, nextHold);
-              }
-              return {
-                ...prev,
-                alwaysOnTop: ev.payload.alwaysOnTop,
-                holdBoostMultiplier: nextHold,
-                skipPrefs: nextSkipPrefs,
-                bufferPreset: ev.payload.bufferPreset ?? prev.bufferPreset,
-                preferredSubLang:
-                  ev.payload.preferredSubLang ?? prev.preferredSubLang,
-                systemSubLang: ev.payload.systemSubLang ?? prev.systemSubLang,
-                state: nextState,
-              };
-            }, false);
+            this.updateSnapshot(
+              (prev) => {
+                const nextHold = clamp(roundTo(ev.payload.holdBoostMultiplier, 2), 1.1, 8.0);
+                const nextSkipPrefs = mergeSkipPreferences(prev.skipPrefs, ev.payload.skipPrefs);
+                const nextState = { ...prev.state };
+                if (nextState.holdBoostActive) {
+                  nextState.effectiveSpeed = computeEffectiveSpeed(nextState, nextHold);
+                }
+                return {
+                  ...prev,
+                  alwaysOnTop: ev.payload.alwaysOnTop,
+                  holdBoostMultiplier: nextHold,
+                  skipPrefs: nextSkipPrefs,
+                  bufferPreset: ev.payload.bufferPreset ?? prev.bufferPreset,
+                  preferredSubLang:
+                    ev.payload.preferredSubLang ?? prev.preferredSubLang,
+                  systemSubLang: ev.payload.systemSubLang ?? prev.systemSubLang,
+                  autoRestoreLastMedia:
+                    ev.payload.autoRestoreLastMedia ?? prev.autoRestoreLastMedia,
+                  state: nextState,
+                };
+              },
+              false,
+              { touchDomains: ['prefs'] },
+            );
           }),
           listen<RpcAuthPrompt>('floatplay://auth-required', (ev) => {
             this.updateSnapshot((prev) => ({
@@ -1295,10 +1547,10 @@ export class FloatPlayDesktopBridge {
               authPrompt: ev.payload,
             }), false);
           }),
-          listen<SkipUndoToast>('floatplay://skip-toast', (ev) => {
+          listen<SkipUndoToast | null>('floatplay://skip-toast', (ev) => {
             this.updateSnapshot((prev) => ({
               ...prev,
-              undoSkipToast: ev.payload,
+              undoSkipToast: ev.payload ?? null,
             }), false);
           }),
           listen<{ open: boolean; tab?: InspectorTabId }>(
@@ -1309,22 +1561,30 @@ export class FloatPlayDesktopBridge {
                 inspectorOpen: ev.payload.open,
                 inspectorTab: ev.payload.tab ?? prev.inspectorTab,
               }), false);
-              if (ev.payload.open && ev.payload.tab === 'sync') {
+              if (ev.payload.open && ev.payload.tab === 'overlay') {
                 void this.ensureGameProcessesLoaded();
               }
             },
           ),
           listen<Bookmark[]>('floatplay://bookmarks-changed', (ev) => {
-            this.updateSnapshot((prev) => ({
-              ...prev,
-              bookmarks: ev.payload,
-            }), false);
+            this.updateSnapshot(
+              (prev) => ({
+                ...prev,
+                bookmarks: ev.payload,
+              }),
+              false,
+              { touchDomains: ['bookmarks'] },
+            );
           }),
           listen<Record<string, string>>('floatplay://keybinds-changed', (ev) => {
-            this.updateSnapshot((prev) => ({
-              ...prev,
-              keybinds: mergeKeybinds(ev.payload),
-            }), false);
+            this.updateSnapshot(
+              (prev) => ({
+                ...prev,
+                keybinds: mergeKeybinds(ev.payload),
+              }),
+              false,
+              { touchDomains: ['keybinds'] },
+            );
           }),
           listen<StremioAuthState>('floatplay://stremio-auth', (ev) => {
             this.updateSnapshot(
@@ -1339,6 +1599,11 @@ export class FloatPlayDesktopBridge {
                     }),
               }),
               false,
+              {
+                touchDomains: ev.payload.connected
+                  ? ['stremioAuth']
+                  : ['stremioAuth', 'stremioContext', 'stremioFallback'],
+              },
             );
           }),
           listen<StremioUserAddon[]>('floatplay://stremio-addons', (ev) => {
@@ -1355,21 +1620,30 @@ export class FloatPlayDesktopBridge {
                   : null,
               }),
               false,
+              { touchDomains: ['stremioAddons'] },
             );
           }),
           listen<StremioSeriesContext | null>('floatplay://stremio-context', (ev) => {
-            this.updateSnapshot((prev) => ({
-              ...prev,
-              stremioContext: ev.payload,
-            }), false);
+            this.updateSnapshot(
+              (prev) => ({
+                ...prev,
+                stremioContext: ev.payload,
+              }),
+              false,
+              { touchDomains: ['stremioContext'] },
+            );
           }),
           listen<StremioPlayerFallback | null>(
             'floatplay://stremio-player-fallback',
             (ev) => {
-              this.updateSnapshot((prev) => ({
-                ...prev,
-                stremioPlayerFallback: ev.payload,
-              }), false);
+              this.updateSnapshot(
+                (prev) => ({
+                  ...prev,
+                  stremioPlayerFallback: ev.payload,
+                }),
+                false,
+                { touchDomains: ['stremioFallback'] },
+              );
             },
           ),
           listen<AvailableSubtitleDto[]>('floatplay://subtitles', (ev) => {
@@ -1379,6 +1653,17 @@ export class FloatPlayDesktopBridge {
                 availableSubtitles: Array.isArray(ev.payload) ? ev.payload : [],
               }),
               false,
+              { touchDomains: ['subtitles'] },
+            );
+          }),
+          listen<AvailableAudioTrackDto[]>('floatplay://audio-tracks', (ev) => {
+            this.updateSnapshot(
+              (prev) => ({
+                ...prev,
+                availableAudioTracks: Array.isArray(ev.payload) ? ev.payload : [],
+              }),
+              false,
+              { touchDomains: ['audioTracks'] },
             );
           }),
           listen<void>('floatplay://open-command-palette', () => {
@@ -1392,19 +1677,203 @@ export class FloatPlayDesktopBridge {
               }
             },
           ),
+          listen<ResumeEntryDto[]>('floatplay://resumes-changed', (ev) => {
+            const list = Array.isArray(ev.payload) ? ev.payload : [];
+            this.updateSnapshot(
+              (prev) => ({
+                ...prev,
+                recentResumes: list,
+              }),
+              false,
+              { touchDomains: ['recentResumes'] },
+            );
+          }),
         ]),
-        this.invokeTauri<PlaybackState>('get_playback_state'),
-        this.invokeTauri<UserPreferencesDto>('get_user_preferences'),
-        this.invokeTauri<Bookmark[]>('get_bookmarks'),
-        this.invokeTauri<Record<string, string>>('get_keybinds'),
-        this.invokeTauri<PlatformCapabilities>('get_platform_capabilities'),
-        this.invokeTauri<StremioAuthState>('get_stremio_auth_state'),
-        this.invokeTauri<StremioUserAddon[]>('list_stremio_addons', { refresh: false }),
-        this.invokeTauri<StremioSeriesContext | null>('get_stremio_series_context'),
-        this.invokeTauri<StremioPlayerFallback | null>('get_stremio_player_fallback'),
-        this.invokeTauri<AvailableSubtitleDto[]>('get_available_subtitles'),
+        this.invokeTauri<PlaybackState>('get_playback_state').then((initial) => {
+          if (!canApplyInit() || !initial) return;
+          this.updateSnapshot(
+            (prev) => {
+              if (this.liveDirty.state) return prev;
+              const nextState: PlaybackState = {
+                ...initial,
+                ...(this.liveDirty.timePos
+                  ? {
+                      timePosSec: prev.state.timePosSec,
+                      durationSec:
+                        prev.state.durationSec > 0
+                          ? prev.state.durationSec
+                          : initial.durationSec,
+                      bufferedSec:
+                        prev.state.bufferedSec !== undefined
+                          ? prev.state.bufferedSec
+                          : initial.bufferedSec,
+                    }
+                  : {}),
+              };
+              if (nextState.holdBoostActive) {
+                nextState.effectiveSpeed = computeEffectiveSpeed(
+                  nextState,
+                  prev.holdBoostMultiplier,
+                );
+              }
+              return { ...prev, mode: 'tauri', state: nextState };
+            },
+            false,
+            { fromInitHydration: true },
+          );
+        }),
+        this.invokeTauri<UserPreferencesDto>('get_user_preferences').then((userPrefs) => {
+          if (!canApplyInit() || !userPrefs) return;
+          this.updateSnapshot(
+            (prev) => {
+              if (this.liveDirty.prefs) return prev;
+              const nextHold =
+                userPrefs.holdBoostMultiplier !== undefined
+                  ? clamp(roundTo(userPrefs.holdBoostMultiplier, 2), 1.1, 8.0)
+                  : prev.holdBoostMultiplier;
+              const nextState = { ...prev.state };
+              if (userPrefs.holdBoostMultiplier !== undefined && nextState.holdBoostActive) {
+                nextState.effectiveSpeed = computeEffectiveSpeed(nextState, nextHold);
+              }
+              return {
+                ...prev,
+                mode: 'tauri',
+                state: nextState,
+                alwaysOnTop: userPrefs.alwaysOnTop ?? prev.alwaysOnTop,
+                holdBoostMultiplier: nextHold,
+                skipPrefs: mergeSkipPreferences(prev.skipPrefs, userPrefs.skipPrefs),
+                bufferPreset: userPrefs.bufferPreset ?? prev.bufferPreset,
+                preferredSubLang: userPrefs.preferredSubLang ?? prev.preferredSubLang,
+                systemSubLang: userPrefs.systemSubLang ?? prev.systemSubLang,
+                autoRestoreLastMedia:
+                  userPrefs.autoRestoreLastMedia ?? prev.autoRestoreLastMedia,
+              };
+            },
+            false,
+            { fromInitHydration: true },
+          );
+        }),
+        this.invokeTauri<Bookmark[]>('get_bookmarks').then((bookmarks) => {
+          if (!canApplyInit() || !bookmarks) return;
+          this.updateSnapshot(
+            (prev) => (this.liveDirty.bookmarks ? prev : { ...prev, mode: 'tauri', bookmarks }),
+            false,
+            { fromInitHydration: true },
+          );
+        }),
+        this.invokeTauri<Record<string, string>>('get_keybinds').then((savedKeybinds) => {
+          if (!canApplyInit() || !savedKeybinds) return;
+          this.updateSnapshot(
+            (prev) =>
+              this.liveDirty.keybinds
+                ? prev
+                : { ...prev, mode: 'tauri', keybinds: mergeKeybinds(savedKeybinds) },
+            false,
+            { fromInitHydration: true },
+          );
+        }),
+        this.invokeTauri<PlatformCapabilities>('get_platform_capabilities').then((platformCaps) => {
+          if (!canApplyInit() || !platformCaps) return;
+          this.updateSnapshot(
+            (prev) =>
+              this.liveDirty.platformCaps
+                ? prev
+                : { ...prev, mode: 'tauri', platformCapabilities: platformCaps },
+            false,
+            { fromInitHydration: true },
+          );
+        }),
+        this.invokeTauri<StremioAuthState>('get_stremio_auth_state').then((stremioAuth) => {
+          hydratedAuth = stremioAuth;
+          authFetchDone = true;
+          reconcileStremioInit();
+        }),
+        this.invokeTauri<StremioUserAddon[]>('list_stremio_addons', { refresh: false }).then(
+          (stremioAddons) => {
+            if (!canApplyInit() || !stremioAddons) return;
+            const hasStreamAddon = stremioAddons.some(
+              (a) => a.enabled && a.supportsSeriesStreams,
+            );
+            this.updateSnapshot(
+              (prev) =>
+                this.liveDirty.stremioAddons
+                  ? prev
+                  : {
+                      ...prev,
+                      mode: 'tauri',
+                      stremioAddons,
+                      stremioContext: prev.stremioContext
+                        ? { ...prev.stremioContext, addonStreamsAvailable: hasStreamAddon }
+                        : null,
+                    },
+              false,
+              { fromInitHydration: true },
+            );
+          },
+        ),
+        this.invokeTauri<StremioSeriesContext | null>('get_stremio_series_context').then(
+          (stremioContext) => {
+            hydratedContext = stremioContext;
+            reconcileStremioInit();
+          },
+        ),
+        this.invokeTauri<StremioPlayerFallback | null>('get_stremio_player_fallback').then(
+          (stremioPlayerFallback) => {
+            hydratedFallback = stremioPlayerFallback;
+            reconcileStremioInit();
+          },
+        ),
+        this.invokeTauri<AvailableSubtitleDto[]>('get_available_subtitles').then(
+          (availableSubtitles) => {
+            if (!canApplyInit() || !Array.isArray(availableSubtitles)) return;
+            this.updateSnapshot(
+              (prev) =>
+                this.liveDirty.subtitles
+                  ? prev
+                  : { ...prev, mode: 'tauri', availableSubtitles },
+              false,
+              { fromInitHydration: true },
+            );
+          },
+        ),
+        this.invokeTauri<AvailableAudioTrackDto[]>('get_available_audio_tracks').then(
+          (availableAudioTracks) => {
+            if (!canApplyInit() || !Array.isArray(availableAudioTracks)) return;
+            this.updateSnapshot(
+              (prev) =>
+                this.liveDirty.audioTracks
+                  ? prev
+                  : { ...prev, mode: 'tauri', availableAudioTracks },
+              false,
+              { fromInitHydration: true },
+            );
+          },
+        ),
         this.invokeTauri<StremioDesktopIntegrationStatus>(
           'get_stremio_desktop_integration',
+        ).then((stremioDesktopIntegration) => {
+          if (!canApplyInit() || !stremioDesktopIntegration) return;
+          this.updateSnapshot(
+            (prev) =>
+              this.liveDirty.stremioDesktop
+                ? prev
+                : { ...prev, mode: 'tauri', stremioDesktopIntegration },
+            false,
+            { fromInitHydration: true },
+          );
+        }),
+        this.invokeTauri<ResumeEntryDto[]>('get_recent_resumes', { limit: 1 }).then(
+          (recentResumes) => {
+            if (!canApplyInit() || !Array.isArray(recentResumes)) return;
+            this.updateSnapshot(
+              (prev) =>
+                this.liveDirty.recentResumes
+                  ? prev
+                  : { ...prev, mode: 'tauri', recentResumes },
+              false,
+              { fromInitHydration: true },
+            );
+          },
         ),
       ]);
 
@@ -1420,73 +1889,6 @@ export class FloatPlayDesktopBridge {
       }
 
       this.unlistenTauri.push(...unlisteners);
-
-      if (
-        initial ||
-        userPrefs ||
-        bookmarks ||
-        savedKeybinds ||
-        platformCaps ||
-        stremioAuth ||
-        stremioAddons ||
-        stremioContext !== null ||
-        stremioPlayerFallback !== null ||
-        Array.isArray(availableSubtitles) ||
-        stremioDesktopIntegration
-      ) {
-        this.updateSnapshot(
-          (prev) => {
-            const nextState = initial ? { ...initial } : { ...prev.state };
-            const nextHold =
-              userPrefs?.holdBoostMultiplier !== undefined
-                ? clamp(roundTo(userPrefs.holdBoostMultiplier, 2), 1.1, 8.0)
-                : prev.holdBoostMultiplier;
-            if (userPrefs?.holdBoostMultiplier !== undefined && nextState.holdBoostActive) {
-              nextState.effectiveSpeed = computeEffectiveSpeed(nextState, nextHold);
-            }
-            const nextSkipPrefs: SkipPreferences = userPrefs?.skipPrefs
-              ? {
-                  ...prev.skipPrefs,
-                  ...userPrefs.skipPrefs,
-                  autoSkipEnabled: Boolean(userPrefs.skipPrefs.autoSkipEnabled),
-                }
-              : prev.skipPrefs;
-            const resolvedAuth = stremioAuth ?? prev.stremioAuth;
-            const connected = resolvedAuth.connected;
-            return {
-              ...prev,
-              mode: 'tauri',
-              state: nextState,
-              alwaysOnTop: userPrefs?.alwaysOnTop ?? prev.alwaysOnTop,
-              holdBoostMultiplier: nextHold,
-              skipPrefs: nextSkipPrefs,
-              bufferPreset: userPrefs?.bufferPreset ?? prev.bufferPreset,
-              preferredSubLang:
-                userPrefs?.preferredSubLang ?? prev.preferredSubLang,
-              systemSubLang: userPrefs?.systemSubLang ?? prev.systemSubLang,
-              availableSubtitles: Array.isArray(availableSubtitles)
-                ? availableSubtitles
-                : prev.availableSubtitles,
-              stremioDesktopIntegration:
-                stremioDesktopIntegration ?? prev.stremioDesktopIntegration,
-              bookmarks: bookmarks ?? prev.bookmarks,
-              keybinds: savedKeybinds ? mergeKeybinds(savedKeybinds) : prev.keybinds,
-              platformCapabilities: platformCaps ?? prev.platformCapabilities,
-              stremioAuth: resolvedAuth,
-              stremioAddons: stremioAddons ?? prev.stremioAddons,
-              stremioContext: connected
-                ? (stremioContext !== null ? stremioContext : prev.stremioContext)
-                : null,
-              stremioPlayerFallback: connected
-                ? (stremioPlayerFallback !== null
-                    ? stremioPlayerFallback
-                    : prev.stremioPlayerFallback)
-                : null,
-            };
-          },
-          false,
-        );
-      }
     } catch {
       // If Tauri APIs fail, keep existing snapshot gracefully.
     }
@@ -1694,6 +2096,7 @@ export class FloatPlayDesktopBridge {
           const sourceAllowed =
             (seg.source === 'sponsorblock' && this.snapshot.skipPrefs.sponsorBlockEnabled) ||
             (seg.source === 'aniskip' && this.snapshot.skipPrefs.aniSkipEnabled) ||
+            (seg.source === 'introdb' && this.snapshot.skipPrefs.introDbEnabled) ||
             (seg.source === 'chapter' && this.snapshot.skipPrefs.chapterAutoSkipEnabled);
           const categoryAllowed =
             seg.autoSkip === true ||
@@ -1761,6 +2164,7 @@ export class FloatPlayDesktopBridge {
             loadedTrackId: null,
           }))
         : [],
+      availableAudioTracks: [],
       state: {
         ...prev.state,
         idle: false,
@@ -1781,6 +2185,8 @@ export class FloatPlayDesktopBridge {
               : 1200,
         paused: false,
         eofReached: false,
+        skipSegments: tauriActive ? [] : prev.state.skipSegments,
+        chapters: tauriActive ? [] : prev.state.chapters,
         error: null,
       },
     }));
@@ -1810,6 +2216,7 @@ export class FloatPlayDesktopBridge {
       undoSkipToast: null,
       stremioPlayerFallback: null,
       availableSubtitles: [],
+      availableAudioTracks: [],
       state: {
         ...prev.state,
         idle: true,
@@ -2044,6 +2451,147 @@ export class FloatPlayDesktopBridge {
     }
   }
 
+  async refreshRecentResumes(limit = 1): Promise<ResumeEntryDto[]> {
+    if (this.isTauriActive()) {
+      const entries = await this.invokeTauri<ResumeEntryDto[]>(
+        'get_recent_resumes',
+        { limit },
+      );
+      if (Array.isArray(entries)) {
+        this.updateSnapshot((prev) => ({ ...prev, recentResumes: entries }));
+        return entries;
+      }
+    }
+    return this.snapshot.recentResumes;
+  }
+
+  async resumeMedia(
+    mediaKey: string,
+    restart = false,
+  ): Promise<PlaybackState | null> {
+    if (!this.isTauriActive()) {
+      const entry = this.snapshot.recentResumes.find(
+        (item) => item.mediaKey === mediaKey,
+      );
+      if (!entry) {
+        return null;
+      }
+      await this.openMedia(
+        {
+          url: entry.url,
+          title: entry.title,
+          imdbId: entry.imdbId,
+          season: entry.season,
+          episode: entry.episode,
+          startTimeSec: restart ? 0 : entry.timePosSec,
+          sourceOrigin: entry.sourceOrigin,
+          playbackBackend: entry.playbackBackend,
+        },
+        Boolean(entry.resolveWithYtdlp),
+      );
+      return this.snapshot.state;
+    }
+
+    this.skippedSegmentIds.clear();
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      undoSkipToast: null,
+      availableSubtitles: [],
+      availableAudioTracks: [],
+      state: {
+        ...prev.state,
+        idle: false,
+        loading: true,
+        buffering: true,
+        bufferingPercent: undefined,
+        bufferingReason: undefined,
+        skipSegments: [],
+        chapters: [],
+        error: null,
+      },
+    }));
+
+    try {
+      const next = await this.invokeTauriStrict<PlaybackState>('resume_media', {
+        mediaKey,
+        restart,
+      });
+      if (next) {
+        this.updateSnapshot((prev) => ({ ...prev, state: next }));
+        return next;
+      }
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        state: {
+          ...prev.state,
+          loading: false,
+          buffering: false,
+          idle: true,
+        },
+      }));
+      return null;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        state: {
+          ...prev.state,
+          loading: false,
+          buffering: false,
+          idle: true,
+          error: message,
+        },
+      }));
+      return null;
+    }
+  }
+
+  async removeResume(mediaKey: string): Promise<void> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauri<ResumeEntryDto[]>('remove_resume', {
+        mediaKey,
+      });
+      if (Array.isArray(next)) {
+        this.updateSnapshot((prev) => ({ ...prev, recentResumes: next }));
+        return;
+      }
+    }
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      recentResumes: prev.recentResumes.filter((item) => item.mediaKey !== mediaKey),
+    }));
+  }
+
+  async clearResumes(): Promise<void> {
+    if (this.isTauriActive()) {
+      await this.invokeTauri('clear_resumes');
+    }
+    this.updateSnapshot((prev) => ({ ...prev, recentResumes: [] }));
+  }
+
+  async setAutoRestoreLastMedia(enabled: boolean): Promise<void> {
+    this.updateSnapshot((prev) => ({ ...prev, autoRestoreLastMedia: enabled }));
+    if (this.isTauriActive()) {
+      const prefs = await this.invokeTauri<UserPreferencesDto>(
+        'set_auto_restore_last_media',
+        { enabled },
+      );
+      if (prefs) {
+        this.updateSnapshot((prev) => ({
+          ...prev,
+          alwaysOnTop: prefs.alwaysOnTop ?? prev.alwaysOnTop,
+          holdBoostMultiplier:
+            prefs.holdBoostMultiplier ?? prev.holdBoostMultiplier,
+          skipPrefs: mergeSkipPreferences(prev.skipPrefs, prefs.skipPrefs),
+          bufferPreset: prefs.bufferPreset ?? prev.bufferPreset,
+          preferredSubLang: prefs.preferredSubLang ?? prev.preferredSubLang,
+          systemSubLang: prefs.systemSubLang ?? prev.systemSubLang,
+          autoRestoreLastMedia: prefs.autoRestoreLastMedia ?? enabled,
+        }));
+      }
+    }
+  }
+
   setSilenceSimulatedActive(active: boolean): void {
     this.updateSnapshot((prev) => {
       const nextState = {
@@ -2140,14 +2688,14 @@ export class FloatPlayDesktopBridge {
       inspectorOpen: targetOpen,
       inspectorTab: targetTab,
     }));
-    if (targetOpen && targetTab === 'sync') {
+    if (targetOpen && targetTab === 'overlay') {
       void this.ensureGameProcessesLoaded();
     }
   }
 
   setInspectorTab(tab: InspectorTabId): void {
     this.updateSnapshot((prev) => ({ ...prev, inspectorTab: tab }));
-    if (tab === 'sync') {
+    if (tab === 'overlay') {
       void this.ensureGameProcessesLoaded();
     }
   }
@@ -2160,6 +2708,14 @@ export class FloatPlayDesktopBridge {
     }
     this.updateSnapshot((prev) => ({
       ...prev,
+      ...(trackType === 'audio' && prev.availableAudioTracks.length > 0
+        ? {
+            availableAudioTracks: prev.availableAudioTracks.map((item) => ({
+              ...item,
+              selected: trackId !== null && item.loadedTrackId === trackId,
+            })),
+          }
+        : {}),
       state: {
         ...prev.state,
         tracks: prev.state.tracks.map((tr) =>
@@ -2331,10 +2887,11 @@ export class FloatPlayDesktopBridge {
     const fromSec = this.snapshot.state.timePosSec;
     const toSec = segment.endSec;
     this.skippedSegmentIds.add(segment.id);
-    if (isTauriRuntime()) {
+    if (this.isTauriActive()) {
       await this.invokeTauri('skip_segment', { segmentId: segment.id });
+    } else {
+      await this.seek(toSec, false);
     }
-    await this.seek(toSec, false);
     this.updateSnapshot((prev) => ({
       ...prev,
       undoSkipToast: {
@@ -2349,10 +2906,11 @@ export class FloatPlayDesktopBridge {
   async undoLastSkip(): Promise<void> {
     const toast = this.snapshot.undoSkipToast;
     if (!toast) return;
-    if (isTauriRuntime()) {
+    if (this.isTauriActive()) {
       await this.invokeTauri('undo_last_skip');
+    } else {
+      await this.seek(toast.fromSec, false);
     }
-    await this.seek(toast.fromSec, false);
     this.updateSnapshot((prev) => ({ ...prev, undoSkipToast: null }));
   }
 
@@ -2431,10 +2989,12 @@ export class FloatPlayDesktopBridge {
           alwaysOnTop: prefs.alwaysOnTop ?? prev.alwaysOnTop,
           holdBoostMultiplier:
             prefs.holdBoostMultiplier ?? prev.holdBoostMultiplier,
-          skipPrefs: prefs.skipPrefs ?? prev.skipPrefs,
+          skipPrefs: mergeSkipPreferences(prev.skipPrefs, prefs.skipPrefs),
           bufferPreset: prefs.bufferPreset ?? prev.bufferPreset,
           preferredSubLang: prefs.preferredSubLang ?? normalized,
           systemSubLang: prefs.systemSubLang ?? prev.systemSubLang,
+          autoRestoreLastMedia:
+            prefs.autoRestoreLastMedia ?? prev.autoRestoreLastMedia,
         }));
         return prefs;
       }
@@ -2465,6 +3025,7 @@ export class FloatPlayDesktopBridge {
       bufferPreset: this.snapshot.bufferPreset,
       preferredSubLang: this.snapshot.preferredSubLang,
       systemSubLang: this.snapshot.systemSubLang,
+      autoRestoreLastMedia: this.snapshot.autoRestoreLastMedia,
     };
   }
 
@@ -2534,6 +3095,85 @@ export class FloatPlayDesktopBridge {
         ...prev,
         availableSubtitles: prev.availableSubtitles.map((item) =>
           item.id === subId ? { ...item, loadedTrackId: targetTrackId } : item,
+        ),
+        state: {
+          ...prev.state,
+          tracks: nextTracks,
+        },
+      };
+    });
+    return this.snapshot.state;
+  }
+
+  async getAvailableAudioTracks(): Promise<AvailableAudioTrackDto[]> {
+    if (this.isTauriActive()) {
+      const list = await this.invokeTauri<AvailableAudioTrackDto[]>(
+        'get_available_audio_tracks',
+      );
+      if (Array.isArray(list)) {
+        this.updateSnapshot((prev) => ({
+          ...prev,
+          availableAudioTracks: list,
+        }));
+        return list;
+      }
+    }
+    return this.snapshot.availableAudioTracks;
+  }
+
+  async loadAvailableAudioTrack(audioId: string): Promise<PlaybackState> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<PlaybackState>(
+        'load_available_audio_track',
+        { audioId },
+      );
+      if (next) {
+        this.updateSnapshot((prev) => ({
+          ...prev,
+          state: next,
+        }));
+        return next;
+      }
+      return this.snapshot.state;
+    }
+
+    const audio = this.snapshot.availableAudioTracks.find((item) => item.id === audioId);
+    if (!audio) {
+      return this.snapshot.state;
+    }
+
+    this.updateSnapshot((prev) => {
+      const existingTrack =
+        audio.loadedTrackId != null
+          ? prev.state.tracks.find(
+              (tr) => tr.type === 'audio' && tr.id === audio.loadedTrackId,
+            )
+          : undefined;
+      const targetTrackId =
+        existingTrack?.id ??
+        prev.state.tracks.reduce((max, t) => Math.max(max, t.id), 0) + 1;
+      const nextTracks = prev.state.tracks.map((tr) =>
+        tr.type === 'audio'
+          ? { ...tr, selected: tr.id === targetTrackId }
+          : tr,
+      );
+      if (!existingTrack) {
+        nextTracks.push({
+          id: targetTrackId,
+          type: 'audio',
+          title: audio.label,
+          lang: audio.lang,
+          codec: audio.codec,
+          external: true,
+          selected: true,
+        });
+      }
+      return {
+        ...prev,
+        availableAudioTracks: prev.availableAudioTracks.map((item) =>
+          item.id === audioId
+            ? { ...item, loadedTrackId: targetTrackId, selected: true }
+            : { ...item, selected: false },
         ),
         state: {
           ...prev.state,

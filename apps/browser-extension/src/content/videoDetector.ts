@@ -14,6 +14,7 @@ import {
   isLiveVideoElement,
   restoreNativePictureInPicture,
 } from '../lib/videoUtils.ts';
+import { urlsMatchForSync } from '../lib/youtubeSync.ts';
 
 declare global {
   interface Window {
@@ -636,9 +637,38 @@ function initVideoDetector(): void {
       switch (message.type) {
         case 'floatplay:syncTime': {
           const target = findPrimaryVideo();
-          if (target && Number.isFinite(message.timePosSec) && message.timePosSec >= 0) {
+          const activeSrc = target ? extractDirectVideoSrc(target) : undefined;
+          if (!urlsMatchForSync(message.url, window.location.href, activeSrc)) {
+            sendResponse({ ok: true, synced: false });
+            return false;
+          }
+          const moviePlayer =
+            document.getElementById?.('movie_player') ?? document.getElementById?.('shorts-player');
+          if (
+            moviePlayer &&
+            (moviePlayer.classList?.contains('ad-showing') ||
+              moviePlayer.classList?.contains('ad-interrupting'))
+          ) {
+            sendResponse({ ok: true, synced: false });
+            return false;
+          }
+          if (
+            target &&
+            Number.isFinite(message.timePosSec) &&
+            message.timePosSec >= 0 &&
+            target.readyState !== 0 &&
+            !(!target.paused && !target.ended)
+          ) {
             try {
-              target.currentTime = message.timePosSec;
+              const duration = target.duration;
+              const clamped =
+                Number.isFinite(duration) && duration > 1
+                  ? Math.min(message.timePosSec, Math.max(0, duration - 0.5))
+                  : Math.max(0, message.timePosSec);
+              target.currentTime = clamped;
+              if (!target.paused && typeof target.pause === 'function') {
+                target.pause();
+              }
               sendResponse({ ok: true, synced: true });
             } catch {
               sendResponse({ ok: false, synced: false });
@@ -732,15 +762,35 @@ function initVideoDetector(): void {
         }
 
         case 'floatplay:launchUri': {
+          // Only the top frame should handle deep-link launches so sandboxed subframes cannot
+          // intercept `sendMessage` and silently drop `floatplay://`.
+          if (window.top !== undefined && window !== window.top) {
+            return false;
+          }
           if (typeof message.uri === 'string' && message.uri.startsWith('floatplay://')) {
+            let cspBlocked = false;
+            const onCspViolation = (ev: Event) => {
+              const blockedUri = (ev as { blockedURI?: unknown }).blockedURI;
+              if (typeof blockedUri === 'string' && blockedUri.startsWith('floatplay:')) {
+                cspBlocked = true;
+              }
+            };
+            document.addEventListener?.('securitypolicyviolation', onCspViolation, true);
             const iframe = document.createElement('iframe');
             iframe.style.display = 'none';
             iframe.setAttribute('aria-hidden', 'true');
             iframe.src = message.uri;
             (document.body ?? document.documentElement).appendChild(iframe);
-            setTimeout(() => iframe.remove(), 1000);
+            // Keep iframe mounted for 15s (matching wakeTimeoutMs) so browser protocol
+            // confirmation dialogs are not torn down before the user clicks Open.
+            setTimeout(() => {
+              document.removeEventListener?.('securitypolicyviolation', onCspViolation, true);
+              iframe.remove();
+            }, 15_000);
+            sendResponse({ ok: !cspBlocked });
+            return false;
           }
-          sendResponse({ ok: true });
+          sendResponse({ ok: false });
           return false;
         }
 

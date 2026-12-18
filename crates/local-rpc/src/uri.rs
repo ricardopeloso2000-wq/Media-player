@@ -27,6 +27,7 @@ pub const FLOATPLAY_URI_PREFIX: &str = "floatplay://";
 pub const FLOATPLAY_URI_WAKE: &str = "floatplay://wake";
 
 const PLAYLIST_EXTENSIONS: &[&str] = &["m3u", "m3u8"];
+const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "vtt", "ass", "ssa", "sub", "idx", "smi"];
 
 const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "webm", "avi", "mov", "wmv", "flv", "m4v", "ts", "mts", "m2ts", "mpg", "mpeg",
@@ -405,12 +406,70 @@ fn extract_extension_cross_platform(raw: &str) -> Option<String> {
     }
 }
 
+fn strip_matching_quotes(raw: &str) -> &str {
+    let mut current = raw.trim();
+    while current.len() >= 2 && current.starts_with('"') && current.ends_with('"') {
+        current = current[1..current.len() - 1].trim();
+    }
+    current
+}
+
+fn has_subtitle_extension(raw: &str) -> bool {
+    extract_extension_cross_platform(raw)
+        .is_some_and(|ext| SUBTITLE_EXTENSIONS.contains(&ext.as_str()))
+}
+
+fn is_cli_flag_or_uri_boundary(raw: &str) -> bool {
+    let cleaned = strip_matching_quotes(raw);
+    if cleaned.is_empty() || cleaned.starts_with('-') {
+        return true;
+    }
+    if cleaned
+        .get(..FLOATPLAY_URI_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(FLOATPLAY_URI_PREFIX))
+    {
+        return true;
+    }
+    if let Ok(url) = Url::parse(cleaned) {
+        let scheme = url.scheme().to_ascii_lowercase();
+        if scheme == "file" || scheme.len() > 1 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reconstructs an unquoted subtitle path that `cmd.exe` split across spaces
+/// (e.g., `server.js` passing `--sub-file=C:\Users\First Last\...\subtitles.srt`).
+fn try_rejoin_split_subtitle_path(initial_val: &str, remaining: &[String]) -> (String, usize) {
+    if initial_val.is_empty()
+        || initial_val.contains("://")
+        || has_subtitle_extension(initial_val)
+        || Path::new(initial_val).is_file()
+    {
+        return (initial_val.to_string(), 0);
+    }
+    let mut joined = initial_val.to_string();
+    for (offset, next_raw) in remaining.iter().enumerate() {
+        let part = strip_matching_quotes(next_raw);
+        if is_cli_flag_or_uri_boundary(part) {
+            break;
+        }
+        joined.push(' ');
+        joined.push_str(part);
+        if has_subtitle_extension(&joined) || Path::new(&joined).is_file() {
+            return (joined, offset + 1);
+        }
+    }
+    (initial_val.to_string(), 0)
+}
+
 /// Classifies a single CLI / OS file-association argument.
 pub fn classify_cli_arg(
     raw_arg: &str,
     allow_file_url_in_deep_link: bool,
 ) -> Result<CliTarget, LocalRpcError> {
-    let trimmed = raw_arg.trim();
+    let trimmed = strip_matching_quotes(raw_arg);
     if trimmed.is_empty() {
         return Ok(CliTarget::Ignored(raw_arg.to_string()));
     }
@@ -557,7 +616,7 @@ where
 
     let mut idx = 0usize;
     while idx < collected.len() {
-        let trimmed = collected[idx].trim();
+        let trimmed = strip_matching_quotes(&collected[idx]);
         if trimmed.is_empty() {
             idx += 1;
             continue;
@@ -571,7 +630,8 @@ where
 
         if let Some((flag, value)) = trimmed.split_once('=') {
             let flag_lower = flag.trim().to_ascii_lowercase();
-            let val = value.trim();
+            let val = strip_matching_quotes(value);
+            let mut extra_consumed = 0usize;
             match flag_lower.as_str() {
                 "--start-time" | "--start" => {
                     if let Some(sec) = parse_cli_start_time_sec(val) {
@@ -579,8 +639,11 @@ where
                     }
                 }
                 "--sub-file" | "--sub" => {
-                    if !val.is_empty() && !opts.subtitle_urls.iter().any(|s| s == val) {
-                        opts.subtitle_urls.push(val.to_string());
+                    let (resolved, consumed) =
+                        try_rejoin_split_subtitle_path(val, &collected[idx + 1..]);
+                    extra_consumed = consumed;
+                    if !resolved.is_empty() && !opts.subtitle_urls.iter().any(|s| s == &resolved) {
+                        opts.subtitle_urls.push(resolved);
                     }
                 }
                 "--title" | "--meta-title" if !val.is_empty() => {
@@ -588,7 +651,7 @@ where
                 }
                 _ => {}
             }
-            idx += 1;
+            idx += 1 + extra_consumed;
             continue;
         }
 
@@ -598,7 +661,7 @@ where
             "--start-time" | "--start" | "--sub-file" | "--sub" | "--title" | "--meta-title"
         ) {
             if let Some(next_raw) = collected.get(idx + 1) {
-                let next_val = next_raw.trim();
+                let next_val = strip_matching_quotes(next_raw);
                 if !next_val.is_empty() && !next_val.starts_with('-') {
                     match flag_lower.as_str() {
                         "--start-time" | "--start" => {
@@ -609,10 +672,14 @@ where
                             }
                         }
                         "--sub-file" | "--sub" => {
-                            if !opts.subtitle_urls.iter().any(|s| s == next_val) {
-                                opts.subtitle_urls.push(next_val.to_string());
+                            let (resolved, consumed) =
+                                try_rejoin_split_subtitle_path(next_val, &collected[idx + 2..]);
+                            if !resolved.is_empty()
+                                && !opts.subtitle_urls.iter().any(|s| s == &resolved)
+                            {
+                                opts.subtitle_urls.push(resolved);
                             }
-                            idx += 2;
+                            idx += 2 + consumed;
                             continue;
                         }
                         "--title" | "--meta-title" => {
@@ -879,5 +946,39 @@ mod tests {
 
         let empty = parse_external_player_cli_options(["floatplay.exe", "D:\\video.mkv"], true);
         assert_eq!(empty, ExternalPlayerCliOptions::default());
+
+        let quoted_and_split = parse_external_player_cli_options(
+            [
+                "floatplay.exe",
+                "\"--stremio-desktop\"",
+                "--start-time=\"45\"",
+                "--sub-file=C:\\Users\\First",
+                "Last\\AppData\\Local\\Temp\\stremio-floatplay-subtitles.srt",
+                "--title=\"Frieren E01\"",
+                "http://127.0.0.1:11470/abcdef0123456789/0",
+            ],
+            true,
+        );
+        assert!(quoted_and_split.from_stremio_desktop);
+        assert_eq!(quoted_and_split.start_time_sec, Some(45.0));
+        assert_eq!(
+            quoted_and_split.subtitle_urls,
+            vec![
+                r"C:\Users\First Last\AppData\Local\Temp\stremio-floatplay-subtitles.srt"
+                    .to_string()
+            ]
+        );
+        assert_eq!(quoted_and_split.title.as_deref(), Some("Frieren E01"));
+
+        let quoted_sub_val =
+            parse_external_player_cli_options(["--sub-file=\"C:\\Subs\\My Show\\sub.vtt\""], false);
+        assert_eq!(
+            quoted_sub_val.subtitle_urls,
+            vec![r"C:\Subs\My Show\sub.vtt".to_string()]
+        );
+        assert!(matches!(
+            classify_cli_arg("\"http://127.0.0.1:11470/hash/0\"", false),
+            Ok(CliTarget::StreamUrl { ref url, .. }) if url == "http://127.0.0.1:11470/hash/0"
+        ));
     }
 }

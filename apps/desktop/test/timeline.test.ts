@@ -2,16 +2,20 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Bookmark, ChapterInfo, SkipSegment } from '@floatplay/protocol';
 import {
+  NEXT_EPISODE_COUNTDOWN_SEC,
   clampTime,
   computeAbLoopBand,
   computeBookmarkMarkers,
   computeChapterDividers,
+  computeEndOfEpisodeLeadSec,
   computeSegmentRects,
   describeTimelineHover,
+  evaluateOverlayPrompts,
   findActiveSkipSegment,
   findChapterAtTime,
   formatSegmentDuration,
   formatSegmentSource,
+  formatSkipButtonLabel,
   formatTimestamp,
   getSkipCategoryVisual,
   percentToTime,
@@ -140,6 +144,7 @@ describe('TimelineScrubber math helpers', () => {
 
     assert.equal(formatSegmentSource('sponsorblock'), 'SponsorBlock');
     assert.equal(formatSegmentSource('aniskip'), 'AniSkip');
+    assert.equal(formatSegmentSource('introdb'), 'IntroDB');
     assert.equal(formatSegmentSource('chapter'), 'Chapter');
     assert.equal(formatSegmentSource('manual'), 'Manual');
 
@@ -149,5 +154,149 @@ describe('TimelineScrubber math helpers', () => {
       assert.ok(visual.pillClass.length > 0);
       assert.ok(visual.barClass.length > 0);
     }
+  });
+
+  it('evaluates floating Skip Intro and Next Episode overlay prompts cleanly', () => {
+    assert.equal(NEXT_EPISODE_COUNTDOWN_SEC, 10);
+    assert.equal(computeEndOfEpisodeLeadSec(20), 0);
+    assert.equal(computeEndOfEpisodeLeadSec(180), 15);
+    assert.equal(computeEndOfEpisodeLeadSec(2700), 45);
+
+    const introSeg: SkipSegment = {
+      id: 'idb:intro',
+      startSec: 45,
+      endSec: 105,
+      category: 'intro',
+      source: 'introdb',
+      label: 'Intro',
+    };
+    const opSeg: SkipSegment = {
+      id: 'ani:op',
+      startSec: 90,
+      endSec: 180,
+      category: 'op',
+      source: 'aniskip',
+    };
+    const recapSeg: SkipSegment = {
+      id: 'idb:recap',
+      startSec: 0,
+      endSec: 30,
+      category: 'recap',
+      source: 'introdb',
+    };
+    const outroSeg: SkipSegment = {
+      id: 'idb:outro',
+      startSec: 1200,
+      endSec: 1290,
+      category: 'outro',
+      source: 'introdb',
+    };
+
+    assert.equal(formatSkipButtonLabel(introSeg), 'Skip Intro');
+    assert.equal(formatSkipButtonLabel(opSeg), 'Skip Opening');
+    assert.equal(formatSkipButtonLabel(recapSeg), 'Skip Recap');
+    assert.equal(formatSkipButtonLabel(outroSeg), 'Skip Credits');
+
+    // Suppressed during idle, loading, or player fallback.
+    const idleDecision = evaluateOverlayPrompts({
+      timePosSec: 60,
+      durationSec: 1300,
+      segments: [introSeg, outroSeg],
+      nextEpisodeAvailable: true,
+      nextEpisodePromptEnabled: true,
+      isIdle: true,
+    });
+    assert.equal(idleDecision.manualSkipSegment, null);
+    assert.equal(idleDecision.showNextEpisodeCard, false);
+
+    // Intro shows Skip Intro pill; hidden if dismissed or active undo toast shown.
+    const introDecision = evaluateOverlayPrompts({
+      timePosSec: 60,
+      durationSec: 1300,
+      segments: [introSeg, outroSeg],
+      nextEpisodeAvailable: true,
+      nextEpisodePromptEnabled: true,
+    });
+    assert.equal(introDecision.manualSkipSegment?.id, 'idb:intro');
+    assert.equal(introDecision.manualSkipLabel, 'Skip Intro');
+    assert.equal(introDecision.showNextEpisodeCard, false);
+
+    const undoSuppressed = evaluateOverlayPrompts({
+      timePosSec: 60,
+      durationSec: 1300,
+      segments: [introSeg],
+      activeUndoToast: true,
+      nextEpisodeAvailable: true,
+      nextEpisodePromptEnabled: true,
+    });
+    assert.equal(undoSuppressed.manualSkipSegment, null);
+
+    // Outro with short (<25s) post-credits prioritizes Next Episode and hides Skip Credits.
+    const shortPostOutro = evaluateOverlayPrompts({
+      timePosSec: 1215,
+      durationSec: 1300,
+      segments: [introSeg, outroSeg],
+      nextEpisodeAvailable: true,
+      nextEpisodePromptEnabled: true,
+    });
+    assert.equal(shortPostOutro.showNextEpisodeCard, true);
+    assert.equal(shortPostOutro.nextEpisodeReason, 'outro');
+    assert.equal(shortPostOutro.manualSkipSegment, null);
+
+    // Outro with long (>=25s) post-credits keeps both Skip Credits and Next Episode visible.
+    const longPostOutro = evaluateOverlayPrompts({
+      timePosSec: 1215,
+      durationSec: 1340,
+      segments: [outroSeg],
+      nextEpisodeAvailable: true,
+      nextEpisodePromptEnabled: true,
+    });
+    assert.equal(longPostOutro.showNextEpisodeCard, true);
+    assert.equal(longPostOutro.nextEpisodeReason, 'outro');
+    assert.equal(longPostOutro.manualSkipLabel, 'Skip Credits');
+
+    // Dismissing Next Episode (Watch Credits) suppresses card while restoring Skip Credits.
+    const watchCredits = evaluateOverlayPrompts({
+      timePosSec: 1215,
+      durationSec: 1300,
+      segments: [outroSeg],
+      nextEpisodeAvailable: true,
+      nextEpisodePromptEnabled: true,
+      dismissedNextEpisode: true,
+    });
+    assert.equal(watchCredits.showNextEpisodeCard, false);
+    assert.equal(watchCredits.manualSkipLabel, 'Skip Credits');
+
+    // Without outro segments, end-window & eof trigger Next Episode cleanly.
+    const endWindow = evaluateOverlayPrompts({
+      timePosSec: 1265,
+      durationSec: 1300,
+      segments: [introSeg],
+      nextEpisodeAvailable: true,
+      nextEpisodePromptEnabled: true,
+    });
+    assert.equal(endWindow.showNextEpisodeCard, true);
+    assert.equal(endWindow.nextEpisodeReason, 'end-window');
+
+    const endWindowOvershoot = evaluateOverlayPrompts({
+      timePosSec: 1300.08,
+      durationSec: 1300,
+      segments: [introSeg],
+      nextEpisodeAvailable: true,
+      nextEpisodePromptEnabled: true,
+    });
+    assert.equal(endWindowOvershoot.showNextEpisodeCard, true);
+    assert.equal(endWindowOvershoot.nextEpisodeReason, 'end-window');
+
+    const eofPrompt = evaluateOverlayPrompts({
+      timePosSec: 18,
+      durationSec: 18,
+      segments: [],
+      nextEpisodeAvailable: true,
+      nextEpisodePromptEnabled: true,
+      eofReached: true,
+    });
+    assert.equal(eofPrompt.showNextEpisodeCard, true);
+    assert.equal(eofPrompt.nextEpisodeReason, 'eof');
   });
 });

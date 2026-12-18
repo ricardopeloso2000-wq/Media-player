@@ -1,8 +1,8 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -10,21 +10,21 @@ use local_rpc::{
     classify_cli_args, extract_youtube_id_from_url, is_direct_stream_url,
     is_youtube_chunked_proxy_candidate, parse_external_player_cli_options, path_to_file_url,
     validate_open_media_payload, CliTarget, LocalRpcError, ParsedFloatPlayUri, PlayerControlBridge,
-    RpcEvent, YtDlpMediaInfo,
+    RpcEvent, YtDlpAudioTrack, YtDlpMediaInfo,
 };
 use media_intel::profiles::{HOLD_BOOST_MAX, HOLD_BOOST_MIN};
 use media_intel::{
-    chapters_to_skip_segments, compute_hash_for_url_fast, compute_media_key,
-    compute_player_signature, compute_stream_key, extract_domain_from_url,
-    extract_stream_url_hints, fetch_subtitles_from_addons, load_stremio_addons_cache_async,
-    match_stream_for_player_path, merge_and_sort_segments, normalize_sub_lang_code,
-    parse_release_info, parse_stremio_local_url, parse_stremio_m3u_payloads,
-    parse_stremio_video_id, rank_subtitles, save_stremio_addons_cache_async,
-    stremio_addons_cache_path, write_snapshot_bytes_async, CinemetaSeriesMeta, ResumeEntry,
-    StremioAddonDescriptor, StremioAddonManifest, StremioAddonResource, StremioAddonStream,
-    StremioAddonsDiskCache, StremioLibraryItem, StremioLibraryItemState, StremioPlayerPreference,
-    StremioSession, StremioSubtitleQuery, StremioTorrentFile, SubtitleCandidate,
-    SubtitleSourceKind, STREMIO_OPENSUBTITLES_V3_BASE_URL,
+    canonicalize_resume_url, chapters_to_skip_segments, compute_hash_for_url_fast,
+    compute_media_key, compute_player_signature, compute_stream_key, extract_domain_from_url,
+    extract_stream_url_hints, extract_youtube_video_id, fetch_subtitles_from_addons,
+    load_stremio_addons_cache_async, match_stream_for_player_path, merge_and_sort_segments,
+    normalize_sub_lang_code, parse_release_info, parse_stremio_local_url,
+    parse_stremio_m3u_payloads, parse_stremio_video_id, rank_subtitles,
+    save_stremio_addons_cache_async, stremio_addons_cache_path, write_snapshot_bytes_async,
+    CinemetaSeriesMeta, ResumeEntry, StremioAddonDescriptor, StremioAddonManifest,
+    StremioAddonResource, StremioAddonStream, StremioAddonsDiskCache, StremioLibraryItem,
+    StremioLibraryItemState, StremioPlayerPreference, StremioSession, StremioSubtitleQuery,
+    StremioTorrentFile, SubtitleCandidate, SubtitleSourceKind, STREMIO_OPENSUBTITLES_V3_BASE_URL,
 };
 use mpv_bridge::{
     BufferPreset, ChapterInfo, EngineEvent, FrameStepDirection, LazyMpvEngine, LibMpvConfig,
@@ -41,13 +41,14 @@ use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
 use crate::state::{
-    to_overlay_window_mode, AppState, AvailableSubtitleDto, EpisodeStreamsCacheKey,
-    InspectorChangedPayload, NextStremioEpisodeResultDto, PendingAddonPlayback,
-    RpcAuthPromptPayload, SkipPreferences, SkipUndoToastPayload, StremioAddonSource,
-    StremioAddonStreamDto, StremioAuthStateDto, StremioEpisodeItemDto,
-    StremioEpisodeStreamsPartialDto, StremioEpisodeStreamsResponseDto, StremioPlayerFallbackDto,
-    StremioPlayerFallbackReason, StremioSeriesContextDto, StremioUserAddonDto, TimePosEventPayload,
-    STREMIO_ADDONS_DISK_CACHE_STALE_AGE, SUBTITLE_CACHE_MAX_FILES,
+    is_ephemeral_stream_url, to_overlay_window_mode, ActiveResumeSnapshot, AppState,
+    AvailableAudioTrackDto, AvailableSubtitleDto, EpisodeStreamsCacheKey, InspectorChangedPayload,
+    NextStremioEpisodeResultDto, PendingAddonPlayback, RpcAuthPromptPayload, SkipPreferences,
+    SkipUndoToastPayload, StremioAddonSource, StremioAddonStreamDto, StremioAuthStateDto,
+    StremioEpisodeItemDto, StremioEpisodeStreamsPartialDto, StremioEpisodeStreamsResponseDto,
+    StremioPlayerFallbackDto, StremioPlayerFallbackReason, StremioSeriesContextDto,
+    StremioUserAddonDto, TimePosEventPayload, STREMIO_ADDONS_DISK_CACHE_STALE_AGE,
+    SUBTITLE_CACHE_MAX_FILES,
 };
 
 /// Resolves the GLSL shader directory across installed bundle resources, exe dir, app data, and dev paths.
@@ -114,13 +115,15 @@ pub fn spawn_lazy_media_engine(
 }
 
 /// Emits the composed `PlaybackState` to all Tauri windows (`floatplay://state`)
-/// and WebSocket RPC clients (`RpcEvent::State`).
+/// and WebSocket RPC clients (`RpcEvent::State`, preserving canonical origin URLs for RPC).
 pub async fn emit_state_and_rpc(app: Option<&AppHandle>, state: &Arc<AppState>) {
     let snapshot = state.compose_playback_state().await;
     if let Some(app_handle) = app {
         let _ = app_handle.emit("floatplay://state", &snapshot);
     }
-    state.broadcast_rpc(RpcEvent::State { state: snapshot });
+    state.broadcast_rpc(RpcEvent::State {
+        state: state.rpc_playback_state(snapshot),
+    });
 }
 
 /// Emits the current [`UserPreferencesDto`] to all Tauri windows (`floatplay://prefs-changed`).
@@ -135,6 +138,13 @@ pub fn emit_prefs_changed(app: Option<&AppHandle>, state: &Arc<AppState>) {
 pub fn emit_available_subtitles(app: Option<&AppHandle>, subs: &[AvailableSubtitleDto]) {
     if let Some(app_handle) = app {
         let _ = app_handle.emit("floatplay://subtitles", subs);
+    }
+}
+
+/// Emits multi-language extracted audio tracks (`floatplay://audio-tracks`) to all Tauri windows.
+pub fn emit_available_audio_tracks(app: Option<&AppHandle>, tracks: &[AvailableAudioTrackDto]) {
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit("floatplay://audio-tracks", tracks);
     }
 }
 
@@ -156,30 +166,425 @@ pub async fn emit_bookmarks_changed(app: Option<&AppHandle>, state: &Arc<AppStat
     }
 }
 
+/// Emits the latest Continue Watching resume entries to all Tauri windows (`floatplay://resumes-changed`).
+pub fn emit_resumes_changed(app: Option<&AppHandle>, resumes: &[ResumeEntry]) {
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit("floatplay://resumes-changed", resumes);
+    }
+}
+
+fn build_resume_entry(
+    snap: &ActiveResumeSnapshot,
+    mark_completed: Option<bool>,
+) -> Option<(ResumeEntry, bool)> {
+    let raw_origin = snap.origin_url.trim();
+    if snap.is_live || raw_origin.is_empty() || is_ephemeral_stream_url(raw_origin) {
+        return None;
+    }
+    let url = canonicalize_resume_url(raw_origin);
+    if url.trim().is_empty() || is_ephemeral_stream_url(&url) {
+        return None;
+    }
+    let media_key = compute_media_key(snap.imdb_id.as_deref(), snap.season, snap.episode, &url);
+    let time_pos_sec = if snap.time_pos_sec.is_finite() && snap.time_pos_sec >= 0.0 {
+        snap.time_pos_sec
+    } else {
+        0.0
+    };
+    let duration_sec = if snap.duration_sec.is_finite() && snap.duration_sec >= 0.0 {
+        snap.duration_sec
+    } else {
+        0.0
+    };
+    let near_end = duration_sec > 0.0 && (time_pos_sec / duration_sec) >= 0.95;
+    let completed = mark_completed.unwrap_or(snap.completed || near_end);
+
+    Some((
+        ResumeEntry {
+            media_key,
+            url,
+            title: snap.title.clone(),
+            imdb_id: snap.imdb_id.clone(),
+            season: snap.season,
+            episode: snap.episode,
+            time_pos_sec,
+            duration_sec,
+            updated_at: String::new(),
+            playback_backend: Some(snap.playback_backend.to_string()),
+            source_origin: snap.source_origin.clone(),
+            resolve_with_ytdlp: snap.resolve_with_ytdlp,
+            completed,
+        },
+        completed,
+    ))
+}
+
+/// Synchronously flushes `state.active_resume` to `floatplay_store.json`, deduplicating any old
+/// key (`last_saved_key`) if enrichment upgraded the canonical `media_key`.
+pub fn flush_active_resume_sync(
+    state: &AppState,
+    mark_completed: Option<bool>,
+) -> Option<Vec<ResumeEntry>> {
+    let snap = state.active_resume.lock().ok().and_then(|g| g.clone())?;
+    let (entry, completed) = build_resume_entry(&snap, mark_completed)?;
+    let new_key = entry.media_key.clone();
+
+    let recent = {
+        let mut store = state.lock_profile_store_sync();
+        if let Some(ref old_key) = snap.last_saved_key {
+            if old_key != &new_key {
+                store.remove_resume(old_key);
+            }
+        }
+        store.upsert_resume(entry);
+        if let Err(err) = store.save() {
+            warn!(error = %err, "failed to save active resume synchronously");
+            return None;
+        }
+        store
+            .recent_resumes(1)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    if let Ok(mut guard) = state.active_resume.lock() {
+        if let Some(ref mut current) = *guard {
+            if current.load_seq == snap.load_seq {
+                current.last_saved_key = Some(new_key);
+                current.completed = completed;
+            }
+        }
+    }
+    Some(recent)
+}
+
+/// Asynchronously snapshots and atomically persists `state.active_resume` without holding
+/// the `profile_store` mutex across disk I/O, optionally emitting `floatplay://resumes-changed`.
+pub async fn flush_active_resume_async(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    mark_completed: Option<bool>,
+    emit_event: bool,
+) -> Option<Vec<ResumeEntry>> {
+    let snap = state.active_resume.lock().ok().and_then(|g| g.clone())?;
+    let (entry, completed) = build_resume_entry(&snap, mark_completed)?;
+    let new_key = entry.media_key.clone();
+    let key_changed = snap.last_saved_key.as_deref() != Some(new_key.as_str());
+
+    let (prepared, recent) = {
+        let mut store = state.profile_store.lock().await;
+        if let Some(ref old_key) = snap.last_saved_key {
+            if old_key != &new_key {
+                store.remove_resume(old_key);
+            }
+        }
+        store.upsert_resume(entry);
+        let prepared = store.prepare_save_bytes();
+        let recent = store
+            .recent_resumes(1)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        (prepared, recent)
+    };
+
+    let Ok((save_path, save_bytes)) = prepared else {
+        return None;
+    };
+    if let Err(err) = write_snapshot_bytes_async(save_path, save_bytes).await {
+        warn!(error = %err, "failed to persist active resume asynchronously");
+        return None;
+    }
+
+    if let Ok(mut guard) = state.active_resume.lock() {
+        if let Some(ref mut current) = *guard {
+            if current.load_seq == snap.load_seq {
+                current.last_saved_key = Some(new_key);
+                current.completed = completed;
+            }
+        }
+    }
+    if emit_event || key_changed {
+        emit_resumes_changed(app, &recent);
+    }
+    Some(recent)
+}
+
+/// Broadcasts `RpcEvent::Closed` once for the active `mpv` media snapshot using its canonical
+/// `origin_url`, skipping live streams, `webview` sessions, ephemeral stream URLs, and same-URL reloads.
+pub fn emit_closed_for_active_resume_if_needed(
+    state: &AppState,
+    next_origin_url: Option<&str>,
+) -> bool {
+    let payload = {
+        let Ok(mut guard) = state.active_resume.lock() else {
+            return false;
+        };
+        let Some(ref mut snap) = *guard else {
+            return false;
+        };
+        if snap.playback_backend != "mpv"
+            || snap.is_live
+            || snap.closed_emitted
+            || snap.origin_url.trim().is_empty()
+            || is_ephemeral_stream_url(&snap.origin_url)
+        {
+            return false;
+        }
+        let canonical_prev = canonicalize_resume_url(&snap.origin_url);
+        if is_ephemeral_stream_url(&canonical_prev) {
+            return false;
+        }
+        if let Some(next_raw) = next_origin_url.map(str::trim).filter(|s| !s.is_empty()) {
+            if !is_ephemeral_stream_url(next_raw)
+                && canonicalize_resume_url(next_raw) == canonical_prev
+            {
+                return false;
+            }
+        }
+        snap.closed_emitted = true;
+        Some((snap.time_pos_sec, canonical_prev))
+    };
+
+    if let Some((last_time_pos_sec, canonical_url)) = payload {
+        state.broadcast_rpc(RpcEvent::Closed {
+            last_time_pos_sec,
+            url: Some(canonical_url),
+        });
+        true
+    } else {
+        false
+    }
+}
+
+/// Unified `close_media` implementation used by both Tauri IPC (`commands::close_media`)
+/// and WebSocket RPC (`HostRpcBridge::close_media`), flushing local resume progress cleanly.
+pub async fn close_media_internal(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+) -> Result<(), String> {
+    state.media_open_seq.fetch_add(1, Ordering::SeqCst);
+    let is_webview = state
+        .overlay
+        .read()
+        .map(|ov| ov.playback_backend == PlaybackBackend::Webview)
+        .unwrap_or(false);
+
+    if is_webview {
+        flush_active_resume_async(app, state, None, true).await;
+        if let Ok(mut guard) = state.active_resume.lock() {
+            *guard = None;
+        }
+        crate::web_player::close_web_player(app, state);
+        if let Ok(mut host) = state.overlay_host.lock() {
+            let _ = host.set_visible(true);
+        }
+    } else {
+        let snap = state.engine.state().await;
+        if snap.media.is_some() && !snap.idle {
+            if let Ok(mut guard) = state.active_resume.lock() {
+                if let Some(ref mut active) = *guard {
+                    if active.playback_backend == "mpv" {
+                        if snap.time_pos_sec.is_finite() && snap.time_pos_sec >= 0.0 {
+                            active.time_pos_sec = snap.time_pos_sec;
+                        }
+                        if snap.duration_sec.is_finite() && snap.duration_sec > 0.0 {
+                            active.duration_sec = snap.duration_sec;
+                        }
+                    }
+                }
+            }
+            flush_active_resume_async(app, state, None, true).await;
+            emit_closed_for_active_resume_if_needed(state, None);
+            if !snap.is_live && snap.time_pos_sec > 5.0 {
+                spawn_stremio_progress_sync(state, snap.time_pos_sec, snap.duration_sec).await;
+            }
+        }
+        if let Ok(mut guard) = state.active_resume.lock() {
+            if guard.as_ref().is_some_and(|r| r.playback_backend == "mpv") {
+                *guard = None;
+            }
+        }
+        state.close_mpv_engine_suppressing_closed_event().await?;
+    }
+
+    clear_stremio_playback_state(state, false);
+    if let Ok(mut tracker) = state.segment_tracker.lock() {
+        tracker.reset(Vec::new());
+    }
+    emit_available_subtitles(app, &[]);
+    emit_available_audio_tracks(app, &[]);
+    emit_stremio_context(app, None);
+    emit_stremio_player_fallback(app, None);
+    emit_state_and_rpc(app, state).await;
+    Ok(())
+}
+
 /// Opens media through the unified desktop + RPC pipeline:
 /// validates URL policy, optionally resolves with `yt-dlp`, applies saved Smart Context Profiles
 /// and local resume positions, loads into `MediaEngine`, and triggers async metadata/segment enrichment.
 pub async fn open_media_unified(
     app: Option<&AppHandle>,
     state: &Arc<AppState>,
-    mut payload: OpenMediaPayload,
+    payload: OpenMediaPayload,
     resolve_with_ytdlp: bool,
     allow_file_url: bool,
     youtube_id_hint: Option<String>,
     preloaded_chapters: Vec<ChapterInfo>,
 ) -> Result<PlaybackState, String> {
+    open_media_unified_with_options(
+        app,
+        state,
+        payload,
+        resolve_with_ytdlp,
+        allow_file_url,
+        youtube_id_hint,
+        preloaded_chapters,
+        None,
+        false,
+        true,
+    )
+    .await
+}
+
+#[derive(Debug, Clone)]
+struct OpenMediaUnifiedOptions {
+    extract_with_ytdlp: bool,
+    persist_resolve_with_ytdlp: bool,
+    allow_file_url: bool,
+    youtube_id_hint: Option<String>,
+    preloaded_chapters: Vec<ChapterInfo>,
+    preloaded_audio_tracks: Vec<YtDlpAudioTrack>,
+    origin_url_hint: Option<String>,
+    duration_hint_sec: Option<f64>,
+    start_paused: bool,
+    mark_explicit: bool,
+}
+
+/// Extended entry point for [`open_media_unified`] supporting canonical `origin_url_hint`,
+/// paused startup auto-restore (`start_paused`), and explicit-launch tracking (`mark_explicit`).
+#[allow(clippy::too_many_arguments)]
+pub async fn open_media_unified_with_options(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    payload: OpenMediaPayload,
+    resolve_with_ytdlp: bool,
+    allow_file_url: bool,
+    youtube_id_hint: Option<String>,
+    preloaded_chapters: Vec<ChapterInfo>,
+    origin_url_hint: Option<String>,
+    start_paused: bool,
+    mark_explicit: bool,
+) -> Result<PlaybackState, String> {
+    open_media_unified_impl(
+        app,
+        state,
+        payload,
+        OpenMediaUnifiedOptions {
+            extract_with_ytdlp: resolve_with_ytdlp,
+            persist_resolve_with_ytdlp: resolve_with_ytdlp,
+            allow_file_url,
+            youtube_id_hint,
+            preloaded_chapters,
+            preloaded_audio_tracks: Vec::new(),
+            origin_url_hint,
+            duration_hint_sec: None,
+            start_paused,
+            mark_explicit,
+        },
+    )
+    .await
+}
+
+async fn open_media_unified_impl(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    mut payload: OpenMediaPayload,
+    mut opts: OpenMediaUnifiedOptions,
+) -> Result<PlaybackState, String> {
     let open_started = Instant::now();
-    validate_open_media_payload(&payload, allow_file_url).map_err(|e| e.to_string())?;
+    validate_open_media_payload(&payload, opts.allow_file_url).map_err(|e| e.to_string())?;
+    if opts.mark_explicit {
+        state.explicit_media_open.store(true, Ordering::SeqCst);
+    }
+    let open_seq = state.media_open_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let is_superseded_auto_restore = || {
+        !opts.mark_explicit
+            && (state.explicit_media_open.load(Ordering::SeqCst)
+                || state.media_open_seq.load(Ordering::SeqCst) != open_seq)
+    };
+    if is_superseded_auto_restore() {
+        return Ok(state.compose_playback_state().await);
+    }
+
+    let mut origin_url = opts
+        .origin_url_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_ephemeral_stream_url(s))
+        .map(str::to_string)
+        .unwrap_or_else(|| payload.url.trim().to_string());
+
+    // Flush the previous active resume entry (when still unclosed) and notify local-rpc
+    // listeners if switching away from another active mpv stream before extracting/replacing media.
+    let prev_engine_state = state.engine.state().await;
+    let should_flush_prev = if let Ok(mut guard) = state.active_resume.lock() {
+        if let Some(ref mut prev) = *guard {
+            if prev.closed_emitted {
+                false
+            } else {
+                if prev.playback_backend == "mpv" && !prev_engine_state.idle {
+                    if prev_engine_state.time_pos_sec.is_finite()
+                        && prev_engine_state.time_pos_sec >= 0.0
+                    {
+                        prev.time_pos_sec = prev_engine_state.time_pos_sec;
+                    }
+                    if prev_engine_state.duration_sec.is_finite()
+                        && prev_engine_state.duration_sec > 0.0
+                    {
+                        prev.duration_sec = prev_engine_state.duration_sec;
+                    }
+                }
+                true
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if should_flush_prev {
+        flush_active_resume_async(app, state, None, true).await;
+        let next_origin_ref = (!origin_url.is_empty() && !is_ephemeral_stream_url(&origin_url))
+            .then_some(origin_url.as_str());
+        emit_closed_for_active_resume_if_needed(state, next_origin_ref);
+    }
 
     if payload.playback_backend == PlaybackBackend::Webview
         || crate::web_player::is_drm_streaming_url(&payload.url)
     {
-        state.bump_stremio_enrich_seq();
+        let load_seq = state.bump_stremio_enrich_seq();
         payload.playback_backend = PlaybackBackend::Webview;
-        let _ = state.engine.close_media().await;
-        if let Ok(mut host) = state.overlay_host.lock() {
-            let _ = host.set_visible(false);
-        }
+        let existing_web_duration_sec = if !payload.is_live
+            && !origin_url.is_empty()
+            && !is_ephemeral_stream_url(&origin_url)
+        {
+            let media_key = compute_media_key(
+                payload.imdb_id.as_deref(),
+                payload.season,
+                payload.episode,
+                &origin_url,
+            );
+            let store = state.profile_store.lock().await;
+            store
+                .get_resume(&media_key)
+                .map(|r| r.duration_sec)
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let had_fallback = {
             if let Ok(mut ov) = state.overlay.write() {
                 ov.playback_backend = PlaybackBackend::Webview;
@@ -189,6 +594,9 @@ pub async fn open_media_unified(
                 ov.last_error = None;
                 ov.loading_media_label = None;
                 ov.canonical_media_url = None;
+                ov.origin_media_url = (!origin_url.is_empty()
+                    && !is_ephemeral_stream_url(&origin_url))
+                .then(|| origin_url.clone());
                 ov.active_media_is_live = payload.is_live;
                 ov.active_youtube_id = None;
                 ov.stremio_context = None;
@@ -197,11 +605,49 @@ pub async fn open_media_unified(
                 ov.pending_addon_playback = None;
                 ov.failed_stream_keys.clear();
                 ov.failed_stream_target = None;
+                ov.available_subtitles.clear();
+                ov.available_audio_tracks.clear();
+                ov.available_audio_headers.clear();
                 ov.stremio_player_fallback.take().is_some()
             } else {
                 false
             }
         };
+        if !payload.is_live && !origin_url.is_empty() && !is_ephemeral_stream_url(&origin_url) {
+            let canonical_origin = canonicalize_resume_url(&origin_url);
+            if let Ok(mut guard) = state.active_resume.lock() {
+                *guard = Some(ActiveResumeSnapshot {
+                    load_seq,
+                    origin_url: canonical_origin,
+                    title: payload.title.clone(),
+                    imdb_id: payload.imdb_id.clone(),
+                    season: payload.season,
+                    episode: payload.episode,
+                    time_pos_sec: payload
+                        .start_time_sec
+                        .filter(|s| s.is_finite() && *s >= 0.0)
+                        .unwrap_or(0.0),
+                    duration_sec: existing_web_duration_sec,
+                    playback_backend: "webview",
+                    source_origin: payload.source_origin.clone(),
+                    resolve_with_ytdlp: false,
+                    is_live: payload.is_live,
+                    completed: false,
+                    last_saved_key: None,
+                    closed_emitted: false,
+                });
+            }
+        } else if let Ok(mut guard) = state.active_resume.lock() {
+            *guard = None;
+        }
+        // Switch `ov.playback_backend` and `active_resume` to Webview before stopping mpv so no
+        // async EngineEvent::Closed can mistake the prior mpv stop for a webview close.
+        let _ = state.close_mpv_engine_suppressing_closed_event().await;
+        if let Ok(mut host) = state.overlay_host.lock() {
+            let _ = host.set_visible(false);
+        }
+        emit_available_subtitles(app, &[]);
+        emit_available_audio_tracks(app, &[]);
         emit_stremio_context(app, None);
         if had_fallback {
             emit_stremio_player_fallback(app, None);
@@ -215,19 +661,31 @@ pub async fn open_media_unified(
                 let _ = win.unminimize();
                 let _ = win.set_focus();
             }
-            crate::web_player::open_web_player(
+            if let Err(err) = crate::web_player::open_web_player(
                 app_handle,
                 state,
                 &payload.url,
                 payload.start_time_sec,
-            )?;
+            ) {
+                if let Ok(mut guard) = state.active_resume.lock() {
+                    if guard.as_ref().is_some_and(|r| r.load_seq == load_seq) {
+                        *guard = None;
+                    }
+                }
+                crate::web_player::close_web_player(Some(app_handle), state);
+                if let Ok(mut host) = state.overlay_host.lock() {
+                    let _ = host.set_visible(true);
+                }
+                return Err(err);
+            }
         }
+        flush_active_resume_async(app, state, None, true).await;
         let composed = state.compose_playback_state().await;
         if let Some(app_handle) = app {
             let _ = app_handle.emit("floatplay://state", &composed);
         }
         state.broadcast_rpc(RpcEvent::State {
-            state: composed.clone(),
+            state: state.rpc_playback_state(composed.clone()),
         });
         return Ok(composed);
     }
@@ -253,17 +711,23 @@ pub async fn open_media_unified(
         .filter(|t| !t.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| payload.url.clone());
+    if is_superseded_auto_restore() {
+        return Ok(state.compose_playback_state().await);
+    }
     if let Ok(mut ov) = state.overlay.write() {
-        ov.loading_media_label = Some(loading_label);
+        ov.loading_media_label = Some(loading_label.clone());
         ov.last_error = None;
     }
     emit_state_and_rpc(app, state).await;
 
-    let mut yt_id = youtube_id_hint.or_else(|| extract_youtube_id_from_url(&payload.url));
-    let mut chapters = preloaded_chapters;
+    let mut yt_id = opts
+        .youtube_id_hint
+        .or_else(|| extract_youtube_id_from_url(&origin_url))
+        .or_else(|| extract_youtube_id_from_url(&payload.url));
+    let mut chapters = opts.preloaded_chapters;
 
     let ytdlp_started = Instant::now();
-    if resolve_with_ytdlp && !is_direct_stream_url(&payload.url) {
+    if opts.extract_with_ytdlp && !is_direct_stream_url(&payload.url) {
         match state
             .ytdlp
             .extract(&payload.url, payload.headers.as_ref())
@@ -273,8 +737,20 @@ pub async fn open_media_unified(
                 if yt_id.is_none() {
                     yt_id = resolved.youtube_id.clone();
                 }
+                if opts.duration_hint_sec.is_none() {
+                    opts.duration_hint_sec = resolved.duration_sec;
+                }
+                if let Some(ref wp) = resolved.webpage_url {
+                    let wp_trimmed = wp.trim();
+                    if !wp_trimmed.is_empty() && !is_ephemeral_stream_url(wp_trimmed) {
+                        origin_url = wp_trimmed.to_string();
+                    }
+                }
                 if chapters.is_empty() && !resolved.chapters.is_empty() {
                     chapters = resolved.chapters.clone();
+                }
+                if opts.preloaded_audio_tracks.is_empty() && !resolved.audio_tracks.is_empty() {
+                    opts.preloaded_audio_tracks = resolved.audio_tracks.clone();
                 }
                 let orig_title = payload.title.clone();
                 let orig_subs = payload.subtitles.clone();
@@ -307,14 +783,31 @@ pub async fn open_media_unified(
             Err(err) => {
                 let msg = format!("yt-dlp extraction failed for {}: {err}", payload.url);
                 warn!(url = %payload.url, error = %err, "yt-dlp extraction failed");
-                if let Ok(mut ov) = state.overlay.write() {
-                    ov.loading_media_label = None;
-                    ov.last_error = Some(msg.clone());
+                if !is_superseded_auto_restore() {
+                    if let Ok(mut ov) = state.overlay.write() {
+                        if state.media_open_seq.load(Ordering::SeqCst) == open_seq
+                            && ov.loading_media_label.as_deref() == Some(loading_label.as_str())
+                        {
+                            ov.loading_media_label = None;
+                        }
+                        ov.last_error = Some(msg.clone());
+                    }
+                    emit_state_and_rpc(app, state).await;
                 }
-                emit_state_and_rpc(app, state).await;
                 return Err(msg);
             }
         }
+    }
+
+    if is_superseded_auto_restore() {
+        if let Ok(mut ov) = state.overlay.write() {
+            if state.media_open_seq.load(Ordering::SeqCst) == open_seq
+                && ov.loading_media_label.as_deref() == Some(loading_label.as_str())
+            {
+                ov.loading_media_label = None;
+            }
+        }
+        return Ok(state.compose_playback_state().await);
     }
 
     if payload.is_live {
@@ -325,16 +818,15 @@ pub async fn open_media_unified(
     let explicit_start_time_provided = payload.start_time_sec.is_some();
 
     // Sync previous Stremio playback progress in the background without blocking media open.
-    let prev_state = state.engine.state().await;
-    if let Some(ref prev_media) = prev_state.media {
-        if !prev_state.is_live && prev_state.time_pos_sec > 5.0 {
+    if let Some(ref prev_media) = prev_engine_state.media {
+        if !prev_engine_state.is_live && prev_engine_state.time_pos_sec > 5.0 {
             let sync_state = Arc::clone(state);
             let imdb_id = prev_media.imdb_id.clone();
             let season = prev_media.season;
             let episode = prev_media.episode;
             let title = prev_media.title.clone();
-            let pos = prev_state.time_pos_sec;
-            let dur = prev_state.duration_sec;
+            let pos = prev_engine_state.time_pos_sec;
+            let dur = prev_engine_state.duration_sec;
             tauri::async_runtime::spawn(async move {
                 spawn_stremio_progress_sync_for_media(
                     &sync_state,
@@ -351,21 +843,31 @@ pub async fn open_media_unified(
     }
 
     // Apply Smart Context Profile & local resume position if available (suppressed for live streams).
-    let domain = extract_domain_from_url(&payload.url);
+    let lookup_url = if !is_ephemeral_stream_url(&origin_url) {
+        origin_url.as_str()
+    } else {
+        payload.url.as_str()
+    };
+    let domain = extract_domain_from_url(lookup_url);
     let media_key = compute_media_key(
         payload.imdb_id.as_deref(),
         payload.season,
         payload.episode,
-        &payload.url,
+        lookup_url,
     );
 
-    let (profile_patch, stremio_signed_in) = {
+    let (profile_patch, stremio_signed_in, existing_resume_duration_sec) = {
         let store = state.profile_store.lock().await;
+        let existing_resume = store.get_resume(&media_key);
+        let existing_duration_sec = existing_resume
+            .map(|r| r.duration_sec)
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(0.0);
         if !payload.is_live && payload.start_time_sec.is_none() {
-            if let Some(resume) = store.get_resume(&media_key) {
+            if let Some(resume) = existing_resume {
                 let near_end =
                     resume.duration_sec > 0.0 && resume.time_pos_sec >= resume.duration_sec * 0.95;
-                if resume.time_pos_sec > 5.0 && !near_end {
+                if !resume.completed && resume.time_pos_sec > 5.0 && !near_end {
                     payload.start_time_sec = Some(resume.time_pos_sec);
                 }
             }
@@ -375,11 +877,16 @@ pub async fn open_media_unified(
                 .resolve_profile_for_media(domain.as_deref(), payload.imdb_id.as_deref(), None)
                 .map(|p| p.modifiers.clone()),
             store.stremio_session().is_some(),
+            existing_duration_sec,
         )
     };
 
+    if is_superseded_auto_restore() {
+        return Ok(state.compose_playback_state().await);
+    }
+
     if let Some(patch) = profile_patch {
-        if prev_state.modifiers.merge(&patch).clamp() != prev_state.modifiers {
+        if prev_engine_state.modifiers.merge(&patch).clamp() != prev_engine_state.modifiers {
             if let Err(err) = state.engine.apply_modifiers(patch).await {
                 debug!(error = %err, "failed to apply context profile modifiers");
             }
@@ -390,7 +897,36 @@ pub async fn open_media_unified(
     // preserving same-series Stremio context in-place when signed in.
     let enrich_seq = state.bump_stremio_enrich_seq();
     let is_addon_origin = payload.source_origin.as_deref() == Some("stremio-addon");
+    let source_is_stremio = payload
+        .source_origin
+        .as_deref()
+        .is_some_and(|s| s.to_ascii_lowercase().starts_with("stremio"));
     let (is_stremio_local, local_hash, local_file_idx) = parse_stremio_local_url(&payload.url);
+    let should_probe_stremio_ctx = stremio_signed_in
+        && state.overlay.read().ok().is_some_and(|ov| {
+            ov.stremio_context.as_ref().is_some_and(|ctx| {
+                let has_explicit_id = payload
+                    .imdb_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let same_hash = is_stremio_local
+                    && local_hash.is_some()
+                    && ctx.active_info_hash.as_deref() == local_hash.as_deref();
+                !has_explicit_id && !same_hash
+            })
+        });
+    let (url_hints, incoming_title_rel) = if should_probe_stremio_ctx {
+        (
+            Some(extract_stream_url_hints(&payload.url)),
+            payload
+                .title
+                .as_deref()
+                .filter(|t| is_usable_media_hint(t))
+                .map(parse_release_info),
+        )
+    } else {
+        (None, None)
+    };
     let (preserved_ctx, cleared_fallback) = {
         let mut preserved_ctx = None;
         let mut cleared_fallback = false;
@@ -398,6 +934,8 @@ pub async fn open_media_unified(
             ov.ab_loop = Default::default();
             ov.last_error = None;
             ov.canonical_media_url = Some(payload.url.clone());
+            ov.origin_media_url = (!origin_url.is_empty() && !is_ephemeral_stream_url(&origin_url))
+                .then(|| origin_url.clone());
             ov.active_media_is_live = payload.is_live;
             ov.active_youtube_id = yt_id.clone();
             cleared_fallback = ov.stremio_player_fallback.take().is_some();
@@ -412,30 +950,65 @@ pub async fn open_media_unified(
                 .imdb_id
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty())
+                .or_else(|| url_hints.as_ref().and_then(|h| h.series_id.as_deref()));
             let is_same_series = stremio_signed_in
-                && incoming_series_id.is_some_and(|new_id| {
-                    ov.stremio_context
-                        .as_ref()
-                        .is_some_and(|ctx| ctx.imdb_id.eq_ignore_ascii_case(new_id))
+                && ov.stremio_context.as_ref().is_some_and(|ctx| {
+                    incoming_series_id
+                        .is_some_and(|new_id| ctx.imdb_id.eq_ignore_ascii_case(new_id))
+                        || (is_stremio_local
+                            && local_hash.is_some()
+                            && ctx.active_info_hash.as_deref() == local_hash.as_deref())
+                        || ((is_stremio_local || source_is_stremio)
+                            && incoming_title_rel.as_ref().is_some_and(|rel| {
+                                (rel.season.is_some() || rel.episode.is_some())
+                                    && is_meaningful_series_title(&rel.title)
+                                    && !ctx.series_title.trim().is_empty()
+                                    && normalize_series_title_cmp(&rel.title)
+                                        == normalize_series_title_cmp(&ctx.series_title)
+                            }))
                 });
 
             if is_same_series {
                 let next_active_player = ov.active_player.clone();
                 let next_binge_group = ov.active_binge_group.clone();
                 if let Some(ref mut ctx) = ov.stremio_context {
-                    ctx.active_season = payload.season;
-                    ctx.active_episode = payload.episode;
-                    ctx.active_info_hash = if is_stremio_local {
+                    let next_hash = if is_stremio_local {
                         local_hash.clone()
                     } else {
                         None
                     };
-                    ctx.active_file_index = if is_stremio_local {
+                    let next_file_idx = if is_stremio_local {
                         local_file_idx
                     } else {
                         None
                     };
+                    let (mut next_season, mut next_episode) = (payload.season, payload.episode);
+                    if next_season.is_none() && next_episode.is_none() {
+                        if let Some(ref rel) = incoming_title_rel {
+                            if rel.season.is_some() || rel.episode.is_some() {
+                                next_season = rel.season;
+                                next_episode = rel.episode;
+                            }
+                        }
+                    }
+                    if next_season.is_none() && next_episode.is_none() && is_stremio_local {
+                        if let Some(f_idx) = next_file_idx {
+                            if let Some(matched_ep) = ctx
+                                .episodes
+                                .iter()
+                                .find(|ep| ep.local_file_index == Some(f_idx))
+                            {
+                                next_season = Some(matched_ep.season);
+                                next_episode = Some(matched_ep.episode);
+                            }
+                        }
+                    }
+
+                    ctx.active_season = next_season;
+                    ctx.active_episode = next_episode;
+                    ctx.active_info_hash = next_hash;
+                    ctx.active_file_index = next_file_idx;
                     ctx.active_player = next_active_player;
                     ctx.active_binge_group = next_binge_group;
                     let has_explicit_se =
@@ -494,15 +1067,22 @@ pub async fn open_media_unified(
     let initial_subs = payload.subtitles.clone().unwrap_or_default();
     let (available_subs, explicit_default_sub_id) =
         build_available_subtitles_from_inputs(&initial_subs);
+    let available_audio =
+        build_available_audio_tracks(&opts.preloaded_audio_tracks, payload.audio_url.as_deref());
+    let available_audio_headers: BTreeMap<String, String> =
+        payload.headers.clone().unwrap_or_default();
     engine_payload.subtitles = None;
 
     if let Ok(mut ov) = state.overlay.write() {
         ov.available_subtitles = available_subs.clone();
+        ov.available_audio_tracks = available_audio.clone();
+        ov.available_audio_headers = available_audio_headers;
     }
     if let Ok(mut prefetched) = state.next_episode_prefetched_key.lock() {
         *prefetched = None;
     }
     emit_available_subtitles(app, &available_subs);
+    emit_available_audio_tracks(app, &available_audio);
 
     if !payload.is_live {
         let rpc_proxy = {
@@ -524,24 +1104,80 @@ pub async fn open_media_unified(
         }
     }
 
+    if is_superseded_auto_restore() {
+        return Ok(state.compose_playback_state().await);
+    }
+
     let load_started = Instant::now();
     if let Err(err) = state.engine.load_media(engine_payload).await {
         let msg = err.to_string();
-        if let Ok(mut ov) = state.overlay.write() {
-            ov.loading_media_label = None;
-            ov.canonical_media_url = None;
-            ov.active_media_is_live = false;
-            ov.available_subtitles.clear();
-            ov.last_error = Some(msg.clone());
+        if !is_superseded_auto_restore() {
+            if let Ok(mut ov) = state.overlay.write() {
+                ov.loading_media_label = None;
+                ov.canonical_media_url = None;
+                ov.origin_media_url = None;
+                ov.active_media_is_live = false;
+                ov.available_subtitles.clear();
+                ov.available_audio_tracks.clear();
+                ov.available_audio_headers.clear();
+                ov.last_error = Some(msg.clone());
+            }
+            emit_available_subtitles(app, &[]);
+            emit_available_audio_tracks(app, &[]);
+            emit_state_and_rpc(app, state).await;
         }
-        emit_available_subtitles(app, &[]);
-        emit_state_and_rpc(app, state).await;
         return Err(msg);
     }
+    if opts.start_paused {
+        let _ = state.engine.set_paused(true).await;
+    }
     if let Ok(mut ov) = state.overlay.write() {
-        ov.loading_media_label = None;
+        if state.media_open_seq.load(Ordering::SeqCst) == open_seq
+            || ov.loading_media_label.as_deref() == Some(loading_label.as_str())
+        {
+            ov.loading_media_label = None;
+        }
     }
     let load_media_ms = load_started.elapsed().as_millis();
+
+    if !payload.is_live && !origin_url.is_empty() && !is_ephemeral_stream_url(&origin_url) {
+        let canonical_origin = canonicalize_resume_url(&origin_url);
+        let entry_resolve_ytdlp = opts.persist_resolve_with_ytdlp
+            || opts.extract_with_ytdlp
+            || extract_youtube_video_id(&canonical_origin).is_some();
+        let initial_duration_sec = if existing_resume_duration_sec > 0.0 {
+            existing_resume_duration_sec
+        } else {
+            opts.duration_hint_sec
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(0.0)
+        };
+        if let Ok(mut guard) = state.active_resume.lock() {
+            *guard = Some(ActiveResumeSnapshot {
+                load_seq: enrich_seq,
+                origin_url: canonical_origin,
+                title: payload.title.clone(),
+                imdb_id: payload.imdb_id.clone(),
+                season: payload.season,
+                episode: payload.episode,
+                time_pos_sec: payload
+                    .start_time_sec
+                    .filter(|s| s.is_finite() && *s >= 0.0)
+                    .unwrap_or(0.0),
+                duration_sec: initial_duration_sec,
+                playback_backend: "mpv",
+                source_origin: payload.source_origin.clone(),
+                resolve_with_ytdlp: entry_resolve_ytdlp,
+                is_live: payload.is_live,
+                completed: false,
+                last_saved_key: None,
+                closed_emitted: false,
+            });
+        }
+        flush_active_resume_async(app, state, None, true).await;
+    } else if let Ok(mut guard) = state.active_resume.lock() {
+        *guard = None;
+    }
 
     // Sync SilenceSkipper base speed with current engine modifiers.
     let current_state = state.engine.state().await;
@@ -573,7 +1209,7 @@ pub async fn open_media_unified(
         let _ = app_handle.emit("floatplay://state", &composed);
     }
     state.broadcast_rpc(RpcEvent::State {
-        state: composed.clone(),
+        state: state.rpc_playback_state(composed.clone()),
     });
     info!(
         ytdlp_ms,
@@ -651,11 +1287,17 @@ async fn enrich_loaded_media_with_seq_inner(
         false
     };
 
-    let (sponsor_enabled, ani_skip_enabled) = state
+    let (sponsor_enabled, ani_skip_enabled, intro_db_enabled) = state
         .skip_prefs
         .read()
-        .map(|p| (p.sponsor_block_enabled, p.ani_skip_enabled))
-        .unwrap_or((true, true));
+        .map(|p| {
+            (
+                p.sponsor_block_enabled,
+                p.ani_skip_enabled,
+                p.intro_db_enabled,
+            )
+        })
+        .unwrap_or((true, true, true));
 
     let sponsor_fut = async {
         if !sponsor_enabled || payload.is_live {
@@ -756,16 +1398,56 @@ async fn enrich_loaded_media_with_seq_inner(
                 }
             }
 
-            return resolve_aniskip_segments(
-                state,
-                ani_skip_enabled,
-                payload.is_live,
-                sub_episode,
-                known_imdb.as_deref(),
-                filename_hint.as_deref().or(payload.title.as_deref()),
-                None,
-            )
-            .await;
+            let ani_series_or_imdb = known_imdb
+                .as_deref()
+                .or(url_hints.series_id.as_deref())
+                .or_else(|| {
+                    payload
+                        .imdb_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            let (ani_segments, introdb_segments) = tokio::join!(
+                resolve_aniskip_segments(
+                    state,
+                    ani_skip_enabled,
+                    payload.is_live,
+                    sub_season,
+                    sub_episode,
+                    ani_series_or_imdb,
+                    filename_hint.as_deref().or(payload.title.as_deref()),
+                    None,
+                ),
+                async {
+                    let mut effective_imdb = known_imdb.clone();
+                    let mut effective_s = sub_season;
+                    if effective_imdb.is_none() && intro_db_enabled && !payload.is_live {
+                        if let Some(kitsu_sid) = ani_series_or_imdb
+                            .filter(|s| s.to_ascii_lowercase().starts_with("kitsu:"))
+                        {
+                            if let Some((imdb, kitsu_s)) =
+                                state.aniskip.resolve_imdb_from_kitsu(kitsu_sid).await
+                            {
+                                effective_imdb = Some(imdb);
+                                effective_s = effective_s.or(kitsu_s);
+                            }
+                        }
+                    }
+                    resolve_introdb_segments(
+                        state,
+                        intro_db_enabled,
+                        payload.is_live,
+                        effective_imdb.as_deref(),
+                        effective_s,
+                        sub_episode,
+                    )
+                    .await
+                },
+            );
+            let mut combined = ani_segments;
+            combined.extend(introdb_segments);
+            return combined;
         }
 
         let session = stremio_session.expect("checked is_some above");
@@ -817,17 +1499,8 @@ async fn enrich_loaded_media_with_seq_inner(
             .filter(|t| is_usable_media_hint(t))
             .map(str::to_string);
 
-        let torrent_file_hint = active_torrent_file.map(|f| {
-            let parsed_file = parse_release_info(&f.name);
-            if parsed_file.title.chars().any(|c| c.is_alphabetic()) {
-                f.name.clone()
-            } else if let Some(ref t_name) = torrent_stats.name {
-                format!("{t_name}/{}", f.name)
-            } else {
-                f.name.clone()
-            }
-        });
-
+        // Order hints from highest series-name authority to lowest so an episode filename
+        // (e.g. `S01E01 - Pilot.mkv`) never shadows the parent torrent pack or folder name.
         let mut hint_candidates = Vec::new();
         let mut push_hint = |candidate: &str| {
             let trimmed = candidate.trim();
@@ -844,14 +1517,24 @@ async fn enrich_loaded_media_with_seq_inner(
         for url_cand in &url_hints.candidates {
             push_hint(url_cand);
         }
-        if let Some(ref h) = torrent_file_hint {
-            push_hint(h);
-        }
         if let Some(ref h) = torrent_stats.name {
             push_hint(h);
         }
+        if let Some(file) = active_torrent_file {
+            for parent_hint in extract_parent_dir_hints(&file.name) {
+                push_hint(&parent_hint);
+            }
+            push_hint(&file.name);
+        }
 
-        let release_hint = hint_candidates.first().cloned();
+        let release_hint = hint_candidates
+            .iter()
+            .find(|cand| {
+                let rel = parse_release_info(cand);
+                is_meaningful_series_title(&rel.title)
+            })
+            .cloned()
+            .or_else(|| hint_candidates.first().cloned());
 
         let mut parsed_titles: Vec<(String, Option<u32>)> = Vec::new();
         for hint in &hint_candidates {
@@ -870,19 +1553,20 @@ async fn enrich_loaded_media_with_seq_inner(
             }
         }
 
-        let has_parseable_title = !parsed_titles.is_empty();
-        let has_episode_hint = season.is_some()
-            || episode.is_some()
-            || is_multi_episode_torrent
-            || is_stremio_local
-            || source_is_stremio;
+        let has_explicit_episode_hint =
+            season.is_some() || episode.is_some() || is_multi_episode_torrent;
+        let has_episode_hint = has_explicit_episode_hint || is_stremio_local || source_is_stremio;
 
         // Resolve canonical series ID + matching Stremio library item:
         // (a) explicit / URL ID -> single library item fetch
         // (b) matching Stremio library item by series name
         // (c) Cinemeta series catalog resolution by name
-        // (d) recent Stremio libraryItem (within 10m) only for opaque Stremio stream URLs
+        // (d) installed searchable catalog addons (e.g. Anime Kitsu) + Cinemeta English-vs-romaji
+        //     ARM/Kitsu/Jikan alias cross-validation
+        // (e) recent Stremio libraryItem (within 10m) for Stremio local/desktop/Debrid streams
+        //     when all catalog/alias lookups fail (unless a newer movie was opened).
         let mut library_item: Option<StremioLibraryItem> = None;
+        let mut pre_resolved_addons: Option<Result<Vec<ResolvedUserAddon>, String>> = None;
         if let Some(ref sid) = resolved_series_id {
             library_item = match state
                 .stremio_api
@@ -896,13 +1580,18 @@ async fn enrich_loaded_media_with_seq_inner(
                 }
             };
         } else {
-            let library_items = match state.stremio_api.get_library_items(&session.auth_key).await {
+            let (library_res, addons_res) = tokio::join!(
+                state.stremio_api.get_library_items(&session.auth_key),
+                resolve_user_addons(app, state, false),
+            );
+            let library_items = match library_res {
                 Ok(items) => items,
                 Err(err) => {
                     debug!(error = %err, "Stremio library items listing failed");
                     Vec::new()
                 }
             };
+            pre_resolved_addons = Some(addons_res);
 
             if let Some(matched_item) =
                 match_library_item_by_titles(&library_items, &parsed_titles, has_episode_hint)
@@ -910,22 +1599,41 @@ async fn enrich_loaded_media_with_seq_inner(
                 resolved_series_id = Some(matched_item.id.clone());
                 library_item = Some(matched_item);
             }
+
+            let mut deferred_cinemeta: Vec<(String, media_intel::CinemetaMeta)> = Vec::new();
             if resolved_series_id.is_none() {
                 for (cand_title, cand_year) in &parsed_titles {
                     match state
                         .cinemeta
-                        .resolve_series_by_name(cand_title, *cand_year, has_episode_hint)
+                        .resolve_series_by_name_with_candidates(
+                            cand_title,
+                            *cand_year,
+                            has_episode_hint,
+                        )
                         .await
                     {
-                        Ok(Some(meta)) => {
-                            resolved_series_id = Some(meta.id.clone());
-                            library_item = library_items
-                                .iter()
-                                .find(|it| it.id.eq_ignore_ascii_case(&meta.id))
-                                .cloned();
-                            break;
+                        Ok(lookup) => {
+                            if let Some(meta) = lookup.matched {
+                                resolved_series_id = Some(meta.id.clone());
+                                library_item = library_items
+                                    .iter()
+                                    .find(|it| it.id.eq_ignore_ascii_case(&meta.id))
+                                    .cloned();
+                                break;
+                            }
+                            if has_episode_hint {
+                                for raw_meta in lookup.raw_candidates.into_iter().take(3) {
+                                    if raw_meta.id.to_ascii_lowercase().starts_with("tt")
+                                        && !deferred_cinemeta.iter().any(|(q, m)| {
+                                            q == cand_title
+                                                && m.id.eq_ignore_ascii_case(&raw_meta.id)
+                                        })
+                                    {
+                                        deferred_cinemeta.push((cand_title.clone(), raw_meta));
+                                    }
+                                }
+                            }
                         }
-                        Ok(None) => {}
                         Err(err) => {
                             debug!(title = %cand_title, error = %err, "Cinemeta resolve_series_by_name failed");
                         }
@@ -933,20 +1641,82 @@ async fn enrich_loaded_media_with_seq_inner(
                 }
             }
 
-            if resolved_series_id.is_none()
-                && (is_stremio_local || source_is_stremio)
-                && !has_parseable_title
-            {
-                if let Some(recent_item) =
-                    find_recent_stremio_series_library_item(&library_items, Utc::now(), 600)
-                {
-                    resolved_series_id = Some(recent_item.id.clone());
-                    library_item = Some(recent_item);
+            if resolved_series_id.is_none() && has_episode_hint && !parsed_titles.is_empty() {
+                let catalog_queries: Vec<String> =
+                    parsed_titles.iter().map(|(t, _)| t.clone()).collect();
+                if let Some(Ok(ref resolved_list)) = pre_resolved_addons {
+                    let enabled_descriptors: Vec<StremioAddonDescriptor> = resolved_list
+                        .iter()
+                        .filter(|a| a.dto.enabled)
+                        .map(|a| a.descriptor.clone())
+                        .collect();
+                    if let Some(hit) = state
+                        .stremio_api
+                        .search_catalog_addons(&enabled_descriptors, &catalog_queries)
+                        .await
+                    {
+                        library_item = library_items
+                            .iter()
+                            .find(|it| {
+                                it.id.eq_ignore_ascii_case(&hit.resolved_id)
+                                    || hit
+                                        .kitsu_id
+                                        .as_deref()
+                                        .is_some_and(|kid| it.id.eq_ignore_ascii_case(kid))
+                            })
+                            .cloned();
+                        resolved_series_id = Some(hit.resolved_id);
+                    }
+                }
+            }
+
+            if resolved_series_id.is_none() && has_episode_hint && !deferred_cinemeta.is_empty() {
+                for (cand_title, raw_meta) in deferred_cinemeta.into_iter().take(4) {
+                    if state
+                        .aniskip
+                        .verify_imdb_candidate_matches_title(&raw_meta.id, &cand_title)
+                        .await
+                    {
+                        resolved_series_id = Some(raw_meta.id.clone());
+                        library_item = library_items
+                            .iter()
+                            .find(|it| it.id.eq_ignore_ascii_case(&raw_meta.id))
+                            .cloned();
+                        break;
+                    }
+                }
+            }
+
+            if resolved_series_id.is_none() && (is_stremio_local || source_is_stremio) {
+                let now = Utc::now();
+                let recent_series =
+                    find_recent_stremio_series_library_item(&library_items, now, 600);
+                let movie_is_newer = !has_explicit_episode_hint
+                    && recent_series.as_ref().is_some_and(|series_item| {
+                        let series_ts = parse_library_item_timestamp(series_item);
+                        library_items.iter().any(|it| {
+                            !it.removed
+                                && it
+                                    .media_type
+                                    .as_deref()
+                                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("movie"))
+                                && parse_library_item_timestamp(it).is_some_and(|movie_ts| {
+                                    let age = now.signed_duration_since(movie_ts).num_seconds();
+                                    (-60..=600).contains(&age)
+                                        && series_ts.is_none_or(|sts| movie_ts > sts)
+                                })
+                        })
+                    });
+                if !movie_is_newer {
+                    if let Some(recent_item) = recent_series {
+                        resolved_series_id = Some(recent_item.id.clone());
+                        library_item = Some(recent_item);
+                    }
                 }
             }
         }
 
-        if season.is_none() && episode.is_none() && (is_stremio_local || source_is_stremio) {
+        if (season.is_none() || episode.is_none()) && (is_stremio_local || source_is_stremio) {
             if let (Some(ref sid), Some(ref item)) = (&resolved_series_id, &library_item) {
                 if let Some((vid_series, vid_season, vid_ep)) = item
                     .state
@@ -954,17 +1724,28 @@ async fn enrich_loaded_media_with_seq_inner(
                     .as_deref()
                     .and_then(parse_stremio_video_id)
                 {
-                    if vid_series.eq_ignore_ascii_case(sid) {
-                        season = Some(vid_season);
-                        episode = Some(vid_ep);
+                    if vid_series.eq_ignore_ascii_case(sid)
+                        && season.is_none_or(|s| s == vid_season)
+                        && episode.is_none_or(|e| e == vid_ep)
+                    {
+                        season = season.or(Some(vid_season));
+                        episode = episode.or(Some(vid_ep));
                     }
                 }
             }
         }
 
         // Fetch Stremio DB series metadata (Cinemeta first, fallback to user meta addons),
-        // hydrate/check user addons, and auto-attach subtitles concurrently.
-        let addons_fut = resolve_user_addons(app, state, false);
+        // hydrate/check user addons, and auto-attach subtitles concurrently (deferring subs
+        // only when `season` needs inference from `series_meta.videos`).
+        let should_defer_subs = season.is_none() && episode.is_some();
+        let addons_fut = async {
+            if let Some(pre) = pre_resolved_addons {
+                pre
+            } else {
+                resolve_user_addons(app, state, false).await
+            }
+        };
         let cinemeta_series_fut = async {
             let series_id = resolved_series_id.as_ref()?;
             if series_id.to_ascii_lowercase().starts_with("kitsu:") {
@@ -979,6 +1760,9 @@ async fn enrich_loaded_media_with_seq_inner(
             }
         };
         let subs_fut = async {
+            if should_defer_subs {
+                return;
+            }
             let Some(ref sid) = resolved_series_id else {
                 return;
             };
@@ -1026,6 +1810,43 @@ async fn enrich_loaded_media_with_seq_inner(
                         series_meta = Some(addon_meta);
                     }
                 }
+            }
+        }
+
+        if let Some(ref meta) = series_meta {
+            let (inferred_season, inferred_episode) =
+                infer_season_episode_from_series_meta(meta, season, episode);
+            season = inferred_season;
+            episode = inferred_episode;
+        }
+
+        if should_defer_subs {
+            let imdb_for_subs = resolved_series_id
+                .as_deref()
+                .filter(|s| s.to_ascii_lowercase().starts_with("tt"))
+                .map(str::to_string)
+                .or_else(|| {
+                    series_meta
+                        .as_ref()
+                        .and_then(|m| m.imdb_id.as_deref())
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| s.starts_with("tt") && s.len() > 2)
+                })
+                .or_else(|| url_hints.imdb_id.clone());
+            if let Some(imdb_id) = imdb_for_subs {
+                auto_attach_best_subtitle(
+                    app,
+                    state,
+                    payload,
+                    &imdb_id,
+                    season,
+                    episode,
+                    release_hint.clone(),
+                    expected_enrich_seq,
+                    None,
+                    supplied_auto_loaded,
+                )
+                .await;
             }
         }
 
@@ -1128,27 +1949,111 @@ async fn enrich_loaded_media_with_seq_inner(
             }
         }
 
-        let imdb_for_aniskip = resolved_series_id
+        if state.current_stremio_enrich_seq() == expected_enrich_seq {
+            let enriched_resume = {
+                let Ok(mut guard) = state.active_resume.lock() else {
+                    return Vec::new();
+                };
+                if let Some(ref mut snap) = *guard {
+                    if snap.load_seq == expected_enrich_seq {
+                        let mut changed = false;
+                        if let Some(ref sid) = resolved_series_id {
+                            if snap.imdb_id.as_deref() != Some(sid.as_str()) {
+                                snap.imdb_id = Some(sid.clone());
+                                changed = true;
+                            }
+                        }
+                        if season.is_some() && snap.season != season {
+                            snap.season = season;
+                            changed = true;
+                        }
+                        if episode.is_some() && snap.episode != episode {
+                            snap.episode = episode;
+                            changed = true;
+                        }
+                        if let Some(ref st) = series_title {
+                            if snap.title.as_deref() != Some(st.as_str()) {
+                                snap.title = Some(st.clone());
+                                changed = true;
+                            }
+                        }
+                        changed
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if enriched_resume {
+                flush_active_resume_async(app, state, None, true).await;
+            }
+        }
+
+        let imdb_for_series = resolved_series_id
             .as_deref()
             .filter(|s| s.to_ascii_lowercase().starts_with("tt"))
-            .or(url_hints.imdb_id.as_deref());
-        resolve_aniskip_segments(
-            state,
-            ani_skip_enabled,
-            payload.is_live,
-            episode,
-            imdb_for_aniskip,
-            release_hint.as_deref(),
-            series_title.as_deref(),
-        )
-        .await
+            .map(str::to_string)
+            .or_else(|| {
+                series_meta
+                    .as_ref()
+                    .and_then(|m| m.imdb_id.as_deref())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| s.starts_with("tt") && s.len() > 2)
+            })
+            .or_else(|| url_hints.imdb_id.clone());
+        let ani_series_or_imdb = resolved_series_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(imdb_for_series.as_deref());
+        let (ani_segments, introdb_segments) = tokio::join!(
+            resolve_aniskip_segments(
+                state,
+                ani_skip_enabled,
+                payload.is_live,
+                season,
+                episode,
+                ani_series_or_imdb,
+                release_hint.as_deref(),
+                series_title.as_deref(),
+            ),
+            async {
+                let mut resolved_imdb = imdb_for_series.clone();
+                let mut resolved_season = season;
+                if resolved_imdb.is_none() && intro_db_enabled && !payload.is_live {
+                    if let Some(kitsu_sid) = resolved_series_id
+                        .as_deref()
+                        .filter(|s| s.to_ascii_lowercase().starts_with("kitsu:"))
+                    {
+                        if let Some((imdb, kitsu_s)) =
+                            state.aniskip.resolve_imdb_from_kitsu(kitsu_sid).await
+                        {
+                            resolved_imdb = Some(imdb);
+                            resolved_season = resolved_season.or(kitsu_s);
+                        }
+                    }
+                }
+                resolve_introdb_segments(
+                    state,
+                    intro_db_enabled,
+                    payload.is_live,
+                    resolved_imdb.as_deref(),
+                    resolved_season,
+                    episode,
+                )
+                .await
+            },
+        );
+        let mut combined = ani_segments;
+        combined.extend(introdb_segments);
+        combined
     };
 
-    let (sponsor_segments, aniskip_segments) = tokio::join!(sponsor_fut, subs_and_stremio_fut);
+    let (sponsor_segments, extra_segments) = tokio::join!(sponsor_fut, subs_and_stremio_fut);
     let mut discovered_segments: Vec<SkipSegment> =
-        Vec::with_capacity(sponsor_segments.len() + aniskip_segments.len());
+        Vec::with_capacity(sponsor_segments.len() + extra_segments.len());
     discovered_segments.extend(sponsor_segments);
-    discovered_segments.extend(aniskip_segments);
+    discovered_segments.extend(extra_segments);
 
     if !discovered_segments.is_empty() && state.current_stremio_enrich_seq() == expected_enrich_seq
     {
@@ -1170,12 +2075,14 @@ async fn enrich_loaded_media_with_seq_inner(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_aniskip_segments(
     state: &Arc<AppState>,
     ani_skip_enabled: bool,
     is_live: bool,
+    season: Option<u32>,
     episode: Option<u32>,
-    imdb_id: Option<&str>,
+    series_or_imdb_id: Option<&str>,
     release_hint: Option<&str>,
     series_title: Option<&str>,
 ) -> Vec<SkipSegment> {
@@ -1185,23 +2092,60 @@ async fn resolve_aniskip_segments(
     let Some(ep) = episode else {
         return Vec::new();
     };
-    let mut mal_id = state.aniskip.resolve_mal_id(imdb_id, release_hint).await;
+    let mut mal_id = state
+        .aniskip
+        .resolve_mal_id_for_season(series_or_imdb_id, season, None)
+        .await;
+
+    let clean_series_title = series_title
+        .map(str::trim)
+        .filter(|s| is_meaningful_series_title(s));
+    let parsed_clean_title = release_hint
+        .map(|hint| parse_release_info(hint).title)
+        .map(|t| t.trim().to_string())
+        .filter(|t| is_meaningful_series_title(t));
+
     if mal_id.is_none() {
-        if let Some(st) = series_title {
-            if release_hint != Some(st) {
-                mal_id = state.aniskip.resolve_mal_id(None, Some(st)).await;
+        if let Some(st) = clean_series_title {
+            if let Some(s) = season.filter(|&s| s > 1) {
+                let seasonal_query = format!("{st} Season {s}");
+                mal_id = state
+                    .aniskip
+                    .resolve_mal_id_for_season(None, None, Some(&seasonal_query))
+                    .await;
+            }
+            if mal_id.is_none() {
+                mal_id = state
+                    .aniskip
+                    .resolve_mal_id_for_season(None, None, Some(st))
+                    .await;
             }
         }
     }
     if mal_id.is_none() {
-        if let Some(hint) = release_hint {
-            let parsed = parse_release_info(hint);
-            let clean_title = parsed.title.trim();
-            if !clean_title.is_empty()
-                && Some(clean_title) != release_hint
-                && Some(clean_title) != series_title
+        if let Some(ref clean_title) = parsed_clean_title {
+            if clean_series_title.is_none_or(|st| !st.eq_ignore_ascii_case(clean_title)) {
+                mal_id = state
+                    .aniskip
+                    .resolve_mal_id_for_season(None, None, Some(clean_title))
+                    .await;
+            }
+        }
+    }
+    if mal_id.is_none() {
+        if let Some(hint) = release_hint
+            .map(str::trim)
+            .filter(|h| is_meaningful_series_title(h))
+        {
+            if clean_series_title.is_none_or(|st| !st.eq_ignore_ascii_case(hint))
+                && parsed_clean_title
+                    .as_deref()
+                    .is_none_or(|ct| !ct.eq_ignore_ascii_case(hint))
             {
-                mal_id = state.aniskip.resolve_mal_id(None, Some(clean_title)).await;
+                mal_id = state
+                    .aniskip
+                    .resolve_mal_id_for_season(None, None, Some(hint))
+                    .await;
             }
         }
     }
@@ -1218,6 +2162,35 @@ async fn resolve_aniskip_segments(
         }
     } else {
         Vec::new()
+    }
+}
+
+async fn resolve_introdb_segments(
+    state: &Arc<AppState>,
+    intro_db_enabled: bool,
+    is_live: bool,
+    imdb_id: Option<&str>,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> Vec<SkipSegment> {
+    if !intro_db_enabled || is_live {
+        return Vec::new();
+    }
+    let (Some(imdb), Some(s), Some(ep)) = (imdb_id, season, episode) else {
+        return Vec::new();
+    };
+    match state.introdb.fetch_segments(imdb, s, ep).await {
+        Ok(segs) => segs,
+        Err(err) => {
+            debug!(
+                imdb_id = imdb,
+                season = s,
+                episode = ep,
+                error = %err,
+                "IntroDB lookup failed"
+            );
+            Vec::new()
+        }
     }
 }
 
@@ -1915,6 +2888,108 @@ fn sync_available_subtitles_with_tracks(
     changed.then(|| ov.available_subtitles.clone())
 }
 
+fn build_available_audio_tracks(
+    raw: &[YtDlpAudioTrack],
+    initial_audio_url: Option<&str>,
+) -> Vec<AvailableAudioTrackDto> {
+    if raw.len() < 2 {
+        return Vec::new();
+    }
+    let initial_trimmed = initial_audio_url.map(str::trim).filter(|s| !s.is_empty());
+    let matched_idx = initial_trimmed
+        .and_then(|url| raw.iter().position(|t| t.url.trim() == url))
+        .unwrap_or(0);
+    raw.iter()
+        .enumerate()
+        .map(|(idx, track)| AvailableAudioTrackDto {
+            id: track.id.clone(),
+            url: track.url.clone(),
+            lang: track.lang.clone(),
+            label: track.label.clone(),
+            is_default: track.is_default,
+            is_original: track.is_original,
+            is_auto_dubbed: track.is_auto_dubbed,
+            codec: track.codec.clone(),
+            bitrate_bps: track.bitrate_bps,
+            selected: idx == matched_idx,
+            loaded_track_id: None,
+        })
+        .collect()
+}
+
+fn sync_available_audio_tracks_with_tracks(
+    state: &AppState,
+    tracks: &[TrackInfo],
+) -> Option<Vec<AvailableAudioTrackDto>> {
+    let audio_tracks: Vec<&TrackInfo> = tracks
+        .iter()
+        .filter(|t| t.track_type == TrackType::Audio)
+        .collect();
+    let Ok(mut ov) = state.overlay.write() else {
+        return None;
+    };
+    if ov.available_audio_tracks.is_empty() || audio_tracks.is_empty() {
+        return None;
+    }
+
+    let mut changed = false;
+    for avail in &mut ov.available_audio_tracks {
+        if let Some(tid) = avail.loaded_track_id {
+            if !audio_tracks.iter().any(|t| t.id == tid) {
+                avail.loaded_track_id = None;
+                changed = true;
+            }
+        }
+    }
+
+    let mut claimed_ids: HashSet<u64> = ov
+        .available_audio_tracks
+        .iter()
+        .filter_map(|a| a.loaded_track_id)
+        .collect();
+
+    for avail in &mut ov.available_audio_tracks {
+        if avail.loaded_track_id.is_none() {
+            if let Some(matched) = audio_tracks.iter().find(|t| {
+                !claimed_ids.contains(&t.id)
+                    && t.external == Some(true)
+                    && t.title.as_deref() == Some(avail.label.as_str())
+            }) {
+                avail.loaded_track_id = Some(matched.id);
+                claimed_ids.insert(matched.id);
+                changed = true;
+            }
+        }
+    }
+
+    let current_sel_tid = audio_tracks.iter().find(|t| t.selected).map(|t| t.id);
+    if let Some(sel_tid) = current_sel_tid {
+        if !claimed_ids.contains(&sel_tid) {
+            if let Some(initial) = ov
+                .available_audio_tracks
+                .iter_mut()
+                .find(|a| a.selected && a.loaded_track_id.is_none())
+            {
+                initial.loaded_track_id = Some(sel_tid);
+                claimed_ids.insert(sel_tid);
+                changed = true;
+            }
+        }
+    }
+
+    if current_sel_tid.is_some_and(|tid| claimed_ids.contains(&tid)) {
+        for avail in &mut ov.available_audio_tracks {
+            let next_sel = avail.loaded_track_id == current_sel_tid;
+            if avail.selected != next_sel {
+                avail.selected = next_sel;
+                changed = true;
+            }
+        }
+    }
+
+    changed.then(|| ov.available_audio_tracks.clone())
+}
+
 async fn auto_load_supplied_subtitle(
     app: Option<&AppHandle>,
     state: &Arc<AppState>,
@@ -2190,6 +3265,146 @@ async fn load_available_subtitle_for_seq(
     Ok(state.compose_playback_state().await)
 }
 
+/// Switches to a multi-language audio track from `ov.available_audio_tracks` (reusing its
+/// `loaded_track_id` when already attached to `mpv`, otherwise registering via local chunked proxy
+/// if applicable and dynamically attaching via `audio-add`).
+pub async fn load_available_audio_track_internal(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    audio_id: &str,
+) -> Result<PlaybackState, String> {
+    let current_tracks = state.engine.state().await.tracks;
+    let selected_mpv_tid = current_tracks
+        .iter()
+        .find(|t| t.track_type == TrackType::Audio && t.selected)
+        .map(|t| t.id);
+
+    let (entry, headers, bound_initial) = {
+        let mut ov = state
+            .overlay
+            .write()
+            .map_err(|_| "overlay state lock poisoned".to_string())?;
+        let mut bound_initial = false;
+        if let Some(sel_tid) = selected_mpv_tid {
+            let already_claimed = ov
+                .available_audio_tracks
+                .iter()
+                .any(|a| a.loaded_track_id == Some(sel_tid));
+            if !already_claimed {
+                if let Some(cur) = ov
+                    .available_audio_tracks
+                    .iter_mut()
+                    .find(|a| a.selected && a.loaded_track_id.is_none())
+                {
+                    cur.loaded_track_id = Some(sel_tid);
+                    bound_initial = true;
+                }
+            }
+        }
+        let entry = ov
+            .available_audio_tracks
+            .iter()
+            .find(|a| a.id == audio_id)
+            .cloned()
+            .ok_or_else(|| format!("Audio track `{audio_id}` not found"))?;
+        let headers = ov.available_audio_headers.clone();
+        (entry, headers, bound_initial)
+    };
+
+    if let Some(tid) = entry.loaded_track_id {
+        if current_tracks
+            .iter()
+            .any(|t| t.track_type == TrackType::Audio && t.id == tid)
+        {
+            state
+                .engine
+                .select_track(TrackType::Audio, Some(tid))
+                .await
+                .map_err(|e| e.to_string())?;
+            let updated = state.overlay.write().ok().map(|mut ov| {
+                for item in &mut ov.available_audio_tracks {
+                    item.selected = item.id == audio_id;
+                }
+                ov.available_audio_tracks.clone()
+            });
+            if let Some(list) = updated {
+                emit_available_audio_tracks(app, &list);
+            }
+            emit_state_and_rpc(app, state).await;
+            return Ok(state.compose_playback_state().await);
+        }
+    }
+
+    let attach_url = if is_youtube_chunked_proxy_candidate(&entry.url) {
+        let rpc_proxy = {
+            let guard = state.rpc_server.lock().await;
+            guard.as_ref().map(|h| (h.http_url(), h.stream_proxy()))
+        };
+        if let Some((base_url, proxy)) = rpc_proxy {
+            let token = proxy.register(entry.url.clone(), headers);
+            proxy.stream_url(&base_url, &token)
+        } else {
+            entry.url.clone()
+        }
+    } else {
+        entry.url.clone()
+    };
+
+    let existing_ids: HashSet<u64> = current_tracks
+        .iter()
+        .filter(|t| t.track_type == TrackType::Audio)
+        .map(|t| t.id)
+        .collect();
+
+    state
+        .engine
+        .add_audio_track(attach_url, Some(entry.label.clone()), entry.lang.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let updated_tracks = state.engine.state().await.tracks;
+    let new_tid = updated_tracks
+        .iter()
+        .filter(|t| t.track_type == TrackType::Audio && !existing_ids.contains(&t.id))
+        .find(|t| t.selected)
+        .or_else(|| {
+            updated_tracks
+                .iter()
+                .rev()
+                .find(|t| t.track_type == TrackType::Audio && !existing_ids.contains(&t.id))
+        })
+        .or_else(|| {
+            updated_tracks.iter().rev().find(|t| {
+                t.track_type == TrackType::Audio && t.title.as_deref() == Some(entry.label.as_str())
+            })
+        })
+        .map(|t| t.id);
+
+    let updated = state.overlay.write().ok().map(|mut ov| {
+        for item in &mut ov.available_audio_tracks {
+            if item.id == audio_id {
+                if let Some(tid) = new_tid {
+                    item.loaded_track_id = Some(tid);
+                }
+                item.selected = true;
+            } else {
+                item.selected = false;
+            }
+        }
+        ov.available_audio_tracks.clone()
+    });
+    if let Some(list) = updated {
+        emit_available_audio_tracks(app, &list);
+    } else if bound_initial {
+        if let Ok(ov) = state.overlay.read() {
+            emit_available_audio_tracks(app, &ov.available_audio_tracks);
+        }
+    }
+
+    emit_state_and_rpc(app, state).await;
+    Ok(state.compose_playback_state().await)
+}
+
 /// Persists preferred subtitle language (`"system"`, `"off"`, or canonical lang tag)
 /// and immediately applies it to active playback when applicable.
 pub async fn set_preferred_sub_lang_internal(
@@ -2254,6 +3469,70 @@ pub async fn set_preferred_sub_lang_internal(
     }
 
     Ok(state.user_preferences_dto())
+}
+
+fn is_generic_torrent_folder(raw: &str) -> bool {
+    let norm = normalize_series_title_cmp(raw);
+    if norm.is_empty() || !norm.chars().any(|c| c.is_alphabetic()) {
+        return true;
+    }
+    if !is_meaningful_series_title(raw) {
+        return true;
+    }
+    if matches!(
+        norm.as_str(),
+        "specials"
+            | "special"
+            | "extras"
+            | "extra"
+            | "featurettes"
+            | "bonus"
+            | "sample"
+            | "samples"
+            | "subs"
+            | "subtitles"
+            | "audio"
+            | "media"
+            | "downloads"
+            | "complete"
+    ) {
+        return true;
+    }
+    if let Some(rest) = norm.strip_prefix("season ") {
+        if rest
+            .split_whitespace()
+            .all(|w| w.chars().all(|c| c.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    if let Some(rest) = norm.strip_prefix('s') {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_parent_dir_hints(file_path: &str) -> Vec<String> {
+    let parts: Vec<&str> = file_path
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() <= 1 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for seg in parts[..parts.len() - 1].iter().rev() {
+        if is_usable_media_hint(seg)
+            && !is_generic_torrent_folder(seg)
+            && !out.iter().any(|existing: &String| existing == seg)
+        {
+            out.push((*seg).to_string());
+        }
+    }
+    out
 }
 
 fn is_usable_media_hint(raw: &str) -> bool {
@@ -2764,7 +4043,9 @@ fn normalize_inspector_tab(raw: &str) -> Option<&'static str> {
         "transform" => Some("transform"),
         "color" => Some("color"),
         "audio" => Some("audio"),
+        "tracks" => Some("tracks"),
         "sync" => Some("sync"),
+        "overlay" => Some("overlay"),
         "keys" => Some("keys"),
         "episodes" => Some("episodes"),
         _ => None,
@@ -3014,7 +4295,7 @@ pub async fn detach_game_overlay_internal(
         let _ = app_handle.emit("floatplay://state", &composed);
     }
     state.broadcast_rpc(RpcEvent::State {
-        state: composed.clone(),
+        state: state.rpc_playback_state(composed.clone()),
     });
     Ok(composed)
 }
@@ -3048,7 +4329,10 @@ pub fn spawn_game_overlay_watcher(
                 .unwrap_or(false);
 
             if !still_alive {
-                info!(pid = attached_pid, "attached game exited; detaching game overlay");
+                info!(
+                    pid = attached_pid,
+                    "attached game exited; detaching game overlay"
+                );
                 let _ = detach_game_overlay_internal(Some(&app), &state).await;
                 break;
             }
@@ -3134,11 +4418,12 @@ impl HostRpcBridge {
 #[async_trait]
 impl PlayerControlBridge for HostRpcBridge {
     async fn state(&self) -> Result<PlaybackState, LocalRpcError> {
-        Ok(self.state.compose_playback_state().await)
+        let composed = self.state.compose_playback_state().await;
+        Ok(self.state.rpc_playback_state(composed))
     }
 
     async fn open_media(&self, payload: OpenMediaPayload) -> Result<(), LocalRpcError> {
-        open_media_unified(
+        open_media_unified_with_options(
             self.app.as_ref(),
             &self.state,
             payload,
@@ -3146,6 +4431,9 @@ impl PlayerControlBridge for HostRpcBridge {
             false,
             None,
             Vec::new(),
+            None,
+            false,
+            true,
         )
         .await
         .map(|_| ())
@@ -3159,6 +4447,16 @@ impl PlayerControlBridge for HostRpcBridge {
     ) -> Result<(), LocalRpcError> {
         let youtube_id = resolved.youtube_id.clone();
         let chapters = resolved.chapters.clone();
+        let origin_url_hint = resolved
+            .webpage_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_ephemeral_stream_url(s))
+            .map(str::to_string)
+            .or_else(|| {
+                let raw = original.url.trim();
+                (!raw.is_empty() && !is_ephemeral_stream_url(raw)).then(|| raw.to_string())
+            });
         let mut merged = resolved.to_open_media_payload(
             original.headers.as_ref(),
             original.start_time_sec,
@@ -3180,14 +4478,24 @@ impl PlayerControlBridge for HostRpcBridge {
             merged.start_time_sec = None;
         }
 
-        open_media_unified(
+        let duration_hint_sec = resolved.duration_sec;
+        let audio_tracks = resolved.audio_tracks.clone();
+        open_media_unified_impl(
             self.app.as_ref(),
             &self.state,
             merged,
-            false,
-            false,
-            youtube_id,
-            chapters,
+            OpenMediaUnifiedOptions {
+                extract_with_ytdlp: false,
+                persist_resolve_with_ytdlp: true,
+                allow_file_url: false,
+                youtube_id_hint: youtube_id,
+                preloaded_chapters: chapters,
+                preloaded_audio_tracks: audio_tracks,
+                origin_url_hint,
+                duration_hint_sec,
+                start_paused: false,
+                mark_explicit: true,
+            },
         )
         .await
         .map(|_| ())
@@ -3300,16 +4608,9 @@ impl PlayerControlBridge for HostRpcBridge {
     }
 
     async fn close_media(&self) -> Result<(), LocalRpcError> {
-        self.state.engine.close_media().await?;
-        clear_stremio_playback_state(&self.state, false);
-        if let Ok(mut tracker) = self.state.segment_tracker.lock() {
-            tracker.reset(Vec::new());
-        }
-        emit_available_subtitles(self.app.as_ref(), &[]);
-        emit_stremio_context(self.app.as_ref(), None);
-        emit_stremio_player_fallback(self.app.as_ref(), None);
-        emit_state_and_rpc(self.app.as_ref(), &self.state).await;
-        Ok(())
+        close_media_internal(self.app.as_ref(), &self.state)
+            .await
+            .map_err(LocalRpcError::PlayerControl)
     }
 
     fn subscribe_events(&self) -> broadcast::Receiver<RpcEvent> {
@@ -3385,14 +4686,13 @@ pub fn evaluate_auto_skip_if_enabled(
         return None;
     }
     let mut tracker = state.segment_tracker.lock().ok()?;
-    tracker
-        .evaluate(time_pos_sec)
-        .filter(|act| match act.segment.source {
-            mpv_bridge::SkipSegmentSource::Sponsorblock => prefs.sponsor_block_enabled,
-            mpv_bridge::SkipSegmentSource::Aniskip => prefs.ani_skip_enabled,
-            mpv_bridge::SkipSegmentSource::Chapter => prefs.chapter_auto_skip_enabled,
-            mpv_bridge::SkipSegmentSource::Manual => true,
-        })
+    tracker.evaluate_filtered(time_pos_sec, |seg| match seg.source {
+        mpv_bridge::SkipSegmentSource::Sponsorblock => prefs.sponsor_block_enabled,
+        mpv_bridge::SkipSegmentSource::Aniskip => prefs.ani_skip_enabled,
+        mpv_bridge::SkipSegmentSource::Introdb => prefs.intro_db_enabled,
+        mpv_bridge::SkipSegmentSource::Chapter => prefs.chapter_auto_skip_enabled,
+        mpv_bridge::SkipSegmentSource::Manual => true,
+    })
 }
 
 async fn handle_engine_event(app: &AppHandle, state: &Arc<AppState>, event: EngineEvent) {
@@ -3471,7 +4771,20 @@ pub async fn process_engine_event(
                 return;
             }
 
-            // Periodically persist local resume timestamp (every ~5s delta).
+            // Keep sync `active_resume` timestamp/duration fresh and persist periodically (every ~5s delta).
+            let mut is_first_resume_save = false;
+            if let Ok(mut guard) = state.active_resume.lock() {
+                if let Some(ref mut active) = *guard {
+                    if active.playback_backend == "mpv" && !active.is_live {
+                        active.time_pos_sec = time_pos_sec.max(0.0);
+                        if let Some(dur) = duration_sec.filter(|d| d.is_finite() && *d > 0.0) {
+                            active.duration_sec = dur;
+                        }
+                        is_first_resume_save = active.last_saved_key.is_none();
+                    }
+                }
+            }
+
             let should_save_resume = state
                 .last_resume_saved_sec
                 .lock()
@@ -3486,41 +4799,7 @@ pub async fn process_engine_event(
                 .unwrap_or(false);
 
             if should_save_resume {
-                let snap = state.engine.state().await;
-                if !snap.is_live {
-                    if let Some(media) = snap.media {
-                        let canonical_url = state
-                            .overlay
-                            .read()
-                            .ok()
-                            .and_then(|ov| ov.canonical_media_url.clone())
-                            .unwrap_or_else(|| media.url.clone());
-                        let media_key = compute_media_key(
-                            media.imdb_id.as_deref(),
-                            media.season,
-                            media.episode,
-                            &canonical_url,
-                        );
-                        let prepared = {
-                            let mut store = state.profile_store.lock().await;
-                            store.upsert_resume(ResumeEntry {
-                                media_key,
-                                url: canonical_url,
-                                title: media.title,
-                                imdb_id: media.imdb_id,
-                                season: media.season,
-                                episode: media.episode,
-                                time_pos_sec,
-                                duration_sec: duration_sec.unwrap_or(snap.duration_sec),
-                                updated_at: String::new(),
-                            });
-                            store.prepare_save_bytes()
-                        };
-                        if let Ok((save_path, save_bytes)) = prepared {
-                            let _ = write_snapshot_bytes_async(save_path, save_bytes).await;
-                        }
-                    }
-                }
+                flush_active_resume_async(app, state, None, is_first_resume_save).await;
             }
 
             // Periodically sync Stremio cloud playback progress (~30s throttle).
@@ -3585,8 +4864,27 @@ pub async fn process_engine_event(
         EngineEvent::Paused { paused } => {
             if paused {
                 let snap = state.engine.state().await;
-                if !snap.is_live && snap.time_pos_sec > 5.0 {
-                    spawn_stremio_progress_sync(state, snap.time_pos_sec, snap.duration_sec).await;
+                if !snap.is_live {
+                    if let Ok(mut guard) = state.active_resume.lock() {
+                        if let Some(ref mut active) = *guard {
+                            if active.playback_backend == "mpv" {
+                                if snap.time_pos_sec.is_finite() && snap.time_pos_sec >= 0.0 {
+                                    active.time_pos_sec = snap.time_pos_sec;
+                                }
+                                if snap.duration_sec.is_finite() && snap.duration_sec > 0.0 {
+                                    active.duration_sec = snap.duration_sec;
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(mut last) = state.last_resume_saved_sec.lock() {
+                        *last = snap.time_pos_sec;
+                    }
+                    flush_active_resume_async(app, state, None, true).await;
+                    if snap.time_pos_sec > 5.0 {
+                        spawn_stremio_progress_sync(state, snap.time_pos_sec, snap.duration_sec)
+                            .await;
+                    }
                 }
             }
             state.broadcast_rpc(RpcEvent::Paused { paused });
@@ -3614,6 +4912,9 @@ pub async fn process_engine_event(
             }
             if let Some(updated_subs) = sync_available_subtitles_with_tracks(state, &tracks) {
                 emit_available_subtitles(app, &updated_subs);
+            }
+            if let Some(updated_audio) = sync_available_audio_tracks_with_tracks(state, &tracks) {
+                emit_available_audio_tracks(app, &updated_audio);
             }
             state.broadcast_rpc(RpcEvent::TracksChanged { tracks });
             emit_state_and_rpc(app, state).await;
@@ -3672,6 +4973,24 @@ pub async fn process_engine_event(
             emit_state_and_rpc(app, state).await;
         }
         EngineEvent::Eof { reason_error } => {
+            if reason_error.is_none() {
+                let snap = state.engine.state().await;
+                if !snap.is_live {
+                    if let Ok(mut guard) = state.active_resume.lock() {
+                        if let Some(ref mut active) = *guard {
+                            if active.playback_backend == "mpv" {
+                                if snap.time_pos_sec.is_finite() && snap.time_pos_sec >= 0.0 {
+                                    active.time_pos_sec = snap.time_pos_sec;
+                                }
+                                if snap.duration_sec.is_finite() && snap.duration_sec > 0.0 {
+                                    active.duration_sec = snap.duration_sec;
+                                }
+                            }
+                        }
+                    }
+                    flush_active_resume_async(app, state, Some(true), true).await;
+                }
+            }
             if let Some(err) = reason_error
                 .as_deref()
                 .map(str::trim)
@@ -3707,22 +5026,35 @@ pub async fn process_engine_event(
             last_time_pos_sec,
             url,
         } => {
-            let was_live = state
+            if state.try_consume_pending_mpv_close_event() {
+                return;
+            }
+            let (is_webview, was_live, origin_from_ov) = state
                 .overlay
                 .write()
                 .map(|mut ov| {
-                    let prev = ov.active_media_is_live;
+                    if ov.playback_backend == PlaybackBackend::Webview {
+                        return (true, false, None);
+                    }
+                    let prev_live = ov.active_media_is_live;
+                    let origin = ov.origin_media_url.take();
                     ov.active_media_is_live = false;
                     ov.loading_media_label = None;
                     ov.canonical_media_url = None;
                     ov.available_subtitles.clear();
-                    prev
+                    ov.available_audio_tracks.clear();
+                    ov.available_audio_headers.clear();
+                    (false, prev_live, origin)
                 })
-                .unwrap_or(false);
+                .unwrap_or((false, false, None));
+            if is_webview {
+                return;
+            }
             if let Ok(mut prefetched) = state.next_episode_prefetched_key.lock() {
                 *prefetched = None;
             }
             emit_available_subtitles(app, &[]);
+            emit_available_audio_tracks(app, &[]);
             if !was_live && last_time_pos_sec > 5.0 {
                 let ctx_info = state.overlay.read().ok().and_then(|ov| {
                     ov.stremio_context.as_ref().map(|c| {
@@ -3749,10 +5081,53 @@ pub async fn process_engine_event(
                     spawn_stremio_progress_sync(state, last_time_pos_sec, 0.0).await;
                 }
             }
-            state.broadcast_rpc(RpcEvent::Closed {
-                last_time_pos_sec,
-                url,
-            });
+
+            let active_state = state
+                .active_resume
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|r| (r.playback_backend, r.closed_emitted)));
+            match active_state {
+                Some(("mpv", false)) => {
+                    if let Ok(mut guard) = state.active_resume.lock() {
+                        if let Some(ref mut active) = *guard {
+                            if last_time_pos_sec.is_finite() && last_time_pos_sec > 0.0 {
+                                active.time_pos_sec = last_time_pos_sec;
+                            }
+                        }
+                    }
+                    flush_active_resume_async(app, state, None, true).await;
+                    emit_closed_for_active_resume_if_needed(state, None);
+                    if let Ok(mut guard) = state.active_resume.lock() {
+                        if guard.as_ref().is_some_and(|r| r.playback_backend == "mpv") {
+                            *guard = None;
+                        }
+                    }
+                }
+                Some(("mpv", true)) => {
+                    if let Ok(mut guard) = state.active_resume.lock() {
+                        if guard.as_ref().is_some_and(|r| r.playback_backend == "mpv") {
+                            *guard = None;
+                        }
+                    }
+                }
+                Some(("webview", _)) => {}
+                _ => {
+                    let safe_url = origin_from_ov
+                        .filter(|u| !u.trim().is_empty() && !is_ephemeral_stream_url(u))
+                        .map(|u| canonicalize_resume_url(&u))
+                        .or_else(|| {
+                            url.filter(|u| !u.trim().is_empty() && !is_ephemeral_stream_url(u))
+                                .map(|u| canonicalize_resume_url(&u))
+                        });
+                    if !was_live && (safe_url.is_some() || last_time_pos_sec > 0.0) {
+                        state.broadcast_rpc(RpcEvent::Closed {
+                            last_time_pos_sec,
+                            url: safe_url,
+                        });
+                    }
+                }
+            }
             emit_state_and_rpc(app, state).await;
         }
         EngineEvent::StateChanged { state: eng_state } => {
@@ -3760,7 +5135,9 @@ pub async fn process_engine_event(
             if let Some(app_handle) = app {
                 let _ = app_handle.emit("floatplay://state", &composed);
             }
-            state.broadcast_rpc(RpcEvent::State { state: composed });
+            state.broadcast_rpc(RpcEvent::State {
+                state: state.rpc_playback_state(composed),
+            });
         }
     }
 }
@@ -3838,6 +5215,54 @@ pub fn spawn_auth_prompt_forwarder(app: AppHandle, state: Arc<AppState>) {
     });
 }
 
+fn strip_cli_outer_quotes(raw: &str) -> &str {
+    let mut s = raw.trim();
+    while s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s = s[1..s.len() - 1].trim();
+    }
+    s
+}
+
+fn cli_path_has_sub_ext(raw: &str) -> bool {
+    let cleaned = raw.split(['?', '#']).next().unwrap_or(raw);
+    let Some(file_name) = cleaned.rsplit(['/', '\\']).next() else {
+        return false;
+    };
+    let Some((_, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "srt" | "vtt" | "ass" | "ssa" | "sub" | "idx" | "smi"
+    )
+}
+
+fn rejoin_cli_subtitle_value(initial_raw: &str, remaining: &[String]) -> (String, usize) {
+    let initial = strip_cli_outer_quotes(initial_raw);
+    if initial.is_empty()
+        || initial.contains("://")
+        || cli_path_has_sub_ext(initial)
+        || Path::new(initial).is_file()
+    {
+        return (initial.to_string(), 0);
+    }
+    let mut joined = initial.to_string();
+    for (offset, next_raw) in remaining.iter().enumerate() {
+        let part = strip_cli_outer_quotes(next_raw);
+        if part.is_empty() || part.starts_with('-') || part.contains("://") {
+            break;
+        }
+        joined.push(' ');
+        joined.push_str(part);
+        if cli_path_has_sub_ext(&joined) || Path::new(&joined).is_file() {
+            return (joined, offset + 1);
+        }
+    }
+    (initial.to_string(), 0)
+}
+
 fn strip_external_player_option_args(args: &[String], skip_executable_name: bool) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let slice: &[String] = if skip_executable_name && !args.is_empty() {
@@ -3847,18 +5272,24 @@ fn strip_external_player_option_args(args: &[String], skip_executable_name: bool
     };
     let mut idx = 0usize;
     while idx < slice.len() {
-        let trimmed = slice[idx].trim();
+        let trimmed = strip_cli_outer_quotes(&slice[idx]);
         let lower = trimmed.to_ascii_lowercase();
         if lower == "--stremio-desktop" {
             idx += 1;
             continue;
         }
-        if let Some((flag, _)) = lower.split_once('=') {
+        if let Some((flag, val)) = trimmed.split_once('=') {
+            let flag_lower = flag.trim().to_ascii_lowercase();
             if matches!(
-                flag.trim(),
+                flag_lower.as_str(),
                 "--start-time" | "--start" | "--sub-file" | "--sub" | "--title" | "--meta-title"
             ) {
-                idx += 1;
+                let consumed = if matches!(flag_lower.as_str(), "--sub-file" | "--sub") {
+                    rejoin_cli_subtitle_value(val, &slice[idx + 1..]).1
+                } else {
+                    0
+                };
+                idx += 1 + consumed;
                 continue;
             }
         }
@@ -3867,9 +5298,14 @@ fn strip_external_player_option_args(args: &[String], skip_executable_name: bool
             "--start-time" | "--start" | "--sub-file" | "--sub" | "--title" | "--meta-title"
         ) {
             if let Some(next) = slice.get(idx + 1) {
-                let next_trimmed = next.trim();
+                let next_trimmed = strip_cli_outer_quotes(next);
                 if !next_trimmed.is_empty() && !next_trimmed.starts_with('-') {
-                    idx += 2;
+                    let consumed = if matches!(lower.as_str(), "--sub-file" | "--sub") {
+                        rejoin_cli_subtitle_value(next_trimmed, &slice[idx + 2..]).1
+                    } else {
+                        0
+                    };
+                    idx += 2 + consumed;
                     continue;
                 }
             }
@@ -3884,7 +5320,7 @@ fn cli_subtitle_urls_to_inputs(raw_subs: &[String]) -> (Vec<SubtitleInput>, bool
     let mut out = Vec::new();
     let mut has_local_file = false;
     for raw in raw_subs {
-        let trimmed = raw.trim();
+        let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -3933,13 +5369,159 @@ fn cli_subtitle_urls_to_inputs(raw_subs: &[String]) -> (Vec<SubtitleInput>, bool
     (out, has_local_file)
 }
 
-fn apply_external_cli_options(
+fn prune_cli_subs_cache_dir(dir: &Path, max_files: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    if files.len() < max_files {
+        return;
+    }
+    files.sort_by_key(|(mtime, _)| *mtime);
+    let remove_count = files.len().saturating_sub(max_files.saturating_sub(1));
+    for (_, old_path) in files.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(old_path);
+    }
+}
+
+fn cache_one_cli_subtitle_sync(raw_val: &str, cli_subs_dir: &Path) -> Option<String> {
+    static CLI_SUB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let clean = raw_val.trim().trim_matches('"').trim_matches('\'').trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return None;
+    }
+
+    let src_path = if lower.starts_with("file://") {
+        url::Url::parse(clean)
+            .ok()
+            .filter(|u| u.scheme().eq_ignore_ascii_case("file"))
+            .and_then(|u| u.to_file_path().ok())?
+    } else {
+        PathBuf::from(clean)
+    };
+    if !src_path.is_file() {
+        return None;
+    }
+    if src_path.starts_with(cli_subs_dir) {
+        return None;
+    }
+
+    if std::fs::create_dir_all(cli_subs_dir).is_err() {
+        return None;
+    }
+    prune_cli_subs_cache_dir(cli_subs_dir, 24);
+
+    let ext = src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("srt");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = CLI_SUB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dest_path = cli_subs_dir.join(format!("sub_{nanos}_{seq}.{ext}"));
+
+    if std::fs::copy(&src_path, &dest_path).is_err() {
+        return None;
+    }
+    Some(dest_path.to_string_lossy().to_string())
+}
+
+/// Synchronously copies local `--sub-file` / `--sub` files referenced in CLI `args` into
+/// `app_data_dir/subtitle-cache/cli-subs/` and rewrites those flags to the durable copies.
+///
+/// Must run synchronously before returning from `single_instance` handoff or startup so external
+/// launchers (e.g. Stremio `server.js`) cannot unlink temporary subtitle files on exit.
+pub fn cache_cli_local_subtitles_sync(
+    args: &[String],
+    skip_executable_name: bool,
+    app_data_dir: &Path,
+) -> Vec<String> {
+    let cli_subs_dir = app_data_dir.join("subtitle-cache").join("cli-subs");
+    let mut out = Vec::with_capacity(args.len());
+    let mut idx = 0usize;
+    if skip_executable_name && !args.is_empty() {
+        out.push(args[0].clone());
+        idx = 1;
+    }
+
+    while idx < args.len() {
+        let raw = &args[idx];
+        let trimmed = strip_cli_outer_quotes(raw);
+        if let Some((flag, val)) = trimmed.split_once('=') {
+            let flag_trim = flag.trim();
+            if flag_trim.eq_ignore_ascii_case("--sub-file")
+                || flag_trim.eq_ignore_ascii_case("--sub")
+            {
+                let (rejoined, consumed) = rejoin_cli_subtitle_value(val, &args[idx + 1..]);
+                if let Some(cached) = cache_one_cli_subtitle_sync(&rejoined, &cli_subs_dir) {
+                    out.push(format!("{flag_trim}={cached}"));
+                    idx += 1 + consumed;
+                    continue;
+                }
+            }
+        }
+
+        if trimmed.eq_ignore_ascii_case("--sub-file") || trimmed.eq_ignore_ascii_case("--sub") {
+            if let Some(next_raw) = args.get(idx + 1) {
+                let next_trimmed = strip_cli_outer_quotes(next_raw);
+                if !next_trimmed.is_empty() && !next_trimmed.starts_with('-') {
+                    let (rejoined, consumed) =
+                        rejoin_cli_subtitle_value(next_trimmed, &args[idx + 2..]);
+                    out.push(raw.clone());
+                    if let Some(cached) = cache_one_cli_subtitle_sync(&rejoined, &cli_subs_dir) {
+                        out.push(cached);
+                        idx += 2 + consumed;
+                        continue;
+                    }
+                    out.push(next_raw.clone());
+                    idx += 2;
+                    continue;
+                }
+            }
+        }
+
+        out.push(raw.clone());
+        idx += 1;
+    }
+
+    out
+}
+
+pub(crate) fn apply_external_cli_options(
     payload: &mut OpenMediaPayload,
     opts: &local_rpc::ExternalPlayerCliOptions,
     cli_subs: &[SubtitleInput],
 ) {
-    if let Some(start) = opts.start_time_sec {
-        if payload.start_time_sec.is_none() || opts.from_stremio_desktop {
+    if let Some(start) = opts.start_time_sec.filter(|s| s.is_finite()) {
+        if opts.from_stremio_desktop {
+            // Stremio Desktop's WebView shell sends `--start-time=0` on external launches;
+            // keep `start_time_sec` unset so FloatPlay/Stremio resume still applies.
+            if start > 0.0 {
+                payload.start_time_sec = Some(start);
+            }
+        } else if payload.start_time_sec.is_none() {
             payload.start_time_sec = Some(start);
         }
     }
@@ -3958,6 +5540,25 @@ fn apply_external_cli_options(
     }
 }
 
+/// Returns `true` when `args` contains a playable deep link, playlist, video file, or URL.
+pub fn cli_args_contain_playable_target(args: &[String], skip_executable_name: bool) -> bool {
+    let cli_opts = parse_external_player_cli_options(args, skip_executable_name);
+    let filtered = strip_external_player_option_args(args, skip_executable_name);
+    let _ = cli_opts;
+    classify_cli_args(filtered, false, false)
+        .into_iter()
+        .any(|res| {
+            matches!(
+                res,
+                Ok(CliTarget::DeepLink(
+                    ParsedFloatPlayUri::Play { .. } | ParsedFloatPlayUri::Open { .. }
+                )) | Ok(CliTarget::PlaylistFile(_))
+                    | Ok(CliTarget::VideoFile(_))
+                    | Ok(CliTarget::StreamUrl { .. })
+            )
+        })
+}
+
 /// Processes CLI arguments, file-associated `.m3u`/`.m3u8` playlists, video files, and `floatplay://` URIs.
 ///
 /// Security: `allow_file_url_in_deep_link` is always `false`, while direct OS file paths and `file://`
@@ -3968,6 +5569,7 @@ pub async fn handle_cli_args(
     args: Vec<String>,
     skip_executable_name: bool,
 ) {
+    let args = cache_cli_local_subtitles_sync(&args, skip_executable_name, &state.app_data_dir);
     let cli_opts = parse_external_player_cli_options(&args, skip_executable_name);
     let (cli_subs, has_local_cli_sub) = cli_subtitle_urls_to_inputs(&cli_opts.subtitle_urls);
     let filtered_args = strip_external_player_option_args(&args, skip_executable_name);
@@ -3984,6 +5586,7 @@ pub async fn handle_cli_args(
                 }
                 ParsedFloatPlayUri::Play { mut payload }
                 | ParsedFloatPlayUri::Open { mut payload } => {
+                    state.explicit_media_open.store(true, Ordering::SeqCst);
                     if let Some(win) = app.get_webview_window("main") {
                         let _ = win.show();
                         let _ = win.unminimize();
@@ -4003,6 +5606,7 @@ pub async fn handle_cli_args(
                 Ok(content) => match parse_stremio_m3u_payloads(&content) {
                     Ok(mut payloads) => {
                         if let Some(mut first) = payloads.drain(..1).next() {
+                            state.explicit_media_open.store(true, Ordering::SeqCst);
                             apply_external_cli_options(&mut first, &cli_opts, &cli_subs);
                             if let Err(err) = open_media_unified(
                                 Some(app),
@@ -4030,6 +5634,7 @@ pub async fn handle_cli_args(
             },
             Ok(CliTarget::VideoFile(path)) => match path_to_file_url(&path) {
                 Ok(file_url) => {
+                    state.explicit_media_open.store(true, Ordering::SeqCst);
                     let title = path
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -4052,6 +5657,7 @@ pub async fn handle_cli_args(
                 Err(err) => warn!(path = %path.display(), error = %err, "invalid file URL"),
             },
             Ok(CliTarget::StreamUrl { url, .. }) => {
+                state.explicit_media_open.store(true, Ordering::SeqCst);
                 let mut payload = OpenMediaPayload {
                     url,
                     source_origin: Some("cli-stream".to_string()),
@@ -4092,7 +5698,8 @@ pub fn stremio_video_id(imdb_id: &str, season: Option<u32>, episode: Option<u32>
 /// Resolves whether FloatPlay should auto-seek to Stremio's cloud `timeOffset`.
 ///
 /// Precedence:
-/// 1. Explicit `start_time_sec` passed in the open request always wins (returns `None`).
+/// 1. Explicit positive `start_time_sec` passed in the open request always wins (returns `None`).
+///    Non-positive `0.0` (e.g. Stremio external launcher default) does not block Stremio resume.
 /// 2. If `current_pos_sec >= 8.0`, the user has already scrubbed/started playing (returns `None`).
 /// 3. Matches `library_item.state.video_id` against `stremio_video_id(imdb_id, season, episode)`.
 /// 4. Auto-seeks only when `time_offset > 5_000` ms and `< 95%` of `duration` (when `duration > 0`).
@@ -4104,7 +5711,7 @@ pub fn resolve_stremio_resume_sec(
     episode: Option<u32>,
     current_pos_sec: f64,
 ) -> Option<f64> {
-    if explicit_start_sec.is_some() || current_pos_sec >= 8.0 {
+    if explicit_start_sec.is_some_and(|s| s > 0.0) || current_pos_sec >= 8.0 {
         return None;
     }
     let item = library_item?;
@@ -4151,6 +5758,66 @@ fn resolve_episode_thumbnail(
         .map(str::to_string)
 }
 
+/// Infers `(season, episode)` when `season` is `None` and an absolute/single-season
+/// `episode` number was extracted (e.g. `[SubsPlease] Tempal - Item no Chikara - 10`).
+pub fn infer_season_episode_from_series_meta(
+    meta: &CinemetaSeriesMeta,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> (Option<u32>, Option<u32>) {
+    if season.is_some() {
+        return (season, episode);
+    }
+    let Some(abs_ep) = episode.filter(|&e| e > 0) else {
+        return (season, episode);
+    };
+
+    let mut seasons_map: std::collections::BTreeMap<u32, Vec<u32>> =
+        std::collections::BTreeMap::new();
+    for v in &meta.videos {
+        if v.season == 0 || v.episode == 0 {
+            continue;
+        }
+        seasons_map.entry(v.season).or_default().push(v.episode);
+    }
+    if seasons_map.is_empty() {
+        return (season, episode);
+    }
+    for eps in seasons_map.values_mut() {
+        eps.sort_unstable();
+        eps.dedup();
+    }
+
+    let matching_seasons: Vec<u32> = seasons_map
+        .iter()
+        .filter(|(_, eps)| eps.contains(&abs_ep))
+        .map(|(&s, _)| s)
+        .collect();
+    if let Some(&first_match) = matching_seasons.first() {
+        return (Some(first_match), Some(abs_ep));
+    }
+
+    let mut remaining = abs_ep;
+    for (&s, eps) in &seasons_map {
+        let count = u32::try_from(eps.len()).unwrap_or(u32::MAX);
+        if remaining <= count {
+            if let Some(&mapped_ep) = eps.get((remaining - 1) as usize) {
+                return (Some(s), Some(mapped_ep));
+            }
+        }
+        remaining = remaining.saturating_sub(count);
+    }
+
+    // Ongoing single-season show where the latest episode hasn't been indexed yet.
+    if seasons_map.len() == 1 {
+        if let Some((&only_season, _)) = seasons_map.iter().next() {
+            return (Some(only_season), Some(abs_ep));
+        }
+    }
+
+    (None, Some(abs_ep))
+}
+
 /// Builds [`StremioSeriesContextDto`] strictly from Stremio DB series metadata (`meta.videos`),
 /// optionally attaching `local_file_index` to matching DB episodes when `info_hash` is active.
 #[allow(clippy::too_many_arguments)]
@@ -4171,16 +5838,36 @@ pub fn build_stremio_series_context(
         return None;
     }
 
-    let mut episodes = Vec::new();
-    let mut seasons_set = BTreeSet::new();
-    let mut seen_episodes = BTreeSet::new();
-    let series_poster = series_meta.poster.as_deref();
+    let (eff_active_season, eff_active_episode) =
+        infer_season_episode_from_series_meta(series_meta, active_season, active_episode);
     let normalized_hash = info_hash
         .map(str::trim)
         .filter(|h| !h.is_empty())
         .map(str::to_string);
     let has_active_hash = normalized_hash.is_some();
-    let has_explicit_se = active_season.is_some() || active_episode.is_some();
+
+    let resolved_torrent_files: Vec<(Option<u32>, Option<u32>, u32)> = if has_active_hash {
+        torrent_files
+            .iter()
+            .map(|f| {
+                if f.season.is_none() && f.episode.is_some() {
+                    let (inf_s, inf_e) =
+                        infer_season_episode_from_series_meta(series_meta, None, f.episode);
+                    (inf_s, inf_e, f.index)
+                } else {
+                    (f.season, f.episode, f.index)
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut episodes = Vec::new();
+    let mut seasons_set = BTreeSet::new();
+    let mut seen_episodes = BTreeSet::new();
+    let series_poster = series_meta.poster.as_deref();
+    let has_explicit_se = eff_active_season.is_some() && eff_active_episode.is_some();
 
     for ep in &series_meta.videos {
         if ep.episode == 0 && ep.season == 0 {
@@ -4191,16 +5878,16 @@ pub fn build_stremio_series_context(
         }
 
         let local_file_index = if has_active_hash {
-            torrent_files
+            resolved_torrent_files
                 .iter()
-                .find(|f| f.season == Some(ep.season) && f.episode == Some(ep.episode))
-                .map(|f| f.index)
+                .find(|(fs, fe, _)| *fs == Some(ep.season) && *fe == Some(ep.episode))
+                .map(|(_, _, idx)| *idx)
         } else {
             None
         };
 
         let is_current = if has_explicit_se {
-            active_season == Some(ep.season) && active_episode == Some(ep.episode)
+            eff_active_season == Some(ep.season) && eff_active_episode == Some(ep.episode)
         } else {
             active_file_index.is_some() && local_file_index == active_file_index
         };
@@ -4259,8 +5946,8 @@ pub fn build_stremio_series_context(
         series_title,
         active_info_hash: normalized_hash,
         active_file_index,
-        active_season,
-        active_episode,
+        active_season: eff_active_season,
+        active_episode: eff_active_episode,
         seasons: seasons_set.into_iter().collect(),
         episodes,
         addon_streams_available,
@@ -4391,6 +6078,7 @@ pub fn clear_stremio_playback_state(state: &Arc<AppState>, clear_account_addons:
         ov.last_error = None;
         ov.loading_media_label = None;
         ov.canonical_media_url = None;
+        ov.origin_media_url = None;
         ov.active_media_is_live = false;
         ov.stremio_context = None;
         ov.active_player = None;
@@ -4401,6 +6089,8 @@ pub fn clear_stremio_playback_state(state: &Arc<AppState>, clear_account_addons:
         ov.failed_stream_keys.clear();
         ov.failed_stream_target = None;
         ov.available_subtitles.clear();
+        ov.available_audio_tracks.clear();
+        ov.available_audio_headers.clear();
     }
 }
 
@@ -4554,7 +6244,12 @@ async fn resolve_user_addons_core(
                         *loaded = Some(auth_key.clone());
                     }
                     disk_cache_hit = true;
-                    needs_swr_refresh = disk_cache.is_stale(STREMIO_ADDONS_DISK_CACHE_STALE_AGE);
+                    let missing_catalog_manifests = disk_cache
+                        .account_addons
+                        .iter()
+                        .any(|a| a.declares_catalog_resource() && a.manifest.catalogs.is_empty());
+                    needs_swr_refresh = disk_cache.is_stale(STREMIO_ADDONS_DISK_CACHE_STALE_AGE)
+                        || missing_catalog_manifests;
                 }
             }
         }

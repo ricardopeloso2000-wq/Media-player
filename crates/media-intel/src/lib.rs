@@ -12,18 +12,20 @@ pub mod trakt;
 use thiserror::Error;
 
 pub use profiles::{
-    compute_media_key, extract_domain_from_url, generate_id, load_stremio_addons_cache,
+    canonicalize_resume_url, compute_media_key, extract_domain_from_url, extract_youtube_video_id,
+    generate_id, is_ephemeral_stream_url, load_stremio_addons_cache,
     load_stremio_addons_cache_async, normalize_profile_key, normalize_stremio_addon_url,
     now_rfc3339, save_stremio_addons_cache, save_stremio_addons_cache_async,
     store_path_in_app_data, stremio_addons_cache_path, write_snapshot_bytes_async, Bookmark,
     ContextProfile, ContextProfileKeyType, PersistedSkipPreferences, ProfileStore, QueueItem,
     ResumeEntry, StoreSnapshot, StremioAddonsDiskCache, UserPreferences, WindowBounds,
-    STORE_FILE_NAME, STORE_SCHEMA_VERSION, STREMIO_ADDONS_CACHE_FILE_NAME,
+    MAX_RESUME_ENTRIES, STORE_FILE_NAME, STORE_SCHEMA_VERSION, STREMIO_ADDONS_CACHE_FILE_NAME,
 };
 pub use segments::{
     aniskip_label, chapters_to_skip_segments, merge_and_sort_segments, sponsorblock_label,
-    AniSkipClient, SegmentSkipTracker, SkipAction, SponsorBlockClient, UndoableSkip,
-    ANISKIP_BASE_URL, ARM_BASE_URL, DEFAULT_UNDO_WINDOW, JIKAN_BASE_URL, SPONSORBLOCK_BASE_URL,
+    AniSkipClient, IntroDbClient, SegmentSkipTracker, SkipAction, SponsorBlockClient, UndoableSkip,
+    ANISKIP_BASE_URL, ARM_BASE_URL, DEFAULT_UNDO_WINDOW, INTRODB_BASE_URL, JIKAN_BASE_URL,
+    SPONSORBLOCK_BASE_URL,
 };
 pub use silence_skipper::{
     parse_silencedetect_line, SilenceDetectEvent, SilenceSkipper, SilenceSkipperState,

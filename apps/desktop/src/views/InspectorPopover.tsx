@@ -22,6 +22,7 @@ import {
   ShieldCheck,
   SkipForward,
   Sparkles,
+  Subtitles,
   Tv,
   X,
   Zap,
@@ -31,6 +32,7 @@ import {
   SPEED_MAX,
   SPEED_MIN,
   type BufferPreset,
+  type SkipSegmentCategory,
 } from '@floatplay/protocol';
 import { formatTimestamp, getSkipCategoryVisual } from '../lib/timeline.ts';
 import {
@@ -70,7 +72,9 @@ export interface InspectorPopoverProps {
 const TABS: Array<{ id: InspectorTabId; label: string; icon: typeof Zap }> = [
   { id: 'speed', label: 'Speed', icon: Zap },
   { id: 'transform', label: 'Crop', icon: Crop },
+  { id: 'tracks', label: 'Tracks', icon: Subtitles },
   { id: 'sync', label: 'Sync', icon: Tv },
+  { id: 'overlay', label: 'Overlay', icon: Gamepad2 },
   { id: 'keys', label: 'Keys', icon: Keyboard },
 ];
 
@@ -103,6 +107,19 @@ const SUBTITLE_LANGUAGE_OPTIONS: ReadonlyArray<{
   { code: 'tr', label: 'Turkish (tr)' },
   { code: 'pl', label: 'Polish (pl)' },
   { code: 'nl', label: 'Dutch (nl)' },
+];
+
+const AUTO_SKIP_CATEGORY_CHIPS: ReadonlyArray<{
+  id: string;
+  label: string;
+  categories: readonly SkipSegmentCategory[];
+}> = [
+  { id: 'intro', label: 'Intro', categories: ['intro'] },
+  { id: 'op', label: 'Opening', categories: ['op'] },
+  { id: 'recap', label: 'Recap', categories: ['recap'] },
+  { id: 'outro', label: 'Outro', categories: ['outro', 'ed'] },
+  { id: 'credits', label: 'Credits', categories: ['credits'] },
+  { id: 'sponsor', label: 'Sponsor', categories: ['sponsor'] },
 ];
 
 function normalizeVisibleTab(
@@ -146,7 +163,9 @@ export function InspectorPopover({
     openSubtitlesLoading,
     preferredSubLang,
     systemSubLang,
+    autoRestoreLastMedia,
     availableSubtitles,
+    availableAudioTracks,
     stremioDesktopIntegration,
     keybinds,
     platformCapabilities,
@@ -154,13 +173,18 @@ export function InspectorPopover({
   const mods = state.modifiers;
 
   const hasSignedInEpisodes = Boolean(stremioAuth.connected && stremioContext);
+  const allowEpisodesTab =
+    hasSignedInEpisodes ||
+    stremioAuth.connected ||
+    initialTab === 'episodes' ||
+    snapshot.inspectorTab === 'episodes';
   const activeFallback = stremioAuth.connected ? stremioPlayerFallback : null;
-  const visibleTabs = hasSignedInEpisodes
+  const visibleTabs = allowEpisodesTab
     ? [...TABS, { id: 'episodes' as InspectorTabId, label: 'Episodes', icon: ListVideo }]
     : TABS;
 
   const [activeTab, setActiveTab] = useState<InspectorTabId>(
-    normalizeVisibleTab(initialTab ?? snapshot.inspectorTab, hasSignedInEpisodes),
+    normalizeVisibleTab(initialTab ?? snapshot.inspectorTab, allowEpisodesTab),
   );
   const [cropW, setCropW] = useState('1920');
   const [cropH, setCropH] = useState('804');
@@ -168,6 +192,8 @@ export function InspectorPopover({
   const [cropY, setCropY] = useState('138');
   const [subQuery, setSubQuery] = useState('');
   const [openSubLangOverride, setOpenSubLangOverride] = useState<string | null>(null);
+  const [loadingAudioId, setLoadingAudioId] = useState<string | null>(null);
+  const [audioActionError, setAudioActionError] = useState<string | null>(null);
   const [loadingSubId, setLoadingSubId] = useState<string | null>(null);
   const [subActionError, setSubActionError] = useState<string | null>(null);
   const [desktopIntegrationLoading, setDesktopIntegrationLoading] = useState(false);
@@ -193,6 +219,7 @@ export function InspectorPopover({
   >({});
   const lastFallbackKeyRef = useRef<string | null>(null);
   const hydratedAddonsForEmailRef = useRef<string | null>(null);
+  const wasStremioConnectedRef = useRef<boolean>(stremioAuth.connected);
 
   // Stremio Account & Custom Addons state
   const [stremioEmail, setStremioEmail] = useState('');
@@ -304,13 +331,21 @@ export function InspectorPopover({
     }
   }, [activeTab, bridge, stremioDesktopIntegration]);
 
-  // Strict sign-in gate: if user disconnects while on Episodes tab, redirect to Sync.
   useEffect(() => {
-    if (activeTab === 'episodes' && !hasSignedInEpisodes) {
+    if (activeTab === 'overlay') {
+      void bridge.ensureGameProcessesLoaded();
+    }
+  }, [activeTab, bridge]);
+
+  // Redirect off Episodes only when a previously signed-in Stremio session signs out.
+  useEffect(() => {
+    const wasConnected = wasStremioConnectedRef.current;
+    wasStremioConnectedRef.current = stremioAuth.connected;
+    if (activeTab === 'episodes' && wasConnected && !stremioAuth.connected) {
       setActiveTab('sync');
       bridge.setInspectorTab('sync');
     }
-  }, [activeTab, bridge, hasSignedInEpisodes]);
+  }, [activeTab, bridge, stremioAuth.connected]);
 
   // Clear per-episode stream cache when series changes or user disconnects.
   useEffect(() => {
@@ -342,15 +377,25 @@ export function InspectorPopover({
 
   useEffect(() => {
     if (!stremioContext) return;
+    const derivedSeasons =
+      stremioContext.seasons.length > 0
+        ? stremioContext.seasons
+        : Array.from(new Set(stremioContext.episodes.map((ep) => ep.season))).sort(
+            (a, b) => a - b,
+          );
     if (stremioContext.activeSeason != null) {
       setSelectedSeason(stremioContext.activeSeason);
-    } else if (
-      stremioContext.seasons.length > 0 &&
-      !stremioContext.seasons.includes(selectedSeason)
-    ) {
-      setSelectedSeason(stremioContext.seasons[0]!);
+    } else if (derivedSeasons.length > 0) {
+      setSelectedSeason((prev) =>
+        derivedSeasons.includes(prev) ? prev : derivedSeasons[0]!,
+      );
     }
-  }, [stremioContext?.imdbId, stremioContext?.activeSeason]);
+  }, [
+    stremioContext?.imdbId,
+    stremioContext?.activeSeason,
+    stremioContext?.seasons,
+    stremioContext?.episodes,
+  ]);
 
   // Auto-switch season and auto-expand the target episode when a player fallback arrives.
   useEffect(() => {
@@ -406,13 +451,13 @@ export function InspectorPopover({
 
   useEffect(() => {
     if (initialTab) {
-      setActiveTab(normalizeVisibleTab(initialTab, hasSignedInEpisodes));
+      setActiveTab(normalizeVisibleTab(initialTab, allowEpisodesTab));
     }
-  }, [hasSignedInEpisodes, initialTab]);
+  }, [allowEpisodesTab, initialTab]);
 
   useEffect(() => {
-    setActiveTab(normalizeVisibleTab(snapshot.inspectorTab, hasSignedInEpisodes));
-  }, [hasSignedInEpisodes, snapshot.inspectorTab]);
+    setActiveTab(normalizeVisibleTab(snapshot.inspectorTab, allowEpisodesTab));
+  }, [allowEpisodesTab, snapshot.inspectorTab]);
 
   const handleRefreshAddons = useCallback(() => {
     if (addonsRefreshing) return;
@@ -500,6 +545,11 @@ export function InspectorPopover({
     }
   }, [mods.crop]);
 
+  useEffect(() => {
+    setLoadingAudioId(null);
+    setAudioActionError(null);
+  }, [state.media?.url]);
+
   const audioTracks = state.tracks.filter((t) => t.type === 'audio');
   const subTracks = state.tracks.filter((t) => t.type === 'sub');
 
@@ -579,11 +629,13 @@ export function InspectorPopover({
         role="tablist"
         aria-label="Inspector sections"
         className={`grid gap-1 border-b border-white/10 bg-white/[0.02] p-1.5 ${
-          visibleTabs.length >= 6
-            ? 'grid-cols-6'
-            : visibleTabs.length === 5
-              ? 'grid-cols-5'
-              : 'grid-cols-4'
+          visibleTabs.length >= 7
+            ? 'grid-cols-4'
+            : visibleTabs.length === 6
+              ? 'grid-cols-6'
+              : visibleTabs.length === 5
+                ? 'grid-cols-5'
+                : 'grid-cols-4'
         }`}
       >
         {visibleTabs.map(({ id, label, icon: Icon }) => {
@@ -595,14 +647,14 @@ export function InspectorPopover({
               type="button"
               aria-selected={active}
               onClick={() => selectTab(id)}
-              className={`flex flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[10px] font-medium transition-colors ${
+              className={`flex flex-col items-center justify-center gap-0.5 rounded-xl px-0.5 py-1.5 text-[9.5px] font-medium leading-tight transition-colors ${
                 active
                   ? 'bg-cyan-400/20 text-cyan-200 border border-cyan-400/35'
                   : 'text-zinc-400 hover:bg-white/8 hover:text-zinc-200 border border-transparent'
               }`}
             >
               <Icon className="h-3.5 w-3.5" />
-              <span>{label}</span>
+              <span className="max-w-full truncate">{label}</span>
             </button>
           );
         })}
@@ -809,14 +861,14 @@ export function InspectorPopover({
               </div>
             </section>
 
-            {/* SponsorBlock & AniSkip Sections + Auto-Skip Toggle */}
+            {/* Skip Sources, Auto-Skip & Next Episode Prompt */}
             <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
               <div className="mb-1.5 flex items-center justify-between gap-2">
                 <span className="font-medium text-zinc-200">
-                  SponsorBlock &amp; AniSkip Sections
+                  Skip Sections &amp; Providers
                 </span>
               </div>
-              <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+              <div className="grid grid-cols-2 gap-1.5 text-[10px]">
                 <button
                   type="button"
                   onClick={() =>
@@ -851,6 +903,21 @@ export function InspectorPopover({
                   type="button"
                   onClick={() =>
                     void bridge.setSkipPreferences({
+                      introDbEnabled: !skipPrefs.introDbEnabled,
+                    })
+                  }
+                  className={`rounded-lg border px-2 py-1.5 font-medium ${
+                    skipPrefs.introDbEnabled
+                      ? 'border-violet-400/40 bg-violet-500/20 text-violet-200'
+                      : 'border-white/10 bg-white/5 text-zinc-400'
+                  }`}
+                >
+                  IntroDB
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void bridge.setSkipPreferences({
                       chapterAutoSkipEnabled: !skipPrefs.chapterAutoSkipEnabled,
                     })
                   }
@@ -864,32 +931,133 @@ export function InspectorPopover({
                 </button>
               </div>
 
-              <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-white/10 pt-2">
+              <div className="mt-2.5 space-y-2 border-t border-white/10 pt-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-medium text-zinc-200">
+                      Auto-Skip Segments
+                    </div>
+                    <div className="text-[10px] text-zinc-400">
+                      When off, sections appear on the timeline with a manual Skip button.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-label="Auto-Skip Segments"
+                    aria-checked={skipPrefs.autoSkipEnabled}
+                    onClick={() =>
+                      void bridge.setSkipPreferences({
+                        autoSkipEnabled: !skipPrefs.autoSkipEnabled,
+                      })
+                    }
+                    className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                      skipPrefs.autoSkipEnabled
+                        ? 'border border-emerald-400/40 bg-emerald-500/25 text-emerald-200'
+                        : 'border border-white/10 bg-white/10 text-zinc-400'
+                    }`}
+                  >
+                    {skipPrefs.autoSkipEnabled ? 'On' : 'Off'}
+                  </button>
+                </div>
+
+                <div
+                  className={`flex flex-wrap gap-1 ${
+                    skipPrefs.autoSkipEnabled ? '' : 'opacity-65'
+                  }`}
+                >
+                  {AUTO_SKIP_CATEGORY_CHIPS.map((chip) => {
+                    const enabled = chip.categories.some((cat) =>
+                      skipPrefs.autoSkipCategories.includes(cat),
+                    );
+                    return (
+                      <button
+                        key={chip.id}
+                        type="button"
+                        aria-pressed={enabled}
+                        onClick={() => {
+                          const nextCategories = enabled
+                            ? skipPrefs.autoSkipCategories.filter(
+                                (cat) => !chip.categories.includes(cat),
+                              )
+                            : Array.from(
+                                new Set([
+                                  ...skipPrefs.autoSkipCategories,
+                                  ...chip.categories,
+                                ]),
+                              );
+                          void bridge.setSkipPreferences({
+                            autoSkipCategories: nextCategories,
+                          });
+                        }}
+                        className={`rounded-md border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                          enabled
+                            ? 'border-cyan-400/45 bg-cyan-500/20 text-cyan-100 hover:bg-cyan-500/30'
+                            : 'border-white/10 bg-white/5 text-zinc-400 hover:bg-white/10 hover:text-zinc-200'
+                        }`}
+                      >
+                        {chip.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="mt-2 flex items-center justify-between gap-2 border-t border-white/10 pt-2">
                 <div className="min-w-0">
                   <div className="text-[11px] font-medium text-zinc-200">
-                    Auto-Skip Segments
+                    Next Episode Prompt
                   </div>
                   <div className="text-[10px] text-zinc-400">
-                    When off, sections appear on the timeline with a manual Skip button.
+                    Show floating Next Episode card at credits or end of Stremio episodes.
                   </div>
                 </div>
                 <button
                   type="button"
                   role="switch"
-                  aria-label="Auto-Skip Segments"
-                  aria-checked={skipPrefs.autoSkipEnabled}
+                  aria-label="Next Episode Prompt"
+                  aria-checked={skipPrefs.nextEpisodePromptEnabled}
                   onClick={() =>
                     void bridge.setSkipPreferences({
-                      autoSkipEnabled: !skipPrefs.autoSkipEnabled,
+                      nextEpisodePromptEnabled: !skipPrefs.nextEpisodePromptEnabled,
                     })
                   }
                   className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
-                    skipPrefs.autoSkipEnabled
-                      ? 'border border-emerald-400/40 bg-emerald-500/25 text-emerald-200'
+                    skipPrefs.nextEpisodePromptEnabled
+                      ? 'border border-cyan-400/40 bg-cyan-500/25 text-cyan-200'
                       : 'border border-white/10 bg-white/10 text-zinc-400'
                   }`}
                 >
-                  {skipPrefs.autoSkipEnabled ? 'On' : 'Off'}
+                  {skipPrefs.nextEpisodePromptEnabled ? 'On' : 'Off'}
+                </button>
+              </div>
+
+              <div className="mt-2 flex items-center justify-between gap-2 border-t border-white/10 pt-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-zinc-200">
+                    Auto-Play Next Episode
+                  </div>
+                  <div className="text-[10px] text-zinc-400">
+                    Automatically start next Stremio episode after 10s unless Watch Credits is clicked.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Auto-Play Next Episode"
+                  aria-checked={skipPrefs.autoPlayNextEpisode}
+                  onClick={() =>
+                    void bridge.setSkipPreferences({
+                      autoPlayNextEpisode: !skipPrefs.autoPlayNextEpisode,
+                    })
+                  }
+                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                    skipPrefs.autoPlayNextEpisode
+                      ? 'border border-emerald-400/40 bg-emerald-500/25 text-emerald-200'
+                      : 'border border-white/10 bg-white/10 text-zinc-400'
+                  } ${skipPrefs.nextEpisodePromptEnabled ? '' : 'opacity-50'}`}
+                >
+                  {skipPrefs.autoPlayNextEpisode ? 'On' : 'Off'}
                 </button>
               </div>
 
@@ -1181,37 +1349,128 @@ export function InspectorPopover({
           </div>
         )}
 
-        {/* TAB 5: TRACKS, SUBS & SYNC */}
-        {activeTab === 'sync' && (
+        {/* TAB 3: TRACKS & SUBTITLES */}
+        {activeTab === 'tracks' && (
           <div className="space-y-3">
             {/* Audio & Subtitle Track Switchers */}
             <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
-              <div className="mb-1.5 font-medium text-zinc-200">Audio Tracks</div>
-              <div className="space-y-1">
-                {audioTracks.length === 0 ? (
-                  <p className="text-[10px] text-zinc-500">No audio tracks reported.</p>
-                ) : (
-                  audioTracks.map((tr) => (
-                    <button
-                      key={tr.id}
-                      type="button"
-                      onClick={() => void bridge.selectTrack('audio', tr.id)}
-                      className={`flex w-full items-center justify-between rounded-lg border px-2 py-1 text-left text-[11px] ${
-                        tr.selected
-                          ? 'border-cyan-400/50 bg-cyan-400/15 text-cyan-100'
-                          : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10'
-                      }`}
-                    >
-                      <span className="truncate">
-                        {tr.title ?? tr.lang ?? `Track ${tr.id}`}
-                      </span>
-                      <span className="shrink-0 font-mono text-[9px] text-zinc-400">
-                        {tr.codec ?? ''} {tr.channels ? `${tr.channels}ch` : ''}
-                      </span>
-                    </button>
-                  ))
+              <div className="mb-1.5 flex items-center justify-between font-medium text-zinc-200">
+                <span>Audio Tracks</span>
+                {availableAudioTracks.length > 0 && (
+                  <span className="font-mono text-[10px] text-zinc-400">
+                    ({availableAudioTracks.length})
+                  </span>
                 )}
               </div>
+              {availableAudioTracks.length > 0 ? (
+                <div className="space-y-1">
+                  <div className="fp-scroll max-h-44 space-y-1 overflow-y-auto pr-0.5">
+                    {availableAudioTracks.map((track) => {
+                      const loadedTrack =
+                        track.loadedTrackId != null
+                          ? audioTracks.find((tr) => tr.id === track.loadedTrackId)
+                          : undefined;
+                      const isActive = track.selected || Boolean(loadedTrack?.selected);
+                      const isLoading = loadingAudioId === track.id;
+                      const codecBitrate = [
+                        track.codec,
+                        track.bitrateBps
+                          ? `${Math.round(track.bitrateBps / 1000)}k`
+                          : undefined,
+                      ]
+                        .filter(Boolean)
+                        .join(' ');
+                      return (
+                        <button
+                          key={track.id}
+                          type="button"
+                          disabled={isLoading}
+                          onClick={() => {
+                            setAudioActionError(null);
+                            if (loadedTrack) {
+                              void bridge.selectTrack('audio', loadedTrack.id);
+                              return;
+                            }
+                            setLoadingAudioId(track.id);
+                            void bridge
+                              .loadAvailableAudioTrack(track.id)
+                              .catch((err) => {
+                                setAudioActionError(
+                                  err instanceof Error ? err.message : String(err),
+                                );
+                              })
+                              .finally(() => {
+                                setLoadingAudioId((curr) =>
+                                  curr === track.id ? null : curr,
+                                );
+                              });
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2 py-1 text-left text-[11px] transition-colors disabled:opacity-60 ${
+                            isActive
+                              ? 'border-cyan-400/50 bg-cyan-400/15 text-cyan-100'
+                              : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10'
+                          }`}
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                            <span className="truncate font-medium">{track.label}</span>
+                            {track.isOriginal && (
+                              <span className="shrink-0 rounded bg-emerald-500/20 px-1 py-0.5 text-[8px] font-semibold text-emerald-200">
+                                Original
+                              </span>
+                            )}
+                            {track.isAutoDubbed && (
+                              <span className="shrink-0 rounded bg-amber-500/20 px-1 py-0.5 text-[8px] font-semibold text-amber-200">
+                                Auto-dub
+                              </span>
+                            )}
+                            {track.isDefault &&
+                              !track.isOriginal &&
+                              !track.isAutoDubbed && (
+                                <span className="shrink-0 rounded bg-white/10 px-1 py-0.5 text-[8px] font-semibold text-zinc-300">
+                                  Default
+                                </span>
+                              )}
+                          </div>
+                          <span className="shrink-0 font-mono text-[9px] text-zinc-400">
+                            {isLoading ? 'Loading…' : codecBitrate}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {audioActionError && (
+                    <p className="rounded-lg border border-rose-400/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">
+                      {audioActionError}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  {audioTracks.length === 0 ? (
+                    <p className="text-[10px] text-zinc-500">No audio tracks reported.</p>
+                  ) : (
+                    audioTracks.map((tr) => (
+                      <button
+                        key={tr.id}
+                        type="button"
+                        onClick={() => void bridge.selectTrack('audio', tr.id)}
+                        className={`flex w-full items-center justify-between rounded-lg border px-2 py-1 text-left text-[11px] ${
+                          tr.selected
+                            ? 'border-cyan-400/50 bg-cyan-400/15 text-cyan-100'
+                            : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10'
+                        }`}
+                      >
+                        <span className="truncate">
+                          {tr.title ?? tr.lang ?? `Track ${tr.id}`}
+                        </span>
+                        <span className="shrink-0 font-mono text-[9px] text-zinc-400">
+                          {tr.codec ?? ''} {tr.channels ? `${tr.channels}ch` : ''}
+                        </span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
 
               <div className="mb-1.5 mt-3 flex items-center justify-between border-t border-white/10 pt-2">
                 <span className="font-medium text-zinc-200">Subtitle Tracks</span>
@@ -1502,7 +1761,12 @@ export function InspectorPopover({
                 </div>
               )}
             </section>
+          </div>
+        )}
 
+        {/* TAB 4: SYNC (Stremio & Trakt) */}
+        {activeTab === 'sync' && (
+          <div className="space-y-3">
             {/* Stremio Account Card */}
             <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5 space-y-2">
               <div className="flex items-center justify-between gap-2">
@@ -1843,7 +2107,7 @@ export function InspectorPopover({
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span className="text-[10px] font-medium text-zinc-200">
-                        &ldquo;Watch in FloatPlay&rdquo; in Stremio Desktop
+                        &ldquo;Play in FloatPlay&rdquo; in Stremio Desktop
                       </span>
                       <span
                         className={`shrink-0 rounded px-1.5 py-0.5 text-[8px] font-semibold uppercase ${
@@ -1863,7 +2127,10 @@ export function InspectorPopover({
                     </div>
                     <p className="mt-0.5 text-[9px] leading-snug text-zinc-400">
                       {stremioDesktopIntegration?.message ??
-                        "Adds 'Watch in FloatPlay' to Stremio Desktop's right-click player menu (creates server.js.floatplay.bak)."}
+                        "Adds 'Play in FloatPlay' to Stremio's active player menu (··· / player right-click or press R; creates server.js.floatplay.bak)."}
+                    </p>
+                    <p className="mt-0.5 text-[9px] leading-snug text-zinc-500">
+                      In Stremio v5, start playback and click &ldquo;&middot;&middot;&middot;&rdquo;, right-click the player, or press R (stream-card right-click only copies or downloads).
                     </p>
                     {stremioDesktopIntegration?.needsStremioRestart &&
                       desktopIntegrationActive && (
@@ -1977,6 +2244,41 @@ export function InspectorPopover({
                   </button>
                 </div>
               )}
+            </section>
+          </div>
+        )}
+
+        {/* TAB 5: OVERLAY & PRIVACY */}
+        {activeTab === 'overlay' && (
+          <div className="space-y-3">
+            {/* Startup & Resume */}
+            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-zinc-200">
+                    Auto-restore last video paused
+                  </div>
+                  <div className="text-[10px] text-zinc-400">
+                    On startup, reopen your last unfinished video paused when no new link is passed.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Auto-restore last video paused"
+                  aria-checked={autoRestoreLastMedia}
+                  onClick={() =>
+                    void bridge.setAutoRestoreLastMedia(!autoRestoreLastMedia)
+                  }
+                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                    autoRestoreLastMedia
+                      ? 'border border-cyan-400/40 bg-cyan-400/20 text-cyan-200'
+                      : 'border border-white/10 bg-white/5 text-zinc-400'
+                  }`}
+                >
+                  {autoRestoreLastMedia ? 'On' : 'Off'}
+                </button>
+              </div>
             </section>
 
             {/* Screen Sharing & Privacy */}
@@ -2268,12 +2570,49 @@ export function InspectorPopover({
           </div>
         )}
 
-        {/* TAB 6: EPISODES (Dynamic Stremio Series — Strictly Sign-In Gated) */}
+        {/* TAB 6: EPISODES (Dynamic Stremio Series) */}
         {activeTab === 'episodes' && (
           <div className="space-y-2.5">
-            {!hasSignedInEpisodes || !stremioContext ? (
-              <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4 text-center text-[11px] text-zinc-400">
-                Sign in to your Stremio account in the Sync tab to view series episodes and addon players.
+            {!stremioAuth.connected ? (
+              <div className="space-y-2 rounded-xl border border-white/10 bg-white/[0.03] p-4 text-center text-[11px] text-zinc-300">
+                <p>
+                  Sign in to your Stremio account in the Sync tab to view series episodes and addon players.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('sync');
+                    bridge.setInspectorTab('sync');
+                  }}
+                  className="rounded-lg border border-cyan-400/40 bg-cyan-500/20 px-3 py-1 text-[10px] font-semibold text-cyan-100 hover:bg-cyan-500/30"
+                >
+                  Open Sync Tab
+                </button>
+              </div>
+            ) : !stremioContext ? (
+              <div className="space-y-2 rounded-xl border border-white/10 bg-white/[0.03] p-4 text-center text-[11px] text-zinc-300">
+                <div className="font-semibold text-zinc-100">
+                  {state.loading
+                    ? 'Loading series episodes…'
+                    : 'No active series episode resolved'}
+                </div>
+                <p className="text-[10px] leading-snug text-zinc-400">
+                  {state.loading
+                    ? 'Resolving Stremio series metadata, seasons, and episode streams.'
+                    : state.idle
+                      ? 'Play a series episode from Stremio (or open a series stream) to browse seasons and episode players.'
+                      : 'Series metadata has not resolved for the current playback yet. Play a series episode from Stremio or check Sync & Addons.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('sync');
+                    bridge.setInspectorTab('sync');
+                  }}
+                  className="rounded-lg border border-white/15 bg-white/10 px-3 py-1 text-[10px] font-medium text-zinc-200 hover:bg-white/15"
+                >
+                  Open Sync &amp; Addons
+                </button>
               </div>
             ) : (
               <>
@@ -2626,30 +2965,38 @@ export function InspectorPopover({
                 )}
 
                 {/* Season Selector Pills */}
-                {stremioContext.seasons.length > 0 && (
-                  <div className="flex flex-wrap gap-1">
-                    {stremioContext.seasons.map((seasonNum) => {
-                      const active = selectedSeason === seasonNum;
-                      return (
-                        <button
-                          key={seasonNum}
-                          type="button"
-                          onClick={() => {
-                            setSelectedSeason(seasonNum);
-                            setStreamsError(null);
-                          }}
-                          className={`rounded-lg border px-2 py-0.5 text-[10px] font-semibold transition-colors ${
-                            active
-                              ? 'border-cyan-400/45 bg-cyan-500/20 text-cyan-200'
-                              : 'border-white/10 bg-white/5 text-zinc-400 hover:bg-white/10 hover:text-zinc-200'
-                          }`}
-                        >
-                          S{seasonNum}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
+                {(() => {
+                  const availableSeasons =
+                    stremioContext.seasons.length > 0
+                      ? stremioContext.seasons
+                      : Array.from(
+                          new Set(stremioContext.episodes.map((ep) => ep.season)),
+                        ).sort((a, b) => a - b);
+                  return availableSeasons.length > 0 ? (
+                    <div className="flex flex-wrap gap-1">
+                      {availableSeasons.map((seasonNum) => {
+                        const active = selectedSeason === seasonNum;
+                        return (
+                          <button
+                            key={seasonNum}
+                            type="button"
+                            onClick={() => {
+                              setSelectedSeason(seasonNum);
+                              setStreamsError(null);
+                            }}
+                            className={`rounded-lg border px-2 py-0.5 text-[10px] font-semibold transition-colors ${
+                              active
+                                ? 'border-cyan-400/45 bg-cyan-500/20 text-cyan-200'
+                                : 'border-white/10 bg-white/5 text-zinc-400 hover:bg-white/10 hover:text-zinc-200'
+                            }`}
+                          >
+                            S{seasonNum}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null;
+                })()}
 
                 {streamsError && (
                   <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[10px] text-rose-200">
@@ -2659,11 +3006,21 @@ export function InspectorPopover({
 
                 {/* Episode List with Inline Per-Episode Player Picker */}
                 <div className="space-y-1.5">
-                  {stremioContext.episodes
-                    .filter((ep) => ep.season === selectedSeason)
-                    .slice()
-                    .sort((a, b) => a.episode - b.episode)
-                    .map((ep: StremioEpisodeItem) => {
+                  {(() => {
+                    const filteredEpisodes = stremioContext.episodes
+                      .filter((ep) => ep.season === selectedSeason)
+                      .slice()
+                      .sort((a, b) => a.episode - b.episode);
+                    if (filteredEpisodes.length === 0) {
+                      return (
+                        <div className="rounded-xl border border-white/10 bg-white/[0.03] px-3 py-4 text-center text-[11px] text-zinc-400">
+                          {stremioContext.episodes.length === 0
+                            ? 'No episodes metadata available for this series yet.'
+                            : `No episodes found for Season ${selectedSeason}.`}
+                        </div>
+                      );
+                    }
+                    return filteredEpisodes.map((ep: StremioEpisodeItem) => {
                       const sPad = String(ep.season).padStart(2, '0');
                       const ePad = String(ep.episode).padStart(2, '0');
                       const epTitle = `${stremioContext.seriesTitle} · S${sPad}E${ePad} — ${ep.title}`;
@@ -2939,7 +3296,8 @@ export function InspectorPopover({
                           )}
                         </div>
                       );
-                    })}
+                    });
+                  })()}
                 </div>
               </>
             )}

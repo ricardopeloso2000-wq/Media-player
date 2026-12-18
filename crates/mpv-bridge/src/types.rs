@@ -692,6 +692,7 @@ pub struct ChapterInfo {
 pub enum SkipSegmentSource {
     Sponsorblock,
     Aniskip,
+    Introdb,
     Chapter,
     Manual,
 }

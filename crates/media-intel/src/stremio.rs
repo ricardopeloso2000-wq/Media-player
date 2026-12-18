@@ -1496,10 +1496,12 @@ pub struct CinemetaEpisode {
 }
 
 /// Full series metadata returned by Cinemeta `/meta/series/{imdb_id}.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CinemetaSeriesMeta {
     pub id: String,
+    #[serde(default, alias = "imdb_id", skip_serializing_if = "Option::is_none")]
+    pub imdb_id: Option<String>,
     pub name: String,
     #[serde(default)]
     pub poster: Option<String>,
@@ -1512,6 +1514,8 @@ pub struct CinemetaSeriesMeta {
 #[serde(rename_all = "camelCase")]
 pub struct CinemetaMeta {
     pub id: String,
+    #[serde(default, alias = "imdb_id", skip_serializing_if = "Option::is_none")]
+    pub imdb_id: Option<String>,
     #[serde(rename = "type")]
     pub media_type: String,
     pub name: String,
@@ -1752,9 +1756,23 @@ impl CinemetaClient {
         year: Option<u32>,
         has_episode_hint: bool,
     ) -> Result<Option<CinemetaMeta>> {
+        Ok(self
+            .resolve_series_by_name_with_candidates(raw_title, year, has_episode_hint)
+            .await?
+            .matched)
+    }
+
+    /// Resolves a series via Cinemeta catalog search while also returning raw server-ranked
+    /// candidates so downstream alias validators can cross-check romaji vs English titles.
+    pub async fn resolve_series_by_name_with_candidates(
+        &self,
+        raw_title: &str,
+        year: Option<u32>,
+        has_episode_hint: bool,
+    ) -> Result<CinemetaSeriesLookup> {
         let cleaned_input = clean_release_title(raw_title.trim());
         if cleaned_input.is_empty() || !cleaned_input.chars().any(|c| c.is_alphabetic()) {
-            return Ok(None);
+            return Ok(CinemetaSeriesLookup::default());
         }
 
         let stripped = strip_series_pack_noise(&cleaned_input);
@@ -1768,7 +1786,7 @@ impl CinemetaClient {
             target_titles.push(norm_stripped);
         }
         if target_titles.is_empty() {
-            return Ok(None);
+            return Ok(CinemetaSeriesLookup::default());
         }
 
         let mut query_used = cleaned_input.clone();
@@ -1798,12 +1816,15 @@ impl CinemetaClient {
 
         let Some(best_series) = score_best_cinemeta_candidate(&candidates, &target_titles, year)
         else {
-            return Ok(None);
+            return Ok(CinemetaSeriesLookup::default());
         };
 
         let min_title_score = if has_episode_hint { 30 } else { 65 };
         if best_series.title_score < min_title_score {
-            return Ok(None);
+            return Ok(CinemetaSeriesLookup {
+                matched: None,
+                raw_candidates: candidates,
+            });
         }
 
         if !has_episode_hint {
@@ -1820,14 +1841,24 @@ impl CinemetaClient {
                         && best_movie.exact_year_match
                         && best_movie.total_score > best_series.total_score
                     {
-                        return Ok(None);
+                        return Ok(CinemetaSeriesLookup::default());
                     }
                 }
             }
         }
 
-        Ok(Some(best_series.meta))
+        Ok(CinemetaSeriesLookup {
+            matched: Some(best_series.meta),
+            raw_candidates: candidates,
+        })
     }
+}
+
+/// Result of [`CinemetaClient::resolve_series_by_name_with_candidates`].
+#[derive(Debug, Clone, Default)]
+pub struct CinemetaSeriesLookup {
+    pub matched: Option<CinemetaMeta>,
+    pub raw_candidates: Vec<CinemetaMeta>,
 }
 
 struct ScoredCinemetaCandidate {
@@ -1986,7 +2017,7 @@ fn meta_year_match_kind(meta: &CinemetaMeta, target_year: u32) -> YearMatchKind 
     YearMatchKind::None
 }
 
-fn encode_path_param(input: &str) -> String {
+pub(crate) fn encode_path_param(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.as_bytes() {
         match byte {
@@ -2043,6 +2074,142 @@ fn normalize_title_for_compare(input: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase()
+}
+
+fn normalize_fuzzy_title(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = true;
+    for ch in input.chars() {
+        if ch == '\'' || ch == '’' {
+            continue;
+        }
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    if a_chars.is_empty() {
+        return b_chars.len();
+    }
+    if b_chars.is_empty() {
+        return a_chars.len();
+    }
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, ca) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+fn fuzzy_tokens_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let a_len = a.chars().count();
+    let b_len = b.chars().count();
+    if a_len >= 5 && b_len >= 5 {
+        let prefix = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+        if prefix >= 5 {
+            return true;
+        }
+    }
+    if a_len >= 4 && b_len >= 4 {
+        let max_len = a_len.max(b_len);
+        let min_len = a_len.min(b_len);
+        if max_len.saturating_sub(min_len) <= 2 {
+            let dist = edit_distance(a, b);
+            let allowed = if max_len >= 8 { 2 } else { 1 };
+            if dist <= allowed {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Scores two series/anime titles using normalized comparison plus bounded edit-distance
+/// token matching (handling romaji spelling variants like `Tempal` vs `Temppal`).
+#[must_use]
+pub fn fuzzy_series_title_score(candidate_name: &str, query_title: &str) -> i32 {
+    let cand_norm = normalize_fuzzy_title(candidate_name);
+    let query_norm = normalize_fuzzy_title(query_title);
+    if cand_norm.is_empty() || query_norm.is_empty() {
+        return 0;
+    }
+
+    let base = score_normalized_title(&cand_norm, &query_norm);
+    if base >= 70 {
+        return base;
+    }
+
+    let q_tokens: Vec<&str> = query_norm.split_whitespace().collect();
+    let c_tokens: Vec<&str> = cand_norm.split_whitespace().collect();
+    if q_tokens.is_empty() || c_tokens.is_empty() {
+        return 0;
+    }
+
+    let mut matched_q_chars = 0usize;
+    let mut total_q_chars = 0usize;
+    let mut matched_content_tokens = 0usize;
+    for qt in &q_tokens {
+        let q_len = qt.chars().count();
+        total_q_chars += q_len;
+        if c_tokens.iter().any(|ct| fuzzy_tokens_match(qt, ct)) {
+            matched_q_chars += q_len;
+            if q_len >= 4 {
+                matched_content_tokens += 1;
+            }
+        }
+    }
+
+    let mut matched_c_chars = 0usize;
+    let mut total_c_chars = 0usize;
+    for ct in &c_tokens {
+        let c_len = ct.chars().count();
+        total_c_chars += c_len;
+        if q_tokens.iter().any(|qt| fuzzy_tokens_match(ct, qt)) {
+            matched_c_chars += c_len;
+        }
+    }
+
+    let has_content_tokens = q_tokens.iter().any(|t| t.chars().count() >= 4)
+        || c_tokens.iter().any(|t| t.chars().count() >= 4);
+    if has_content_tokens && matched_content_tokens == 0 {
+        return 0;
+    }
+
+    let q_cov = matched_q_chars.saturating_mul(100) / total_q_chars.max(1);
+    let c_cov = matched_c_chars.saturating_mul(100) / total_c_chars.max(1);
+
+    if q_cov >= 80 && c_cov >= 80 {
+        85.max(base)
+    } else if q_cov >= 68 && c_cov >= 68 {
+        70.max(base)
+    } else if q_cov >= 55 && c_cov >= 55 && matched_content_tokens >= 2 {
+        60.max(base)
+    } else {
+        0
+    }
 }
 
 fn meta_matches_year(meta: &CinemetaMeta, target_year: u32) -> bool {
@@ -2568,5 +2735,46 @@ https://download.real-debrid.com/d/XYZ/Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.At
             .unwrap()
             .unwrap();
         assert_eq!(tlou.id, "tt3581920");
+    }
+
+    #[tokio::test]
+    async fn fuzzy_title_and_cinemeta_candidates_expose_romaji_mismatch_without_breaking_guards() {
+        assert!(
+            fuzzy_series_title_score("Temppal: Item no Chikara", "Tempal - Item no Chikara") >= 80
+        );
+        assert_eq!(fuzzy_series_title_score("Dark Matter", "Dark"), 0);
+        assert_eq!(
+            fuzzy_series_title_score("Chikara Bashi", "Tempal - Item no Chikara"),
+            0
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.contains("/catalog/series/top/search=Tempal"));
+            let body = r#"{"metas":[{"id":"tt43691353","imdb_id":"tt43691353","type":"series","name":"Overgeared","releaseInfo":"2026"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let client = CinemetaClient::with_base_url(format!("http://{addr}")).unwrap();
+        let lookup = client
+            .resolve_series_by_name_with_candidates("Tempal - Item no Chikara", None, true)
+            .await
+            .unwrap();
+        assert!(lookup.matched.is_none());
+        assert_eq!(lookup.raw_candidates.len(), 1);
+        assert_eq!(lookup.raw_candidates[0].id, "tt43691353");
+        assert_eq!(lookup.raw_candidates[0].name, "Overgeared");
     }
 }

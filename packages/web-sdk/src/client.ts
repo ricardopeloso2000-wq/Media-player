@@ -64,6 +64,12 @@ export function computeWakeRetryDelayMs(elapsedMs: number): number {
 export type HealthProbeResult = 'up' | 'timeout' | 'error' | 'unsupported';
 const DEFAULT_TOKEN_STORAGE_KEY = 'floatplay:rpc-token';
 
+export interface FloatPlayDisconnectedEvent {
+  type: 'disconnected';
+  code?: number;
+  reason?: string;
+}
+
 /** All typed events emitted by {@link FloatPlayClient}. */
 export type FloatPlayEventName =
   | 'state'
@@ -77,11 +83,14 @@ export type FloatPlayEventName =
   | 'authRequired'
   | 'authResult'
   | 'error'
-  | 'ready';
+  | 'ready'
+  | 'disconnected';
 
-/** Event payload map keyed by event name, matching `@floatplay/protocol` `RpcEvent`. */
+/** Event payload map keyed by event name, matching `@floatplay/protocol` `RpcEvent` + `'disconnected'`. */
 export type FloatPlayEventMap = {
-  [K in FloatPlayEventName]: Extract<RpcEvent, { type: K }>;
+  [K in Exclude<FloatPlayEventName, 'disconnected'>]: Extract<RpcEvent, { type: K }>;
+} & {
+  disconnected: FloatPlayDisconnectedEvent;
 };
 
 export type FloatPlayEventListener<K extends FloatPlayEventName> = (
@@ -563,6 +572,13 @@ export class FloatPlayClient {
           this.rejectAllPending(
             new FloatPlayError('DISCONNECTED', 'WebSocket connection to FloatPlay closed'),
           );
+          this.emit('disconnected', {
+            type: 'disconnected',
+            ...(typeof closeEvent?.code === 'number' ? { code: closeEvent.code } : {}),
+            ...(typeof closeEvent?.reason === 'string' && closeEvent.reason.length > 0
+              ? { reason: closeEvent.reason }
+              : {}),
+          });
         }
       };
     });

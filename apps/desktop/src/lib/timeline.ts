@@ -239,12 +239,16 @@ export function formatSegmentDuration(startSec: number, endSec: number): string 
   return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
 }
 
+export const NEXT_EPISODE_COUNTDOWN_SEC = 10;
+
 export function formatSegmentSource(source: SkipSegment['source']): string {
   switch (source) {
     case 'sponsorblock':
       return 'SponsorBlock';
     case 'aniskip':
       return 'AniSkip';
+    case 'introdb':
+      return 'IntroDB';
     case 'chapter':
       return 'Chapter';
     case 'manual':
@@ -252,6 +256,157 @@ export function formatSegmentSource(source: SkipSegment['source']): string {
     default:
       return source;
   }
+}
+
+export function isIntroSkipCategory(category: SkipSegment['category']): boolean {
+  return category === 'intro' || category === 'op' || category === 'recap';
+}
+
+export function isOutroSkipCategory(category: SkipSegment['category']): boolean {
+  return category === 'outro' || category === 'ed' || category === 'credits';
+}
+
+export function formatSkipButtonLabel(segment: SkipSegment): string {
+  switch (segment.category) {
+    case 'recap':
+      return 'Skip Recap';
+    case 'op':
+      return 'Skip Opening';
+    case 'intro':
+      return 'Skip Intro';
+    case 'sponsor':
+      return 'Skip Sponsor';
+    case 'selfpromo':
+      return 'Skip Self-Promo';
+    case 'outro':
+    case 'credits':
+      return 'Skip Credits';
+    case 'ed':
+      return 'Skip Ending';
+    case 'preview':
+      return 'Skip Preview';
+    case 'filler':
+      return 'Skip Filler';
+    default: {
+      const custom = segment.label?.trim();
+      return custom ? `Skip ${custom}` : 'Skip Segment';
+    }
+  }
+}
+
+export function computeEndOfEpisodeLeadSec(durationSec: number): number {
+  if (!Number.isFinite(durationSec) || durationSec < 30) {
+    return 0;
+  }
+  return Math.min(45, Math.max(15, Math.round(durationSec * 0.06)));
+}
+
+export interface OverlayPromptInput {
+  timePosSec: number;
+  durationSec: number;
+  segments: readonly SkipSegment[];
+  skippedSegmentIds?: ReadonlySet<string>;
+  activeUndoToast?: boolean;
+  dismissedSegmentId?: string | null;
+  nextEpisodeAvailable: boolean;
+  nextEpisodePromptEnabled: boolean;
+  dismissedNextEpisode?: boolean;
+  eofReached?: boolean;
+  isIdle?: boolean;
+  isLoading?: boolean;
+  hasPlayerFallback?: boolean;
+}
+
+export type NextEpisodeTriggerReason = 'outro' | 'end-window' | 'eof';
+
+export interface OverlayPromptDecision {
+  manualSkipSegment: SkipSegment | null;
+  manualSkipLabel: string | null;
+  showNextEpisodeCard: boolean;
+  nextEpisodeReason: NextEpisodeTriggerReason | null;
+  outroPostCreditsSec: number;
+}
+
+export function evaluateOverlayPrompts(input: OverlayPromptInput): OverlayPromptDecision {
+  if (input.isIdle || input.isLoading || input.hasPlayerFallback) {
+    return {
+      manualSkipSegment: null,
+      manualSkipLabel: null,
+      showNextEpisodeCard: false,
+      nextEpisodeReason: null,
+      outroPostCreditsSec: 0,
+    };
+  }
+
+  const timePosSec = Number.isFinite(input.timePosSec) ? input.timePosSec : 0;
+  const durationSec = Number.isFinite(input.durationSec) ? input.durationSec : 0;
+
+  const eligibleSegments = input.segments.filter(
+    (seg) =>
+      !input.skippedSegmentIds?.has(seg.id) &&
+      seg.id !== input.dismissedSegmentId,
+  );
+  const rawActive = input.activeUndoToast
+    ? null
+    : findActiveSkipSegment(eligibleSegments, timePosSec);
+
+  const activeOutro =
+    input.segments.find(
+      (seg) =>
+        isOutroSkipCategory(seg.category) &&
+        Number.isFinite(seg.startSec) &&
+        Number.isFinite(seg.endSec) &&
+        seg.endSec > seg.startSec &&
+        seg.actionType !== 'poi' &&
+        timePosSec >= seg.startSec &&
+        timePosSec < seg.endSec,
+    ) ?? null;
+
+  const outroPostCreditsSec =
+    activeOutro && durationSec > activeOutro.endSec
+      ? Math.max(0, durationSec - activeOutro.endSec)
+      : 0;
+
+  const canShowNext =
+    input.nextEpisodeAvailable &&
+    input.nextEpisodePromptEnabled &&
+    !input.dismissedNextEpisode;
+
+  let showNextEpisodeCard = false;
+  let nextEpisodeReason: NextEpisodeTriggerReason | null = null;
+  let manualSkipSegment: SkipSegment | null = rawActive;
+
+  if (canShowNext) {
+    if (activeOutro) {
+      showNextEpisodeCard = true;
+      nextEpisodeReason = 'outro';
+      if (rawActive && isOutroSkipCategory(rawActive.category) && outroPostCreditsSec < 25) {
+        manualSkipSegment = null;
+      }
+    } else if (input.eofReached) {
+      showNextEpisodeCard = true;
+      nextEpisodeReason = 'eof';
+      manualSkipSegment = null;
+    } else {
+      const leadSec = computeEndOfEpisodeLeadSec(durationSec);
+      const remainingSec = durationSec - timePosSec;
+      if (leadSec > 0 && remainingSec <= leadSec) {
+        showNextEpisodeCard = true;
+        nextEpisodeReason = 'end-window';
+        if (rawActive && isOutroSkipCategory(rawActive.category)) {
+          manualSkipSegment = null;
+        }
+      }
+    }
+  }
+
+  return {
+    manualSkipSegment,
+    manualSkipLabel: manualSkipSegment ? formatSkipButtonLabel(manualSkipSegment) : null,
+    showNextEpisodeCard,
+    nextEpisodeReason,
+    outroPostCreditsSec,
+  };
 }
 
 export function findActiveSkipSegment(

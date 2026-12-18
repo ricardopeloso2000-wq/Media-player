@@ -5,7 +5,9 @@ pub mod stremio_desktop;
 pub mod web_player;
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use local_rpc::{spawn_rpc_server, AuthConfig, OriginAuthStore, RpcServerConfig, YtDlpManager};
 use media_intel::{store_path_in_app_data, ProfileStore};
@@ -270,6 +272,45 @@ fn create_platform_game_hook() -> Box<dyn GameHookBackend> {
     }
 }
 
+fn flush_on_shutdown(state: &Arc<AppState>) {
+    if let Err(err) = state.save_preferences_now() {
+        warn!(error = %err, "failed to flush user preferences on shutdown");
+    }
+    let should_flush = state
+        .active_resume
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|r| !r.closed_emitted))
+        .unwrap_or(false);
+    if should_flush {
+        player::flush_active_resume_sync(state, None);
+        player::emit_closed_for_active_resume_if_needed(state, None);
+    }
+}
+
+fn begin_graceful_shutdown(app_handle: &tauri::AppHandle) {
+    if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+        if state.shutting_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(main_win) = app_handle.get_webview_window("main") {
+            let _ = main_win.hide();
+        }
+        if let Some(inspector) = app_handle.get_webview_window("inspector") {
+            let _ = inspector.destroy();
+        }
+        if let Some(web_win) = app_handle.get_webview_window("web-player") {
+            let _ = web_win.destroy();
+        }
+        flush_on_shutdown(state.inner());
+    }
+    let exit_handle = app_handle.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        exit_handle.exit(0);
+    });
+}
+
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(
         app,
@@ -287,7 +328,10 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit FloatPlay", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &play_item, &detach_game_item, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[&show_item, &play_item, &detach_game_item, &quit_item],
+    )?;
 
     let mut builder = TrayIconBuilder::new()
         .tooltip("FloatPlay")
@@ -314,12 +358,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 }
             }
             "quit" => {
-                if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
-                    if let Err(err) = state.save_preferences_now() {
-                        warn!(error = %err, "failed to flush user preferences on tray quit");
-                    }
-                }
-                app_handle.exit(0);
+                begin_graceful_shutdown(app_handle);
             }
             _ => {}
         })
@@ -369,10 +408,15 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
                 let _ = win.set_focus();
             }
             if let Some(state) = app.try_state::<Arc<AppState>>() {
+                if player::cli_args_contain_playable_target(&argv, true) {
+                    state.explicit_media_open.store(true, Ordering::SeqCst);
+                }
+                let cached_argv =
+                    crate::player::cache_cli_local_subtitles_sync(&argv, true, &state.app_data_dir);
                 let app_handle = app.clone();
                 let state_arc = Arc::clone(state.inner());
                 tauri::async_runtime::spawn(async move {
-                    handle_cli_args(&app_handle, &state_arc, argv, true).await;
+                    handle_cli_args(&app_handle, &state_arc, cached_argv, true).await;
                 });
             }
         }))
@@ -439,6 +483,24 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             let saved_prefs = profile_store.preferences().sanitized_for_restore();
             let saved_keybinds = profile_store.keybinds().clone();
             let has_stremio_session = profile_store.stremio_session().is_some();
+            let startup_args: Vec<String> = std::env::args().collect();
+            let has_cli_playable =
+                startup_args.len() > 1 && player::cli_args_contain_playable_target(&startup_args, true);
+            let auto_restore_candidate = if saved_prefs.auto_restore_last_media && !has_cli_playable
+            {
+                profile_store
+                    .recent_resumes(1)
+                    .into_iter()
+                    .next()
+                    .cloned()
+                    .filter(|entry| {
+                        !entry.completed
+                            && entry.playback_backend.as_deref() != Some("webview")
+                            && !state::is_ephemeral_stream_url(&entry.url)
+                    })
+            } else {
+                None
+            };
 
             let overlay_host = create_platform_overlay_host(app);
             let wid = overlay_host.child_hwnd().map(|h| h as i64);
@@ -482,6 +544,9 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             );
             startup_timer.mark("t_app_state_ms");
 
+            if has_cli_playable {
+                app_state.explicit_media_open.store(true, Ordering::SeqCst);
+            }
             app.manage(Arc::clone(&app_state));
 
             // Restore persisted window geometry, mode, always-on-top, and opacity onto main + overlay_host.
@@ -628,6 +693,9 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
                 app.deep_link().on_open_url(move |event| {
                     let urls: Vec<String> =
                         event.urls().into_iter().map(|u| u.to_string()).collect();
+                    if player::cli_args_contain_playable_target(&urls, false) {
+                        dl_state.explicit_media_open.store(true, Ordering::SeqCst);
+                    }
                     let app_clone = dl_app.clone();
                     let state_clone = Arc::clone(&dl_state);
                     tauri::async_runtime::spawn(async move {
@@ -663,12 +731,74 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             startup_timer.mark("t_shortcuts_tray_ms");
 
             // Process startup CLI args (.m3u / file path / floatplay:// URI).
-            let startup_args: Vec<String> = std::env::args().collect();
             if startup_args.len() > 1 {
+                let startup_args = crate::player::cache_cli_local_subtitles_sync(
+                    &startup_args,
+                    true,
+                    &app_state.app_data_dir,
+                );
                 let startup_app = app.handle().clone();
                 let startup_state = Arc::clone(&app_state);
                 tauri::async_runtime::spawn(async move {
                     handle_cli_args(&startup_app, &startup_state, startup_args, true).await;
+                });
+            } else if let Some(entry) = auto_restore_candidate {
+                let restore_app = app.handle().clone();
+                let restore_state = Arc::clone(&app_state);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if restore_state.explicit_media_open.load(Ordering::SeqCst)
+                        || restore_state.shutting_down.load(Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                    let current = restore_state.engine.state().await;
+                    if !current.idle || current.loading {
+                        return;
+                    }
+                    let near_end = entry.duration_sec > 0.0
+                        && (entry.time_pos_sec / entry.duration_sec) >= 0.95;
+                    if entry.completed || near_end {
+                        return;
+                    }
+                    let start_time_sec = (entry.time_pos_sec > 0.0).then_some(entry.time_pos_sec);
+                    let resolve_with_ytdlp = entry.resolve_with_ytdlp
+                        || media_intel::extract_youtube_video_id(&entry.url).is_some();
+                    let payload = mpv_bridge::OpenMediaPayload {
+                        url: entry.url.clone(),
+                        title: entry.title.clone(),
+                        imdb_id: entry.imdb_id.clone(),
+                        season: entry.season,
+                        episode: entry.episode,
+                        start_time_sec,
+                        is_live: false,
+                        source_origin: entry.source_origin.clone(),
+                        playback_backend: mpv_bridge::PlaybackBackend::Mpv,
+                        ..Default::default()
+                    };
+                    if let Err(err) = player::open_media_unified_with_options(
+                        Some(&restore_app),
+                        &restore_state,
+                        payload,
+                        resolve_with_ytdlp,
+                        true,
+                        None,
+                        Vec::new(),
+                        Some(entry.url),
+                        true,
+                        false,
+                    )
+                    .await
+                    {
+                        warn!(error = %err, "startup auto-restore failed");
+                        if !restore_state.explicit_media_open.load(Ordering::SeqCst) {
+                            if let Ok(mut ov) = restore_state.overlay.write() {
+                                ov.loading_media_label = None;
+                                ov.last_error = None;
+                            }
+                            player::emit_state_and_rpc(Some(&restore_app), &restore_state).await;
+                        }
+                    }
                 });
             }
 
@@ -735,21 +865,9 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
                             web_player::sync_web_player_bounds(window.app_handle(), state.inner());
                         }
                     }
-                    WindowEvent::CloseRequested { .. } => {
-                        if let Some(state) = window.app_handle().try_state::<Arc<AppState>>() {
-                            if let Err(err) = state.save_preferences_now() {
-                                warn!(error = %err, "failed to flush user preferences on close");
-                            }
-                        }
-                        if let Some(inspector) = window.app_handle().get_webview_window("inspector")
-                        {
-                            let _ = inspector.destroy();
-                        }
-                        if let Some(web_win) = window.app_handle().get_webview_window("web-player")
-                        {
-                            let _ = web_win.destroy();
-                        }
-                        window.app_handle().exit(0);
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        begin_graceful_shutdown(window.app_handle());
                     }
                     _ => {}
                 }
@@ -795,6 +913,8 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             commands::add_subtitle,
             commands::get_available_subtitles,
             commands::load_available_subtitle,
+            commands::get_available_audio_tracks,
+            commands::load_available_audio_track,
             commands::set_preferred_sub_lang,
             commands::open_command_palette,
             commands::get_stremio_desktop_integration,
@@ -840,9 +960,23 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             commands::fetch_stremio_episode_streams,
             commands::play_stremio_addon_stream,
             commands::play_next_stremio_episode,
+            commands::get_recent_resumes,
+            commands::resume_media,
+            commands::remove_resume,
+            commands::clear_resumes,
+            commands::set_auto_restore_last_media,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running FloatPlay desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building FloatPlay desktop application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::ExitRequested { .. } = event {
+                if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                    if !state.shutting_down.swap(true, Ordering::SeqCst) {
+                        flush_on_shutdown(state.inner());
+                    }
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -1332,7 +1466,7 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Explicit startTimeSec always wins.
+        // 1. Explicit positive startTimeSec always wins; 0.0 allows resume.
         assert_eq!(
             crate::player::resolve_stremio_resume_sec(
                 Some(42.0),
@@ -1343,6 +1477,17 @@ mod tests {
                 0.0,
             ),
             None
+        );
+        assert_eq!(
+            crate::player::resolve_stremio_resume_sec(
+                Some(0.0),
+                Some(&item),
+                "tt0944947",
+                Some(1),
+                Some(2),
+                0.0,
+            ),
+            Some(125.0)
         );
 
         // 2. Current position >= 8s skips auto-seek.
@@ -1484,6 +1629,17 @@ mod tests {
                 app_state.http_client.clone(),
             );
         }
+        app_state.aniskip = media_intel::AniSkipClient::with_base_url_and_client(
+            "http://127.0.0.1:1",
+            app_state.http_client.clone(),
+        )
+        .with_arm_base_url("http://127.0.0.1:1")
+        .with_jikan_base_url("http://127.0.0.1:1")
+        .with_kitsu_base_url("http://127.0.0.1:1");
+        app_state.introdb = media_intel::IntroDbClient::with_base_url_and_client(
+            "http://127.0.0.1:1",
+            app_state.http_client.clone(),
+        );
         Arc::new(app_state)
     }
 
@@ -1495,6 +1651,7 @@ mod tests {
 
         let meta = CinemetaSeriesMeta {
             id: "tt0944947".to_string(),
+            imdb_id: None,
             name: "Game of Thrones".to_string(),
             poster: None,
             videos: vec![
@@ -2661,7 +2818,22 @@ mod tests {
         assert!(!defaults.auto_skip_enabled);
         assert!(defaults.sponsor_block_enabled);
         assert!(defaults.ani_skip_enabled);
+        assert!(defaults.intro_db_enabled);
+        assert!(defaults.next_episode_prompt_enabled);
+        assert!(defaults.auto_play_next_episode);
         assert!(!defaults.chapter_auto_skip_enabled);
+        assert_eq!(
+            defaults.auto_skip_categories,
+            vec![
+                mpv_bridge::SkipSegmentCategory::Sponsor,
+                mpv_bridge::SkipSegmentCategory::Op,
+                mpv_bridge::SkipSegmentCategory::Intro,
+                mpv_bridge::SkipSegmentCategory::Recap,
+                mpv_bridge::SkipSegmentCategory::Outro,
+                mpv_bridge::SkipSegmentCategory::Ed,
+                mpv_bridge::SkipSegmentCategory::Credits,
+            ]
+        );
 
         let persisted: media_intel::PersistedSkipPreferences = defaults.clone().into();
         assert!(!persisted.auto_skip_enabled);
@@ -2676,6 +2848,9 @@ mod tests {
             serde_json::from_str(legacy_json).expect("decode SkipPreferences");
         assert!(!decoded.auto_skip_enabled);
         assert!(!decoded.ani_skip_enabled);
+        assert!(decoded.intro_db_enabled);
+        assert!(decoded.next_episode_prompt_enabled);
+        assert!(decoded.auto_play_next_episode);
         assert!(decoded.chapter_auto_skip_enabled);
     }
 
@@ -2716,12 +2891,16 @@ mod tests {
                 skip_prefs: media_intel::PersistedSkipPreferences {
                     sponsor_block_enabled: false,
                     ani_skip_enabled: true,
+                    intro_db_enabled: true,
                     chapter_auto_skip_enabled: true,
                     auto_skip_enabled: true,
+                    next_episode_prompt_enabled: true,
+                    auto_play_next_episode: true,
                     auto_skip_categories: vec![mpv_bridge::SkipSegmentCategory::Op],
                 },
                 buffer_preset: mpv_bridge::BufferPreset::LowInternet,
                 preferred_sub_lang: None,
+                auto_restore_last_media: false,
             });
             store.save().unwrap();
         }
@@ -2816,6 +2995,10 @@ mod tests {
                 time_pos_sec: 140.0,
                 duration_sec: 600.0,
                 updated_at: String::new(),
+                playback_backend: None,
+                source_origin: None,
+                resolve_with_ytdlp: false,
+                completed: false,
             });
         }
 
@@ -2854,6 +3037,7 @@ mod tests {
                 local_rpc::YtDlpMediaInfo {
                     video_url: "https://video-weaver.example.com/live.m3u8".to_string(),
                     audio_url: None,
+                    audio_tracks: Vec::new(),
                     http_headers: Default::default(),
                     chapters: Vec::new(),
                     subtitles: Vec::new(),
@@ -2967,10 +3151,34 @@ mod tests {
         // Enabling auto_skip_enabled triggers the segment skip once.
         let mut prefs = state.user_preferences_dto().skip_prefs;
         prefs.auto_skip_enabled = true;
-        crate::player::apply_skip_preferences(None, &state, prefs);
+        crate::player::apply_skip_preferences(None, &state, prefs.clone());
         let action = crate::player::evaluate_auto_skip_if_enabled(&state, 12.0)
             .expect("auto skip should trigger when enabled");
         assert!((action.seek_to_sec - 25.0).abs() < 1e-6);
+
+        // IntroDB segments honor `intro_db_enabled`.
+        {
+            let mut tracker = state.segment_tracker.lock().unwrap();
+            tracker.reset(vec![mpv_bridge::SkipSegment {
+                id: "introdb:tt1:s1e1:intro".to_string(),
+                start_sec: 40.0,
+                end_sec: 85.0,
+                category: mpv_bridge::SkipSegmentCategory::Intro,
+                source: mpv_bridge::SkipSegmentSource::Introdb,
+                label: Some("Intro".to_string()),
+                auto_skip: Some(true),
+                action_type: Some(mpv_bridge::SkipSegmentActionType::Skip),
+            }]);
+        }
+        prefs.intro_db_enabled = false;
+        crate::player::apply_skip_preferences(None, &state, prefs.clone());
+        assert!(crate::player::evaluate_auto_skip_if_enabled(&state, 45.0).is_none());
+
+        prefs.intro_db_enabled = true;
+        crate::player::apply_skip_preferences(None, &state, prefs);
+        let idb_action = crate::player::evaluate_auto_skip_if_enabled(&state, 45.0)
+            .expect("introdb auto skip should trigger when enabled");
+        assert!((idb_action.seek_to_sec - 85.0).abs() < 1e-6);
 
         // Hold-to-boost multiplier clamps and updates runtime state + skipper.
         let clamped = crate::player::apply_hold_boost_multiplier(None, &state, 3.25)
@@ -3097,6 +3305,14 @@ mod tests {
         assert_eq!(
             crate::player::build_inspector_window_url(Some("COLOR"), "speed"),
             "index.html?window=inspector&tab=color"
+        );
+        assert_eq!(
+            crate::player::build_inspector_window_url(Some("tracks"), "speed"),
+            "index.html?window=inspector&tab=tracks"
+        );
+        assert_eq!(
+            crate::player::build_inspector_window_url(Some("overlay"), "speed"),
+            "index.html?window=inspector&tab=overlay"
         );
         assert_eq!(
             crate::player::build_inspector_window_url(None, "sync"),
@@ -3517,7 +3733,7 @@ mod tests {
         open_media_unified(None, &state, got_payload, false, false, None, Vec::new())
             .await
             .expect("open got");
-        for _ in 0..100 {
+        for _ in 0..500 {
             if state
                 .overlay
                 .read()
@@ -3864,7 +4080,7 @@ mod tests {
         assert_eq!(state.overlay.read().unwrap().available_subtitles.len(), 3);
 
         // Background enrichment auto-loads ONLY the manual pt-br track.
-        for _ in 0..100 {
+        for _ in 0..500 {
             if mock
                 .command_history()
                 .iter()
@@ -4180,10 +4396,12 @@ mod tests {
             buffer_preset: mpv_bridge::BufferPreset::Balanced,
             preferred_sub_lang: "system".to_string(),
             system_sub_lang: "en".to_string(),
+            auto_restore_last_media: false,
         })
         .unwrap();
         assert_eq!(prefs_json["preferredSubLang"], "system");
         assert_eq!(prefs_json["systemSubLang"], "en");
+        assert_eq!(prefs_json["autoRestoreLastMedia"], false);
 
         let sub_json = serde_json::to_value(crate::state::AvailableSubtitleDto {
             id: "yt:en:1".to_string(),
@@ -4238,5 +4456,1632 @@ mod tests {
         })
         .unwrap();
         assert_eq!(playback_json["bufferingReason"], "Seeking…");
+    }
+
+    #[tokio::test]
+    async fn stremio_local_pack_name_not_shadowed_by_episode_file_and_recent_fansub_fallback() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let now_iso = chrono::Utc::now().to_rfc3339();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let now_iso = now_iso.clone();
+                tokio::spawn(async move {
+                    let req = read_mock_http_request(&mut stream).await;
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let lower_path = path.to_ascii_lowercase();
+                    let body = if lower_path.contains("/stats.json") {
+                        r#"{"name":"Breaking.Bad.S01.1080p.BluRay","files":[{"name":"Breaking.Bad.S01/S01E01 - Pilot.mkv","length":1024},{"name":"Breaking.Bad.S01/S01E02 - Cat's in the Bag.mkv","length":1024}]}"#.to_string()
+                    } else if lower_path.contains("addoncollectionget") {
+                        r#"{"result":{"addons":[]}}"#.to_string()
+                    } else if lower_path.contains("datastoreget") {
+                        format!(
+                            r#"{{"result":[{{"_id":"tt2560140","name":"Attack on Titan","type":"series","removed":false,"_mtime":"{now_iso}","state":{{"lastWatched":"{now_iso}","video_id":"tt2560140:1:3"}}}}]}}"#
+                        )
+                    } else if lower_path.contains("/catalog/series/top/search=pilot") {
+                        r#"{"metas":[{"id":"tt9990001","type":"series","name":"Pilot"}]}"#
+                            .to_string()
+                    } else if lower_path.contains("/catalog/series/top/search=breaking") {
+                        r#"{"metas":[{"id":"tt0903747","type":"series","name":"Breaking Bad"}]}"#
+                            .to_string()
+                    } else if lower_path.contains("/meta/series/tt0903747.json") {
+                        r#"{"meta":{"id":"tt0903747","name":"Breaking Bad","videos":[{"id":"tt0903747:1:1","season":1,"episode":1,"number":1,"title":"Pilot"},{"id":"tt0903747:1:2","season":1,"episode":2,"number":2,"title":"Cat's in the Bag..."}]}}"#.to_string()
+                    } else if lower_path.contains("/meta/series/tt2560140.json") {
+                        r#"{"meta":{"id":"tt2560140","name":"Attack on Titan","videos":[{"id":"tt2560140:1:3","season":1,"episode":3,"number":3,"title":"A Dim Light Amid Despair"}]}}"#.to_string()
+                    } else {
+                        r#"{"metas":[]}"#.to_string()
+                    };
+                    write_mock_http_json(&mut stream, &body).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let mut state_mut = Arc::try_unwrap(unique_test_app_state(Some(&base), Some(&base)))
+            .ok()
+            .unwrap();
+        state_mut.stremio_local = media_intel::StremioLocalServerClient::with_base_url_and_client(
+            &base,
+            state_mut.http_client.clone(),
+        );
+        let state = Arc::new(state_mut);
+        {
+            let mut store = state.profile_store.lock().await;
+            store.set_stremio_session(media_intel::StremioSession {
+                auth_key: "test-auth-key".to_string(),
+                email: "user@example.com".to_string(),
+                user_id: None,
+                sync_progress_enabled: true,
+            });
+        }
+
+        // 1. Local torrent pack: `Breaking.Bad.S01.1080p.BluRay` must resolve `tt0903747`
+        //    rather than being shadowed by episode title `S01E01 - Pilot.mkv` -> `tt9990001`.
+        let local_hash = "0123456789abcdef0123456789abcdef01234567";
+        let local_payload = OpenMediaPayload {
+            url: format!("http://127.0.0.1:11470/{local_hash}/0"),
+            source_origin: Some("stremio-desktop".to_string()),
+            subtitles: Some(Vec::new()),
+            ..Default::default()
+        };
+        crate::player::enrich_loaded_media(None, &state, &local_payload, None, true).await;
+        let ctx = state
+            .overlay
+            .read()
+            .unwrap()
+            .stremio_context
+            .clone()
+            .expect("stremio context from torrent pack");
+        assert_eq!(ctx.imdb_id, "tt0903747");
+        assert_eq!(ctx.active_season, Some(1));
+        assert_eq!(ctx.active_episode, Some(1));
+        assert_eq!(ctx.episodes.len(), 2);
+        assert_eq!(ctx.episodes[1].local_file_index, Some(1));
+
+        // Switching to another episode on the same local hash without imdbId preserves context.
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: format!("http://127.0.0.1:11470/{local_hash}/1"),
+                source_origin: Some("stremio-desktop".to_string()),
+                subtitles: Some(Vec::new()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("switch episode on same local hash");
+        {
+            let ov = state.overlay.read().unwrap();
+            let preserved = ov
+                .stremio_context
+                .as_ref()
+                .expect("same local info_hash must preserve context");
+            assert_eq!(preserved.imdb_id, "tt0903747");
+            assert_eq!(preserved.active_season, Some(1));
+            assert_eq!(preserved.active_episode, Some(2));
+            assert!(preserved.episodes[1].is_current);
+        }
+
+        // 2. Fansub/unmatched parseable filename still falls back to recent libraryItem.
+        let fansub_debrid = OpenMediaPayload {
+            url: "https://real-debrid.com/d/XYZ/%5BSubsPlease%5D%20Shingeki%20Kyojin%20-%2003%20(1080p).mkv"
+                .to_string(),
+            source_origin: Some("stremio-desktop".to_string()),
+            subtitles: Some(Vec::new()),
+            ..Default::default()
+        };
+        crate::player::enrich_loaded_media(None, &state, &fansub_debrid, None, true).await;
+        let fallback_ctx = state
+            .overlay
+            .read()
+            .unwrap()
+            .stremio_context
+            .clone()
+            .expect("recent library fallback even with parseable unmatched title");
+        assert_eq!(fallback_ctx.imdb_id, "tt2560140");
+        assert_eq!(fallback_ctx.active_season, Some(1));
+        assert_eq!(fallback_ctx.active_episode, Some(3));
+    }
+
+    #[test]
+    fn stremio_desktop_cli_caches_sub_file_and_ignores_zero_start_time() {
+        let dir = std::env::temp_dir().join(format!(
+            "floatplay_cli_sub_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let split_dir = dir.join("User Name");
+        std::fs::create_dir_all(&split_dir).unwrap();
+
+        let temp_sub = split_dir.join("stremio_temp.srt");
+        let sub_body = "1\n00:00:01,000 --> 00:00:02,000\nCached line\n";
+        std::fs::write(&temp_sub, sub_body).unwrap();
+
+        let full_sub_str = temp_sub.to_string_lossy().to_string();
+        let split_parts: Vec<&str> = full_sub_str.split("User Name").collect();
+        assert_eq!(split_parts.len(), 2);
+
+        let args = vec![
+            "floatplay-desktop.exe".to_string(),
+            "--stremio-desktop".to_string(),
+            "--start-time=0".to_string(),
+            format!("--sub-file={}User", split_parts[0]),
+            format!("Name{}", split_parts[1]),
+            "http://127.0.0.1:11470/0123456789abcdef0123456789abcdef01234567/0".to_string(),
+        ];
+
+        let rewritten = crate::player::cache_cli_local_subtitles_sync(&args, true, &dir);
+        // Simulate server.js immediately deleting temp subsFile when second process exits.
+        std::fs::remove_file(&temp_sub).unwrap();
+
+        let opts = local_rpc::parse_external_player_cli_options(&rewritten, true);
+        assert!(opts.from_stremio_desktop);
+        assert_eq!(opts.start_time_sec, Some(0.0));
+        assert_eq!(opts.subtitle_urls.len(), 1);
+        let cached_path = std::path::Path::new(&opts.subtitle_urls[0]);
+        assert!(cached_path.is_file());
+        assert_eq!(std::fs::read_to_string(cached_path).unwrap(), sub_body);
+        assert_eq!(rewritten.iter().filter(|a| a.contains("11470")).count(), 1);
+
+        let mut payload = OpenMediaPayload {
+            url: "http://127.0.0.1:11470/0123456789abcdef0123456789abcdef01234567/0".to_string(),
+            ..Default::default()
+        };
+        crate::player::apply_external_cli_options(&mut payload, &opts, &[]);
+        assert_eq!(payload.start_time_sec, None);
+        assert_eq!(payload.source_origin.as_deref(), Some("stremio-desktop"));
+
+        // Non-zero explicit --start-time from Stremio Desktop is preserved.
+        let nonzero_opts = local_rpc::parse_external_player_cli_options(
+            [
+                "--stremio-desktop",
+                "--start-time=125",
+                "http://127.0.0.1:11470/x/0",
+            ],
+            false,
+        );
+        crate::player::apply_external_cli_options(&mut payload, &nonzero_opts, &[]);
+        assert_eq!(payload.start_time_sec, Some(125.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stremio_romaji_anime_resolves_via_kitsu_catalog_with_season_inference_and_introdb() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_srv = format!("http://{addr}");
+        let introdb_queries: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let introdb_queries_srv = Arc::clone(&introdb_queries);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let base_srv = base_srv.clone();
+                let introdb_queries = Arc::clone(&introdb_queries_srv);
+                tokio::spawn(async move {
+                    let req = read_mock_http_request(&mut stream).await;
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let lower_path = path.to_ascii_lowercase();
+                    let body = if lower_path.contains("/stats.json") {
+                        r#"{"name":"[SubsPlease] Tempal - Item no Chikara - 10 (1080p) [990A4738].mkv","files":[{"name":"[SubsPlease] Tempal - Item no Chikara - 10 (1080p) [990A4738].mkv","length":1446029411}]}"#.to_string()
+                    } else if lower_path.contains("addoncollectionget") {
+                        format!(
+                            r#"{{"result":{{"addons":[{{"transportUrl":"{base_srv}/kitsu/manifest.json","manifest":{{"id":"community.anime.kitsu","name":"Anime Kitsu","resources":["catalog","meta"],"types":["anime","series"],"catalogs":[{{"type":"anime","id":"kitsu-anime-list","extra":[{{"name":"search","isRequired":true}}]}}]}}}}]}}}}"#
+                        )
+                    } else if lower_path.contains("datastoreget") {
+                        r#"{"result":[]}"#.to_string()
+                    } else if lower_path.contains("/catalog/series/top/search=tempal") {
+                        r#"{"metas":[{"id":"tt43691353","type":"series","name":"Overgeared","releaseInfo":"2026"}]}"#.to_string()
+                    } else if lower_path
+                        .contains("/kitsu/catalog/anime/kitsu-anime-list/search=tempal")
+                    {
+                        r#"{"metas":[{"id":"kitsu:50743","imdb_id":"tt43691353","type":"series","name":"Temppal: Item no Chikara"}]}"#.to_string()
+                    } else if lower_path.contains("/meta/series/tt43691353.json") {
+                        let videos: Vec<String> = (1..=12)
+                            .map(|ep| {
+                                format!(
+                                    r#"{{"id":"tt43691353:1:{ep}","season":1,"episode":{ep},"title":"Episode {ep}"}}"#
+                                )
+                            })
+                            .collect();
+                        format!(
+                            r#"{{"meta":{{"id":"tt43691353","imdb_id":"tt43691353","name":"Overgeared","videos":[{}]}}}}"#,
+                            videos.join(",")
+                        )
+                    } else if lower_path.starts_with("/segments?") {
+                        if let Ok(mut guard) = introdb_queries.lock() {
+                            guard.push(path.to_string());
+                        }
+                        r#"{"imdb_id":"tt43691353","season":1,"episode":10,"intro":{"start_sec":80.0,"end_sec":170.0,"confidence":0.95},"outro":{"start_sec":1320.0,"end_sec":1400.0,"confidence":0.95}}"#.to_string()
+                    } else {
+                        r#"{"metas":[]}"#.to_string()
+                    };
+                    write_mock_http_json(&mut stream, &body).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let mut state_mut = Arc::try_unwrap(unique_test_app_state(Some(&base), Some(&base)))
+            .ok()
+            .unwrap();
+        state_mut.stremio_local = media_intel::StremioLocalServerClient::with_base_url_and_client(
+            &base,
+            state_mut.http_client.clone(),
+        );
+        state_mut.introdb = media_intel::IntroDbClient::with_base_url_and_client(
+            &base,
+            state_mut.http_client.clone(),
+        );
+        let state = Arc::new(state_mut);
+        {
+            let mut store = state.profile_store.lock().await;
+            store.set_stremio_session(media_intel::StremioSession {
+                auth_key: "test-auth-key".to_string(),
+                email: "anime@example.com".to_string(),
+                user_id: None,
+                sync_progress_enabled: true,
+            });
+        }
+
+        let hash = "e126d449000ba2cb8c705d846cea183afb58c0b4";
+        let payload = OpenMediaPayload {
+            url: format!("http://127.0.0.1:11470/{hash}/0"),
+            source_origin: Some("stremio-desktop".to_string()),
+            subtitles: Some(Vec::new()),
+            ..Default::default()
+        };
+        crate::player::enrich_loaded_media(None, &state, &payload, None, true).await;
+
+        let ctx = state
+            .overlay
+            .read()
+            .unwrap()
+            .stremio_context
+            .clone()
+            .expect("Tempal/Overgeared context populated via Kitsu catalog fallback");
+        assert_eq!(ctx.imdb_id, "tt43691353");
+        assert_eq!(ctx.series_title, "Overgeared");
+        assert_eq!(ctx.active_season, Some(1));
+        assert_eq!(ctx.active_episode, Some(10));
+        assert_eq!(ctx.episodes.len(), 12);
+        assert!(ctx.episodes[9].is_current);
+        assert_eq!(ctx.episodes[9].local_file_index, Some(0));
+
+        let next_ep = crate::player::find_next_stremio_episode(&ctx).expect("next episode");
+        assert_eq!(next_ep.season, 1);
+        assert_eq!(next_ep.episode, 11);
+
+        let recorded_introdb = introdb_queries.lock().unwrap().clone();
+        assert_eq!(
+            recorded_introdb,
+            vec!["/segments?imdb_id=tt43691353&season=1&episode=10".to_string()]
+        );
+        let snap = state.compose_playback_state().await;
+        assert_eq!(snap.skip_segments.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn stremio_romaji_anime_resolves_via_cinemeta_arm_kitsu_alias_without_kitsu_addon() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let req = read_mock_http_request(&mut stream).await;
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let lower_path = path.to_ascii_lowercase();
+                    let body = if lower_path.contains("/stats.json") {
+                        r#"{"name":"[SubsPlease] Tempal - Item no Chikara - 10 (1080p).mkv","files":[{"name":"[SubsPlease] Tempal - Item no Chikara - 10 (1080p).mkv","length":1024}]}"#.to_string()
+                    } else if lower_path.contains("addoncollectionget") {
+                        r#"{"result":{"addons":[]}}"#.to_string()
+                    } else if lower_path.contains("datastoreget") {
+                        r#"{"result":[]}"#.to_string()
+                    } else if lower_path.contains("/catalog/series/top/search=tempal") {
+                        r#"{"metas":[{"id":"tt43691353","type":"series","name":"Overgeared","releaseInfo":"2026"}]}"#.to_string()
+                    } else if lower_path.contains("/api/v2/imdb?id=tt43691353") {
+                        r#"{"imdb":"tt43691353","kitsu":50743,"myanimelist":64340,"anime-planet":"overgeared"}"#.to_string()
+                    } else if lower_path.contains("/api/edge/anime/50743") {
+                        r#"{"data":{"attributes":{"canonicalTitle":"Temppal: Item no Chikara","titles":{"en_jp":"Temppal: Item no Chikara"}}}}"#.to_string()
+                    } else if lower_path.contains("/meta/series/tt43691353.json") {
+                        r#"{"meta":{"id":"tt43691353","name":"Overgeared","videos":[{"id":"tt43691353:1:10","season":1,"episode":10,"title":"Ep 10"},{"id":"tt43691353:1:11","season":1,"episode":11,"title":"Ep 11"}]}}"#.to_string()
+                    } else {
+                        r#"{"metas":[]}"#.to_string()
+                    };
+                    write_mock_http_json(&mut stream, &body).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let mut state_mut = Arc::try_unwrap(unique_test_app_state(Some(&base), Some(&base)))
+            .ok()
+            .unwrap();
+        state_mut.stremio_local = media_intel::StremioLocalServerClient::with_base_url_and_client(
+            &base,
+            state_mut.http_client.clone(),
+        );
+        state_mut.aniskip = media_intel::AniSkipClient::with_base_url_and_client(
+            &base,
+            state_mut.http_client.clone(),
+        )
+        .with_arm_base_url(&base)
+        .with_kitsu_base_url(&base)
+        .with_jikan_base_url("http://127.0.0.1:1");
+        let state = Arc::new(state_mut);
+        {
+            let mut store = state.profile_store.lock().await;
+            store.set_stremio_session(media_intel::StremioSession {
+                auth_key: "test-auth-key".to_string(),
+                email: "anime@example.com".to_string(),
+                user_id: None,
+                sync_progress_enabled: true,
+            });
+        }
+
+        let payload = OpenMediaPayload {
+            url: "http://127.0.0.1:11470/e126d449000ba2cb8c705d846cea183afb58c0b4/0".to_string(),
+            source_origin: Some("stremio-desktop".to_string()),
+            subtitles: Some(Vec::new()),
+            ..Default::default()
+        };
+        crate::player::enrich_loaded_media(None, &state, &payload, None, true).await;
+
+        let ctx = state
+            .overlay
+            .read()
+            .unwrap()
+            .stremio_context
+            .clone()
+            .expect("Cinemeta candidate validated via ARM+Kitsu without Kitsu addon");
+        assert_eq!(ctx.imdb_id, "tt43691353");
+        assert_eq!(ctx.active_season, Some(1));
+        assert_eq!(ctx.active_episode, Some(10));
+        assert!(ctx.episodes[0].is_current);
+    }
+
+    #[test]
+    fn infer_season_episode_handles_single_season_airing_and_multi_season_absolute_numbering() {
+        use media_intel::{CinemetaEpisode, CinemetaSeriesMeta};
+
+        let single_airing = CinemetaSeriesMeta {
+            id: "tt43691353".to_string(),
+            imdb_id: Some("tt43691353".to_string()),
+            name: "Overgeared".to_string(),
+            poster: None,
+            videos: (1..=9)
+                .map(|ep| CinemetaEpisode {
+                    id: format!("tt43691353:1:{ep}"),
+                    season: 1,
+                    episode: ep,
+                    title: None,
+                    overview: None,
+                    thumbnail: None,
+                    released: None,
+                })
+                .collect(),
+        };
+        assert_eq!(
+            crate::player::infer_season_episode_from_series_meta(&single_airing, None, Some(5)),
+            (Some(1), Some(5))
+        );
+        // Episode 10 not yet indexed on single-season airing show still infers Season 1.
+        assert_eq!(
+            crate::player::infer_season_episode_from_series_meta(&single_airing, None, Some(10)),
+            (Some(1), Some(10))
+        );
+
+        let mut multi_videos = Vec::new();
+        for ep in 1..=25 {
+            multi_videos.push(CinemetaEpisode {
+                id: format!("tt2560140:1:{ep}"),
+                season: 1,
+                episode: ep,
+                title: None,
+                overview: None,
+                thumbnail: None,
+                released: None,
+            });
+        }
+        for ep in 1..=12 {
+            multi_videos.push(CinemetaEpisode {
+                id: format!("tt2560140:2:{ep}"),
+                season: 2,
+                episode: ep,
+                title: None,
+                overview: None,
+                thumbnail: None,
+                released: None,
+            });
+        }
+        let multi = CinemetaSeriesMeta {
+            id: "tt2560140".to_string(),
+            imdb_id: Some("tt2560140".to_string()),
+            name: "Attack on Titan".to_string(),
+            poster: None,
+            videos: multi_videos,
+        };
+        assert_eq!(
+            crate::player::infer_season_episode_from_series_meta(&multi, None, Some(5)),
+            (Some(1), Some(5))
+        );
+        // Absolute episode 30 across 25-ep S1 + 12-ep S2 -> S02E05.
+        assert_eq!(
+            crate::player::infer_season_episode_from_series_meta(&multi, None, Some(30)),
+            (Some(2), Some(5))
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_flush_lifecycle_and_youtube_origin_rpc_closed_on_switch_pause_eof_close() {
+        use local_rpc::{spawn_rpc_server, RpcEvent, RpcServerConfig, YtDlpMediaInfo};
+        use mpv_bridge::{EngineEvent, OpenMediaPayload};
+
+        let mock = Arc::new(MockMpvEngine::new());
+        let state = unique_test_app_state_with_engine(
+            Arc::clone(&mock) as Arc<dyn MediaEngine>,
+            Some("http://127.0.0.1:1"),
+            Some("http://127.0.0.1:1"),
+        );
+
+        let proxy_server = spawn_rpc_server(
+            RpcServerConfig {
+                port: 0,
+                ..RpcServerConfig::default()
+            },
+            Arc::new(HostRpcBridge::new(Arc::clone(&state), None)),
+            OriginAuthStore::in_memory(AuthConfig::default()),
+            Arc::clone(&state.ytdlp),
+        )
+        .await
+        .expect("rpc server");
+        let proxy_http_prefix = proxy_server.http_url();
+        {
+            let mut guard = state.rpc_server.lock().await;
+            *guard = Some(proxy_server);
+        }
+
+        let mut rpc_rx = state.rpc_events_tx.subscribe();
+        let bridge = HostRpcBridge::new(Arc::clone(&state), None);
+
+        // 1. Open YouTube VOD via open_ytdlp_media with proxy + googlevideo URLs.
+        let yt_page_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12s";
+        let resolved = YtDlpMediaInfo {
+            video_url: "https://rr4---sn-test.googlevideo.com/videoplayback?expire=1999999999&id=1"
+                .to_string(),
+            audio_url: Some(
+                "https://rr4---sn-test.googlevideo.com/videoplayback?expire=1999999999&id=2"
+                    .to_string(),
+            ),
+            audio_tracks: Vec::new(),
+            title: Some("Never Gonna Give You Up".to_string()),
+            http_headers: std::collections::BTreeMap::new(),
+            subtitles: Vec::new(),
+            chapters: Vec::new(),
+            youtube_id: Some("dQw4w9WgXcQ".to_string()),
+            duration_sec: Some(212.0),
+            webpage_url: Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string()),
+            extractor_key: Some("Youtube".to_string()),
+            is_live: false,
+        };
+        bridge
+            .open_ytdlp_media(
+                OpenMediaPayload {
+                    url: yt_page_url.to_string(),
+                    source_origin: Some("extension".to_string()),
+                    ..Default::default()
+                },
+                resolved,
+            )
+            .await
+            .expect("open_ytdlp_media");
+
+        // Engine state still holds proxied URL, while RPC-facing state exposes canonical watch URL.
+        let raw_engine = state.engine.state().await;
+        assert!(raw_engine
+            .media
+            .as_ref()
+            .unwrap()
+            .url
+            .starts_with(&format!("{proxy_http_prefix}/v1/proxy/stream/")));
+        let rpc_state = bridge.state().await.expect("bridge state");
+        assert_eq!(
+            rpc_state.media.as_ref().map(|m| m.url.as_str()),
+            Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        );
+
+        // 2. Simulate TimePos update + Pause -> flushes resume under youtube:dQw4w9WgXcQ cleanly.
+        mock.seek(42.5, false).await.unwrap();
+        crate::player::process_engine_event(
+            None,
+            &state,
+            EngineEvent::TimePos {
+                time_pos_sec: 42.5,
+                duration_sec: Some(212.0),
+                buffered_sec: Some(60.0),
+            },
+        )
+        .await;
+        crate::player::process_engine_event(None, &state, EngineEvent::Paused { paused: true })
+            .await;
+
+        let recent = crate::commands::get_recent_resumes_internal(&state, None).await;
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].media_key, "youtube:dQw4w9WgXcQ");
+        assert_eq!(recent[0].url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert!((recent[0].time_pos_sec - 42.5).abs() < 1e-6);
+        assert!(recent[0].resolve_with_ytdlp);
+        assert_eq!(recent[0].playback_backend.as_deref(), Some("mpv"));
+
+        // 3. Switch to another video -> emits RpcEvent::Closed for Video A with canonical URL.
+        while rpc_rx.try_recv().is_ok() {}
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://cdn.example.com/movie-b.mkv".to_string(),
+                title: Some("Movie B".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("switch to movie B");
+
+        let mut saw_closed_yt = false;
+        while let Ok(ev) = rpc_rx.try_recv() {
+            if let RpcEvent::Closed {
+                last_time_pos_sec,
+                url,
+            } = ev
+            {
+                assert_eq!(
+                    url.as_deref(),
+                    Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+                );
+                assert!((last_time_pos_sec - 42.5).abs() < 1e-6);
+                saw_closed_yt = true;
+            }
+        }
+        assert!(
+            saw_closed_yt,
+            "media switch must emit RpcEvent::Closed with canonical origin URL"
+        );
+
+        // 4. EOF marks completed = true while preserving entry; close_media flushes latest position.
+        mock.seek(100.0, false).await.unwrap();
+        crate::player::process_engine_event(
+            None,
+            &state,
+            EngineEvent::TimePos {
+                time_pos_sec: 100.0,
+                duration_sec: Some(102.0),
+                buffered_sec: Some(102.0),
+            },
+        )
+        .await;
+        crate::player::process_engine_event(None, &state, EngineEvent::Eof { reason_error: None })
+            .await;
+        let movie_key =
+            media_intel::compute_media_key(None, None, None, "https://cdn.example.com/movie-b.mkv");
+        let after_eof = state
+            .profile_store
+            .lock()
+            .await
+            .get_resume(&movie_key)
+            .cloned()
+            .unwrap();
+        assert!(after_eof.completed);
+
+        // 5. close_media + remove_resume + clear_resumes + set_auto_restore_last_media.
+        while rpc_rx.try_recv().is_ok() {}
+        crate::player::close_media_internal(None, &state)
+            .await
+            .expect("close_media_internal");
+        let mut saw_closed_b = false;
+        while let Ok(ev) = rpc_rx.try_recv() {
+            if let RpcEvent::Closed { url, .. } = ev {
+                assert_eq!(url.as_deref(), Some("https://cdn.example.com/movie-b.mkv"));
+                saw_closed_b = true;
+            }
+        }
+        assert!(saw_closed_b);
+
+        let updated_prefs =
+            crate::commands::set_auto_restore_last_media_internal(None, &state, true)
+                .await
+                .expect("set_auto_restore_last_media");
+        assert!(updated_prefs.auto_restore_last_media);
+
+        let remaining = crate::commands::remove_resume_internal(None, &state, &movie_key)
+            .await
+            .expect("remove_resume");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].media_key, "youtube:dQw4w9WgXcQ");
+
+        // Completed entry restarts from 0.0 when resumed via resume_media_internal.
+        let mut completed_entry = after_eof.clone();
+        completed_entry.updated_at = "2099-01-01T00:00:00Z".to_string();
+        state
+            .profile_store
+            .lock()
+            .await
+            .upsert_resume(completed_entry);
+        let restarted_b = crate::commands::resume_media_internal(None, &state, &movie_key, None)
+            .await
+            .expect("resume completed entry from start");
+        assert_eq!(
+            restarted_b.media.as_ref().and_then(|m| m.start_time_sec),
+            Some(0.0)
+        );
+        crate::player::close_media_internal(None, &state)
+            .await
+            .expect("close restarted movie B");
+
+        crate::commands::clear_resumes_internal(None, &state)
+            .await
+            .expect("clear_resumes");
+        assert!(crate::commands::get_recent_resumes_internal(&state, None)
+            .await
+            .is_empty());
+
+        // 6. Webview backend saves ResumeEntry without emitting Closed(0.0).
+        while rpc_rx.try_recv().is_ok() {}
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://www.netflix.com/watch/80057281".to_string(),
+                title: Some("DRM Show".to_string()),
+                start_time_sec: Some(95.0),
+                playback_backend: mpv_bridge::PlaybackBackend::Webview,
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("open webview");
+        crate::player::close_media_internal(None, &state)
+            .await
+            .expect("close webview");
+        while let Ok(ev) = rpc_rx.try_recv() {
+            if let RpcEvent::Closed { .. } = ev {
+                panic!("webview close must never emit RpcEvent::Closed");
+            }
+        }
+        let web_resumes = crate::commands::get_recent_resumes_internal(&state, None).await;
+        assert_eq!(web_resumes.len(), 1);
+        assert_eq!(web_resumes[0].playback_backend.as_deref(), Some("webview"));
+        assert!((web_resumes[0].time_pos_sec - 95.0).abs() < 1e-6);
+
+        let reopened_web =
+            crate::commands::resume_media_internal(None, &state, &web_resumes[0].media_key, None)
+                .await
+                .expect("resume webview");
+        assert_eq!(
+            reopened_web.playback_backend,
+            mpv_bridge::PlaybackBackend::Webview
+        );
+        assert_eq!(
+            reopened_web.media.as_ref().and_then(|m| m.start_time_sec),
+            Some(95.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_enrichment_dedupes_url_key_to_imdb_and_rejects_stale_seq() {
+        use mpv_bridge::OpenMediaPayload;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let cinemeta = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cinemeta_addr = cinemeta.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = cinemeta.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("/catalog/series/top/search=") {
+                        r#"{"metas":[{"id":"tt0903747","type":"series","name":"Breaking Bad","releaseInfo":"2008-2013"}]}"#
+                    } else if req.contains("/meta/series/tt0903747.json") {
+                        r#"{"meta":{"id":"tt0903747","imdb_id":"tt0903747","name":"Breaking Bad","videos":[{"id":"tt0903747:1:2","season":1,"episode":2,"title":"Cat's in the Bag..."}]}}"#
+                    } else {
+                        "{}"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let stremio_api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stremio_api_addr = stremio_api.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = stremio_api.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{"result":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let cinemeta_base = format!("http://{cinemeta_addr}");
+        let stremio_api_base = format!("http://{stremio_api_addr}");
+        let state = unique_test_app_state_with_engine(
+            Arc::new(MockMpvEngine::new()),
+            Some(stremio_api_base.as_str()),
+            Some(cinemeta_base.as_str()),
+        );
+        {
+            let mut st = state.profile_store.lock().await;
+            st.set_stremio_session(media_intel::StremioSession {
+                auth_key: "test-auth-key".to_string(),
+                user_id: Some("u1".to_string()),
+                email: "u@example.com".to_string(),
+                sync_progress_enabled: false,
+            });
+            st.save().unwrap();
+        }
+        let store_dir = state.app_data_dir.clone();
+
+        let payload = OpenMediaPayload {
+            url: "https://debrid.example.com/Breaking.Bad.S01E02.1080p.mkv".to_string(),
+            source_origin: Some("stremio-desktop".to_string()),
+            ..Default::default()
+        };
+        open_media_unified(
+            None,
+            &state,
+            payload.clone(),
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("open stremio video");
+        let seq_a = state.current_stremio_enrich_seq();
+
+        // Stale seq must NOT modify or overwrite active_resume.
+        let stale_seq = seq_a.saturating_sub(1);
+        crate::player::enrich_loaded_media_with_seq(None, &state, &payload, None, false, stale_seq)
+            .await;
+        let url_key = media_intel::compute_media_key(None, None, None, &payload.url);
+        assert!(state
+            .profile_store
+            .lock()
+            .await
+            .get_resume(&url_key)
+            .is_some());
+
+        // Matching seq enriches to imdb:tt0903747:s01e02 and deletes old url: key.
+        crate::player::enrich_loaded_media_with_seq(None, &state, &payload, None, false, seq_a)
+            .await;
+        let entries = crate::commands::get_recent_resumes_internal(&state, None).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].media_key, "imdb:tt0903747:s01e02");
+        assert_eq!(entries[0].title.as_deref(), Some("Breaking Bad"));
+        assert_eq!(entries[0].imdb_id.as_deref(), Some("tt0903747"));
+        assert_eq!(entries[0].season, Some(1));
+        assert_eq!(entries[0].episode, Some(2));
+        assert!(state
+            .profile_store
+            .lock()
+            .await
+            .get_resume(&url_key)
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[tokio::test]
+    async fn webview_and_idle_close_never_emit_rpc_closed_and_clear_origin_url() {
+        use mpv_bridge::{OpenMediaPayload, PlaybackBackend};
+        use std::sync::atomic::Ordering;
+
+        let state = unique_test_app_state(None, None);
+        let store_dir = state.app_data_dir.clone();
+        let mut rpc_rx = state.rpc_events_tx.subscribe();
+        let mut engine_rx = state.engine.subscribe_events();
+
+        // 1. Live webview stream (active_resume = None) close must not call mpv close_media or emit RpcEvent::Closed.
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://www.twitch.tv/livechannel".to_string(),
+                title: Some("Live Webview".to_string()),
+                is_live: true,
+                playback_backend: PlaybackBackend::Webview,
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("open live webview");
+        assert!(state.active_resume.lock().unwrap().is_none());
+        assert_eq!(
+            state.overlay.read().unwrap().origin_media_url.as_deref(),
+            Some("https://www.twitch.tv/livechannel")
+        );
+        while engine_rx.try_recv().is_ok() {}
+        while rpc_rx.try_recv().is_ok() {}
+
+        // Even an unsolicited EngineEvent::Closed while playback_backend == Webview must be suppressed.
+        crate::player::process_engine_event(
+            None,
+            &state,
+            mpv_bridge::EngineEvent::Closed {
+                last_time_pos_sec: 0.0,
+                url: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            state.overlay.read().unwrap().origin_media_url.as_deref(),
+            Some("https://www.twitch.tv/livechannel")
+        );
+        while let Ok(ev) = rpc_rx.try_recv() {
+            assert!(
+                !matches!(ev, local_rpc::RpcEvent::Closed { .. }),
+                "unsolicited EngineEvent::Closed during live webview must not emit RpcEvent::Closed"
+            );
+        }
+
+        crate::player::close_media_internal(None, &state)
+            .await
+            .expect("close live webview");
+        assert!(state.overlay.read().unwrap().origin_media_url.is_none());
+        assert_eq!(
+            state.overlay.read().unwrap().playback_backend,
+            PlaybackBackend::Mpv
+        );
+        while let Ok(ev) = engine_rx.try_recv() {
+            assert!(
+                !matches!(ev, mpv_bridge::EngineEvent::Closed { .. }),
+                "webview close_media_internal must skip mpv close_media"
+            );
+        }
+        while let Ok(ev) = rpc_rx.try_recv() {
+            assert!(
+                !matches!(ev, local_rpc::RpcEvent::Closed { .. }),
+                "live webview close must never emit RpcEvent::Closed"
+            );
+        }
+
+        // 2. Switching mpv -> webview sets Webview before closing mpv and only emits Closed for mpv A.
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://cdn.example.com/mpv-a.mkv".to_string(),
+                title: Some("MPV A".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("open mpv A");
+        while engine_rx.try_recv().is_ok() {}
+        while rpc_rx.try_recv().is_ok() {}
+
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://www.netflix.com/watch/80057281".to_string(),
+                title: Some("DRM Web".to_string()),
+                playback_backend: PlaybackBackend::Webview,
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("switch mpv A -> webview");
+        while let Ok(ev) = engine_rx.try_recv() {
+            crate::player::process_engine_event(None, &state, ev).await;
+        }
+        assert_eq!(state.pending_mpv_close_events.load(Ordering::SeqCst), 0);
+        let mut closed_urls = Vec::new();
+        while let Ok(ev) = rpc_rx.try_recv() {
+            if let local_rpc::RpcEvent::Closed { url, .. } = ev {
+                closed_urls.push(url);
+            }
+        }
+        assert_eq!(
+            closed_urls,
+            vec![Some("https://cdn.example.com/mpv-a.mkv".to_string())]
+        );
+
+        crate::player::close_media_internal(None, &state)
+            .await
+            .expect("close webview");
+        assert!(state.overlay.read().unwrap().origin_media_url.is_none());
+        while let Ok(ev) = rpc_rx.try_recv() {
+            assert!(!matches!(ev, local_rpc::RpcEvent::Closed { .. }));
+        }
+
+        // 3. Closing already-idle mpv with active_resume == None never emits RpcEvent::Closed(0.0, ...).
+        assert!(state.active_resume.lock().unwrap().is_none());
+        crate::player::close_media_internal(None, &state)
+            .await
+            .expect("close already-idle mpv");
+        while let Ok(ev) = engine_rx.try_recv() {
+            crate::player::process_engine_event(None, &state, ev).await;
+        }
+        while let Ok(ev) = rpc_rx.try_recv() {
+            assert!(
+                !matches!(ev, local_rpc::RpcEvent::Closed { .. }),
+                "idle close_media_internal must not emit RpcEvent::Closed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[tokio::test]
+    async fn delayed_mpv_closed_echo_after_media_switch_does_not_clobber_next_video() {
+        use mpv_bridge::{EngineEvent, OpenMediaPayload};
+        use std::sync::atomic::Ordering;
+
+        let state = unique_test_app_state(None, None);
+        let store_dir = state.app_data_dir.clone();
+        let mut rpc_rx = state.rpc_events_tx.subscribe();
+        let mut engine_rx = state.engine.subscribe_events();
+
+        // Load YouTube Video A via mpv.
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://cdn.example.com/yt-a-stream".to_string(),
+                title: Some("Video A".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            Some("aaaaaaaaaaa".to_string()),
+            Vec::new(),
+        )
+        .await
+        .expect("open video A");
+        // Set canonical origin URL as HostRpcBridge does.
+        state.overlay.write().unwrap().origin_media_url =
+            Some("https://www.youtube.com/watch?v=aaaaaaaaaaa".to_string());
+        if let Some(ref mut active) = *state.active_resume.lock().unwrap() {
+            active.origin_url = "https://www.youtube.com/watch?v=aaaaaaaaaaa".to_string();
+        }
+        while engine_rx.try_recv().is_ok() {}
+        while rpc_rx.try_recv().is_ok() {}
+
+        // Close A without draining engine_rx yet (simulating async event loop lag).
+        crate::player::close_media_internal(None, &state)
+            .await
+            .expect("close A");
+        assert_eq!(state.pending_mpv_close_events.load(Ordering::SeqCst), 1);
+
+        let mut saw_closed_a = false;
+        while let Ok(ev) = rpc_rx.try_recv() {
+            if let local_rpc::RpcEvent::Closed { url, .. } = ev {
+                assert_eq!(
+                    url.as_deref(),
+                    Some("https://www.youtube.com/watch?v=aaaaaaaaaaa")
+                );
+                saw_closed_a = true;
+            }
+        }
+        assert!(saw_closed_a);
+
+        // Immediately load Video B before A's EngineEvent::Closed arrives.
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://www.youtube.com/watch?v=bbbbbbbbbbb".to_string(),
+                title: Some("Video B".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            Some("bbbbbbbbbbb".to_string()),
+            Vec::new(),
+        )
+        .await
+        .expect("open video B");
+        while rpc_rx.try_recv().is_ok() {}
+
+        // Now deliver the delayed EngineEvent::Closed echo from Video A.
+        let mut processed_closed_echo = false;
+        while let Ok(ev) = engine_rx.try_recv() {
+            if matches!(ev, EngineEvent::Closed { .. }) {
+                processed_closed_echo = true;
+            }
+            crate::player::process_engine_event(None, &state, ev).await;
+        }
+        assert!(processed_closed_echo);
+        assert_eq!(state.pending_mpv_close_events.load(Ordering::SeqCst), 0);
+
+        while let Ok(ev) = rpc_rx.try_recv() {
+            assert!(
+                !matches!(ev, local_rpc::RpcEvent::Closed { .. }),
+                "delayed EngineEvent::Closed from A must not emit RpcEvent::Closed for B"
+            );
+        }
+        assert_eq!(
+            state.overlay.read().unwrap().origin_media_url.as_deref(),
+            Some("https://www.youtube.com/watch?v=bbbbbbbbbbb")
+        );
+        let active_b = state
+            .active_resume
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("B's active_resume must remain intact");
+        assert_eq!(
+            active_b.origin_url,
+            "https://www.youtube.com/watch?v=bbbbbbbbbbb"
+        );
+        assert!(!active_b.closed_emitted);
+
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[tokio::test]
+    async fn resume_preserves_duration_open_ytdlp_persists_flag_and_superseded_auto_restore_does_not_stomp(
+    ) {
+        use async_trait::async_trait;
+        use local_rpc::{PlayerControlBridge, YtDlpMediaInfo};
+        use media_intel::{compute_media_key, ResumeEntry};
+        use mpv_bridge::{
+            BufferPreset, CropRect, EngineError, EngineEvent, FrameStepDirection, MediaEngine,
+            OpenMediaPayload, PartialVideoModifiers, PlaybackState, SubtitleInput, TrackType,
+            VideoModifiers,
+        };
+        use std::sync::atomic::Ordering;
+
+        let state = unique_test_app_state(None, None);
+        let store_dir = state.app_data_dir.clone();
+
+        // 1. Existing ResumeEntry duration_sec is preserved on initial reopen before TimePos arrives.
+        let url = "https://cdn.example.com/feature-film.mkv".to_string();
+        let key = compute_media_key(None, None, None, &url);
+        {
+            let mut store = state.profile_store.lock().await;
+            store.upsert_resume(ResumeEntry {
+                media_key: key.clone(),
+                url: url.clone(),
+                title: Some("Feature Film".to_string()),
+                imdb_id: None,
+                season: None,
+                episode: None,
+                time_pos_sec: 410.0,
+                duration_sec: 1850.0,
+                updated_at: "2026-12-17T00:00:00Z".to_string(),
+                playback_backend: Some("mpv".to_string()),
+                source_origin: None,
+                resolve_with_ytdlp: false,
+                completed: false,
+            });
+            store.save().unwrap();
+        }
+
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: url.clone(),
+                title: Some("Feature Film".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("reopen saved media");
+        let after_reopen = state
+            .profile_store
+            .lock()
+            .await
+            .get_resume(&key)
+            .cloned()
+            .expect("resume still present");
+        assert!((after_reopen.duration_sec - 1850.0).abs() < 1e-6);
+
+        crate::player::close_media_internal(None, &state)
+            .await
+            .expect("close before resume_media");
+        crate::commands::resume_media_internal(None, &state, &key, None)
+            .await
+            .expect("resume_media preserves duration");
+        let after_resume_cmd = state
+            .profile_store
+            .lock()
+            .await
+            .get_resume(&key)
+            .cloned()
+            .expect("resume present after resume_media");
+        assert!((after_resume_cmd.duration_sec - 1850.0).abs() < 1e-6);
+
+        // 2. HostRpcBridge::open_ytdlp_media persists resolve_with_ytdlp=true for non-YouTube URLs
+        //    without re-extracting extensionless resolved CDN URLs.
+        let bridge = crate::player::HostRpcBridge::new(Arc::clone(&state), None);
+        bridge
+            .open_ytdlp_media(
+                OpenMediaPayload {
+                    url: "https://vimeo.com/123456789".to_string(),
+                    title: Some("Vimeo Short".to_string()),
+                    source_origin: Some("browser-extension".to_string()),
+                    ..Default::default()
+                },
+                YtDlpMediaInfo {
+                    video_url: "https://cdn.vimeo.example/vod-1080".to_string(),
+                    audio_url: None,
+                    audio_tracks: Vec::new(),
+                    http_headers: Default::default(),
+                    chapters: Vec::new(),
+                    subtitles: Vec::new(),
+                    youtube_id: None,
+                    title: Some("Vimeo Short".to_string()),
+                    duration_sec: Some(612.0),
+                    webpage_url: Some("https://vimeo.com/123456789".to_string()),
+                    extractor_key: Some("Vimeo".to_string()),
+                    is_live: false,
+                },
+            )
+            .await
+            .expect("open_ytdlp_media for non-YouTube URL");
+        let vimeo_key = compute_media_key(None, None, None, "https://vimeo.com/123456789");
+        let vimeo_entry = state
+            .profile_store
+            .lock()
+            .await
+            .get_resume(&vimeo_key)
+            .cloned()
+            .expect("vimeo resume saved");
+        assert!(vimeo_entry.resolve_with_ytdlp);
+        assert!((vimeo_entry.duration_sec - 612.0).abs() < 1e-6);
+
+        // 3. Losing startup auto-restore (mark_explicit=false) never clears concurrent explicit loading_media_label.
+        struct ExplicitRaceEngine {
+            inner: mpv_bridge::MockMpvEngine,
+            hook_state: std::sync::OnceLock<std::sync::Weak<AppState>>,
+        }
+        #[async_trait]
+        impl MediaEngine for ExplicitRaceEngine {
+            async fn load_media(&self, _payload: OpenMediaPayload) -> Result<(), EngineError> {
+                if let Some(state) = self.hook_state.get().and_then(|w| w.upgrade()) {
+                    state.explicit_media_open.store(true, Ordering::SeqCst);
+                    state.media_open_seq.fetch_add(1, Ordering::SeqCst);
+                    let mut ov = state.overlay.write().unwrap();
+                    ov.loading_media_label = Some("Concurrent Explicit Open".to_string());
+                    ov.last_error = None;
+                }
+                Err(EngineError::Other("simulated auto-restore failure".into()))
+            }
+            async fn set_paused(&self, p: bool) -> Result<(), EngineError> {
+                self.inner.set_paused(p).await
+            }
+            async fn seek(&self, t: f64, r: bool) -> Result<(), EngineError> {
+                self.inner.seek(t, r).await
+            }
+            async fn frame_step(&self, d: FrameStepDirection) -> Result<(), EngineError> {
+                self.inner.frame_step(d).await
+            }
+            async fn apply_modifiers(
+                &self,
+                patch: PartialVideoModifiers,
+            ) -> Result<VideoModifiers, EngineError> {
+                self.inner.apply_modifiers(patch).await
+            }
+            async fn reset_modifiers(&self) -> Result<VideoModifiers, EngineError> {
+                self.inner.reset_modifiers().await
+            }
+            async fn set_speed(&self, s: f64) -> Result<(), EngineError> {
+                self.inner.set_speed(s).await
+            }
+            async fn set_effective_speed(
+                &self,
+                effective_speed: f64,
+                silence_active: bool,
+                hold_boost_active: bool,
+            ) -> Result<(), EngineError> {
+                self.inner
+                    .set_effective_speed(effective_speed, silence_active, hold_boost_active)
+                    .await
+            }
+            async fn set_zoom_pan(&self, z: f64, x: f64, y: f64) -> Result<(), EngineError> {
+                self.inner.set_zoom_pan(z, x, y).await
+            }
+            async fn select_track(&self, t: TrackType, id: Option<u64>) -> Result<(), EngineError> {
+                self.inner.select_track(t, id).await
+            }
+            async fn add_subtitle(&self, s: SubtitleInput) -> Result<(), EngineError> {
+                self.inner.add_subtitle(s).await
+            }
+            async fn detect_crop(&self) -> Result<CropRect, EngineError> {
+                self.inner.detect_crop().await
+            }
+            async fn clear_crop(&self) -> Result<VideoModifiers, EngineError> {
+                self.inner.clear_crop().await
+            }
+            async fn state(&self) -> PlaybackState {
+                self.inner.state().await
+            }
+            async fn close_media(&self) -> Result<(), EngineError> {
+                self.inner.close_media().await
+            }
+            async fn set_buffer_preset(&self, p: BufferPreset) -> Result<(), EngineError> {
+                self.inner.set_buffer_preset(p).await
+            }
+            fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<EngineEvent> {
+                self.inner.subscribe_events()
+            }
+        }
+
+        let race_wrapper = Arc::new(ExplicitRaceEngine {
+            inner: mpv_bridge::MockMpvEngine::new(),
+            hook_state: std::sync::OnceLock::new(),
+        });
+        let race_engine: Arc<dyn MediaEngine> = race_wrapper.clone();
+        let race_state = unique_test_app_state_with_engine(race_engine, None, None);
+        let _ = race_wrapper.hook_state.set(Arc::downgrade(&race_state));
+        let race_dir = race_state.app_data_dir.clone();
+
+        // Mid-flight race: load_media fails AFTER an explicit open took over.
+        let err_res = crate::player::open_media_unified_with_options(
+            None,
+            &race_state,
+            OpenMediaPayload {
+                url: "https://cdn.example.com/stale-auto-restore.mp4".to_string(),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+            None,
+            true,
+            false,
+        )
+        .await;
+        assert!(err_res.is_err());
+        assert_eq!(
+            race_state
+                .overlay
+                .read()
+                .unwrap()
+                .loading_media_label
+                .as_deref(),
+            Some("Concurrent Explicit Open")
+        );
+        assert!(race_state.overlay.read().unwrap().last_error.is_none());
+
+        // Pre-start guard: already-superseded auto-restore exits early without stomping state.
+        let ok_res = crate::player::open_media_unified_with_options(
+            None,
+            &race_state,
+            OpenMediaPayload {
+                url: "https://cdn.example.com/stale-auto-restore-2.mp4".to_string(),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+            None,
+            true,
+            false,
+        )
+        .await;
+        assert!(ok_res.is_ok());
+        assert_eq!(
+            race_state
+                .overlay
+                .read()
+                .unwrap()
+                .loading_media_label
+                .as_deref(),
+            Some("Concurrent Explicit Open")
+        );
+        assert!(race_state.overlay.read().unwrap().last_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&store_dir);
+        let _ = std::fs::remove_dir_all(&race_dir);
+    }
+
+    #[tokio::test]
+    async fn single_latest_resume_returned_and_stremio_local_reachability_guard() {
+        use media_intel::ResumeEntry;
+
+        let state = unique_test_app_state(None, None);
+        let store_dir = state.app_data_dir.clone();
+
+        {
+            let mut store = state.profile_store.lock().await;
+            store.upsert_resume(ResumeEntry {
+                media_key: "youtube:oldervideo1".to_string(),
+                url: "https://www.youtube.com/watch?v=oldervideo1".to_string(),
+                title: Some("Older Video".to_string()),
+                imdb_id: None,
+                season: None,
+                episode: None,
+                time_pos_sec: 15.0,
+                duration_sec: 120.0,
+                updated_at: "2026-12-16T00:00:00Z".to_string(),
+                playback_backend: Some("mpv".to_string()),
+                source_origin: Some("youtube.com".to_string()),
+                resolve_with_ytdlp: true,
+                completed: false,
+            });
+            store.upsert_resume(ResumeEntry {
+                media_key: "youtube:newervideo2".to_string(),
+                url: "https://www.youtube.com/watch?v=newervideo2".to_string(),
+                title: Some("Newer Video".to_string()),
+                imdb_id: None,
+                season: None,
+                episode: None,
+                time_pos_sec: 45.0,
+                duration_sec: 300.0,
+                updated_at: "2026-12-17T00:00:00Z".to_string(),
+                playback_backend: Some("mpv".to_string()),
+                source_origin: Some("youtube.com".to_string()),
+                resolve_with_ytdlp: true,
+                completed: false,
+            });
+            store.save().unwrap();
+        }
+
+        // Default limit (None) must return only the single newest video while keeping full per-video map.
+        let default_recent = crate::commands::get_recent_resumes_internal(&state, None).await;
+        assert_eq!(default_recent.len(), 1);
+        assert_eq!(default_recent[0].media_key, "youtube:newervideo2");
+        assert!(state
+            .profile_store
+            .lock()
+            .await
+            .get_resume("youtube:oldervideo1")
+            .is_some());
+
+        // Stremio local socket extraction & unbound endpoint reachability check.
+        let stremio_url = "http://localhost:11470/e126d449000ba2cb8c705d846cea183afb58c0b4/0";
+        assert_eq!(
+            crate::commands::stremio_local_socket_addr(stremio_url),
+            "localhost:11470"
+        );
+        let temp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = temp_listener.local_addr().unwrap().to_string();
+        drop(temp_listener);
+        assert!(
+            !crate::commands::is_tcp_endpoint_reachable(&closed_addr).await,
+            "unbound port must report unreachable"
+        );
+
+        // If Stremio local server isn't running on 11470, resume_media_internal fails fast without deleting entry.
+        if !crate::commands::is_tcp_endpoint_reachable("127.0.0.1:11470").await {
+            let stremio_key = media_intel::compute_media_key(None, None, None, stremio_url);
+            {
+                let mut store = state.profile_store.lock().await;
+                store.upsert_resume(ResumeEntry {
+                    media_key: stremio_key.clone(),
+                    url: stremio_url.to_string(),
+                    title: Some("Stremio Episode".to_string()),
+                    imdb_id: None,
+                    season: None,
+                    episode: None,
+                    time_pos_sec: 120.0,
+                    duration_sec: 1400.0,
+                    updated_at: "2026-12-18T00:00:00Z".to_string(),
+                    playback_backend: Some("mpv".to_string()),
+                    source_origin: Some("stremio-desktop".to_string()),
+                    resolve_with_ytdlp: false,
+                    completed: false,
+                });
+            }
+            let err = crate::commands::resume_media_internal(None, &state, &stremio_key, None)
+                .await
+                .unwrap_err();
+            assert!(err.contains("Stremio's local streaming server isn't running"));
+            assert!(
+                state
+                    .profile_store
+                    .lock()
+                    .await
+                    .get_resume(&stremio_key)
+                    .is_some(),
+                "unreachable Stremio local resume entry must be preserved"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[tokio::test]
+    async fn youtube_multi_language_audio_tracks_populate_switch_reuse_and_clear() {
+        use local_rpc::{PlayerControlBridge, YtDlpAudioTrack, YtDlpMediaInfo};
+        use mpv_bridge::{OpenMediaPayload, TrackType};
+
+        let state = unique_test_app_state(None, None);
+        let store_dir = state.app_data_dir.clone();
+        let bridge = crate::player::HostRpcBridge::new(Arc::clone(&state), None);
+
+        let orig_track = YtDlpAudioTrack {
+            id: "yt-audio:en.4".to_string(),
+            url: "https://rr1---sn-test.googlevideo.com/videoplayback?id=orig".to_string(),
+            lang: Some("en".to_string()),
+            label: "English original".to_string(),
+            is_default: false,
+            is_original: true,
+            is_auto_dubbed: false,
+            codec: Some("opus".to_string()),
+            bitrate_bps: Some(128_000),
+        };
+        let dub_track = YtDlpAudioTrack {
+            id: "yt-audio:pt-br.3".to_string(),
+            url: "https://rr1---sn-test.googlevideo.com/videoplayback?id=dub".to_string(),
+            lang: Some("pt-BR".to_string()),
+            label: "Portuguese (Brazil)".to_string(),
+            is_default: true,
+            is_original: false,
+            is_auto_dubbed: true,
+            codec: Some("opus".to_string()),
+            bitrate_bps: Some(160_000),
+        };
+
+        bridge
+            .open_ytdlp_media(
+                OpenMediaPayload {
+                    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+                    source_origin: Some("youtube.com".to_string()),
+                    ..Default::default()
+                },
+                YtDlpMediaInfo {
+                    video_url: "https://rr1---sn-test.googlevideo.com/videoplayback?id=v"
+                        .to_string(),
+                    audio_url: Some(orig_track.url.clone()),
+                    audio_tracks: vec![orig_track.clone(), dub_track.clone()],
+                    http_headers: Default::default(),
+                    chapters: Vec::new(),
+                    subtitles: Vec::new(),
+                    youtube_id: Some("dQw4w9WgXcQ".to_string()),
+                    title: Some("Multi Audio Video".to_string()),
+                    duration_sec: Some(212.0),
+                    webpage_url: Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string()),
+                    extractor_key: Some("Youtube".to_string()),
+                    is_live: false,
+                },
+            )
+            .await
+            .expect("open multi-audio YouTube");
+
+        let avail = state.overlay.read().unwrap().available_audio_tracks.clone();
+        assert_eq!(avail.len(), 2);
+        assert!(avail[0].selected && avail[0].is_original);
+        assert!(!avail[1].selected && avail[1].is_auto_dubbed);
+
+        // Switch to auto-dubbed Portuguese track: binds original (track 1) & appends + selects dubbed track.
+        let after_dub =
+            crate::player::load_available_audio_track_internal(None, &state, "yt-audio:pt-br.3")
+                .await
+                .expect("switch to dubbed audio");
+        let audio_after_dub: Vec<_> = after_dub
+            .tracks
+            .iter()
+            .filter(|t| t.track_type == TrackType::Audio)
+            .collect();
+        assert_eq!(audio_after_dub.len(), 2);
+        assert!(!audio_after_dub[0].selected);
+        assert!(audio_after_dub[1].selected);
+        let avail_after_dub = state.overlay.read().unwrap().available_audio_tracks.clone();
+        assert_eq!(
+            avail_after_dub[0].loaded_track_id,
+            Some(audio_after_dub[0].id)
+        );
+        assert_eq!(
+            avail_after_dub[1].loaded_track_id,
+            Some(audio_after_dub[1].id)
+        );
+        assert!(!avail_after_dub[0].selected);
+        assert!(avail_after_dub[1].selected);
+
+        // Switching back to original reuses its already-attached track ID without adding a 3rd track.
+        let after_back =
+            crate::player::load_available_audio_track_internal(None, &state, "yt-audio:en.4")
+                .await
+                .expect("switch back to original audio");
+        let audio_after_back: Vec<_> = after_back
+            .tracks
+            .iter()
+            .filter(|t| t.track_type == TrackType::Audio)
+            .collect();
+        assert_eq!(audio_after_back.len(), 2);
+        assert!(audio_after_back[0].selected);
+        assert!(!audio_after_back[1].selected);
+        let avail_after_back = state.overlay.read().unwrap().available_audio_tracks.clone();
+        assert!(avail_after_back[0].selected);
+        assert!(!avail_after_back[1].selected);
+
+        crate::player::close_media_internal(None, &state)
+            .await
+            .expect("close media clears available audio tracks");
+        assert!(state
+            .overlay
+            .read()
+            .unwrap()
+            .available_audio_tracks
+            .is_empty());
+
+        let _ = std::fs::remove_dir_all(&store_dir);
     }
 }

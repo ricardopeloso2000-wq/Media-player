@@ -1,17 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use local_rpc::{OriginAuthStore, RpcEvent, RpcServerHandle, YtDlpManager};
 use media_intel::{
-    compute_media_key, detect_system_subtitle_lang, normalize_sub_lang_code, AniSkipClient,
-    Bookmark, CinemetaClient, OpenSubtitlesRestClient, OpenSubtitlesRestConfig,
-    PersistedSkipPreferences, ProfileStore, SegmentSkipTracker, SilenceSkipper, SponsorBlockClient,
-    StremioAddonDescriptor, StremioAddonStream, StremioApiClient, StremioLocalServerClient,
-    StremioOpenSubtitlesClient, StremioPlayerPreference, TraktClient, TraktConfig, TraktToken,
-    UserPreferences, WindowBounds, DEFAULT_HOLD_BOOST_MULTIPLIER,
+    canonicalize_resume_url, compute_media_key, detect_system_subtitle_lang,
+    normalize_sub_lang_code, AniSkipClient, Bookmark, CinemetaClient, IntroDbClient,
+    OpenSubtitlesRestClient, OpenSubtitlesRestConfig, PersistedSkipPreferences, ProfileStore,
+    SegmentSkipTracker, SilenceSkipper, SponsorBlockClient, StremioAddonDescriptor,
+    StremioAddonStream, StremioApiClient, StremioLocalServerClient, StremioOpenSubtitlesClient,
+    StremioPlayerPreference, TraktClient, TraktConfig, TraktToken, UserPreferences, WindowBounds,
+    DEFAULT_HOLD_BOOST_MULTIPLIER,
 };
 use mpv_bridge::{
     AbLoopState, BufferPreset, GameProcessInfo, GraphicsApi as MpvGraphicsApi, MediaEngine,
@@ -44,11 +45,17 @@ pub struct SkipPreferences {
     pub sponsor_block_enabled: bool,
     #[serde(default = "default_true")]
     pub ani_skip_enabled: bool,
+    #[serde(default = "default_true")]
+    pub intro_db_enabled: bool,
     #[serde(default)]
     pub chapter_auto_skip_enabled: bool,
     #[serde(default)]
     pub auto_skip_enabled: bool,
     pub auto_skip_categories: Vec<SkipSegmentCategory>,
+    #[serde(default = "default_true")]
+    pub next_episode_prompt_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_play_next_episode: bool,
 }
 
 impl Default for SkipPreferences {
@@ -56,13 +63,20 @@ impl Default for SkipPreferences {
         Self {
             sponsor_block_enabled: true,
             ani_skip_enabled: true,
+            intro_db_enabled: true,
             chapter_auto_skip_enabled: false,
             auto_skip_enabled: false,
             auto_skip_categories: vec![
                 SkipSegmentCategory::Sponsor,
                 SkipSegmentCategory::Op,
                 SkipSegmentCategory::Intro,
+                SkipSegmentCategory::Recap,
+                SkipSegmentCategory::Outro,
+                SkipSegmentCategory::Ed,
+                SkipSegmentCategory::Credits,
             ],
+            next_episode_prompt_enabled: true,
+            auto_play_next_episode: true,
         }
     }
 }
@@ -72,9 +86,12 @@ impl From<&PersistedSkipPreferences> for SkipPreferences {
         Self {
             sponsor_block_enabled: prefs.sponsor_block_enabled,
             ani_skip_enabled: prefs.ani_skip_enabled,
+            intro_db_enabled: prefs.intro_db_enabled,
             chapter_auto_skip_enabled: prefs.chapter_auto_skip_enabled,
             auto_skip_enabled: prefs.auto_skip_enabled,
             auto_skip_categories: prefs.auto_skip_categories.clone(),
+            next_episode_prompt_enabled: prefs.next_episode_prompt_enabled,
+            auto_play_next_episode: prefs.auto_play_next_episode,
         }
     }
 }
@@ -90,9 +107,12 @@ impl From<&SkipPreferences> for PersistedSkipPreferences {
         Self {
             sponsor_block_enabled: prefs.sponsor_block_enabled,
             ani_skip_enabled: prefs.ani_skip_enabled,
+            intro_db_enabled: prefs.intro_db_enabled,
             chapter_auto_skip_enabled: prefs.chapter_auto_skip_enabled,
             auto_skip_enabled: prefs.auto_skip_enabled,
             auto_skip_categories: prefs.auto_skip_categories.clone(),
+            next_episode_prompt_enabled: prefs.next_episode_prompt_enabled,
+            auto_play_next_episode: prefs.auto_play_next_episode,
         }
     }
 }
@@ -101,6 +121,29 @@ impl From<SkipPreferences> for PersistedSkipPreferences {
     fn from(prefs: SkipPreferences) -> Self {
         Self::from(&prefs)
     }
+}
+
+pub use media_intel::is_ephemeral_stream_url;
+
+/// Sync-accessible snapshot of the currently loaded (or closing) media item for lifecycle
+/// persistence and accurate `RpcEvent::Closed` / RPC `PlaybackState` reporting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveResumeSnapshot {
+    pub load_seq: u64,
+    pub origin_url: String,
+    pub title: Option<String>,
+    pub imdb_id: Option<String>,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub time_pos_sec: f64,
+    pub duration_sec: f64,
+    pub playback_backend: &'static str,
+    pub source_origin: Option<String>,
+    pub resolve_with_ytdlp: bool,
+    pub is_live: bool,
+    pub completed: bool,
+    pub last_saved_key: Option<String>,
+    pub closed_emitted: bool,
 }
 
 /// Frontend-synchronized user preferences DTO matching `UserPreferencesDto` in `apps/desktop/src/lib/ipc.ts`.
@@ -113,6 +156,8 @@ pub struct UserPreferencesDto {
     pub buffer_preset: BufferPreset,
     pub preferred_sub_lang: String,
     pub system_sub_lang: String,
+    #[serde(default)]
+    pub auto_restore_last_media: bool,
 }
 
 /// On-demand subtitle entry exposed to the Inspector UI (`floatplay://subtitles` & `get_available_subtitles`).
@@ -129,6 +174,31 @@ pub struct AvailableSubtitleDto {
     pub addon_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded_track_id: Option<u64>,
+}
+
+/// On-demand multi-language audio track exposed to the Inspector UI (`floatplay://audio-tracks` & `get_available_audio_tracks`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvailableAudioTrackDto {
+    pub id: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    pub label: String,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub is_original: bool,
+    #[serde(default)]
+    pub is_auto_dubbed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_bps: Option<u64>,
+    #[serde(default)]
+    pub selected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loaded_track_id: Option<u64>,
 }
@@ -483,6 +553,7 @@ pub struct OverlayRuntimeState {
     pub modifiers: VideoModifiers,
     pub loading_media_label: Option<String>,
     pub canonical_media_url: Option<String>,
+    pub origin_media_url: Option<String>,
     pub active_media_is_live: bool,
     pub last_non_fullscreen_bounds: Option<WindowBounds>,
     pub inspector_open: bool,
@@ -508,6 +579,9 @@ pub struct OverlayRuntimeState {
     pub failed_stream_target: Option<(String, u32, u32)>,
     pub preferred_sub_lang: Option<String>,
     pub available_subtitles: Vec<AvailableSubtitleDto>,
+    pub available_audio_tracks: Vec<AvailableAudioTrackDto>,
+    pub available_audio_headers: BTreeMap<String, String>,
+    pub auto_restore_last_media: bool,
 }
 
 impl Default for OverlayRuntimeState {
@@ -521,6 +595,7 @@ impl Default for OverlayRuntimeState {
             modifiers: VideoModifiers::default(),
             loading_media_label: None,
             canonical_media_url: None,
+            origin_media_url: None,
             active_media_is_live: false,
             last_non_fullscreen_bounds: None,
             inspector_open: false,
@@ -546,6 +621,9 @@ impl Default for OverlayRuntimeState {
             failed_stream_target: None,
             preferred_sub_lang: None,
             available_subtitles: Vec::new(),
+            available_audio_tracks: Vec::new(),
+            available_audio_headers: BTreeMap::new(),
+            auto_restore_last_media: false,
         }
     }
 }
@@ -655,6 +733,7 @@ pub struct AppState {
     pub opensubs_rest: OpenSubtitlesRestClient,
     pub sponsorblock: SponsorBlockClient,
     pub aniskip: AniSkipClient,
+    pub introdb: IntroDbClient,
     pub cinemeta: CinemetaClient,
     pub overlay: RwLock<OverlayRuntimeState>,
     pub prefs_save_tx: watch::Sender<u64>,
@@ -669,6 +748,11 @@ pub struct AppState {
     pub next_episode_prefetched_key: Mutex<Option<String>>,
     pub stremio_addons_disk_loaded: Mutex<Option<String>>,
     pub stremio_swr_refresh_in_flight: AtomicBool,
+    pub active_resume: Mutex<Option<ActiveResumeSnapshot>>,
+    pub shutting_down: AtomicBool,
+    pub explicit_media_open: AtomicBool,
+    pub pending_mpv_close_events: AtomicUsize,
+    pub media_open_seq: AtomicU64,
 }
 
 impl AppState {
@@ -715,6 +799,7 @@ impl AppState {
         let stremio_local = StremioLocalServerClient::with_client(http_client.clone());
         let sponsorblock = SponsorBlockClient::with_client(http_client.clone());
         let aniskip = AniSkipClient::with_client(http_client.clone());
+        let introdb = IntroDbClient::with_client(http_client.clone());
         let cinemeta = CinemetaClient::with_client(http_client.clone());
 
         let saved_prefs = profile_store.preferences().sanitized_for_restore();
@@ -748,6 +833,7 @@ impl AppState {
             fallback_error,
             exclude_from_capture: profile_store.exclude_from_capture(),
             preferred_sub_lang: saved_prefs.preferred_sub_lang.clone(),
+            auto_restore_last_media: saved_prefs.auto_restore_last_media,
             ..OverlayRuntimeState::default()
         };
         let (prefs_save_tx, _) = watch::channel(0u64);
@@ -783,6 +869,7 @@ impl AppState {
             opensubs_rest,
             sponsorblock,
             aniskip,
+            introdb,
             cinemeta,
             overlay: RwLock::new(overlay),
             prefs_save_tx,
@@ -797,6 +884,11 @@ impl AppState {
             next_episode_prefetched_key: Mutex::new(None),
             stremio_addons_disk_loaded: Mutex::new(None),
             stremio_swr_refresh_in_flight: AtomicBool::new(false),
+            active_resume: Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
+            explicit_media_open: AtomicBool::new(false),
+            pending_mpv_close_events: AtomicUsize::new(0),
+            media_open_seq: AtomicU64::new(0),
         })
     }
 
@@ -805,11 +897,65 @@ impl AppState {
         self
     }
 
+    /// Attempts to decrement `pending_mpv_close_events` by 1, returning `true` if a pending
+    /// expected close event was consumed.
+    pub fn try_consume_pending_mpv_close_event(&self) -> bool {
+        let mut current = self.pending_mpv_close_events.load(Ordering::Acquire);
+        while current > 0 {
+            match self.pending_mpv_close_events.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+        false
+    }
+
+    /// Stops `mpv` playback while suppressing the synthetic asynchronous `EngineEvent::Closed`
+    /// echo when the caller has already handled resume flushing and `RpcEvent::Closed` emission.
+    pub async fn close_mpv_engine_suppressing_closed_event(&self) -> Result<(), String> {
+        self.pending_mpv_close_events.fetch_add(1, Ordering::AcqRel);
+        if let Err(err) = self.engine.close_media().await {
+            let _ = self.try_consume_pending_mpv_close_event();
+            return Err(err.to_string());
+        }
+        Ok(())
+    }
+
     /// Combines engine [`PlaybackState`] with host-managed window mode, opacity,
     /// skip segments, A-B loop, attached game, and any fallback/error message.
     pub async fn compose_playback_state(&self) -> PlaybackState {
         let state = self.engine.state().await;
         self.merge_host_fields(state)
+    }
+
+    /// Returns a clone of `state` tailored for external `local-rpc` clients, replacing transient
+    /// proxy/`googlevideo.com` stream URLs with the canonical page URL (`origin_media_url`) so
+    /// browser extensions can match active YouTube videos cleanly.
+    pub fn rpc_playback_state(&self, mut state: PlaybackState) -> PlaybackState {
+        let origin_url = self
+            .overlay
+            .read()
+            .ok()
+            .and_then(|ov| ov.origin_media_url.clone())
+            .or_else(|| {
+                self.active_resume
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|r| r.origin_url.clone()))
+            })
+            .map(|u| canonicalize_resume_url(&u))
+            .filter(|u| !u.is_empty() && !is_ephemeral_stream_url(u));
+        if let (Some(origin), Some(ref mut media)) = (origin_url, &mut state.media) {
+            if is_ephemeral_stream_url(&media.url) {
+                media.url = origin;
+            }
+        }
+        state
     }
 
     /// Applies host-managed fields onto an existing [`PlaybackState`] snapshot.
@@ -873,6 +1019,7 @@ impl AppState {
                 skip_prefs,
                 buffer_preset: ov.buffer_preset,
                 preferred_sub_lang: ov.preferred_sub_lang.clone(),
+                auto_restore_last_media: ov.auto_restore_last_media,
             }
         } else {
             UserPreferences {
@@ -884,7 +1031,13 @@ impl AppState {
 
     /// Builds the frontend [`UserPreferencesDto`] from current runtime state.
     pub fn user_preferences_dto(&self) -> UserPreferencesDto {
-        let (always_on_top, hold_boost_multiplier, buffer_preset, preferred_sub_lang) = self
+        let (
+            always_on_top,
+            hold_boost_multiplier,
+            buffer_preset,
+            preferred_sub_lang,
+            auto_restore_last_media,
+        ) = self
             .overlay
             .read()
             .map(|ov| {
@@ -895,6 +1048,7 @@ impl AppState {
                     ov.preferred_sub_lang
                         .clone()
                         .unwrap_or_else(|| "system".to_string()),
+                    ov.auto_restore_last_media,
                 )
             })
             .unwrap_or((
@@ -902,6 +1056,7 @@ impl AppState {
                 DEFAULT_HOLD_BOOST_MULTIPLIER,
                 BufferPreset::Balanced,
                 "system".to_string(),
+                false,
             ));
         let skip_prefs = self
             .skip_prefs
@@ -915,6 +1070,7 @@ impl AppState {
             buffer_preset,
             preferred_sub_lang,
             system_sub_lang: self.system_sub_lang.clone(),
+            auto_restore_last_media,
         }
     }
 
@@ -951,10 +1107,10 @@ impl AppState {
         Ok(())
     }
 
-    /// Synchronously flushes the latest [`UserPreferences`] snapshot to disk.
-    pub fn save_preferences_now(&self) -> anyhow::Result<()> {
-        let prefs = self.snapshot_user_preferences();
-        let mut store = match self.profile_store.try_lock() {
+    /// Acquires `profile_store` synchronously from shutdown/close handlers, yielding across
+    /// Tokio's `block_in_place` when invoked inside a multi-threaded runtime worker.
+    pub fn lock_profile_store_sync(&self) -> tokio::sync::MutexGuard<'_, ProfileStore> {
+        match self.profile_store.try_lock() {
             Ok(guard) => guard,
             Err(_) => {
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -963,7 +1119,13 @@ impl AppState {
                     self.profile_store.blocking_lock()
                 }
             }
-        };
+        }
+    }
+
+    /// Synchronously flushes the latest [`UserPreferences`] snapshot to disk.
+    pub fn save_preferences_now(&self) -> anyhow::Result<()> {
+        let prefs = self.snapshot_user_preferences();
+        let mut store = self.lock_profile_store_sync();
         store.set_preferences(prefs);
         store.save()?;
         Ok(())
@@ -972,10 +1134,20 @@ impl AppState {
     /// Computes canonical `mediaKey` for the currently loaded media, if any.
     pub async fn active_media_key(&self) -> Option<String> {
         let state = self.engine.state().await;
-        state
-            .media
-            .as_ref()
-            .map(|m| compute_media_key(m.imdb_id.as_deref(), m.season, m.episode, &m.url))
+        let origin_override = self
+            .overlay
+            .read()
+            .ok()
+            .and_then(|ov| ov.origin_media_url.clone())
+            .filter(|u| !u.trim().is_empty() && !is_ephemeral_stream_url(u));
+        state.media.as_ref().map(|m| {
+            let url = if is_ephemeral_stream_url(&m.url) {
+                origin_override.as_deref().unwrap_or(&m.url)
+            } else {
+                &m.url
+            };
+            compute_media_key(m.imdb_id.as_deref(), m.season, m.episode, url)
+        })
     }
 
     /// Lists bookmarks for the active media (or all bookmarks when idle).

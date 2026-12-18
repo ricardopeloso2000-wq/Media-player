@@ -1,12 +1,15 @@
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use local_rpc::{AuthDecisionRequest, RpcEvent};
 use media_intel::profiles::{HOLD_BOOST_MAX, HOLD_BOOST_MIN};
 use media_intel::{
-    compute_hash_for_url_fast, compute_media_key, fetch_subtitles_from_addons, generate_id,
-    normalize_sub_lang_code, parse_release_info, rank_subtitles, stremio_addons_cache_path,
-    Bookmark, OpenSubtitlesSearchQuery, StremioSubtitleQuery, TraktDevicePollOutcome,
+    compute_hash_for_url_fast, extract_youtube_video_id, fetch_subtitles_from_addons, generate_id,
+    normalize_sub_lang_code, parse_release_info, parse_stremio_local_url, rank_subtitles,
+    stremio_addons_cache_path, write_snapshot_bytes_async, Bookmark, OpenSubtitlesSearchQuery,
+    ResumeEntry, StremioSubtitleQuery, TraktDevicePollOutcome, MAX_RESUME_ENTRIES,
+    STREMIO_STREAM_PORT,
 };
 use mpv_bridge::{
     AbLoopState, BufferPreset, FrameStepDirection, GameProcessInfo, OpenMediaPayload,
@@ -20,19 +23,21 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 use crate::player::{
     add_subtitle_prepared, apply_always_on_top, apply_buffer_preset, apply_game_click_through,
     apply_hold_boost_multiplier, apply_opacity, apply_skip_preferences, apply_window_mode,
-    clear_stremio_playback_state, collect_enabled_subtitle_addon_bases,
-    detach_game_overlay_internal, emit_available_subtitles, emit_bookmarks_changed,
-    emit_prefs_changed, emit_state_and_rpc, emit_stremio_addons, emit_stremio_auth,
-    emit_stremio_context, emit_stremio_player_fallback, fetch_episode_streams_with_options,
-    load_available_subtitle_internal, normalize_stremio_addon_id, open_media_unified,
+    close_media_internal, collect_enabled_subtitle_addon_bases, detach_game_overlay_internal,
+    emit_bookmarks_changed, emit_prefs_changed, emit_resumes_changed, emit_state_and_rpc,
+    emit_stremio_addons, emit_stremio_auth, emit_stremio_context, emit_stremio_player_fallback,
+    fetch_episode_streams_with_options, flush_active_resume_async,
+    load_available_audio_track_internal, load_available_subtitle_internal,
+    normalize_stremio_addon_id, open_media_unified, open_media_unified_with_options,
     play_next_stremio_episode_internal, play_stremio_addon_stream_internal,
     play_stremio_local_episode_internal, refresh_stremio_context_for_active_media,
     resolve_user_addons, session_to_auth_dto, set_preferred_sub_lang_internal,
-    spawn_game_overlay_watcher, spawn_stremio_progress_sync, sync_inspector_window,
+    spawn_game_overlay_watcher, sync_inspector_window,
 };
 use crate::state::{
-    candidate_to_game_info, AppState, AvailableSubtitleDto, NextStremioEpisodeResultDto,
-    OpenSubtitlesCandidateDto, SkipPreferences, StremioAddonStreamDto, StremioAuthStateDto,
+    candidate_to_game_info, is_ephemeral_stream_url, AppState, AvailableAudioTrackDto,
+    AvailableSubtitleDto, NextStremioEpisodeResultDto, OpenSubtitlesCandidateDto, SkipPreferences,
+    SkipUndoToastPayload, StremioAddonStreamDto, StremioAuthStateDto,
     StremioDesktopIntegrationStatus, StremioEpisodeStreamsResponseDto, StremioPlayerFallbackDto,
     StremioSeriesContextDto, StremioUserAddonDto, TraktAuthStateDto, TraktDeviceCodeInfoDto,
     UserPreferencesDto,
@@ -90,31 +95,7 @@ pub async fn open_media(
 
 #[tauri::command]
 pub async fn close_media(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    if is_webview_backend(&state) {
-        close_web_player_window(Some(&app), &state);
-        if let Ok(mut host) = state.overlay_host.lock() {
-            let _ = host.set_visible(true);
-        }
-    } else {
-        let snap = state.engine.state().await;
-        if snap.media.is_some() && !snap.is_live && snap.time_pos_sec > 5.0 {
-            spawn_stremio_progress_sync(&state, snap.time_pos_sec, snap.duration_sec).await;
-        }
-    }
-    state
-        .engine
-        .close_media()
-        .await
-        .map_err(|e| e.to_string())?;
-    clear_stremio_playback_state(&state, false);
-    if let Ok(mut tracker) = state.segment_tracker.lock() {
-        tracker.reset(Vec::new());
-    }
-    emit_available_subtitles(Some(&app), &[]);
-    emit_stremio_context(Some(&app), None);
-    emit_stremio_player_fallback(Some(&app), None);
-    emit_state_and_rpc(Some(&app), &state).await;
-    Ok(())
+    close_media_internal(Some(&app), &state).await
 }
 
 #[tauri::command]
@@ -438,6 +419,26 @@ pub async fn load_available_subtitle(
 }
 
 #[tauri::command]
+pub async fn get_available_audio_tracks(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<AvailableAudioTrackDto>, String> {
+    Ok(state
+        .overlay
+        .read()
+        .map(|ov| ov.available_audio_tracks.clone())
+        .unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn load_available_audio_track(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    audio_id: String,
+) -> Result<PlaybackState, String> {
+    load_available_audio_track_internal(Some(&app), &state, &audio_id).await
+}
+
+#[tauri::command]
 pub async fn set_preferred_sub_lang(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -514,11 +515,10 @@ pub async fn add_bookmark(
     time_sec: f64,
     note: Option<String>,
 ) -> Result<Bookmark, String> {
-    let snap = state.engine.state().await;
-    let media_key = match snap.media {
-        Some(ref m) => compute_media_key(m.imdb_id.as_deref(), m.season, m.episode, &m.url),
-        None => "local".to_string(),
-    };
+    let media_key = state
+        .active_media_key()
+        .await
+        .unwrap_or_else(|| "local".to_string());
 
     let clean_label = if label.trim().is_empty() {
         format!("Marker {}s", time_sec.round() as i64)
@@ -624,23 +624,30 @@ pub async fn skip_segment(
     state: State<'_, Arc<AppState>>,
     segment_id: String,
 ) -> Result<(), String> {
-    let target_end = {
-        let tracker = state
+    let current_time_sec = state.engine.state().await.time_pos_sec;
+    let skip_action = {
+        let mut tracker = state
             .segment_tracker
             .lock()
             .map_err(|_| "segment tracker lock poisoned".to_string())?;
-        tracker
-            .segments()
-            .iter()
-            .find(|s| s.id == segment_id)
-            .map(|s| s.end_sec)
+        tracker.record_manual_skip(&segment_id, current_time_sec)
     };
-    if let Some(end_sec) = target_end {
+    if let Some(action) = skip_action {
         state
             .engine
-            .seek(end_sec, false)
+            .seek(action.seek_to_sec, false)
             .await
             .map_err(|e| e.to_string())?;
+        let expires_at_ms = chrono::Utc::now().timestamp_millis() + action.undo_window_ms as i64;
+        let _ = app.emit(
+            "floatplay://skip-toast",
+            SkipUndoToastPayload {
+                segment: action.segment,
+                from_sec: action.original_time_sec,
+                to_sec: action.seek_to_sec,
+                expires_at_ms,
+            },
+        );
         emit_state_and_rpc(Some(&app), &state).await;
     }
     Ok(())
@@ -1188,6 +1195,20 @@ pub async fn close_web_player(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<PlaybackState, String> {
+    flush_active_resume_async(Some(&app), &state, None, true).await;
+    if let Ok(mut guard) = state.active_resume.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|r| r.playback_backend == "webview")
+        {
+            *guard = None;
+        }
+    }
+    if let Ok(mut ov) = state.overlay.write() {
+        if ov.playback_backend == PlaybackBackend::Webview {
+            ov.origin_media_url = None;
+        }
+    }
     close_web_player_window(Some(&app), &state);
     if let Ok(mut host) = state.overlay_host.lock() {
         let _ = host.set_visible(true);
@@ -1195,7 +1216,7 @@ pub async fn close_web_player(
     let composed = state.compose_playback_state().await;
     let _ = app.emit("floatplay://state", &composed);
     state.broadcast_rpc(RpcEvent::State {
-        state: composed.clone(),
+        state: state.rpc_playback_state(composed.clone()),
     });
     Ok(composed)
 }
@@ -1683,4 +1704,257 @@ pub async fn play_next_stremio_episode(
     state: State<'_, Arc<AppState>>,
 ) -> Result<NextStremioEpisodeResultDto, String> {
     play_next_stremio_episode_internal(Some(&app), &state).await
+}
+
+pub(crate) fn stremio_local_socket_addr(raw_url: &str) -> String {
+    url::Url::parse(raw_url.trim())
+        .ok()
+        .and_then(|parsed| {
+            let host = parsed.host_str()?.to_string();
+            let port = parsed
+                .port_or_known_default()
+                .unwrap_or(STREMIO_STREAM_PORT);
+            Some(format!("{host}:{port}"))
+        })
+        .unwrap_or_else(|| format!("127.0.0.1:{STREMIO_STREAM_PORT}"))
+}
+
+pub(crate) async fn is_tcp_endpoint_reachable(addr: &str) -> bool {
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(400),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+async fn remove_resume_and_persist(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    trimmed_key: &str,
+    prune_ephemeral: bool,
+) -> Result<(bool, Vec<ResumeEntry>), String> {
+    if let Ok(mut guard) = state.active_resume.lock() {
+        if let Some(ref mut active) = *guard {
+            if active.last_saved_key.as_deref() == Some(trimmed_key) {
+                active.last_saved_key = None;
+            }
+        }
+    }
+
+    let (changed, prepared, recent) = {
+        let mut store = state.profile_store.lock().await;
+        let removed = store.remove_resume(trimmed_key);
+        let pruned = prune_ephemeral && store.prune_ephemeral_resumes();
+        let changed = removed || pruned;
+        let prepared = if changed {
+            Some(store.prepare_save_bytes().map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let recent: Vec<ResumeEntry> = store.recent_resumes(1).into_iter().cloned().collect();
+        (changed, prepared, recent)
+    };
+    if let Some((save_path, save_bytes)) = prepared {
+        write_snapshot_bytes_async(save_path, save_bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    if changed {
+        emit_resumes_changed(app, &recent);
+    }
+    Ok((changed, recent))
+}
+
+/// Lists up to `limit` (default `1`, max [`MAX_RESUME_ENTRIES`]) newest-first resume entries.
+pub async fn get_recent_resumes_internal(
+    state: &Arc<AppState>,
+    limit: Option<usize>,
+) -> Vec<ResumeEntry> {
+    let cap = limit.unwrap_or(1).clamp(1, MAX_RESUME_ENTRIES);
+    let store = state.profile_store.lock().await;
+    store.recent_resumes(cap).into_iter().cloned().collect()
+}
+
+/// Reopens a saved [`ResumeEntry`] by `media_key` (or restarts from `0.0` if `restart` / `completed` / >= 95%).
+pub async fn resume_media_internal(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    media_key: &str,
+    restart: Option<bool>,
+) -> Result<PlaybackState, String> {
+    state.explicit_media_open.store(true, Ordering::SeqCst);
+    let trimmed_key = media_key.trim();
+    if trimmed_key.is_empty() {
+        return Err("mediaKey must not be empty".to_string());
+    }
+    let entry = {
+        let store = state.profile_store.lock().await;
+        store
+            .get_resume(trimmed_key)
+            .cloned()
+            .ok_or_else(|| format!("resume entry `{trimmed_key}` not found"))?
+    };
+
+    if entry.url.trim().is_empty() || is_ephemeral_stream_url(&entry.url) {
+        let _ = remove_resume_and_persist(app, state, trimmed_key, true).await?;
+        let msg = "This saved entry used an expired or video-only temporary stream link. Please reopen the video from its original page.".to_string();
+        if let Ok(mut ov) = state.overlay.write() {
+            ov.last_error = Some(msg.clone());
+        }
+        emit_state_and_rpc(app, state).await;
+        return Err(msg);
+    }
+
+    if parse_stremio_local_url(&entry.url).0 {
+        let socket_addr = stremio_local_socket_addr(&entry.url);
+        if !is_tcp_endpoint_reachable(&socket_addr).await {
+            let msg = "Stremio's local streaming server isn't running. Open Stremio Desktop first, then try Play Again.".to_string();
+            if let Ok(mut ov) = state.overlay.write() {
+                ov.last_error = Some(msg.clone());
+            }
+            emit_state_and_rpc(app, state).await;
+            return Err(msg);
+        }
+    }
+
+    let near_end = entry.duration_sec > 0.0 && (entry.time_pos_sec / entry.duration_sec) >= 0.95;
+    let start_time_sec = if restart.unwrap_or(false) || entry.completed || near_end {
+        Some(0.0)
+    } else if entry.time_pos_sec > 0.0 {
+        Some(entry.time_pos_sec)
+    } else {
+        None
+    };
+
+    let playback_backend = match entry.playback_backend.as_deref() {
+        Some("webview") => PlaybackBackend::Webview,
+        _ => PlaybackBackend::Mpv,
+    };
+    let resolve_with_ytdlp = playback_backend != PlaybackBackend::Webview
+        && (entry.resolve_with_ytdlp || extract_youtube_video_id(&entry.url).is_some());
+
+    let payload = OpenMediaPayload {
+        url: entry.url.clone(),
+        title: entry.title.clone(),
+        imdb_id: entry.imdb_id.clone(),
+        season: entry.season,
+        episode: entry.episode,
+        start_time_sec,
+        is_live: false,
+        source_origin: entry.source_origin.clone(),
+        playback_backend,
+        ..Default::default()
+    };
+
+    open_media_unified_with_options(
+        app,
+        state,
+        payload,
+        resolve_with_ytdlp,
+        true,
+        None,
+        Vec::new(),
+        Some(entry.url),
+        false,
+        true,
+    )
+    .await
+}
+
+/// Removes a single [`ResumeEntry`] from `ProfileStore`, saves atomically, and emits `floatplay://resumes-changed`.
+pub async fn remove_resume_internal(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    media_key: &str,
+) -> Result<Vec<ResumeEntry>, String> {
+    let (_, recent) = remove_resume_and_persist(app, state, media_key.trim(), false).await?;
+    Ok(recent)
+}
+
+/// Clears all saved resume entries from `ProfileStore`, saves atomically, and emits `floatplay://resumes-changed`.
+pub async fn clear_resumes_internal(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+) -> Result<(), String> {
+    if let Ok(mut guard) = state.active_resume.lock() {
+        if let Some(ref mut active) = *guard {
+            active.last_saved_key = None;
+        }
+    }
+
+    let (save_path, save_bytes) = {
+        let mut store = state.profile_store.lock().await;
+        store.clear_resumes();
+        store.prepare_save_bytes().map_err(|e| e.to_string())?
+    };
+    write_snapshot_bytes_async(save_path, save_bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    emit_resumes_changed(app, &[]);
+    Ok(())
+}
+
+/// Toggles startup auto-restore (`auto_restore_last_media`), persists atomically, and emits `floatplay://prefs-changed`.
+pub async fn set_auto_restore_last_media_internal(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    enabled: bool,
+) -> Result<UserPreferencesDto, String> {
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.auto_restore_last_media = enabled;
+    }
+    let (save_path, save_bytes) = {
+        let mut store = state.profile_store.lock().await;
+        store.preferences_mut().auto_restore_last_media = enabled;
+        store.prepare_save_bytes().map_err(|e| e.to_string())?
+    };
+    write_snapshot_bytes_async(save_path, save_bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    emit_prefs_changed(app, state);
+    Ok(state.user_preferences_dto())
+}
+
+#[tauri::command]
+pub async fn get_recent_resumes(
+    state: State<'_, Arc<AppState>>,
+    limit: Option<usize>,
+) -> Result<Vec<ResumeEntry>, String> {
+    Ok(get_recent_resumes_internal(&state, limit).await)
+}
+
+#[tauri::command]
+pub async fn resume_media(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    media_key: String,
+    restart: Option<bool>,
+) -> Result<PlaybackState, String> {
+    resume_media_internal(Some(&app), &state, &media_key, restart).await
+}
+
+#[tauri::command]
+pub async fn remove_resume(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    media_key: String,
+) -> Result<Vec<ResumeEntry>, String> {
+    remove_resume_internal(Some(&app), &state, &media_key).await
+}
+
+#[tauri::command]
+pub async fn clear_resumes(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    clear_resumes_internal(Some(&app), &state).await
+}
+
+#[tauri::command]
+pub async fn set_auto_restore_last_media(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<UserPreferencesDto, String> {
+    set_auto_restore_last_media_internal(Some(&app), &state, enabled).await
 }

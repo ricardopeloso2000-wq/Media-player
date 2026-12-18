@@ -327,6 +327,27 @@ fn select_release_asset(release: &GitHubRelease) -> Option<&GitHubReleaseAsset> 
     None
 }
 
+/// Audio track option extracted from YouTube InnerTube or `yt-dlp` format metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YtDlpAudioTrack {
+    pub id: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    pub label: String,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub is_original: bool,
+    #[serde(default)]
+    pub is_auto_dubbed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_bps: Option<u64>,
+}
+
 /// Extracted stream URLs, headers, chapters, subtitles, and metadata from `yt-dlp --dump-single-json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -334,6 +355,8 @@ pub struct YtDlpMediaInfo {
     pub video_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_url: Option<String>,
+    #[serde(default)]
+    pub audio_tracks: Vec<YtDlpAudioTrack>,
     #[serde(default)]
     pub http_headers: BTreeMap<String, String>,
     #[serde(default)]
@@ -1439,6 +1462,23 @@ struct InnerTubeFormat {
     average_bitrate: Option<u64>,
     #[serde(default)]
     height: Option<u32>,
+    #[serde(default)]
+    audio_track: Option<InnerTubeAudioTrack>,
+    #[serde(default)]
+    is_drc: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InnerTubeAudioTrack {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    audio_is_default: Option<bool>,
+    #[serde(default)]
+    is_auto_dubbed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1643,9 +1683,9 @@ fn parse_innertube_player_response(
         && duration_sec.unwrap_or(0.0) <= 0.0;
     let is_live = explicit_live || live_content_hls;
 
-    let (video_url, audio_url) = if is_live {
+    let (video_url, audio_url, audio_tracks) = if is_live {
         if let Some(hls) = hls_url {
-            (hls.to_string(), None)
+            (hls.to_string(), None, Vec::new())
         } else {
             return Err(
                 "live stream missing hlsManifestUrl in InnerTube streamingData".to_string(),
@@ -1668,6 +1708,7 @@ fn parse_innertube_player_response(
     Ok(YtDlpMediaInfo {
         video_url,
         audio_url,
+        audio_tracks,
         http_headers,
         chapters: Vec::new(),
         subtitles: parse_innertube_captions(raw.captions),
@@ -1680,9 +1721,70 @@ fn parse_innertube_player_response(
     })
 }
 
+fn match_known_audio_codec(lower: &str) -> Option<String> {
+    if lower.contains("opus") {
+        Some("opus".to_string())
+    } else if lower.contains("mp4a") || lower.contains("aac") {
+        Some("aac".to_string())
+    } else if lower.contains("ec-3") || lower.contains("ec3") {
+        Some("ec3".to_string())
+    } else if lower.contains("ac-3") || lower.contains("ac3") {
+        Some("ac3".to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_audio_codec(mime_type: Option<&str>, acodec: Option<&str>) -> Option<String> {
+    if let Some(raw_codec) = acodec
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("none"))
+    {
+        let lower = raw_codec.to_ascii_lowercase();
+        return Some(match_known_audio_codec(&lower).unwrap_or(lower));
+    }
+    let mime = mime_type.map(str::trim).filter(|m| !m.is_empty())?;
+    let lower = mime.to_ascii_lowercase();
+    match_known_audio_codec(&lower).or_else(|| {
+        if lower.contains("webm") {
+            Some("opus".to_string())
+        } else if lower.contains("mp4") {
+            Some("aac".to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn is_descriptive_audio_track(track: &YtDlpAudioTrack) -> bool {
+    track.label.to_ascii_lowercase().contains("descriptive")
+        || track.id.to_ascii_lowercase().ends_with(".2")
+}
+
+fn sort_audio_tracks(tracks: &mut [YtDlpAudioTrack]) {
+    tracks.sort_by(|a, b| {
+        (
+            !a.is_original,
+            !a.is_default,
+            a.is_auto_dubbed,
+            is_descriptive_audio_track(a),
+            a.label.to_ascii_lowercase(),
+            &a.id,
+        )
+            .cmp(&(
+                !b.is_original,
+                !b.is_default,
+                b.is_auto_dubbed,
+                is_descriptive_audio_track(b),
+                b.label.to_ascii_lowercase(),
+                &b.id,
+            ))
+    });
+}
+
 fn select_innertube_streams(
     streaming: &InnerTubeStreamingData,
-) -> Result<(String, Option<String>), String> {
+) -> Result<(String, Option<String>, Vec<YtDlpAudioTrack>), String> {
     let best_video = streaming
         .adaptive_formats
         .iter()
@@ -1702,33 +1804,110 @@ fn select_innertube_streams(
             (h, br)
         });
 
-    let best_audio = streaming
-        .adaptive_formats
-        .iter()
-        .filter(|f| {
-            f.url
+    let mut grouped_audio: HashMap<String, (bool, u64, bool, YtDlpAudioTrack)> = HashMap::new();
+    for f in streaming.adaptive_formats.iter().filter(|f| {
+        f.url
+            .as_deref()
+            .map(|u| !u.trim().is_empty())
+            .unwrap_or(false)
+            && f.mime_type
                 .as_deref()
-                .map(|u| !u.trim().is_empty())
+                .map(|m| m.starts_with("audio/"))
                 .unwrap_or(false)
-                && f.mime_type
-                    .as_deref()
-                    .map(|m| m.starts_with("audio/"))
-                    .unwrap_or(false)
-        })
-        .max_by_key(|f| {
-            let is_opus = f
-                .mime_type
-                .as_deref()
-                .map(|m| m.contains("opus"))
-                .unwrap_or(false);
-            let br = f.average_bitrate.or(f.bitrate).unwrap_or(0);
-            (br, is_opus)
-        });
+    }) {
+        let track_meta = f.audio_track.as_ref();
+        let track_id_raw = track_meta
+            .and_then(|t| t.id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let display_name_raw = track_meta
+            .and_then(|t| t.display_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let group_key = track_id_raw
+            .map(str::to_ascii_lowercase)
+            .or_else(|| display_name_raw.map(str::to_ascii_lowercase))
+            .unwrap_or_else(|| "default".to_string());
 
-    if let (Some(vf), Some(af)) = (best_video, best_audio) {
+        let is_non_drc = f.is_drc != Some(true);
+        let br = f.average_bitrate.or(f.bitrate).unwrap_or(0);
+        let is_opus = f
+            .mime_type
+            .as_deref()
+            .map(|m| m.contains("opus"))
+            .unwrap_or(false);
+        let candidate_rank = (is_non_drc, br, is_opus);
+
+        let should_replace = match grouped_audio.get(&group_key) {
+            Some((cur_non_drc, cur_br, cur_opus, _)) => {
+                candidate_rank > (*cur_non_drc, *cur_br, *cur_opus)
+            }
+            None => true,
+        };
+        if !should_replace {
+            continue;
+        }
+
+        let lang = track_id_raw
+            .and_then(|id| id.split('.').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let label = display_name_raw
+            .map(str::to_string)
+            .or_else(|| lang.as_ref().map(|l| l.to_ascii_uppercase()))
+            .unwrap_or_else(|| "Default".to_string());
+        let id_lower = track_id_raw
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let label_lower = label.to_ascii_lowercase();
+        let is_auto_dubbed = track_meta.and_then(|t| t.is_auto_dubbed) == Some(true)
+            || label_lower.contains("auto-dubbed")
+            || label_lower.contains("auto dubbed");
+        let is_descriptive = id_lower.ends_with(".2") || label_lower.contains("descriptive");
+        let is_original = !is_auto_dubbed
+            && !is_descriptive
+            && (id_lower.ends_with(".4") || label_lower.contains("original"));
+        let is_default = track_meta.and_then(|t| t.audio_is_default) == Some(true);
+
+        grouped_audio.insert(
+            group_key.clone(),
+            (
+                is_non_drc,
+                br,
+                is_opus,
+                YtDlpAudioTrack {
+                    id: format!("yt-audio:{group_key}"),
+                    url: f.url.clone().expect("checked non-empty"),
+                    lang,
+                    label,
+                    is_default,
+                    is_original,
+                    is_auto_dubbed,
+                    codec: extract_audio_codec(f.mime_type.as_deref(), None),
+                    bitrate_bps: (br > 0).then_some(br),
+                },
+            ),
+        );
+    }
+
+    let mut tracks: Vec<YtDlpAudioTrack> = grouped_audio
+        .into_values()
+        .map(|(_, _, _, track)| track)
+        .collect();
+    sort_audio_tracks(&mut tracks);
+    let best_audio_url = tracks.first().map(|t| t.url.clone());
+
+    if let (Some(vf), Some(audio_url)) = (best_video, best_audio_url) {
+        let exposed_tracks = if tracks.len() >= 2 {
+            tracks
+        } else {
+            Vec::new()
+        };
         return Ok((
             vf.url.clone().expect("checked non-empty"),
-            Some(af.url.clone().expect("checked non-empty")),
+            Some(audio_url),
+            exposed_tracks,
         ));
     }
 
@@ -1747,7 +1926,11 @@ fn select_innertube_streams(
         })
         .max_by_key(|f| (f.height.unwrap_or(0), f.bitrate.unwrap_or(0)))
     {
-        return Ok((muxed.url.clone().expect("checked non-empty"), None));
+        return Ok((
+            muxed.url.clone().expect("checked non-empty"),
+            None,
+            Vec::new(),
+        ));
     }
 
     if let Some(hls) = streaming
@@ -1755,7 +1938,7 @@ fn select_innertube_streams(
         .as_deref()
         .filter(|u| !u.trim().is_empty())
     {
-        return Ok((hls.to_string(), None));
+        return Ok((hls.to_string(), None, Vec::new()));
     }
 
     Err("no direct playable stream URL in InnerTube streamingData".to_string())
@@ -1819,6 +2002,14 @@ struct RawYtDlpFormat {
     abr: Option<f64>,
     #[serde(default)]
     http_headers: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    format_note: Option<String>,
+    #[serde(default)]
+    format_id: Option<String>,
+    #[serde(default)]
+    language_preference: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1865,12 +2056,24 @@ pub fn parse_ytdlp_json(raw_json: &str) -> Result<YtDlpMediaInfo, LocalRpcError>
     }
 
     let mut http_headers = root.http_headers.unwrap_or_default();
-    let (video_url, audio_url) = select_streams(
+    let (video_url, mut audio_url) = select_streams(
         root.requested_formats.as_deref(),
         root.url.as_deref(),
         root.formats.as_deref(),
         &mut http_headers,
     )?;
+
+    let audio_tracks = extract_ytdlp_audio_tracks(root.formats.as_deref());
+    if audio_tracks.len() >= 2 {
+        if let Some(ref current) = audio_url {
+            if audio_tracks[0].is_original
+                && audio_tracks.iter().any(|t| t.url == *current)
+                && audio_tracks[0].url != *current
+            {
+                audio_url = Some(audio_tracks[0].url.clone());
+            }
+        }
+    }
 
     let chapters = parse_chapters(root.chapters.unwrap_or_default());
     let subtitles = parse_subtitles(
@@ -1896,6 +2099,7 @@ pub fn parse_ytdlp_json(raw_json: &str) -> Result<YtDlpMediaInfo, LocalRpcError>
     Ok(YtDlpMediaInfo {
         video_url,
         audio_url,
+        audio_tracks,
         http_headers,
         chapters,
         subtitles,
@@ -1906,6 +2110,134 @@ pub fn parse_ytdlp_json(raw_json: &str) -> Result<YtDlpMediaInfo, LocalRpcError>
         extractor_key,
         is_live,
     })
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct YtDlpAudioGroupKey {
+    lang_key: String,
+    is_original: bool,
+    is_auto_dubbed: bool,
+    is_descriptive: bool,
+}
+
+struct RankedAudioTrack {
+    bitrate_bps: u64,
+    is_opus: bool,
+    track: YtDlpAudioTrack,
+}
+
+fn extract_ytdlp_audio_tracks(formats: Option<&[RawYtDlpFormat]>) -> Vec<YtDlpAudioTrack> {
+    let Some(formats) = formats else {
+        return Vec::new();
+    };
+    let mut grouped: HashMap<YtDlpAudioGroupKey, RankedAudioTrack> = HashMap::new();
+
+    for f in formats
+        .iter()
+        .filter(|f| is_usable_format(f) && !format_has_video(f) && format_has_audio(f))
+    {
+        let lang = f
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let note = f.format_note.as_deref().map(str::trim).unwrap_or("");
+        let note_lower = note.to_ascii_lowercase();
+        let has_track_meta = lang.is_some()
+            || note_lower.contains("original")
+            || note_lower.contains("dubbed")
+            || note_lower.contains("descriptive");
+        if !has_track_meta {
+            continue;
+        }
+
+        let is_auto_dubbed = note_lower.contains("auto-dubbed")
+            || note_lower.contains("auto dubbed")
+            || note_lower.contains("dubbed");
+        let is_descriptive = note_lower.contains("descriptive")
+            || f.format_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|fid| fid.ends_with(".2"));
+        let is_original = !is_auto_dubbed
+            && !is_descriptive
+            && (note_lower.contains("original") || f.language_preference.unwrap_or(0) > 0);
+        let is_default = note_lower.contains("default") || is_original;
+
+        let lang_key = lang
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "default".to_string());
+        let key = YtDlpAudioGroupKey {
+            lang_key: lang_key.clone(),
+            is_original,
+            is_auto_dubbed,
+            is_descriptive,
+        };
+
+        let br_kbps = f.abr.or(f.tbr).filter(|b| b.is_finite() && *b > 0.0);
+        let br_bps = br_kbps.map(|b| (b * 1000.0).round() as u64).unwrap_or(0);
+        let codec = extract_audio_codec(None, f.acodec.as_deref());
+        let is_opus = codec.as_deref() == Some("opus");
+
+        let should_replace = match grouped.get(&key) {
+            Some(cur) => (br_bps, is_opus) > (cur.bitrate_bps, cur.is_opus),
+            None => true,
+        };
+        if !should_replace {
+            continue;
+        }
+
+        let is_generic_quality_note = matches!(
+            note_lower.as_str(),
+            "" | "low" | "medium" | "high" | "tiny" | "ultralow"
+        );
+        let label = if !is_generic_quality_note {
+            match lang.as_deref() {
+                Some(l) if !note_lower.contains(&l.to_ascii_lowercase()) => format!("{l} ({note})"),
+                _ => note.to_string(),
+            }
+        } else if let Some(ref l) = lang {
+            l.to_ascii_uppercase()
+        } else {
+            "Default".to_string()
+        };
+
+        let id = format!(
+            "ytdlp-audio:{lang_key}:{}{}{}",
+            if is_original { "orig" } else { "std" },
+            if is_auto_dubbed { ":dub" } else { "" },
+            if is_descriptive { ":desc" } else { "" },
+        );
+
+        grouped.insert(
+            key,
+            RankedAudioTrack {
+                bitrate_bps: br_bps,
+                is_opus,
+                track: YtDlpAudioTrack {
+                    id,
+                    url: f.url.clone().expect("usable format has url"),
+                    lang,
+                    label,
+                    is_default,
+                    is_original,
+                    is_auto_dubbed,
+                    codec,
+                    bitrate_bps: (br_bps > 0).then_some(br_bps),
+                },
+            },
+        );
+    }
+
+    let mut tracks: Vec<YtDlpAudioTrack> = grouped.into_values().map(|r| r.track).collect();
+    sort_audio_tracks(&mut tracks);
+    if tracks.len() >= 2 {
+        tracks
+    } else {
+        Vec::new()
+    }
 }
 
 fn format_has_video(fmt: &RawYtDlpFormat) -> bool {
@@ -3513,5 +3845,170 @@ mod tests {
         assert_eq!(fail_hits.load(Ordering::SeqCst), 2);
 
         fail_server.abort();
+    }
+
+    #[test]
+    fn innertube_and_ytdlp_multi_language_audio_tracks_prefer_original_and_deduplicate() {
+        // 1. Multi-language InnerTube: higher-bitrate auto-dubbed Portuguese + English original (opus & aac)
+        let raw_multi: InnerTubePlayerResponse = serde_json::from_value(serde_json::json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": {
+                "videoId": "dQw4w9WgXcQ",
+                "title": "Multi Audio Video",
+                "lengthSeconds": "212",
+                "isLive": false
+            },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://rr1.googlevideo.com/v1080.mp4",
+                        "mimeType": "video/mp4",
+                        "height": 1080
+                    },
+                    {
+                        "url": "https://rr1.googlevideo.com/a-pt-dub.webm",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "averageBitrate": 160000,
+                        "audioTrack": {
+                            "displayName": "Portuguese (Brazil)",
+                            "id": "pt-BR.3",
+                            "audioIsDefault": true,
+                            "isAutoDubbed": true
+                        }
+                    },
+                    {
+                        "url": "https://rr1.googlevideo.com/a-en-aac.m4a",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "averageBitrate": 96000,
+                        "audioTrack": {
+                            "displayName": "English original",
+                            "id": "en.4",
+                            "audioIsDefault": false
+                        }
+                    },
+                    {
+                        "url": "https://rr1.googlevideo.com/a-en-opus.webm",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "averageBitrate": 128000,
+                        "audioTrack": {
+                            "displayName": "English original",
+                            "id": "en.4",
+                            "audioIsDefault": false
+                        }
+                    },
+                    {
+                        "url": "https://rr1.googlevideo.com/a-en-drc.webm",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "averageBitrate": 135000,
+                        "isDrc": true,
+                        "audioTrack": {
+                            "displayName": "English original",
+                            "id": "en.4",
+                            "audioIsDefault": false
+                        }
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let multi =
+            parse_innertube_player_response("dQw4w9WgXcQ", raw_multi, VISIONOS_INNERTUBE_UA)
+                .unwrap();
+        // Original non-DRC opus stream must win default audio_url over higher-bitrate auto-dubbed track.
+        assert_eq!(
+            multi.audio_url.as_deref(),
+            Some("https://rr1.googlevideo.com/a-en-opus.webm")
+        );
+        assert_eq!(multi.audio_tracks.len(), 2);
+        assert_eq!(multi.audio_tracks[0].lang.as_deref(), Some("en"));
+        assert_eq!(multi.audio_tracks[0].label, "English original");
+        assert!(multi.audio_tracks[0].is_original);
+        assert!(!multi.audio_tracks[0].is_auto_dubbed);
+        assert_eq!(multi.audio_tracks[0].codec.as_deref(), Some("opus"));
+        assert_eq!(multi.audio_tracks[0].bitrate_bps, Some(128000));
+        assert_eq!(multi.audio_tracks[1].lang.as_deref(), Some("pt-BR"));
+        assert!(multi.audio_tracks[1].is_auto_dubbed);
+        assert!(!multi.audio_tracks[1].is_original);
+        assert!(multi.audio_tracks[1].is_default);
+
+        // 2. Single-language InnerTube keeps audio_tracks empty and picks best bitrate/opus.
+        let raw_single: InnerTubePlayerResponse = serde_json::from_value(serde_json::json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://rr1.googlevideo.com/v.mp4",
+                        "mimeType": "video/mp4",
+                        "height": 720
+                    },
+                    {
+                        "url": "https://rr1.googlevideo.com/a.m4a",
+                        "mimeType": "audio/mp4",
+                        "bitrate": 128000
+                    },
+                    {
+                        "url": "https://rr1.googlevideo.com/a.webm",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 128000
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        let single =
+            parse_innertube_player_response("dQw4w9WgXcQ", raw_single, VISIONOS_INNERTUBE_UA)
+                .unwrap();
+        assert_eq!(
+            single.audio_url.as_deref(),
+            Some("https://rr1.googlevideo.com/a.webm")
+        );
+        assert!(single.audio_tracks.is_empty());
+
+        // 3. yt-dlp subprocess JSON with multi-language formats upgrades audio_url to original.
+        let ytdlp_json = serde_json::json!({
+            "id": "dQw4w9WgXcQ",
+            "title": "Subprocess Multi Audio",
+            "webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "extractor_key": "Youtube",
+            "requested_formats": [
+                { "url": "https://rr2.googlevideo.com/v.mp4", "vcodec": "avc1", "acodec": "none" },
+                { "url": "https://rr2.googlevideo.com/a-dub.m4a", "vcodec": "none", "acodec": "mp4a.40.2", "language": "pt", "format_note": "Portuguese (auto-dubbed)" }
+            ],
+            "formats": [
+                { "url": "https://rr2.googlevideo.com/v.mp4", "vcodec": "avc1", "acodec": "none" },
+                {
+                    "url": "https://rr2.googlevideo.com/a-dub.m4a",
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                    "abr": 160.0,
+                    "language": "pt",
+                    "format_note": "Portuguese (auto-dubbed)",
+                    "language_preference": 10
+                },
+                {
+                    "url": "https://rr2.googlevideo.com/a-orig.webm",
+                    "vcodec": "none",
+                    "acodec": "opus",
+                    "abr": 128.0,
+                    "language": "en",
+                    "format_note": "English original",
+                    "language_preference": 0
+                }
+            ]
+        })
+        .to_string();
+        let parsed = parse_ytdlp_json(&ytdlp_json).unwrap();
+        assert_eq!(
+            parsed.audio_url.as_deref(),
+            Some("https://rr2.googlevideo.com/a-orig.webm")
+        );
+        assert_eq!(parsed.audio_tracks.len(), 2);
+        assert_eq!(parsed.audio_tracks[0].lang.as_deref(), Some("en"));
+        assert!(parsed.audio_tracks[0].is_original);
+        assert_eq!(parsed.audio_tracks[0].codec.as_deref(), Some("opus"));
+        assert_eq!(parsed.audio_tracks[1].lang.as_deref(), Some("pt"));
+        assert!(parsed.audio_tracks[1].is_auto_dubbed);
+        assert_eq!(parsed.audio_tracks[1].codec.as_deref(), Some("aac"));
     }
 }

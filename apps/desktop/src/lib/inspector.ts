@@ -5,7 +5,16 @@ import {
   type ShaderPreset,
 } from '@floatplay/protocol';
 
-export type InspectorTabId = 'speed' | 'transform' | 'color' | 'audio' | 'sync' | 'keys' | 'episodes';
+export type InspectorTabId =
+  | 'speed'
+  | 'transform'
+  | 'color'
+  | 'audio'
+  | 'tracks'
+  | 'sync'
+  | 'overlay'
+  | 'keys'
+  | 'episodes';
 
 export type EqPresetId = 'flat' | 'vocal' | 'bass' | 'late_night';
 

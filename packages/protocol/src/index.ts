@@ -77,7 +77,7 @@ export type ShaderPreset = (typeof SHADER_PRESETS)[number];
 export const ASPECT_RATIO_PRESETS = ['auto', '16:9', '21:9', '4:3'] as const;
 export type AspectRatioPreset = (typeof ASPECT_RATIO_PRESETS)[number];
 
-export const SKIP_SEGMENT_SOURCES = ['sponsorblock', 'aniskip', 'chapter', 'manual'] as const;
+export const SKIP_SEGMENT_SOURCES = ['sponsorblock', 'aniskip', 'introdb', 'chapter', 'manual'] as const;
 export type SkipSegmentSource = (typeof SKIP_SEGMENT_SOURCES)[number];
 
 export const SKIP_SEGMENT_CATEGORIES = [

@@ -27,9 +27,12 @@ import {
   matchStremioPlayerPath,
   pickBestStremioAddonStream,
   resolveEffectiveSubLang,
+  type AvailableAudioTrackDto,
   type AvailableSubtitleDto,
+  type DesktopBridgeSnapshot,
   type NextStremioEpisodeResult,
   type OpenSubtitlesCandidate,
+  type ResumeEntryDto,
   type StremioAddonStream,
   type StremioAuthState,
   type StremioDesktopIntegrationStatus,
@@ -41,6 +44,12 @@ import {
   type TauriApiAdapter,
   type UserPreferencesDto,
 } from '../src/lib/ipc.ts';
+import {
+  formatEpisodeTag,
+  formatResumeProgress,
+  formatResumeTitle,
+  isResumeWatched,
+} from '../src/lib/resume.ts';
 
 describe('IPC Bridge, state helpers & HUD visibility', () => {
   it('produces valid protocol-compliant demo PlaybackState', () => {
@@ -200,13 +209,17 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       skipPrefs: {
         sponsorBlockEnabled: true,
         aniSkipEnabled: false,
+        introDbEnabled: true,
         chapterAutoSkipEnabled: false,
         autoSkipEnabled: true,
         autoSkipCategories: ['sponsor', 'op'],
+        nextEpisodePromptEnabled: true,
+        autoPlayNextEpisode: true,
       },
       bufferPreset: 'low_internet',
       preferredSubLang: 'pt-br',
       systemSubLang: 'en',
+      autoRestoreLastMedia: false,
     };
     const hydratedSubtitles: AvailableSubtitleDto[] = [
       {
@@ -272,22 +285,33 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
 
     assert.deepEqual(bridge.getSnapshot().games, []);
     assert.equal(bridge.getSnapshot().skipPrefs.autoSkipEnabled, false);
+    assert.deepEqual(bridge.getSnapshot().skipPrefs.autoSkipCategories, [
+      'sponsor',
+      'op',
+      'intro',
+      'recap',
+      'outro',
+      'ed',
+      'credits',
+    ]);
     assert.equal(bridge.getSnapshot().bufferPreset, 'balanced');
 
     const startPromise = bridge.start();
     // Yield a microtask tick so all parallel calls inside initTauri() have started
     await Promise.resolve();
 
-    // All 15 listeners + initial state/prefs/settings/stremio/subtitle fetches must be dispatched in parallel before any resolve
-    assert.equal(listenedEvents.length, 15);
+    // All 17 listeners + initial state/prefs/settings/stremio/subtitle/audio/resume fetches must be dispatched in parallel before any resolve
+    assert.equal(listenedEvents.length, 17);
     assert.ok(listenedEvents.includes('floatplay://prefs-changed'));
     assert.ok(listenedEvents.includes('floatplay://stremio-auth'));
     assert.ok(listenedEvents.includes('floatplay://stremio-addons'));
     assert.ok(listenedEvents.includes('floatplay://stremio-context'));
     assert.ok(listenedEvents.includes('floatplay://stremio-player-fallback'));
     assert.ok(listenedEvents.includes('floatplay://subtitles'));
+    assert.ok(listenedEvents.includes('floatplay://audio-tracks'));
     assert.ok(listenedEvents.includes('floatplay://open-command-palette'));
     assert.ok(listenedEvents.includes('floatplay://stremio-episode-streams-partial'));
+    assert.ok(listenedEvents.includes('floatplay://resumes-changed'));
     assert.deepEqual(invokedCommands, [
       'get_playback_state',
       'get_user_preferences',
@@ -299,7 +323,9 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       'get_stremio_series_context',
       'get_stremio_player_fallback',
       'get_available_subtitles',
+      'get_available_audio_tracks',
       'get_stremio_desktop_integration',
+      'get_recent_resumes',
     ]);
     assert.equal(invokedCommands.includes('list_game_processes'), false);
 
@@ -338,7 +364,9 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       'get_stremio_series_context',
       'get_stremio_player_fallback',
       'get_available_subtitles',
+      'get_available_audio_tracks',
       'get_stremio_desktop_integration',
+      'get_recent_resumes',
       'list_game_processes',
     ]);
     while (deferredResolvers.length > 0) {
@@ -371,7 +399,7 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     bridge.dispose();
   });
 
-  it('lazily loads game processes when opening Sync tab in Tauri mode', async () => {
+  it('lazily loads game processes when opening Overlay tab in Tauri mode', async () => {
     const invokedCommands: string[] = [];
     const gameList = createDemoGames();
 
@@ -402,13 +430,17 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     await bridge.start();
     assert.equal(invokedCommands.includes('list_game_processes'), false);
 
-    // Switching to 'transform' tab does not trigger game process scan
+    // Switching to 'transform' or 'sync' tab does not trigger game process scan
     bridge.setInspectorTab('transform');
     await Promise.resolve();
     assert.equal(invokedCommands.includes('list_game_processes'), false);
 
-    // Switching to 'sync' tab triggers lazy game process scan
     bridge.setInspectorTab('sync');
+    await Promise.resolve();
+    assert.equal(invokedCommands.includes('list_game_processes'), false);
+
+    // Switching to 'overlay' tab triggers lazy game process scan
+    bridge.setInspectorTab('overlay');
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(invokedCommands.includes('list_game_processes'), true);
     assert.equal(bridge.getSnapshot().games.length, gameList.length);
@@ -1181,6 +1213,15 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     });
 
     assert.equal(bridge.getSnapshot().skipPrefs.autoSkipEnabled, false);
+    assert.deepEqual(bridge.getSnapshot().skipPrefs.autoSkipCategories, [
+      'sponsor',
+      'op',
+      'intro',
+      'recap',
+      'outro',
+      'ed',
+      'credits',
+    ]);
     assert.equal(bridge.getSnapshot().bufferPreset, 'balanced');
 
     await bridge.start();
@@ -1217,11 +1258,19 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     // Setters invoke exact Tauri IPC commands
     await bridge.setHoldBoostMultiplier(3.5);
     await bridge.setBufferPreset('fast_start');
-    await bridge.setSkipPreferences({ autoSkipEnabled: true });
+    await bridge.setSkipPreferences({
+      autoSkipEnabled: true,
+      introDbEnabled: false,
+      nextEpisodePromptEnabled: false,
+      autoPlayNextEpisode: false,
+    });
 
     assert.equal(bridge.getSnapshot().holdBoostMultiplier, 3.5);
     assert.equal(bridge.getSnapshot().bufferPreset, 'fast_start');
     assert.equal(bridge.getSnapshot().skipPrefs.autoSkipEnabled, true);
+    assert.equal(bridge.getSnapshot().skipPrefs.introDbEnabled, false);
+    assert.equal(bridge.getSnapshot().skipPrefs.nextEpisodePromptEnabled, false);
+    assert.equal(bridge.getSnapshot().skipPrefs.autoPlayNextEpisode, false);
 
     assert.ok(
       tauriCalls.some(
@@ -1251,19 +1300,26 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
         skipPrefs: {
           sponsorBlockEnabled: false,
           aniSkipEnabled: true,
+          introDbEnabled: true,
           chapterAutoSkipEnabled: false,
           autoSkipEnabled: false,
           autoSkipCategories: ['op'],
+          nextEpisodePromptEnabled: true,
+          autoPlayNextEpisode: true,
         },
         bufferPreset: 'low_internet',
         preferredSubLang: 'es',
         systemSubLang: 'en',
+        autoRestoreLastMedia: false,
       } satisfies UserPreferencesDto,
     });
     assert.equal(bridge.getSnapshot().alwaysOnTop, false);
     assert.equal(bridge.getSnapshot().holdBoostMultiplier, 2.0);
     assert.equal(bridge.getSnapshot().skipPrefs.autoSkipEnabled, false);
     assert.equal(bridge.getSnapshot().skipPrefs.sponsorBlockEnabled, false);
+    assert.equal(bridge.getSnapshot().skipPrefs.introDbEnabled, true);
+    assert.equal(bridge.getSnapshot().skipPrefs.nextEpisodePromptEnabled, true);
+    assert.equal(bridge.getSnapshot().skipPrefs.autoPlayNextEpisode, true);
     assert.equal(bridge.getSnapshot().bufferPreset, 'low_internet');
     assert.equal(bridge.getSnapshot().preferredSubLang, 'es');
 
@@ -1292,6 +1348,23 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       });
       assert.equal(bridge.getSnapshot().inspectorTab, 'episodes');
       bridge.dispose();
+
+      // Accepts 'tracks' and 'overlay' query tabs
+      g.window = {
+        location: {
+          search: '?window=inspector&tab=tracks',
+          hash: '',
+        },
+      };
+      assert.equal(detectInitialInspectorTab(), 'tracks');
+
+      g.window = {
+        location: {
+          search: '?window=inspector&tab=overlay',
+          hash: '',
+        },
+      };
+      assert.equal(detectInitialInspectorTab(), 'overlay');
 
       // Invalid or missing tab falls back to 'speed'
       g.window = {
@@ -1372,13 +1445,17 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
             skipPrefs: {
               sponsorBlockEnabled: true,
               aniSkipEnabled: true,
+              introDbEnabled: true,
               chapterAutoSkipEnabled: false,
               autoSkipEnabled: false,
               autoSkipCategories: ['sponsor', 'op', 'intro'],
+              nextEpisodePromptEnabled: true,
+              autoPlayNextEpisode: true,
             },
             bufferPreset: 'balanced',
             preferredSubLang: 'system',
             systemSubLang: 'fr',
+            autoRestoreLastMedia: false,
           } satisfies UserPreferencesDto as unknown as T;
         }
         if (command === 'set_preferred_sub_lang') {
@@ -1388,13 +1465,17 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
             skipPrefs: {
               sponsorBlockEnabled: true,
               aniSkipEnabled: true,
+              introDbEnabled: true,
               chapterAutoSkipEnabled: false,
               autoSkipEnabled: false,
               autoSkipCategories: ['sponsor', 'op', 'intro'],
+              nextEpisodePromptEnabled: true,
+              autoPlayNextEpisode: true,
             },
             bufferPreset: 'balanced',
             preferredSubLang: String(args?.lang ?? 'system'),
             systemSubLang: 'fr',
+            autoRestoreLastMedia: false,
           } satisfies UserPreferencesDto as unknown as T;
         }
         if (command === 'load_available_subtitle') {
@@ -1605,6 +1686,659 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       false,
     );
 
+    demoBridge.dispose();
+  });
+
+  it('auto-expires undoSkipToast in Tauri mode via expiresAtMs without clearing replacement toasts', async () => {
+    const tauriCalls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+    const eventHandlers = new Map<string, (ev: { payload: unknown }) => void>();
+
+    const mockTauriApi: TauriApiAdapter = {
+      invoke: <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+        tauriCalls.push({ command, args });
+        if (command === 'get_playback_state') {
+          return Promise.resolve({
+            ...createInitialPlaybackState(),
+            idle: false,
+            durationSec: 1300,
+          } as unknown as T);
+        }
+        return Promise.resolve(undefined as unknown as T);
+      },
+      listen: async <T>(event: string, handler: (ev: { payload: T }) => void) => {
+        eventHandlers.set(event, handler as (ev: { payload: unknown }) => void);
+        return () => undefined;
+      },
+    };
+
+    const bridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: mockTauriApi,
+    });
+    await bridge.start();
+
+    const seg1 = {
+      id: 'seg-intro-1',
+      startSec: 10,
+      endSec: 85,
+      category: 'intro' as const,
+      source: 'introdb' as const,
+    };
+    const seg2 = {
+      id: 'seg-outro-2',
+      startSec: 1200,
+      endSec: 1280,
+      category: 'outro' as const,
+      source: 'introdb' as const,
+    };
+
+    // 1. Live Tauri floatplay://skip-toast auto-clears after expiresAtMs
+    eventHandlers.get('floatplay://skip-toast')?.({
+      payload: {
+        segment: seg1,
+        fromSec: 12,
+        toSec: 85,
+        expiresAtMs: Date.now() + 30,
+      },
+    });
+    assert.equal(bridge.getSnapshot().undoSkipToast?.segment.id, 'seg-intro-1');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(bridge.getSnapshot().undoSkipToast, null);
+
+    // 2. Expiring toast #1 timer must not wipe out replacement toast #2
+    eventHandlers.get('floatplay://skip-toast')?.({
+      payload: {
+        segment: seg1,
+        fromSec: 12,
+        toSec: 85,
+        expiresAtMs: Date.now() + 25,
+      },
+    });
+    eventHandlers.get('floatplay://skip-toast')?.({
+      payload: {
+        segment: seg2,
+        fromSec: 1201,
+        toSec: 1280,
+        expiresAtMs: Date.now() + 120,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 55));
+    assert.equal(bridge.getSnapshot().undoSkipToast?.segment.id, 'seg-outro-2');
+    await new Promise((r) => setTimeout(r, 110));
+    assert.equal(bridge.getSnapshot().undoSkipToast, null);
+
+    // 3. Manual triggerSkipSegment invokes skip_segment in Tauri mode and populates toast
+    await bridge.triggerSkipSegment(seg1);
+    assert.ok(
+      tauriCalls.some((c) => c.command === 'skip_segment' && c.args?.segmentId === 'seg-intro-1'),
+    );
+    assert.equal(bridge.getSnapshot().undoSkipToast?.segment.id, 'seg-intro-1');
+
+    bridge.dispose();
+  });
+
+  it('hydrates fast Tauri context immediately before slow addons and never clobbers live events during initTauri', async () => {
+    const eventHandlers = new Map<string, (ev: { payload: unknown }) => void>();
+    const pendingInvokes = new Map<string, (value: unknown) => void>();
+
+    const mockTauriApi: TauriApiAdapter = {
+      invoke: <T>(command: string): Promise<T> =>
+        new Promise<T>((resolve) => {
+          pendingInvokes.set(command, (v) => resolve(v as T));
+        }),
+      listen: async <T>(event: string, handler: (ev: { payload: T }) => void) => {
+        eventHandlers.set(event, handler as (ev: { payload: unknown }) => void);
+        return () => undefined;
+      },
+    };
+
+    const bridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: mockTauriApi,
+    });
+
+    const startPromise = bridge.start();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Live events arrive before initial invokes resolve
+    const liveSegment = {
+      id: 'live-intro',
+      startSec: 15,
+      endSec: 95,
+      category: 'intro' as const,
+      source: 'introdb' as const,
+    };
+    eventHandlers.get('floatplay://stremio-auth')?.({
+      payload: {
+        connected: true,
+        email: 'user@example.com',
+        syncProgressEnabled: true,
+        customAddons: [],
+      },
+    });
+    eventHandlers.get('floatplay://stremio-context')?.({
+      payload: {
+        imdbId: 'tt0944947',
+        seriesTitle: 'Game of Thrones',
+        activeSeason: 1,
+        activeEpisode: 2,
+        seasons: [1],
+        episodes: [],
+        addonStreamsAvailable: false,
+      },
+    });
+    eventHandlers.get('floatplay://state')?.({
+      payload: {
+        ...createInitialPlaybackState(),
+        idle: false,
+        loading: false,
+        durationSec: 1400,
+        timePosSec: 20,
+        skipSegments: [liveSegment],
+      },
+    });
+    eventHandlers.get('floatplay://time-pos')?.({
+      payload: { timePosSec: 95, durationSec: 1400, bufferedSec: 180 },
+    });
+
+    // Stale initial invokes resolve afterwards (while list_stremio_addons is still pending)
+    pendingInvokes.get('get_stremio_auth_state')?.({
+      connected: false,
+      email: null,
+      syncProgressEnabled: true,
+      customAddons: [],
+    });
+    pendingInvokes.get('get_stremio_series_context')?.(null);
+    pendingInvokes.get('get_playback_state')?.({
+      ...createInitialPlaybackState(),
+      idle: false,
+      loading: true,
+      durationSec: 0,
+      timePosSec: 0,
+      skipSegments: [],
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert.equal(bridge.getSnapshot().stremioAuth.connected, true);
+    assert.equal(bridge.getSnapshot().stremioContext?.imdbId, 'tt0944947');
+    assert.equal(bridge.getSnapshot().state.loading, false);
+    assert.equal(bridge.getSnapshot().state.skipSegments.length, 1);
+    assert.equal(bridge.getSnapshot().state.timePosSec, 95);
+
+    // Resolve remaining invokes
+    for (const [cmd, resolve] of pendingInvokes.entries()) {
+      if (
+        cmd !== 'get_stremio_auth_state' &&
+        cmd !== 'get_stremio_series_context' &&
+        cmd !== 'get_playback_state'
+      ) {
+        resolve(undefined);
+      }
+    }
+    await startPromise;
+    assert.equal(bridge.getSnapshot().stremioContext?.imdbId, 'tt0944947');
+    bridge.dispose();
+
+    // Second scenario: fast auth/context hydrate before slow list_stremio_addons,
+    // and time-pos before get_playback_state is preserved when initial state hydrates
+    const handlers2 = new Map<string, (ev: { payload: unknown }) => void>();
+    const pending2 = new Map<string, (value: unknown) => void>();
+    const bridge2 = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: {
+        invoke: <T>(command: string): Promise<T> =>
+          new Promise<T>((resolve) => {
+            pending2.set(command, (v) => resolve(v as T));
+          }),
+        listen: async <T>(event: string, handler: (ev: { payload: T }) => void) => {
+          handlers2.set(event, handler as (ev: { payload: unknown }) => void);
+          return () => undefined;
+        },
+      },
+    });
+    const start2 = bridge2.start();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    handlers2.get('floatplay://time-pos')?.({
+      payload: { timePosSec: 77, durationSec: 1200, bufferedSec: 150 },
+    });
+    pending2.get('get_playback_state')?.({
+      ...createInitialPlaybackState(),
+      idle: false,
+      loading: false,
+      timePosSec: 0,
+      durationSec: 0,
+      skipSegments: [liveSegment],
+    });
+    pending2.get('get_stremio_series_context')?.({
+      imdbId: 'tt0903747',
+      seriesTitle: 'Breaking Bad',
+      activeSeason: 1,
+      activeEpisode: 1,
+      seasons: [1],
+      episodes: [],
+      addonStreamsAvailable: false,
+    });
+    pending2.get('get_stremio_auth_state')?.({
+      connected: true,
+      email: 'user@example.com',
+      syncProgressEnabled: true,
+      customAddons: [],
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Available immediately while list_stremio_addons is still pending
+    assert.equal(bridge2.getSnapshot().stremioAuth.connected, true);
+    assert.equal(bridge2.getSnapshot().stremioContext?.imdbId, 'tt0903747');
+    assert.equal(bridge2.getSnapshot().state.skipSegments.length, 1);
+    assert.equal(bridge2.getSnapshot().state.timePosSec, 77);
+    assert.equal(bridge2.getSnapshot().state.durationSec, 1200);
+    assert.equal(bridge2.getSnapshot().state.bufferedSec, 150);
+
+    for (const [cmd, resolve] of pending2.entries()) {
+      if (
+        cmd !== 'get_playback_state' &&
+        cmd !== 'get_stremio_series_context' &&
+        cmd !== 'get_stremio_auth_state'
+      ) {
+        resolve(cmd === 'list_stremio_addons' ? [] : undefined);
+      }
+    }
+    await start2;
+    bridge2.dispose();
+  });
+
+  it('hydrates recentResumes without clobbering live events, handles resumeMedia success/failure, remove/clear, and autoRestoreLastMedia', async () => {
+    const tauriCalls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+    const eventHandlers = new Map<string, (ev: { payload: unknown }) => void>();
+    const pendingInvokes = new Map<string, (value: unknown) => void>();
+
+    const liveEntry: ResumeEntryDto = {
+      mediaKey: 'youtube:dQw4w9WgXcQ',
+      url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      title: 'Live Resume Video',
+      timePosSec: 125,
+      durationSec: 600,
+      updatedAt: '2026-12-17T10:00:00Z',
+      resolveWithYtdlp: true,
+    };
+    const staleEntry: ResumeEntryDto = {
+      mediaKey: 'url:stale',
+      url: 'https://example.com/old.mp4',
+      title: 'Stale Video',
+      timePosSec: 10,
+      durationSec: 100,
+      updatedAt: '2026-12-16T10:00:00Z',
+    };
+
+    const bridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: {
+        invoke: <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+          tauriCalls.push({ command, args });
+          return new Promise<T>((resolve) => {
+            pendingInvokes.set(command, (v) => resolve(v as T));
+          });
+        },
+        listen: async <T>(event: string, handler: (ev: { payload: T }) => void) => {
+          eventHandlers.set(event, handler as (ev: { payload: unknown }) => void);
+          return () => undefined;
+        },
+      },
+    });
+
+    // Defaults autoRestoreLastMedia to false and recentResumes to []
+    assert.equal(bridge.getSnapshot().autoRestoreLastMedia, false);
+    assert.deepEqual(bridge.getSnapshot().recentResumes, []);
+
+    const startPromise = bridge.start();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Live floatplay://resumes-changed arrives BEFORE initial get_recent_resumes resolves
+    eventHandlers.get('floatplay://resumes-changed')?.({
+      payload: [liveEntry],
+    });
+    pendingInvokes.get('get_recent_resumes')?.([staleEntry]);
+    pendingInvokes.get('get_user_preferences')?.({
+      alwaysOnTop: true,
+      holdBoostMultiplier: 2.5,
+      skipPrefs: {
+        sponsorBlockEnabled: true,
+        aniSkipEnabled: true,
+        introDbEnabled: true,
+        chapterAutoSkipEnabled: false,
+        autoSkipEnabled: false,
+        autoSkipCategories: ['sponsor', 'op', 'intro', 'recap', 'outro', 'ed', 'credits'],
+        nextEpisodePromptEnabled: true,
+        autoPlayNextEpisode: true,
+      },
+      bufferPreset: 'balanced',
+      preferredSubLang: 'system',
+      systemSubLang: 'en',
+    } as unknown as UserPreferencesDto);
+    for (const [cmd, resolve] of pendingInvokes.entries()) {
+      if (cmd !== 'get_recent_resumes' && cmd !== 'get_user_preferences') {
+        resolve(undefined);
+      }
+    }
+    await startPromise;
+
+    assert.ok(
+      tauriCalls.some(
+        (c) => c.command === 'get_recent_resumes' && c.args?.limit === 1,
+      ),
+    );
+    // Live resume entry must NOT be clobbered by stale initial invoke
+    assert.deepEqual(bridge.getSnapshot().recentResumes, [liveEntry]);
+    // Missing autoRestoreLastMedia in preferences normalizes to false
+    assert.equal(bridge.getSnapshot().autoRestoreLastMedia, false);
+    bridge.dispose();
+
+    // Action lifecycle: refreshRecentResumes, resumeMedia success & failure, removeResume, clearResumes, setAutoRestoreLastMedia
+    const actionCalls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+    let shouldFailResume = false;
+    const pausedInitial = {
+      ...createInitialPlaybackState(),
+      idle: true,
+      paused: true,
+    };
+    const bridgeActions = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: {
+        invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+          actionCalls.push({ command, args });
+          if (command === 'get_playback_state') {
+            return pausedInitial as unknown as T;
+          }
+          if (command === 'get_recent_resumes') {
+            return [liveEntry, staleEntry] as unknown as T;
+          }
+          if (command === 'resume_media') {
+            if (shouldFailResume) {
+              throw new Error('Stream unavailable');
+            }
+            return {
+              ...createInitialPlaybackState(),
+              idle: false,
+              loading: false,
+              paused: false,
+              timePosSec: 125,
+              durationSec: 600,
+              media: { url: liveEntry.url, title: liveEntry.title },
+            } as unknown as T;
+          }
+          if (command === 'remove_resume') {
+            return [staleEntry] as unknown as T;
+          }
+          if (command === 'set_auto_restore_last_media') {
+            return {
+              alwaysOnTop: true,
+              holdBoostMultiplier: 2.5,
+              skipPrefs: bridgeActions.getSnapshot().skipPrefs,
+              bufferPreset: 'balanced',
+              preferredSubLang: 'system',
+              systemSubLang: 'en',
+              autoRestoreLastMedia: Boolean(args?.enabled),
+            } satisfies UserPreferencesDto as unknown as T;
+          }
+          return undefined as unknown as T;
+        },
+        listen: async () => () => undefined,
+      },
+    });
+    await bridgeActions.start();
+    assert.equal(bridgeActions.getSnapshot().recentResumes.length, 2);
+
+    // resumeMedia success: optimistic loading without forcing paused=false before resolve
+    const resumePromise = bridgeActions.resumeMedia(liveEntry.mediaKey, false);
+    assert.equal(bridgeActions.getSnapshot().state.loading, true);
+    assert.equal(bridgeActions.getSnapshot().state.paused, true);
+    assert.equal(bridgeActions.getSnapshot().state.error, null);
+    const resumedState = await resumePromise;
+    assert.equal(resumedState?.loading, false);
+    assert.equal(bridgeActions.getSnapshot().state.timePosSec, 125);
+
+    // resumeMedia failure: restores loading=false, idle=true, error set, entry preserved
+    shouldFailResume = true;
+    const failedState = await bridgeActions.resumeMedia(liveEntry.mediaKey, false);
+    assert.equal(failedState, null);
+    assert.equal(bridgeActions.getSnapshot().state.loading, false);
+    assert.equal(bridgeActions.getSnapshot().state.idle, true);
+    assert.equal(bridgeActions.getSnapshot().state.error, 'Stream unavailable');
+    assert.equal(bridgeActions.getSnapshot().recentResumes.length, 2);
+
+    // removeResume & clearResumes
+    await bridgeActions.removeResume(liveEntry.mediaKey);
+    assert.deepEqual(bridgeActions.getSnapshot().recentResumes, [staleEntry]);
+    await bridgeActions.clearResumes();
+    assert.deepEqual(bridgeActions.getSnapshot().recentResumes, []);
+
+    // setAutoRestoreLastMedia
+    await bridgeActions.setAutoRestoreLastMedia(true);
+    assert.equal(bridgeActions.getSnapshot().autoRestoreLastMedia, true);
+    assert.ok(
+      actionCalls.some(
+        (c) => c.command === 'set_auto_restore_last_media' && c.args?.enabled === true,
+      ),
+    );
+
+    bridgeActions.dispose();
+  });
+
+  it('formats Play Again titles, episode tags, and progress cleanly via resume.ts helpers', () => {
+    assert.equal(
+      formatResumeTitle({ title: '  Breaking Bad  ', url: 'http://127.0.0.1:11470/abc/0' }),
+      'Breaking Bad',
+    );
+    assert.equal(
+      formatResumeTitle({ url: 'file:///C:/Videos/Pilot%20Episode.mkv' }),
+      'Pilot Episode.mkv',
+    );
+    assert.equal(
+      formatResumeTitle({ url: 'http://127.0.0.1:11470/e126d449000ba2cb/0' }),
+      'Stremio Stream',
+    );
+    assert.equal(
+      formatResumeTitle({ url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }),
+      'YouTube · dQw4w9WgXcQ',
+    );
+
+    assert.equal(formatEpisodeTag({ season: 1, episode: 3 }), 'S01E03');
+    assert.equal(formatEpisodeTag({ season: undefined, episode: 3 }), null);
+
+    assert.deepEqual(formatResumeProgress({ timePosSec: 754, durationSec: 2700 }), {
+      percent: 28,
+      label: '12:34 / 45:00',
+      compactLabel: '12:34',
+    });
+    assert.deepEqual(formatResumeProgress({ timePosSec: 3730, durationSec: 6300 }), {
+      percent: 59,
+      label: '1:02:10 / 1:45:00',
+      compactLabel: '1:02:10',
+    });
+    assert.deepEqual(formatResumeProgress({ timePosSec: 754, durationSec: 0 }), {
+      percent: 0,
+      label: '12:34',
+      compactLabel: '12:34',
+    });
+    assert.deepEqual(
+      formatResumeProgress({ timePosSec: 96, durationSec: 100 }),
+      { percent: 100, label: 'Watched', compactLabel: 'Watched' },
+    );
+    assert.deepEqual(
+      formatResumeProgress({ timePosSec: 10, durationSec: 100, completed: true }),
+      { percent: 100, label: 'Watched', compactLabel: 'Watched' },
+    );
+    assert.deepEqual(formatResumeProgress({ timePosSec: 0, durationSec: 2700 }), {
+      percent: 0,
+      label: 'Saved',
+      compactLabel: 'Saved',
+    });
+    assert.equal(isResumeWatched({ timePosSec: 95, durationSec: 100 }), true);
+    assert.equal(isResumeWatched({ timePosSec: 94, durationSec: 100 }), false);
+  });
+
+  it('hydrates availableAudioTracks without clobbering live events and supports loadAvailableAudioTrack switching in Tauri and non-Tauri modes', async () => {
+    const eventHandlers = new Map<string, (ev: { payload: unknown }) => void>();
+    const pendingInvokes = new Map<string, (value: unknown) => void>();
+
+    const liveAudioTracks: AvailableAudioTrackDto[] = [
+      {
+        id: 'yt-audio:en.4',
+        url: 'https://rr1.googlevideo.com/orig.webm',
+        lang: 'en',
+        label: 'English original',
+        isDefault: false,
+        isOriginal: true,
+        isAutoDubbed: false,
+        codec: 'opus',
+        bitrateBps: 128000,
+        selected: true,
+        loadedTrackId: 1,
+      },
+      {
+        id: 'yt-audio:pt-br.3',
+        url: 'https://rr1.googlevideo.com/dub.webm',
+        lang: 'pt-BR',
+        label: 'Portuguese (Brazil)',
+        isDefault: true,
+        isOriginal: false,
+        isAutoDubbed: true,
+        codec: 'opus',
+        bitrateBps: 160000,
+        selected: false,
+        loadedTrackId: null,
+      },
+    ];
+    const staleAudioTracks: AvailableAudioTrackDto[] = [
+      {
+        id: 'yt-audio:stale',
+        url: 'https://rr1.googlevideo.com/stale.webm',
+        lang: 'es',
+        label: 'Spanish',
+        isDefault: false,
+        isOriginal: false,
+        isAutoDubbed: false,
+        selected: true,
+      },
+    ];
+
+    const bridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: {
+        invoke: <T>(command: string): Promise<T> =>
+          new Promise<T>((resolve) => {
+            pendingInvokes.set(command, (v) => resolve(v as T));
+          }),
+        listen: async <T>(event: string, handler: (ev: { payload: T }) => void) => {
+          eventHandlers.set(event, handler as (ev: { payload: unknown }) => void);
+          return () => undefined;
+        },
+      },
+    });
+
+    const startPromise = bridge.start();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    eventHandlers.get('floatplay://audio-tracks')?.({ payload: liveAudioTracks });
+    pendingInvokes.get('get_available_audio_tracks')?.(staleAudioTracks);
+    for (const [cmd, resolve] of pendingInvokes.entries()) {
+      if (cmd !== 'get_available_audio_tracks') resolve(undefined);
+    }
+    await startPromise;
+
+    assert.deepEqual(bridge.getSnapshot().availableAudioTracks, liveAudioTracks);
+    bridge.dispose();
+
+    // Tauri mode loadAvailableAudioTrack invokes load_available_audio_track and updates state
+    const tauriCalls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+    const tauriBridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: {
+        invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+          tauriCalls.push({ command, args });
+          if (command === 'get_available_audio_tracks') {
+            return liveAudioTracks as unknown as T;
+          }
+          if (command === 'load_available_audio_track') {
+            return {
+              ...createInitialPlaybackState(),
+              idle: false,
+              tracks: [
+                { id: 1, type: 'audio', title: 'English original', lang: 'en', selected: false },
+                { id: 100, type: 'audio', title: 'Portuguese (Brazil)', lang: 'pt-BR', selected: true },
+              ],
+            } as unknown as T;
+          }
+          return undefined as unknown as T;
+        },
+        listen: async () => () => undefined,
+      },
+    });
+    await tauriBridge.start();
+    const afterTauriLoad = await tauriBridge.loadAvailableAudioTrack('yt-audio:pt-br.3');
+    assert.ok(
+      tauriCalls.some(
+        (c) =>
+          c.command === 'load_available_audio_track' &&
+          c.args?.audioId === 'yt-audio:pt-br.3',
+      ),
+    );
+    assert.equal(afterTauriLoad.tracks[1]?.selected, true);
+    tauriBridge.dispose();
+
+    // Non-Tauri mode reuses loadedTrackId after attaching once and syncs selectTrack
+    const demoBridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: true,
+    });
+    const initialAudioId =
+      demoBridge.getSnapshot().state.tracks.find((tr) => tr.type === 'audio')?.id ?? 2;
+    const prevTracks = demoBridge.getSnapshot().state.tracks.length;
+    (demoBridge as unknown as {
+      updateSnapshot: (fn: (s: DesktopBridgeSnapshot) => DesktopBridgeSnapshot, b?: boolean) => void;
+    }).updateSnapshot((s) => ({
+      ...s,
+      availableAudioTracks: liveAudioTracks.map((t, i) => ({
+        ...t,
+        loadedTrackId: i === 0 ? initialAudioId : null,
+      })),
+    }));
+    await demoBridge.loadAvailableAudioTrack('yt-audio:pt-br.3');
+    assert.equal(demoBridge.getSnapshot().state.tracks.length, prevTracks + 1);
+    const ptEntry = demoBridge
+      .getSnapshot()
+      .availableAudioTracks.find((t) => t.id === 'yt-audio:pt-br.3');
+    assert.ok(ptEntry?.loadedTrackId != null);
+    assert.equal(ptEntry?.selected, true);
+
+    await demoBridge.loadAvailableAudioTrack('yt-audio:pt-br.3');
+    assert.equal(demoBridge.getSnapshot().state.tracks.length, prevTracks + 1);
+
+    await demoBridge.selectTrack('audio', initialAudioId);
+    assert.equal(demoBridge.getSnapshot().availableAudioTracks[0]?.selected, true);
+    assert.equal(demoBridge.getSnapshot().availableAudioTracks[1]?.selected, false);
     demoBridge.dispose();
   });
 });

@@ -448,6 +448,18 @@ pub trait MediaEngine: Send + Sync {
     /// Dynamically attaches an external subtitle track to the active media.
     async fn add_subtitle(&self, subtitle: SubtitleInput) -> Result<(), EngineError>;
 
+    /// Dynamically attaches and selects an external audio track on the active media.
+    async fn add_audio_track(
+        &self,
+        _url: String,
+        _title: Option<String>,
+        _lang: Option<String>,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::Other(
+            "add_audio_track is not supported by this engine".to_string(),
+        ))
+    }
+
     /// Runs temporary `@cropdetect` black-bar detection, applies `@crop`, and returns the rectangle.
     async fn detect_crop(&self) -> Result<CropRect, EngineError>;
 
@@ -497,6 +509,13 @@ impl Default for LibMpvConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PendingAudioTrack {
+    url: String,
+    title: String,
+    lang: String,
+}
+
 /// Live [`MediaEngine`] backed by dynamically loaded `libmpv` and a dedicated event thread.
 pub struct LibMpvEngine {
     ctx: Arc<MpvContext>,
@@ -504,7 +523,7 @@ pub struct LibMpvEngine {
     state: Arc<RwLock<PlaybackState>>,
     buffer_preset: Arc<RwLock<BufferPreset>>,
     pending_subtitles: Arc<std::sync::Mutex<Vec<SubtitleInput>>>,
-    pending_audio: Arc<std::sync::Mutex<Option<String>>>,
+    pending_audio: Arc<std::sync::Mutex<Option<PendingAudioTrack>>>,
     buffering_tracker: Arc<std::sync::Mutex<BufferingTracker>>,
     events_tx: broadcast::Sender<EngineEvent>,
     op_lock: Mutex<()>,
@@ -832,7 +851,11 @@ impl MediaEngine for LibMpvEngine {
                     self.ctx.set_property_string("audio-files", "")?;
                 }
                 if let Ok(mut pending) = self.pending_audio.lock() {
-                    *pending = Some(audio_url.clone());
+                    *pending = Some(PendingAudioTrack {
+                        url: audio_url.clone(),
+                        title: String::new(),
+                        lang: String::new(),
+                    });
                 }
             }
         } else {
@@ -1352,23 +1375,43 @@ impl MediaEngine for LibMpvEngine {
             }
         }
         add_subtitle_to_ctx(&self.ctx, &subtitle)?;
+        self.refresh_tracks_after_external_add()?;
 
-        if let Ok(Some(json_tracks)) = self.ctx.get_property_string("track-list") {
-            if let Ok(tracks) = parse_mpv_track_list(&json_tracks) {
-                let updated_state = {
-                    let mut state = self
-                        .state
-                        .write()
-                        .map_err(|_| EngineError::Other("state lock poisoned".to_string()))?;
-                    state.tracks = tracks.clone();
-                    state.clone()
-                };
-                self.emit_event(EngineEvent::TracksChanged { tracks });
-                self.emit_event(EngineEvent::StateChanged {
-                    state: updated_state,
+        Ok(())
+    }
+
+    async fn add_audio_track(
+        &self,
+        url: String,
+        title: Option<String>,
+        lang: Option<String>,
+    ) -> Result<(), EngineError> {
+        let trimmed_url = url.trim().to_string();
+        if trimmed_url.is_empty() {
+            return Err(EngineError::InvalidArgument(
+                "audio URL cannot be empty".to_string(),
+            ));
+        }
+        let clean_title = title.as_deref().unwrap_or("").trim().to_string();
+        let clean_lang = lang.as_deref().unwrap_or("").trim().to_string();
+
+        let _guard = self.op_lock.lock().await;
+        {
+            let mut pending = self
+                .pending_audio
+                .lock()
+                .map_err(|_| EngineError::Other("audio queue lock poisoned".to_string()))?;
+            if !self.file_loaded.load(Ordering::Acquire) {
+                *pending = Some(PendingAudioTrack {
+                    url: trimmed_url,
+                    title: clean_title,
+                    lang: clean_lang,
                 });
+                return Ok(());
             }
         }
+        add_audio_to_ctx(&self.ctx, &trimmed_url, &clean_title, &clean_lang)?;
+        self.refresh_tracks_after_external_add()?;
 
         Ok(())
     }
@@ -1521,6 +1564,49 @@ fn add_subtitle_to_ctx(ctx: &MpvContext, subtitle: &SubtitleInput) -> Result<(),
         &subtitle.label,
         &subtitle.lang,
     ])
+}
+
+fn build_audio_add_args<'a>(url: &'a str, title: &'a str, lang: &'a str) -> Vec<&'a str> {
+    let mut args = vec!["audio-add", url, "select"];
+    if !title.is_empty() || !lang.is_empty() {
+        args.push(title);
+        if !lang.is_empty() {
+            args.push(lang);
+        }
+    }
+    args
+}
+
+fn add_audio_to_ctx(
+    ctx: &MpvContext,
+    url: &str,
+    title: &str,
+    lang: &str,
+) -> Result<(), EngineError> {
+    let args = build_audio_add_args(url, title, lang);
+    ctx.command(&args)
+}
+
+impl LibMpvEngine {
+    fn refresh_tracks_after_external_add(&self) -> Result<(), EngineError> {
+        if let Ok(Some(json_tracks)) = self.ctx.get_property_string("track-list") {
+            if let Ok(tracks) = parse_mpv_track_list(&json_tracks) {
+                let updated_state = {
+                    let mut state = self
+                        .state
+                        .write()
+                        .map_err(|_| EngineError::Other("state lock poisoned".to_string()))?;
+                    state.tracks = tracks.clone();
+                    state.clone()
+                };
+                self.emit_event(EngineEvent::TracksChanged { tracks });
+                self.emit_event(EngineEvent::StateChanged {
+                    state: updated_state,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 fn execute_mpv_op(ctx: &MpvContext, op: &MpvOp) -> Result<(), EngineError> {
@@ -1682,7 +1768,7 @@ fn run_mpv_event_loop(
     state: &Arc<RwLock<PlaybackState>>,
     buffer_preset: &Arc<RwLock<BufferPreset>>,
     pending_subtitles: &Arc<std::sync::Mutex<Vec<SubtitleInput>>>,
-    pending_audio: &Arc<std::sync::Mutex<Option<String>>>,
+    pending_audio: &Arc<std::sync::Mutex<Option<PendingAudioTrack>>>,
     buffering_tracker: &Arc<std::sync::Mutex<BufferingTracker>>,
     file_loaded: &Arc<AtomicBool>,
     expecting_external_audio: &Arc<AtomicBool>,
@@ -1702,9 +1788,9 @@ fn run_mpv_event_loop(
             RawMpvEvent::Shutdown => break,
             RawMpvEvent::FileLoaded => {
                 let audio_to_load = pending_audio.lock().ok().and_then(|mut q| q.take());
-                if let Some(audio_url) = audio_to_load {
-                    if let Err(err) = ctx.command(&["audio-add", &audio_url, "select"]) {
-                        warn!(url = %audio_url, error = %err, "failed to attach queued external audio track");
+                if let Some(audio) = audio_to_load {
+                    if let Err(err) = add_audio_to_ctx(ctx, &audio.url, &audio.title, &audio.lang) {
+                        warn!(url = %audio.url, error = %err, "failed to attach queued external audio track");
                         expecting_external_audio.store(false, Ordering::Release);
                     }
                 }
@@ -2110,7 +2196,7 @@ fn handle_property_change(
     ctx: &MpvContext,
     state: &Arc<RwLock<PlaybackState>>,
     buffer_preset: &Arc<RwLock<BufferPreset>>,
-    _pending_audio: &Arc<std::sync::Mutex<Option<String>>>,
+    _pending_audio: &Arc<std::sync::Mutex<Option<PendingAudioTrack>>>,
     buffering_tracker: &Arc<std::sync::Mutex<BufferingTracker>>,
     expecting_external_audio: &AtomicBool,
     optimistic_seeking: &AtomicBool,
@@ -2654,6 +2740,11 @@ pub enum MockCommand {
         track_id: Option<u64>,
     },
     AddSubtitle(SubtitleInput),
+    AddAudioTrack {
+        url: String,
+        title: Option<String>,
+        lang: Option<String>,
+    },
     DetectCrop,
     ClearCrop,
     CloseMedia,
@@ -3431,6 +3522,62 @@ impl MediaEngine for MockMpvEngine {
         Ok(())
     }
 
+    async fn add_audio_track(
+        &self,
+        url: String,
+        title: Option<String>,
+        lang: Option<String>,
+    ) -> Result<(), EngineError> {
+        let trimmed_url = url.trim().to_string();
+        if trimmed_url.is_empty() {
+            return Err(EngineError::InvalidArgument(
+                "audio URL cannot be empty".to_string(),
+            ));
+        }
+
+        let _guard = self.op_lock.lock().await;
+        let (tracks, snapshot) = {
+            let mut inner = self
+                .inner
+                .write()
+                .map_err(|_| EngineError::Other("mock lock poisoned".to_string()))?;
+            inner.commands.push_back(MockCommand::AddAudioTrack {
+                url: trimmed_url.clone(),
+                title: title.clone(),
+                lang: lang.clone(),
+            });
+            let audio_id = inner.next_sub_id;
+            inner.next_sub_id += 1;
+            for t in &mut inner.state.tracks {
+                if t.track_type == TrackType::Audio {
+                    t.selected = false;
+                }
+            }
+            inner.state.tracks.push(TrackInfo {
+                id: audio_id,
+                track_type: TrackType::Audio,
+                title: title.filter(|s| !s.trim().is_empty()),
+                lang: lang.filter(|s| !s.trim().is_empty()),
+                codec: None,
+                selected: true,
+                default: Some(false),
+                forced: None,
+                external: Some(true),
+                channels: None,
+                sample_rate_hz: None,
+                width: None,
+                height: None,
+            });
+            (inner.state.tracks.clone(), inner.state.clone())
+        };
+
+        let _ = self.events_tx.send(EngineEvent::TracksChanged { tracks });
+        let _ = self
+            .events_tx
+            .send(EngineEvent::StateChanged { state: snapshot });
+        Ok(())
+    }
+
     async fn detect_crop(&self) -> Result<CropRect, EngineError> {
         let _guard = self.op_lock.lock().await;
         self.detect_crop_locked().await
@@ -3894,6 +4041,18 @@ impl MediaEngine for LazyMpvEngine {
 
     async fn add_subtitle(&self, subtitle: SubtitleInput) -> Result<(), EngineError> {
         self.ensure_ready().await.add_subtitle(subtitle).await
+    }
+
+    async fn add_audio_track(
+        &self,
+        url: String,
+        title: Option<String>,
+        lang: Option<String>,
+    ) -> Result<(), EngineError> {
+        self.ensure_ready()
+            .await
+            .add_audio_track(url, title, lang)
+            .await
     }
 
     async fn detect_crop(&self) -> Result<CropRect, EngineError> {
@@ -4440,5 +4599,55 @@ mod tests {
         assert!(!tracker.should_clear_optimistic_seek(false, true, false, true));
         tracker.paused_for_cache = false;
         assert!(tracker.should_clear_optimistic_seek(false, true, false, true));
+    }
+
+    #[tokio::test]
+    async fn mock_engine_add_audio_track_and_build_args() {
+        assert_eq!(
+            build_audio_add_args("https://audio.example/1", "", ""),
+            vec!["audio-add", "https://audio.example/1", "select"]
+        );
+        assert_eq!(
+            build_audio_add_args("https://audio.example/2", "Portuguese (Brazil)", "pt-BR"),
+            vec![
+                "audio-add",
+                "https://audio.example/2",
+                "select",
+                "Portuguese (Brazil)",
+                "pt-BR",
+            ]
+        );
+
+        let engine = MockMpvEngine::new();
+        engine
+            .load_media(OpenMediaPayload {
+                url: "https://video.example/v.mp4".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        engine
+            .add_audio_track(
+                "https://audio.example/pt.webm".to_string(),
+                Some("Portuguese (Brazil)".to_string()),
+                Some("pt-BR".to_string()),
+            )
+            .await
+            .unwrap();
+
+        let state = engine.state().await;
+        let audio_tracks: Vec<_> = state
+            .tracks
+            .iter()
+            .filter(|t| t.track_type == TrackType::Audio)
+            .collect();
+        assert_eq!(audio_tracks.len(), 2);
+        assert!(!audio_tracks[0].selected);
+        assert!(audio_tracks[1].selected);
+        assert_eq!(
+            audio_tracks[1].title.as_deref(),
+            Some("Portuguese (Brazil)")
+        );
+        assert_eq!(audio_tracks[1].lang.as_deref(), Some("pt-BR"));
     }
 }

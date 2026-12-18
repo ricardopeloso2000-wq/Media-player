@@ -40,9 +40,18 @@ import {
   transformManifestForFirefox,
 } from '../src/lib/firefoxManifest.ts';
 import type {
+  ActivePopOutSession,
   BackgroundRpcClient,
   ChromeApiSubset,
+  ScriptingExecuteInjectionLike,
+  StorageAreaSubset,
 } from '../src/background.ts';
+import {
+  evaluateRpcMediaAgainstSession,
+  isEphemeralFloatPlayStreamUrl,
+  syncYouTubePlayerInPage,
+  urlsMatchForSync,
+} from '../src/lib/youtubeSync.ts';
 
 const sdkDistUrl = new URL('../../../packages/web-sdk/dist/index.js', import.meta.url);
 if (!fs.existsSync(sdkDistUrl)) {
@@ -1056,8 +1065,12 @@ describe('@floatplay/browser-extension background warming & parallel RPC', () =>
       },
       storage: {
         local: {
-          get: (key, cb) => {
-            const result = { [key]: storageData[key] };
+          get: (keys, cb) => {
+            const list = Array.isArray(keys) ? keys : [keys];
+            const result: Record<string, unknown> = {};
+            for (const k of list) {
+              result[k] = storageData[k];
+            }
             cb?.(result);
             return Promise.resolve(result);
           },
@@ -2244,6 +2257,98 @@ describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
         fn({ key: 'Escape', preventDefault: () => {} });
       }
       assert.equal(menuHost.style.display, 'none');
+
+      // On #/detail/... route, right-clicking a stream card <a href="#/player/..."> with preventDefault
+      // DOES show Shadow DOM menu and resolves that exact card's stream payload!
+      const detailUrl =
+        'https://web.stremio.com/#/detail/series/tt0944947/tt0944947%3A1%3A5';
+      const cardStreamB64 = Buffer.from(
+        JSON.stringify({
+          title: 'The Wolf and the Lion',
+          stream: {
+            url: 'https://cdn.debrid.example/got-s01e05.mkv',
+            behaviorHints: {
+              proxyHeaders: {
+                request: { Referer: 'https://addon.example/' },
+              },
+            },
+          },
+        }),
+        'utf8',
+      ).toString('base64url');
+      const streamCardAnchor = makeMockNode('a');
+      streamCardAnchor.className = 'stream-container-xyz';
+      streamCardAnchor.attrs.set(
+        'href',
+        `#/player/${cardStreamB64}/series/tt0944947/tt0944947%3A1%3A5`,
+      );
+      (mockWindow.location as { href: string }).href = detailUrl;
+      activeVideos = [];
+
+      for (const fn of contextHandlers) {
+        fn({
+          target: streamCardAnchor,
+          clientX: 420,
+          clientY: 310,
+          defaultPrevented: true,
+        });
+      }
+      assert.equal(menuHost.style.display, 'block');
+
+      const detailSentBefore = sentRuntimeMessages.length;
+      for (const fn of clickHandlers) {
+        fn({ preventDefault: () => {}, stopPropagation: () => {} });
+      }
+      const detailPopMsg = sentRuntimeMessages
+        .slice(detailSentBefore)
+        .find((m) => (m as { type?: string }).type === 'floatplay:popOut') as
+        | {
+            videoSrc?: string;
+            payload?: OpenMediaPayload;
+          }
+        | undefined;
+      assert.ok(detailPopMsg);
+      assert.equal(detailPopMsg!.videoSrc, 'https://cdn.debrid.example/got-s01e05.mkv');
+      assert.equal(detailPopMsg!.payload?.url, 'https://cdn.debrid.example/got-s01e05.mkv');
+      assert.equal(detailPopMsg!.payload?.imdbId, 'tt0944947');
+      assert.equal(detailPopMsg!.payload?.season, 1);
+      assert.equal(detailPopMsg!.payload?.episode, 5);
+      assert.deepEqual(detailPopMsg!.payload?.headers, { Referer: 'https://addon.example/' });
+
+      // Failed sendMessage response ({ ok: false, error }) surfaces a Shadow DOM error toast + console.warn
+      const warnCalls: unknown[][] = [];
+      const prevWarn = console.warn;
+      const prevSend = (globalThis.chrome as { runtime: { sendMessage: unknown } }).runtime
+        .sendMessage;
+      console.warn = (...args: unknown[]) => {
+        warnCalls.push(args);
+      };
+      (globalThis.chrome as { runtime: { sendMessage: unknown } }).runtime.sendMessage = () =>
+        Promise.resolve({ ok: false, error: 'FloatPlay desktop is not responding' });
+      try {
+        for (const fn of contextHandlers) {
+          fn({
+            target: streamCardAnchor,
+            clientX: 430,
+            clientY: 320,
+            defaultPrevented: true,
+          });
+        }
+        for (const fn of clickHandlers) {
+          fn({ preventDefault: () => {}, stopPropagation: () => {} });
+        }
+        await new Promise((r) => setTimeout(r, 15));
+        const toastNode = createdNodes.find(
+          (n) => n.getAttribute('role') === 'status' && n.className === 'fp-ctx-toast',
+        );
+        assert.ok(toastNode);
+        assert.equal(toastNode!.style.display, 'block');
+        assert.ok(toastNode!.textContent.includes('FloatPlay desktop is not responding'));
+        assert.ok(warnCalls.length > 0);
+      } finally {
+        console.warn = prevWarn;
+        (globalThis.chrome as { runtime: { sendMessage: unknown } }).runtime.sendMessage = prevSend;
+      }
     } finally {
       (globalThis as Record<string, unknown>).window = prevGlobals.window;
       (globalThis as Record<string, unknown>).document = prevGlobals.document;
@@ -2252,5 +2357,1541 @@ describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
       (globalThis as Record<string, unknown>).Element = prevGlobals.Element;
       (globalThis as Record<string, unknown>).MutationObserver = prevGlobals.MutationObserver;
     }
+  });
+
+  it('background queries collectStremioMedia for content-script popOut on Stremio tabs when cache is empty and launches Firefox floatplay:// via active tab', async () => {
+    const sentToTab: Array<{ tabId: number; message: unknown }> = [];
+    const createdTabs: Array<{ url: string; active?: boolean }> = [];
+    const removedTabIds: number[] = [];
+    let onClickedListener:
+      | ((info: chrome.contextMenus.OnClickData, tab?: chrome.tabs.Tab) => void)
+      | undefined;
+
+    const base = createMockChromeApi({
+      tabUrl: 'https://web.stremio.com/#/player/series',
+      tabTitle: 'Stremio Web',
+    });
+
+    const chromeApi: ChromeApiSubset = {
+      ...base.chromeApi,
+      runtime: {
+        ...base.chromeApi.runtime,
+        getURL: (p: string) => `moz-extension://test-firefox-id/${p}`,
+      },
+      tabs: {
+        ...base.chromeApi.tabs,
+        sendMessage: (async (tabId: number, message: unknown) => {
+          sentToTab.push({ tabId, message });
+          const typed = message as { type?: string };
+          if (typed.type === 'floatplay:collectStremioMedia') {
+            return {
+              stremio: {
+                isStremioWeb: true,
+                route: 'player',
+                imdbId: 'tt2098220',
+                season: 1,
+                episode: 3,
+                title: 'Hunter x Hunter',
+                subtitles: [],
+              },
+              payload: {
+                url: 'http://127.0.0.1:11470/0123456789abcdef0123456789abcdef01234567/2',
+                title: 'Hunter x Hunter',
+                imdbId: 'tt2098220',
+                season: 1,
+                episode: 3,
+                sourceOrigin: 'stremio-web',
+              },
+            };
+          }
+          return { ok: true };
+        }) as unknown as ChromeApiSubset['tabs']['sendMessage'],
+        create: (async (props: chrome.tabs.CreateProperties) => {
+          createdTabs.push({ url: props.url ?? '', active: props.active });
+          return { id: 777 } as chrome.tabs.Tab;
+        }) as unknown as ChromeApiSubset['tabs']['create'],
+        remove: (async (tabId: number) => {
+          removedTabIds.push(tabId);
+        }) as unknown as ChromeApiSubset['tabs']['remove'],
+      },
+      contextMenus: {
+        removeAll: (cb?: () => void) => cb?.(),
+        create: () => 'floatplay-stremio-popout',
+        onClicked: {
+          addListener: (fn: typeof onClickedListener) => {
+            onClickedListener = fn;
+          },
+        } as unknown as NonNullable<ChromeApiSubset['contextMenus']>['onClicked'],
+      },
+    };
+
+    const openedPayloads: OpenMediaPayload[] = [];
+    const launchedUris: string[] = [];
+    const baseRpc = createMockBackgroundRpc({ available: false });
+    const rpcClient: BackgroundRpcClient = {
+      ...baseRpc.rpcClient,
+      open: async (payload, _opts) => {
+        openedPayloads.push(payload);
+        // Simulate wakeFallback calling launchFloatPlayUri via floatplay:// URI
+        // (exposed by FloatPlayClient; verified below through direct background handlePopOut flow).
+      },
+    };
+
+    // Real FloatPlayClient-style launchUri invocation when desktop is closed in Firefox
+    const { FloatPlayClient } = await import('@floatplay/web-sdk');
+    let wakeProbeCount = 0;
+    const makeWakeRpc = (onOpenWake?: () => void) =>
+      new FloatPlayClient({
+        fetch: async (url) => {
+          if (String(url).endsWith('/v1/health')) {
+            wakeProbeCount += 1;
+            if (wakeProbeCount >= 2) {
+              return new Response(JSON.stringify({ ok: true, rpcPort: 21470 }), { status: 200 });
+            }
+            throw new Error('ECONNREFUSED');
+          }
+          return new Response('{}', { status: 200 });
+        },
+        createWebSocket: () => {
+          const ws = {
+            readyState: 0,
+            onopen: null as ((ev?: unknown) => void) | null,
+            onmessage: null as ((ev: { data: string }) => void) | null,
+            onerror: null as ((ev?: unknown) => void) | null,
+            onclose: null as ((ev?: unknown) => void) | null,
+            send: (raw: string) => {
+              const msg = JSON.parse(raw) as { requestId?: string; type?: string };
+              queueMicrotask(() => {
+                ws.onmessage?.({
+                  data: JSON.stringify({
+                    type: 'ack',
+                    requestId: msg.requestId,
+                    ok: true,
+                  }),
+                });
+              });
+            },
+            close: () => {
+              ws.readyState = 3;
+            },
+          };
+          queueMicrotask(() => {
+            if (wakeProbeCount < 2) {
+              ws.readyState = 3;
+              ws.onerror?.();
+              ws.onclose?.({ reason: 'ECONNREFUSED' });
+            } else {
+              ws.readyState = 1;
+              ws.onopen?.();
+            }
+          });
+          return ws as never;
+        },
+        wakeRetryIntervalMs: 10,
+        wakeTimeoutMs: 500,
+        launchUri: async (uri: string) => {
+          launchedUris.push(uri);
+          onOpenWake?.();
+          await chromeApi.tabs.create({ url: uri, active: true });
+        },
+      }) as unknown as BackgroundRpcClient;
+
+    const firefoxController = createBackgroundController({
+      chromeApi,
+      rpcClient: makeWakeRpc(),
+    });
+    firefoxController.registerListeners();
+
+    const pillPop = await firefoxController.handlePopOut(
+      {
+        type: 'floatplay:popOut',
+        pageUrl: 'https://web.stremio.com/#/player/series',
+        startTimeSec: 33,
+      },
+      { id: 42, url: 'https://web.stremio.com/#/player/series', title: 'Stremio Web' } as chrome.tabs.Tab,
+    );
+    assert.equal(pillPop.ok, true);
+    assert.ok(
+      sentToTab.some(
+        (m) => m.tabId === 42 && (m.message as { type?: string }).type === 'floatplay:collectStremioMedia',
+      ),
+      'content-script popOut on Stremio tab must query collectStremioMedia when stremioCache is empty',
+    );
+    assert.equal(
+      pillPop.launchedUrl,
+      'http://127.0.0.1:11470/0123456789abcdef0123456789abcdef01234567/2',
+    );
+
+    // Also verify contextMenus.onClicked parses info.linkUrl on #/detail/... stream cards
+    const detailLinkB64 = Buffer.from(
+      JSON.stringify({ url: 'https://cdn.debrid.example/detail-link.mkv' }),
+      'utf8',
+    ).toString('base64url');
+    const linkController = createBackgroundController({
+      chromeApi,
+      rpcClient,
+    });
+    linkController.registerListeners();
+    onClickedListener?.(
+      {
+        menuItemId: 'floatplay-stremio-popout',
+        editable: false,
+        pageUrl: 'https://web.stremio.com/#/detail/movie/tt0133093',
+        linkUrl: `https://web.stremio.com/#/player/${detailLinkB64}/movie/tt0133093`,
+      },
+      {
+        id: 88,
+        url: 'https://web.stremio.com/#/detail/movie/tt0133093',
+        title: 'The Matrix',
+      } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(openedPayloads.at(-1)?.url, 'https://cdn.debrid.example/detail-link.mkv');
+    assert.equal(openedPayloads.at(-1)?.imdbId, 'tt0133093');
+
+    // Verify background controller's real FloatPlayClient launchUri path opens active tab in Firefox (no iframe sendMessage)
+    sentToTab.length = 0;
+    createdTabs.length = 0;
+    removedTabIds.length = 0;
+    let ffUriLaunched = false;
+    const origFetch = globalThis.fetch;
+    const origWs = globalThis.WebSocket;
+    globalThis.fetch = (async () => {
+      if (ffUriLaunched) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      throw new Error('ECONNREFUSED');
+    }) as typeof fetch;
+    (globalThis as Record<string, unknown>).WebSocket = class {
+      readyState = 0;
+      onopen: ((ev?: unknown) => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onerror: ((ev?: unknown) => void) | null = null;
+      onclose: ((ev?: unknown) => void) | null = null;
+      constructor() {
+        queueMicrotask(() => {
+          if (!ffUriLaunched) {
+            this.readyState = 3;
+            this.onerror?.();
+            this.onclose?.({ reason: 'ECONNREFUSED' });
+          } else {
+            this.readyState = 1;
+            this.onopen?.();
+          }
+        });
+      }
+      send(raw: string) {
+        const msg = JSON.parse(raw) as { requestId?: string; type?: string };
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: JSON.stringify({
+              type: 'ack',
+              requestId: msg.requestId,
+              ok: true,
+            }),
+          });
+        });
+      }
+      close() {
+        this.readyState = 3;
+      }
+    };
+    const origTabsCreate = chromeApi.tabs.create;
+    chromeApi.tabs.create = (async (props: chrome.tabs.CreateProperties) => {
+      ffUriLaunched = true;
+      createdTabs.push({ url: props.url ?? '', active: props.active });
+      return { id: 777 } as chrome.tabs.Tab;
+    }) as unknown as ChromeApiSubset['tabs']['create'];
+    try {
+      const realFfController = createBackgroundController({ chromeApi });
+      const res = await realFfController.handlePopOut({
+        type: 'floatplay:popOut',
+        pageUrl: 'https://web.stremio.com/#/player/series',
+        payload: {
+          url: 'https://cdn.debrid.example/ff-wake.mkv',
+          sourceOrigin: 'stremio-web',
+        },
+      });
+      assert.equal(res.ok, true);
+      assert.equal(
+        sentToTab.some((m) => (m.message as { type?: string }).type === 'floatplay:launchUri'),
+        false,
+        'Firefox runtime must skip hidden iframe floatplay:launchUri',
+      );
+      assert.equal(createdTabs.length, 1);
+      assert.equal(createdTabs[0]?.active, true);
+      assert.ok(createdTabs[0]?.url.startsWith('floatplay://play?'));
+      assert.deepEqual(removedTabIds, [777]);
+    } finally {
+      chromeApi.tabs.create = origTabsCreate;
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWs;
+    }
+  });
+});
+
+describe('@floatplay/browser-extension youtubeSync helpers & page-world script', () => {
+  it('classifies ephemeral FloatPlay proxy/googlevideo URLs and matches YouTube & origin URLs accurately', () => {
+    assert.equal(
+      isEphemeralFloatPlayStreamUrl('http://127.0.0.1:21470/v1/proxy/stream/session-1'),
+      true,
+    );
+    assert.equal(
+      isEphemeralFloatPlayStreamUrl('https://rr3---sn-ab5l6n.googlevideo.com/videoplayback?id=1'),
+      true,
+    );
+    assert.equal(
+      isEphemeralFloatPlayStreamUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ'),
+      false,
+    );
+
+    const ytSession = {
+      mediaUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      pageUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12s',
+      youtubeVideoId: 'dQw4w9WgXcQ',
+    };
+    assert.equal(
+      evaluateRpcMediaAgainstSession(ytSession, 'https://youtu.be/dQw4w9WgXcQ?t=40'),
+      'match',
+    );
+    assert.equal(
+      evaluateRpcMediaAgainstSession(ytSession, 'https://www.youtube.com/watch?v=otherVideo99'),
+      'mismatch',
+    );
+    assert.equal(
+      evaluateRpcMediaAgainstSession(ytSession, 'http://127.0.0.1:21470/v1/proxy/stream/xyz'),
+      'unknown',
+    );
+    assert.equal(
+      evaluateRpcMediaAgainstSession(ytSession, 'https://rr1---sn.googlevideo.com/videoplayback?x=1'),
+      'unknown',
+    );
+
+    const directSession = {
+      mediaUrl: 'https://cdn.example.com/movies/ep01.mp4?token=1',
+      pageUrl: 'https://player.example.com/watch/ep01?t=10',
+    };
+    assert.equal(
+      evaluateRpcMediaAgainstSession(directSession, 'https://cdn.example.com/movies/ep01.mp4?token=2'),
+      'match',
+    );
+    assert.equal(
+      evaluateRpcMediaAgainstSession(directSession, 'https://cdn.example.com/movies/ep02.mp4'),
+      'mismatch',
+    );
+
+    assert.equal(
+      urlsMatchForSync(
+        'https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10s',
+        'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123',
+      ),
+      true,
+    );
+    assert.equal(
+      urlsMatchForSync(
+        'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        'https://www.youtube.com/watch?v=differentId',
+      ),
+      false,
+    );
+    assert.equal(
+      urlsMatchForSync(
+        'https://cdn.example.com/episode.mkv',
+        'https://web.stremio.com/#/player/abc',
+        'https://cdn.example.com/episode.mkv',
+      ),
+      true,
+    );
+  });
+
+  it('syncYouTubePlayerInPage seeks, updates ?t= via replaceState, enforces safety guards, and handles flush + user unmute', async () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevDocument = (globalThis as { document?: unknown }).document;
+
+    const createMockYtDom = (opts: {
+      href: string;
+      videoId: string;
+      duration?: number;
+      currentTime?: number;
+      playerState?: number;
+      paused?: boolean;
+      adClass?: 'ad-showing' | 'ad-interrupting' | null;
+      muted?: boolean;
+      useShortsPlayer?: boolean;
+      throwOnPlay?: boolean;
+      throwOnPause?: boolean;
+    }) => {
+      let currentTime = opts.currentTime ?? 0;
+      let muted = opts.muted ?? false;
+      let paused = opts.paused ?? true;
+      const calls: string[] = [];
+      const historyUpdates: Array<{ state: unknown; url: string }> = [];
+      const videoListeners = new Map<string, Set<() => void>>();
+      const winListeners = new Map<string, Set<() => void>>();
+      const classes = new Set<string>(opts.adClass ? [opts.adClass] : []);
+      const historyState = { prev: 'yt-nav' };
+
+      const mockVideo = {
+        get paused() {
+          return paused;
+        },
+        set paused(v: boolean) {
+          paused = v;
+        },
+        ended: false,
+        duration: opts.duration ?? 600,
+        readyState: 4,
+        get currentTime() {
+          return currentTime;
+        },
+        set currentTime(v: number) {
+          currentTime = v;
+        },
+        get muted() {
+          return muted;
+        },
+        set muted(v: boolean) {
+          muted = v;
+        },
+        pause() {
+          paused = true;
+          calls.push('video.pause');
+        },
+        addEventListener(name: string, fn: () => void) {
+          let set = videoListeners.get(name);
+          if (!set) {
+            set = new Set();
+            videoListeners.set(name, set);
+          }
+          set.add(fn);
+        },
+        removeEventListener(name: string, fn: () => void) {
+          videoListeners.get(name)?.delete(fn);
+        },
+      };
+
+      const player: Record<string, unknown> & { __floatplayFlushing?: boolean } = {
+        classList: { contains: (c: string) => classes.has(c) },
+        querySelector: (sel: string) => (sel === 'video' ? mockVideo : null),
+        getVideoData: () => ({ video_id: opts.videoId }),
+        getPlayerState: () => opts.playerState ?? (paused ? 2 : 1),
+        getDuration: () => opts.duration ?? 600,
+        getCurrentTime: () => currentTime,
+        seekTo: (secs: number) => {
+          currentTime = secs;
+          calls.push(`seekTo:${secs}`);
+        },
+        playVideo: () => {
+          if (opts.throwOnPlay) {
+            calls.push('playVideo:throw');
+            throw new Error('playVideo blocked');
+          }
+          paused = false;
+          calls.push('playVideo');
+        },
+        pauseVideo: () => {
+          if (opts.throwOnPause) {
+            calls.push('pauseVideo:throw');
+            throw new Error('pauseVideo failed');
+          }
+          paused = true;
+          calls.push('pauseVideo');
+        },
+        isMuted: () => muted,
+        mute: () => {
+          muted = true;
+          calls.push('mute');
+        },
+        unMute: () => {
+          muted = false;
+          calls.push('unMute');
+        },
+      };
+
+      const locationObj = new URL(opts.href);
+      const mockWindow = {
+        location: {
+          get href() {
+            return locationObj.toString();
+          },
+          get pathname() {
+            return locationObj.pathname;
+          },
+          get hostname() {
+            return locationObj.hostname;
+          },
+        },
+        history: {
+          state: historyState,
+          replaceState: (state: unknown, _title: string, url: string) => {
+            historyUpdates.push({ state, url });
+            const next = new URL(url, locationObj.toString());
+            locationObj.href = next.toString();
+          },
+        },
+        addEventListener(name: string, fn: () => void) {
+          let set = winListeners.get(name);
+          if (!set) {
+            set = new Set();
+            winListeners.set(name, set);
+          }
+          set.add(fn);
+        },
+        removeEventListener(name: string, fn: () => void) {
+          winListeners.get(name)?.delete(fn);
+        },
+      };
+
+      const mockDocument = {
+        getElementById: (id: string) => {
+          if (opts.useShortsPlayer && id === 'shorts-player') return player;
+          if (!opts.useShortsPlayer && id === 'movie_player') return player;
+          return null;
+        },
+        querySelector: (sel: string) => (sel === 'video' ? mockVideo : null),
+      };
+
+      (globalThis as Record<string, unknown>).window = mockWindow;
+      (globalThis as Record<string, unknown>).document = mockDocument;
+
+      return {
+        calls,
+        historyUpdates,
+        historyState,
+        triggerVideoEvent: (name: string) => {
+          for (const fn of [...(videoListeners.get(name) ?? [])]) {
+            fn();
+          }
+        },
+        triggerWindowEvent: (name: string) => {
+          for (const fn of [...(winListeners.get(name) ?? [])]) {
+            fn();
+          }
+        },
+        isMuted: () => muted,
+        isPaused: () => paused,
+        isFlushing: () => Boolean(player.__floatplayFlushing),
+        getCurrentTime: () => currentTime,
+      };
+    };
+
+    try {
+      // 1. Clamps near duration - 0.5, updates ?t= preserving list/index/state, skips flush when false
+      const dom1 = createMockYtDom({
+        href: 'https://www.youtube.com/watch?v=vidA&list=PL99&index=3',
+        videoId: 'vidA',
+        duration: 120,
+        currentTime: 5,
+      });
+      const r1 = syncYouTubePlayerInPage('vidA', 140, false);
+      assert.deepEqual(r1, { ok: true, targetTime: 119.5, flushed: false });
+      assert.equal(dom1.getCurrentTime(), 119.5);
+      assert.equal(dom1.historyUpdates.length, 1);
+      assert.equal(dom1.historyUpdates[0]?.state, dom1.historyState);
+      assert.equal(
+        dom1.historyUpdates[0]?.url,
+        'https://www.youtube.com/watch?v=vidA&list=PL99&index=3&t=119s',
+      );
+      assert.deepEqual(dom1.calls, ['seekTo:119.5', 'pauseVideo']);
+
+      // 2. Rejects ad-showing, video-mismatch, and already-playing players without seeking
+      createMockYtDom({
+        href: 'https://www.youtube.com/watch?v=vidA',
+        videoId: 'vidA',
+        adClass: 'ad-showing',
+      });
+      assert.deepEqual(syncYouTubePlayerInPage('vidA', 50, true), {
+        ok: false,
+        reason: 'ad-showing',
+      });
+
+      const domMismatch = createMockYtDom({
+        href: 'https://www.youtube.com/watch?v=vidB',
+        videoId: 'vidB',
+        currentTime: 10,
+      });
+      assert.deepEqual(syncYouTubePlayerInPage('vidA', 50, true), {
+        ok: false,
+        reason: 'video-mismatch',
+      });
+      assert.equal(domMismatch.calls.length, 0);
+
+      const domPlaying = createMockYtDom({
+        href: 'https://www.youtube.com/shorts/shortA',
+        videoId: 'shortA',
+        playerState: 1,
+        paused: false,
+        useShortsPlayer: true,
+      });
+      assert.deepEqual(syncYouTubePlayerInPage('shortA', 18, true), {
+        ok: false,
+        reason: 'already-playing',
+      });
+      assert.equal(domPlaying.calls.length, 0);
+
+      // 3. Flush triggers muted playVideo -> 'playing' -> pauseVideo + unMute
+      const domFlush = createMockYtDom({
+        href: 'https://www.youtube.com/watch?v=vidFlush',
+        videoId: 'vidFlush',
+        duration: 600,
+        currentTime: 0,
+        muted: false,
+      });
+      const rFlush = syncYouTubePlayerInPage('vidFlush', 62.4, true);
+      assert.deepEqual(rFlush, { ok: true, targetTime: 62.4, flushed: true });
+      assert.equal(domFlush.isMuted(), true);
+      assert.equal(domFlush.isPaused(), false);
+      domFlush.triggerVideoEvent('playing');
+      assert.equal(domFlush.isPaused(), true);
+      assert.equal(domFlush.isMuted(), false);
+      assert.deepEqual(domFlush.calls, ['seekTo:62.4', 'mute', 'playVideo', 'pauseVideo', 'unMute']);
+
+      // 4. User interaction mid-flush unmutes immediately WITHOUT calling pauseVideo
+      const domInteract = createMockYtDom({
+        href: 'https://www.youtube.com/watch?v=vidUser',
+        videoId: 'vidUser',
+        duration: 600,
+        currentTime: 0,
+        muted: false,
+      });
+      const rInteract = syncYouTubePlayerInPage('vidUser', 45, true);
+      assert.deepEqual(rInteract, { ok: true, targetTime: 45, flushed: true });
+      domInteract.triggerWindowEvent('pointerdown');
+      assert.equal(domInteract.isMuted(), false);
+      assert.equal(domInteract.isPaused(), false);
+      assert.deepEqual(domInteract.calls, ['seekTo:45', 'mute', 'playVideo', 'unMute']);
+
+      // 5. pauseVideo throwing during cleanup still unmutes, pauses native <video>, and clears flag
+      const domPauseThrow = createMockYtDom({
+        href: 'https://www.youtube.com/watch?v=vidPauseErr',
+        videoId: 'vidPauseErr',
+        duration: 600,
+        currentTime: 0,
+        muted: false,
+        throwOnPause: true,
+      });
+      const rPauseThrow = syncYouTubePlayerInPage('vidPauseErr', 55, true);
+      assert.deepEqual(rPauseThrow, { ok: true, targetTime: 55, flushed: true });
+      assert.equal(domPauseThrow.isMuted(), true);
+      domPauseThrow.triggerVideoEvent('playing');
+      assert.equal(domPauseThrow.isMuted(), false);
+      assert.equal(domPauseThrow.isPaused(), true);
+      assert.equal(domPauseThrow.isFlushing(), false);
+      assert.deepEqual(domPauseThrow.calls, [
+        'seekTo:55',
+        'mute',
+        'playVideo',
+        'pauseVideo:throw',
+        'video.pause',
+        'unMute',
+      ]);
+
+      // 6. playVideo throwing synchronously immediately restores unmute and clears flush flag
+      const domPlayThrow = createMockYtDom({
+        href: 'https://www.youtube.com/watch?v=vidPlayErr',
+        videoId: 'vidPlayErr',
+        duration: 600,
+        currentTime: 0,
+        muted: false,
+        throwOnPlay: true,
+      });
+      const rPlayThrow = syncYouTubePlayerInPage('vidPlayErr', 50, true);
+      assert.deepEqual(rPlayThrow, { ok: true, targetTime: 50, flushed: false });
+      assert.equal(domPlayThrow.isMuted(), false);
+      assert.equal(domPlayThrow.isFlushing(), false);
+      assert.deepEqual(domPlayThrow.calls, [
+        'seekTo:50',
+        'mute',
+        'playVideo:throw',
+        'pauseVideo',
+        'unMute',
+      ]);
+    } finally {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  });
+});
+
+describe('@floatplay/browser-extension YouTube PiP progress sync', () => {
+  const flushAsync = async (ms = 5) => {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  };
+
+  function createMemoryStorageArea(initial?: Record<string, unknown>): {
+    area: StorageAreaSubset;
+    data: Map<string, unknown>;
+  } {
+    const data = new Map<string, unknown>(Object.entries(initial ?? {}));
+    const area: StorageAreaSubset = {
+      get: async (keys) => {
+        const list = Array.isArray(keys) ? keys : [keys];
+        const out: Record<string, unknown> = {};
+        for (const k of list) {
+          if (data.has(k)) out[k] = data.get(k);
+        }
+        return out;
+      },
+      set: async (items) => {
+        for (const [k, v] of Object.entries(items)) {
+          data.set(k, v);
+        }
+      },
+      remove: async (keys) => {
+        const list = Array.isArray(keys) ? keys : [keys];
+        for (const k of list) {
+          data.delete(k);
+        }
+      },
+    };
+    return { area, data };
+  }
+
+  function createYouTubeSyncHarness(options?: {
+    tabs?: Array<{
+      id: number;
+      url: string;
+      title?: string;
+      active?: boolean;
+      discarded?: boolean;
+      lastAccessed?: number;
+    }>;
+    sessionInitial?: Record<string, unknown>;
+    localInitial?: Record<string, unknown>;
+    omitSessionStorage?: boolean;
+    omitScripting?: boolean;
+    scriptingResult?: { ok: boolean; reason?: string; targetTime?: number; flushed?: boolean };
+    scriptingError?: Error;
+    initialConnected?: boolean;
+    initialAvailable?: boolean;
+    connectFailuresRemaining?: number;
+    reconnectDelaysMs?: number[];
+    maxReconnectWindowMs?: number;
+    clockStart?: number;
+    onOpen?: (payload: OpenMediaPayload) => Promise<void>;
+  }) {
+    let clock = options?.clockStart ?? 20_000;
+    let connected = options?.initialConnected ?? true;
+    let available = options?.initialAvailable ?? true;
+    let connectFailuresRemaining = options?.connectFailuresRemaining ?? 0;
+    let connectCalls = 0;
+
+    const tabsMap = new Map(
+      (options?.tabs ?? []).map((t) => [t.id, { ...t }]),
+    );
+    const sentMessages: Array<{ tabId: number; message: unknown; frameId?: number }> = [];
+    const executeScriptCalls: ScriptingExecuteInjectionLike[] = [];
+    const onRemovedListeners: Array<(tabId: number) => void> = [];
+    const rpcListeners = new Map<string, Set<(ev: never) => void>>();
+
+    const sessionStorage = createMemoryStorageArea(options?.sessionInitial);
+    const localStorage = createMemoryStorageArea(options?.localInitial);
+
+    const pbState: PlaybackState = {
+      ...createInitialPlaybackState(),
+      idle: false,
+    };
+
+    const noopEvent = () => ({ addListener: () => {} });
+
+    const chromeApi: ChromeApiSubset = {
+      runtime: {
+        onMessage: noopEvent() as unknown as ChromeApiSubset['runtime']['onMessage'],
+      },
+      tabs: {
+        query: (async () => [...tabsMap.values()]) as unknown as ChromeApiSubset['tabs']['query'],
+        get: (async (tabId: number) => {
+          const t = tabsMap.get(tabId);
+          if (!t) throw new Error(`Tab ${tabId} not found`);
+          return t;
+        }) as unknown as ChromeApiSubset['tabs']['get'],
+        sendMessage: (async (tabId: number, message: unknown, msgOpts?: { frameId?: number }) => {
+          sentMessages.push({ tabId, message, frameId: msgOpts?.frameId });
+          if ((message as { type?: string }).type === 'floatplay:getVideoState') {
+            const tab = tabsMap.get(tabId);
+            return {
+              hasVideo: true,
+              src: tab?.url ?? '',
+              currentTime: 10,
+              duration: 300,
+              paused: false,
+              muted: false,
+              isLive: false,
+              title: tab?.title ?? 'YouTube Video',
+            };
+          }
+          return { ok: true };
+        }) as unknown as ChromeApiSubset['tabs']['sendMessage'],
+        create: (async () => ({ id: 999 })) as unknown as ChromeApiSubset['tabs']['create'],
+        remove: (async () => {}) as unknown as ChromeApiSubset['tabs']['remove'],
+        onRemoved: {
+          addListener: (fn: (tabId: number) => void) => {
+            onRemovedListeners.push(fn);
+          },
+        } as unknown as ChromeApiSubset['tabs']['onRemoved'],
+        onUpdated: noopEvent() as unknown as ChromeApiSubset['tabs']['onUpdated'],
+      },
+      webRequest: {
+        onBeforeSendHeaders: noopEvent() as unknown as ChromeApiSubset['webRequest']['onBeforeSendHeaders'],
+        onHeadersReceived: noopEvent() as unknown as ChromeApiSubset['webRequest']['onHeadersReceived'],
+        onCompleted: noopEvent() as unknown as ChromeApiSubset['webRequest']['onCompleted'],
+        onErrorOccurred: noopEvent() as unknown as ChromeApiSubset['webRequest']['onErrorOccurred'],
+      },
+      ...(options?.omitScripting
+        ? {}
+        : {
+            scripting: {
+              executeScript: async (injection: ScriptingExecuteInjectionLike) => {
+                executeScriptCalls.push(injection);
+                if (options?.scriptingError) {
+                  throw options.scriptingError;
+                }
+                const res = options?.scriptingResult ?? {
+                  ok: true,
+                  targetTime: Number(injection.args?.[1] ?? 0),
+                  flushed: Boolean(injection.args?.[2]),
+                };
+                return [{ result: res }];
+              },
+            },
+          }),
+      storage: {
+        ...(options?.omitSessionStorage ? {} : { session: sessionStorage.area }),
+        local: localStorage.area,
+      },
+    };
+
+    const rpcClient: BackgroundRpcClient = {
+      isConnected: () => connected,
+      isAvailable: async () => available,
+      connect: async () => {
+        connectCalls += 1;
+        if (connectFailuresRemaining > 0) {
+          connectFailuresRemaining -= 1;
+          throw new Error('RPC unavailable');
+        }
+        connected = true;
+      },
+      open: async (payload) => {
+        if (options?.onOpen) {
+          await options.onOpen(payload);
+        }
+      },
+      getState: async () => ({ ...pbState }),
+      getCachedState: () => (connected ? { ...pbState } : null),
+      setModifiers: async () => {},
+      resetModifiers: async () => {},
+      setWindowMode: async () => {},
+      setOpacity: async () => {},
+      togglePause: async () => {},
+      seek: async () => {},
+      close: async () => {},
+      on: (event, cb) => {
+        let set = rpcListeners.get(event);
+        if (!set) {
+          set = new Set();
+          rpcListeners.set(event, set);
+        }
+        set.add(cb as (ev: never) => void);
+        return () => set?.delete(cb as (ev: never) => void);
+      },
+    };
+
+    const controller = createBackgroundController({
+      chromeApi,
+      rpcClient,
+      reconnectDelaysMs: options?.reconnectDelaysMs,
+      maxReconnectWindowMs: options?.maxReconnectWindowMs,
+      now: () => clock,
+    });
+    controller.registerListeners();
+
+    const emitRpc = (event: string, payload: unknown) => {
+      for (const cb of rpcListeners.get(event) ?? []) {
+        (cb as (ev: unknown) => void)(payload);
+      }
+    };
+
+    return {
+      controller,
+      tabsMap,
+      sentMessages,
+      executeScriptCalls,
+      sessionData: sessionStorage.data,
+      localData: localStorage.data,
+      pbState,
+      emitRpc,
+      emitTabRemoved: (tabId: number) => {
+        for (const fn of onRemovedListeners) fn(tabId);
+      },
+      advanceClock: (ms: number) => {
+        clock += ms;
+      },
+      setConnected: (next: boolean) => {
+        connected = next;
+      },
+      setAvailable: (next: boolean) => {
+        available = next;
+      },
+      getConnectCalls: () => connectCalls,
+    };
+  }
+
+  it('persists session in storage.session/local, hydrates across SW restart with 24h expiry, and runs bounded reconnect backoff', async () => {
+    const first = createYouTubeSyncHarness({
+      tabs: [
+        {
+          id: 10,
+          url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+          title: 'Rick Astley',
+          active: true,
+        },
+      ],
+    });
+    await first.controller.ready;
+
+    const popRes = await first.controller.handlePopOut(
+      {
+        type: 'floatplay:popOut',
+        pageUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        startTimeSec: 42,
+      },
+      { id: 10, url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' } as chrome.tabs.Tab,
+      0,
+    );
+    assert.equal(popRes.ok, true);
+    const saved = first.sessionData.get('floatplay:activeSession') as ActivePopOutSession;
+    assert.equal(saved.youtubeVideoId, 'dQw4w9WgXcQ');
+    assert.equal(saved.lastKnownTimePosSec, 42);
+    assert.equal(saved.tabId, 10);
+
+    // Simulated SW restart: hydrate from persisted storage.session while RPC starts disconnected
+    const restarted = createYouTubeSyncHarness({
+      tabs: [
+        {
+          id: 10,
+          url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+          active: true,
+        },
+      ],
+      sessionInitial: { 'floatplay:activeSession': saved },
+      initialConnected: false,
+      connectFailuresRemaining: 1,
+      reconnectDelaysMs: [10, 15],
+      maxReconnectWindowMs: 5_000,
+    });
+    await restarted.controller.ready;
+    assert.equal(restarted.controller.getActiveSession()?.youtubeVideoId, 'dQw4w9WgXcQ');
+
+    // First reconnect attempt fails, second succeeds
+    await flushAsync(60);
+    assert.ok(restarted.getConnectCalls() >= 2);
+
+    // Expired session (>24h old) is discarded on startup
+    const expiredSession: ActivePopOutSession = {
+      ...saved,
+      updatedAtMs: 1_000,
+    };
+    const expiredHarness = createYouTubeSyncHarness({
+      sessionInitial: { 'floatplay:activeSession': expiredSession },
+      clockStart: 1_000 + 24 * 60 * 60 * 1000 + 5_000,
+      initialConnected: false,
+    });
+    await expiredHarness.controller.ready;
+    assert.equal(expiredHarness.controller.getActiveSession(), null);
+    assert.equal(expiredHarness.sessionData.has('floatplay:activeSession'), false);
+
+    // Fallback to storage.local when storage.session is undefined
+    const localOnly = createYouTubeSyncHarness({
+      tabs: [
+        {
+          id: 15,
+          url: 'https://www.youtube.com/watch?v=localVid1',
+          active: true,
+        },
+      ],
+      omitSessionStorage: true,
+    });
+    await localOnly.controller.ready;
+    await localOnly.controller.handlePopOut(
+      {
+        type: 'floatplay:popOut',
+        pageUrl: 'https://www.youtube.com/watch?v=localVid1',
+        startTimeSec: 15,
+      },
+      { id: 15, url: 'https://www.youtube.com/watch?v=localVid1' } as chrome.tabs.Tab,
+    );
+    const savedLocal = localOnly.localData.get('floatplay:activeSession') as ActivePopOutSession;
+    assert.equal(savedLocal.youtubeVideoId, 'localVid1');
+  });
+
+  it('throttles periodic timePos syncs, flushes paused & disconnected with dedup, and keeps session alive across disconnect', async () => {
+    const h = createYouTubeSyncHarness({
+      tabs: [
+        {
+          id: 10,
+          url: 'https://www.youtube.com/watch?v=ytThrottle1',
+          active: true,
+        },
+      ],
+      reconnectDelaysMs: [15, 30],
+      clockStart: 50_000,
+    });
+    await h.controller.ready;
+    await h.controller.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=ytThrottle1' },
+      { id: 10, url: 'https://www.youtube.com/watch?v=ytThrottle1' } as chrome.tabs.Tab,
+    );
+
+    // 1. First periodic timePos >= 5s syncs with flushWatchtime: false
+    h.emitRpc('timePos', { type: 'timePos', timePosSec: 12 });
+    await flushAsync();
+    assert.equal(h.executeScriptCalls.length, 1);
+    assert.deepEqual(h.executeScriptCalls[0]?.args, ['ytThrottle1', 12, false]);
+
+    // 2. Within 10s interval -> throttled even with big delta
+    h.advanceClock(3_000);
+    h.emitRpc('timePos', { type: 'timePos', timePosSec: 25 });
+    await flushAsync();
+    assert.equal(h.executeScriptCalls.length, 1);
+
+    // 3. After 10s interval, small delta (< 5s from synced 12s) -> throttled
+    h.advanceClock(10_500);
+    h.emitRpc('timePos', { type: 'timePos', timePosSec: 15 });
+    await flushAsync();
+    assert.equal(h.executeScriptCalls.length, 1);
+
+    // 4. Larger delta (>= 5s from 12s) -> periodic sync runs
+    h.advanceClock(10_500);
+    h.emitRpc('timePos', { type: 'timePos', timePosSec: 36 });
+    await flushAsync();
+    assert.equal(h.executeScriptCalls.length, 2);
+    assert.deepEqual(h.executeScriptCalls[1]?.args, ['ytThrottle1', 36, false]);
+
+    // 5. paused: true flushes with flushWatchtime: true
+    h.advanceClock(2_000);
+    h.emitRpc('paused', { type: 'paused', paused: true });
+    await flushAsync();
+    assert.equal(h.executeScriptCalls.length, 3);
+    assert.deepEqual(h.executeScriptCalls[2]?.args, ['ytThrottle1', 36, true]);
+
+    // 6. disconnected within < 2s delta of lastFlushedTimePosSec dedups redundant flush & retains session
+    h.setConnected(false);
+    h.emitRpc('timePos', { type: 'timePos', timePosSec: 36.8 });
+    h.emitRpc('disconnected', { type: 'disconnected', code: 1006 });
+    await flushAsync();
+    assert.equal(h.executeScriptCalls.length, 3);
+    assert.equal(h.controller.getActiveSession()?.youtubeVideoId, 'ytThrottle1');
+
+    // 7. Reconnects, receives new timePos >= 2s away, then disconnects -> flushes again
+    await flushAsync(40);
+    assert.ok(h.getConnectCalls() >= 1);
+    h.emitRpc('timePos', { type: 'timePos', timePosSec: 52 });
+    await flushAsync();
+    h.setConnected(false);
+    h.emitRpc('disconnected', { type: 'disconnected', code: 1006 });
+    await flushAsync();
+    const lastCall = h.executeScriptCalls[h.executeScriptCalls.length - 1];
+    assert.deepEqual(lastCall?.args, ['ytThrottle1', 52, true]);
+  });
+
+  it('tolerates proxy/googlevideo RPC URLs, flushes on state idle or media switch, and skips closed mismatch', async () => {
+    const h = createYouTubeSyncHarness({
+      tabs: [
+        { id: 10, url: 'https://www.youtube.com/watch?v=ytVidA', active: true },
+        { id: 20, url: 'https://www.youtube.com/watch?v=ytVidB', active: false },
+      ],
+    });
+    await h.controller.ready;
+
+    // 1. Ephemeral proxy state + googlevideo closed URL + closed(0.0) fallback to lastKnownTimePosSec
+    await h.controller.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=ytVidA' },
+      { id: 10, url: 'https://www.youtube.com/watch?v=ytVidA' } as chrome.tabs.Tab,
+    );
+    h.emitRpc('state', {
+      type: 'state',
+      state: {
+        ...createInitialPlaybackState(),
+        idle: false,
+        timePosSec: 95,
+        media: { url: 'http://127.0.0.1:21470/v1/proxy/stream/abc' },
+      },
+    });
+    h.emitRpc('closed', {
+      type: 'closed',
+      lastTimePosSec: 0,
+      url: 'https://rr1---sn.googlevideo.com/videoplayback?expire=999',
+    });
+    await flushAsync();
+    assert.equal(h.executeScriptCalls.length, 1);
+    assert.deepEqual(h.executeScriptCalls[0]?.args, ['ytVidA', 95, true]);
+    assert.equal(h.controller.getActiveSession(), null);
+
+    // 2. Media switch via state -> flushes old session and clears it
+    await h.controller.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=ytVidA', startTimeSec: 10 },
+      { id: 10, url: 'https://www.youtube.com/watch?v=ytVidA' } as chrome.tabs.Tab,
+    );
+    h.emitRpc('timePos', { type: 'timePos', timePosSec: 140 });
+    await flushAsync();
+    h.emitRpc('state', {
+      type: 'state',
+      state: {
+        ...createInitialPlaybackState(),
+        idle: false,
+        timePosSec: 3,
+        media: { url: 'https://www.youtube.com/watch?v=ytVidB' },
+      },
+    });
+    await flushAsync();
+    const switchFlush = h.executeScriptCalls[h.executeScriptCalls.length - 1];
+    assert.deepEqual(switchFlush?.args, ['ytVidA', 140, true]);
+    assert.equal(h.controller.getActiveSession(), null);
+
+    // 3. closed carrying a mismatched YouTube video ID skips sync and leaves activeSession intact
+    const callsBeforeMismatch = h.executeScriptCalls.length;
+    await h.controller.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=ytVidA', startTimeSec: 20 },
+      { id: 10, url: 'https://www.youtube.com/watch?v=ytVidA' } as chrome.tabs.Tab,
+    );
+    h.emitRpc('closed', {
+      type: 'closed',
+      lastTimePosSec: 88,
+      url: 'https://www.youtube.com/watch?v=ytVidB',
+    });
+    await flushAsync();
+    assert.equal(h.executeScriptCalls.length, callsBeforeMismatch);
+    assert.equal(h.controller.getActiveSession()?.youtubeVideoId, 'ytVidA');
+  });
+
+  it('recovers across YouTube SPA navigation/closed source tab, preserves frameId, and falls back to tabs.sendMessage', async () => {
+    // 1. Source tab 10 navigates SPA to vidBravo2, while active tab 20 still holds /shorts/vidAlpha1
+    const h = createYouTubeSyncHarness({
+      tabs: [
+        { id: 10, url: 'https://www.youtube.com/watch?v=vidAlpha1', active: false, lastAccessed: 100 },
+        { id: 20, url: 'https://www.youtube.com/shorts/vidAlpha1', active: true, lastAccessed: 200 },
+      ],
+    });
+    await h.controller.ready;
+    await h.controller.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=vidAlpha1' },
+      { id: 10, url: 'https://www.youtube.com/watch?v=vidAlpha1' } as chrome.tabs.Tab,
+      0,
+    );
+    // Simulate in-tab SPA navigation away from vidAlpha1 before closing PiP
+    h.tabsMap.set(10, { id: 10, url: 'https://www.youtube.com/watch?v=vidBravo2' });
+
+    h.emitRpc('closed', {
+      type: 'closed',
+      lastTimePosSec: 77,
+      url: 'https://www.youtube.com/watch?v=vidAlpha1',
+    });
+    await flushAsync();
+    assert.equal(h.executeScriptCalls.length, 1);
+    assert.equal(h.executeScriptCalls[0]?.target.tabId, 20);
+    assert.deepEqual(h.executeScriptCalls[0]?.args, ['vidAlpha1', 77, true]);
+
+    // If no open tab has vidAlpha1, sync does not seek tab 10 (vidBravo2)
+    h.tabsMap.delete(20);
+    await h.controller.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=vidAlpha1' },
+      { id: 10, url: 'https://www.youtube.com/watch?v=vidAlpha1' } as chrome.tabs.Tab,
+      0,
+    );
+    h.tabsMap.set(10, { id: 10, url: 'https://www.youtube.com/watch?v=vidBravo2' });
+    const countBeforeMissing = h.executeScriptCalls.length;
+    h.emitRpc('closed', {
+      type: 'closed',
+      lastTimePosSec: 89,
+      url: 'https://www.youtube.com/watch?v=vidAlpha1',
+    });
+    await flushAsync();
+    assert.equal(h.executeScriptCalls.length, countBeforeMissing);
+
+    // 2. When source tab closes, YouTube session stays alive until user reopens matching tab
+    const closedTabHarness = createYouTubeSyncHarness({
+      tabs: [{ id: 10, url: 'https://www.youtube.com/watch?v=vidReopen', active: true }],
+    });
+    await closedTabHarness.controller.ready;
+    await closedTabHarness.controller.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=vidReopen' },
+      { id: 10, url: 'https://www.youtube.com/watch?v=vidReopen' } as chrome.tabs.Tab,
+    );
+    closedTabHarness.tabsMap.delete(10);
+    closedTabHarness.emitTabRemoved(10);
+    await flushAsync();
+    assert.equal(closedTabHarness.controller.getActiveSession()?.youtubeVideoId, 'vidReopen');
+    assert.equal(closedTabHarness.controller.getActiveSession()?.tabId, undefined);
+
+    closedTabHarness.tabsMap.set(33, {
+      id: 33,
+      url: 'https://www.youtube.com/watch?v=vidReopen',
+      active: true,
+    });
+    closedTabHarness.emitRpc('closed', {
+      type: 'closed',
+      lastTimePosSec: 123,
+      url: 'https://www.youtube.com/watch?v=vidReopen',
+    });
+    await flushAsync();
+    assert.equal(closedTabHarness.executeScriptCalls.length, 1);
+    assert.equal(closedTabHarness.executeScriptCalls[0]?.target.tabId, 33);
+
+    // 3. Embed subframe preserves frameId and falls back to tabs.sendMessage if executeScript fails
+    const fallbackHarness = createYouTubeSyncHarness({
+      tabs: [{ id: 44, url: 'https://docs.example.com/lesson', active: true }],
+      scriptingError: new Error('MAIN world blocked'),
+    });
+    await fallbackHarness.controller.ready;
+    await fallbackHarness.controller.handlePopOut(
+      {
+        type: 'floatplay:popOut',
+        pageUrl: 'https://www.youtube.com/embed/embedVid9',
+      },
+      { id: 44, url: 'https://docs.example.com/lesson' } as chrome.tabs.Tab,
+      7,
+    );
+    fallbackHarness.emitRpc('closed', {
+      type: 'closed',
+      lastTimePosSec: 55,
+      url: 'https://www.youtube.com/watch?v=embedVid9',
+    });
+    await flushAsync();
+    assert.equal(fallbackHarness.executeScriptCalls.length, 1);
+    assert.deepEqual(fallbackHarness.executeScriptCalls[0]?.target, { tabId: 44, frameIds: [7] });
+    const syncMsg = fallbackHarness.sentMessages.find(
+      (m) => (m.message as { type?: string }).type === 'floatplay:syncTime',
+    );
+    assert.ok(syncMsg);
+    assert.equal(syncMsg.frameId, 7);
+    assert.equal((syncMsg.message as { timePosSec: number }).timePosSec, 55);
+  });
+
+  it('videoDetector floatplay:syncTime guards against URL mismatch, active ads, playing video, and unready elements', async () => {
+    const prevGlobals = {
+      window: globalThis.window,
+      document: globalThis.document,
+      chrome: (globalThis as { chrome?: unknown }).chrome,
+      HTMLVideoElement: (globalThis as { HTMLVideoElement?: unknown }).HTMLVideoElement,
+      Element: (globalThis as { Element?: unknown }).Element,
+      MutationObserver: (globalThis as { MutationObserver?: unknown }).MutationObserver,
+    };
+
+    class MockElement {}
+    class MockHTMLVideoElement extends MockElement {}
+    class MockMutationObserver {
+      observe() {}
+      disconnect() {}
+    }
+
+    const listeners: Array<
+      (msg: unknown, sender: unknown, sendResponse: (res?: unknown) => void) => boolean
+    > = [];
+    let adShowing = false;
+    const mockPlayer = {
+      classList: { contains: (c: string) => adShowing && c === 'ad-showing' },
+    };
+    const videoEl = Object.assign(new MockHTMLVideoElement(), {
+      isConnected: true,
+      currentSrc: 'https://www.youtube.com/watch?v=ytDet1',
+      src: 'https://www.youtube.com/watch?v=ytDet1',
+      currentTime: 5,
+      duration: 100,
+      readyState: 4,
+      paused: true,
+      ended: false,
+      videoWidth: 1280,
+      videoHeight: 720,
+      ownerDocument: { URL: 'https://www.youtube.com/watch?v=ytDet1' },
+      getAttribute: () => null,
+      querySelectorAll: () => [],
+      setAttribute() {},
+      removeAttribute() {},
+      pause() {
+        this.paused = true;
+      },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 450, right: 800, bottom: 450 }),
+    });
+
+    const makeNode = () => {
+      const node: Record<string, unknown> = {
+        style: {} as Record<string, unknown>,
+        children: [] as unknown[],
+        setAttribute() {},
+        addEventListener() {},
+        appendChild(child: unknown) {
+          (this.children as unknown[]).push(child);
+        },
+        append(...items: unknown[]) {
+          (this.children as unknown[]).push(...items);
+        },
+        attachShadow() {
+          return {
+            children: [] as unknown[],
+            append(...items: unknown[]) {
+              this.children.push(...items);
+            },
+          };
+        },
+      };
+      return node;
+    };
+    const bodyNode = makeNode();
+
+    try {
+      (globalThis as Record<string, unknown>).Element = MockElement;
+      (globalThis as Record<string, unknown>).HTMLVideoElement = MockHTMLVideoElement;
+      (globalThis as Record<string, unknown>).MutationObserver = MockMutationObserver;
+      (globalThis as Record<string, unknown>).window = {
+        location: {
+          hostname: 'www.youtube.com',
+          href: 'https://www.youtube.com/watch?v=ytDet1',
+        },
+        innerWidth: 1280,
+        innerHeight: 720,
+        addEventListener: () => {},
+        getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      };
+      (globalThis as Record<string, unknown>).document = {
+        hidden: false,
+        title: 'YouTube Guard Test',
+        URL: 'https://www.youtube.com/watch?v=ytDet1',
+        body: bodyNode,
+        documentElement: bodyNode,
+        createElement: () => makeNode(),
+        createElementNS: () => makeNode(),
+        getElementById: (id: string) => (id === 'movie_player' ? mockPlayer : null),
+        querySelector: (sel: string) => (sel === 'video' ? videoEl : null),
+        querySelectorAll: (sel: string) => (sel === 'video' ? [videoEl] : []),
+        addEventListener: () => {},
+      };
+      (globalThis as Record<string, unknown>).chrome = {
+        runtime: {
+          onMessage: {
+            addListener: (fn: (typeof listeners)[number]) => listeners.push(fn),
+          },
+          sendMessage: async () => ({}),
+        },
+        storage: {
+          local: { get: async () => ({ extensionEnabled: true }) },
+          onChanged: { addListener: () => {} },
+        },
+      };
+
+      const suffix = `?detectorSyncGuard=${Date.now()}`;
+      await import(`../src/content/videoDetector.ts${suffix}`);
+      const onMessage = listeners[listeners.length - 1]!;
+
+      const callSync = (msg: Record<string, unknown>) => {
+        let result: unknown;
+        onMessage({ type: 'floatplay:syncTime', ...msg }, {}, (res) => {
+          result = res;
+        });
+        return result;
+      };
+
+      // Rejects URL mismatch
+      assert.deepEqual(
+        callSync({ timePosSec: 40, url: 'https://www.youtube.com/watch?v=otherVid' }),
+        { ok: true, synced: false },
+      );
+      assert.equal(videoEl.currentTime, 5);
+
+      // Rejects active ad
+      adShowing = true;
+      assert.deepEqual(
+        callSync({ timePosSec: 40, url: 'https://www.youtube.com/watch?v=ytDet1' }),
+        { ok: true, synced: false },
+      );
+      adShowing = false;
+
+      // Rejects actively playing video
+      videoEl.paused = false;
+      assert.deepEqual(
+        callSync({ timePosSec: 40, url: 'https://www.youtube.com/watch?v=ytDet1' }),
+        { ok: true, synced: false },
+      );
+      videoEl.paused = true;
+
+      // Rejects readyState === 0
+      videoEl.readyState = 0;
+      assert.deepEqual(
+        callSync({ timePosSec: 40, url: 'https://www.youtube.com/watch?v=ytDet1' }),
+        { ok: true, synced: false },
+      );
+      videoEl.readyState = 4;
+
+      // Clamps to duration - 0.5 when synced validly
+      assert.deepEqual(
+        callSync({ timePosSec: 150, url: 'https://www.youtube.com/watch?v=ytDet1' }),
+        { ok: true, synced: true },
+      );
+      assert.equal(videoEl.currentTime, 99.5);
+    } finally {
+      (globalThis as Record<string, unknown>).window = prevGlobals.window;
+      (globalThis as Record<string, unknown>).document = prevGlobals.document;
+      (globalThis as Record<string, unknown>).chrome = prevGlobals.chrome;
+      (globalThis as Record<string, unknown>).HTMLVideoElement = prevGlobals.HTMLVideoElement;
+      (globalThis as Record<string, unknown>).Element = prevGlobals.Element;
+      (globalThis as Record<string, unknown>).MutationObserver = prevGlobals.MutationObserver;
+    }
+  });
+
+  it('preserves new activeSession during A -> B pop-out switch against closed(A), stale state(idle/A), and non-wake open failures', async () => {
+    const openResolvers: Array<() => void> = [];
+    let openShouldReject = false;
+    const h = createYouTubeSyncHarness({
+      tabs: [
+        { id: 10, url: 'https://www.youtube.com/watch?v=vidSwitchA', active: false },
+        { id: 20, url: 'https://www.youtube.com/watch?v=vidSwitchB', active: true },
+        { id: 30, url: 'https://cdn.example.com/movie-a.mkv', active: false },
+        { id: 40, url: 'https://cdn.example.com/movie-b.mkv', active: true },
+      ],
+      onOpen: async (payload) => {
+        if (openShouldReject) {
+          throw new Error('Rejected by RPC');
+        }
+        if (payload.url.includes('vidSwitchB')) {
+          await new Promise<void>((resolve) => {
+            openResolvers.push(resolve);
+          });
+        }
+      },
+    });
+    await h.controller.ready;
+
+    // 1. Start playing YouTube A with stored progress 42s
+    await h.controller.handlePopOut(
+      {
+        type: 'floatplay:popOut',
+        pageUrl: 'https://www.youtube.com/watch?v=vidSwitchA',
+        startTimeSec: 42,
+      },
+      { id: 10, url: 'https://www.youtube.com/watch?v=vidSwitchA' } as chrome.tabs.Tab,
+    );
+
+    // 2. Begin switching to YouTube B (startTimeSec: 10) while open(B) stays in-flight
+    const popBPromise = h.controller.handlePopOut(
+      {
+        type: 'floatplay:popOut',
+        pageUrl: 'https://www.youtube.com/watch?v=vidSwitchB',
+        startTimeSec: 10,
+      },
+      { id: 20, url: 'https://www.youtube.com/watch?v=vidSwitchB' } as chrome.tabs.Tab,
+    );
+    await flushAsync();
+    assert.equal(openResolvers.length, 1, 'open(B) should be in-flight');
+
+    // Emit stale closed(A) with newer time 50s, stale state(idle), stale state(A), and stale timePos(A)
+    h.emitRpc('closed', {
+      type: 'closed',
+      lastTimePosSec: 50,
+      url: 'https://www.youtube.com/watch?v=vidSwitchA',
+    });
+    h.emitRpc('state', {
+      type: 'state',
+      state: { ...createInitialPlaybackState(), idle: true },
+    });
+    h.emitRpc('state', {
+      type: 'state',
+      state: {
+        ...createInitialPlaybackState(),
+        idle: false,
+        timePosSec: 50,
+        media: { url: 'https://www.youtube.com/watch?v=vidSwitchA' },
+      },
+    });
+    h.emitRpc('timePos', { type: 'timePos', timePosSec: 50 });
+
+    openResolvers.shift()!();
+    const popBRes = await popBPromise;
+    assert.equal(popBRes.ok, true);
+    await flushAsync();
+
+    // Verify B was preserved (never cleared or overwritten with A's 50s) and B was not flushed during switch
+    const activeAfterSwitch = h.controller.getActiveSession();
+    assert.equal(activeAfterSwitch?.youtubeVideoId, 'vidSwitchB');
+    assert.equal(activeAfterSwitch?.lastKnownTimePosSec, 10);
+    assert.equal(
+      h.executeScriptCalls.some((c) => c.args?.[0] === 'vidSwitchB'),
+      false,
+      'target B must not be spuriously flushed by stale switch events',
+    );
+    assert.equal(
+      h.executeScriptCalls.some((c) => c.args?.[0] === 'vidSwitchA' && c.args?.[1] === 50),
+      true,
+      'replaced session A should receive updated closed(A) timestamp without clearing B',
+    );
+
+    // Subsequent progress + close for B syncs cleanly onto tab 20
+    h.emitRpc('timePos', { type: 'timePos', timePosSec: 75 });
+    await flushAsync();
+    h.emitRpc('closed', {
+      type: 'closed',
+      lastTimePosSec: 78,
+      url: 'https://www.youtube.com/watch?v=vidSwitchB',
+    });
+    await flushAsync();
+    const finalB = h.executeScriptCalls[h.executeScriptCalls.length - 1];
+    assert.equal(finalB?.target.tabId, 20);
+    assert.deepEqual(finalB?.args, ['vidSwitchB', 78, true]);
+    assert.equal(h.controller.getActiveSession(), null);
+
+    // 3. Non-YouTube fast-path closed(A) while activeSession is non-YouTube B leaves B intact
+    await h.controller.handlePopOut(
+      {
+        type: 'floatplay:popOut',
+        pageUrl: 'https://cdn.example.com/movie-a.mkv',
+        videoSrc: 'https://cdn.example.com/movie-a.mkv',
+        startTimeSec: 25,
+      },
+      { id: 30, url: 'https://cdn.example.com/movie-a.mkv' } as chrome.tabs.Tab,
+    );
+    await h.controller.handlePopOut(
+      {
+        type: 'floatplay:popOut',
+        pageUrl: 'https://cdn.example.com/movie-b.mkv',
+        videoSrc: 'https://cdn.example.com/movie-b.mkv',
+        startTimeSec: 5,
+      },
+      { id: 40, url: 'https://cdn.example.com/movie-b.mkv' } as chrome.tabs.Tab,
+    );
+    h.emitRpc('closed', {
+      type: 'closed',
+      lastTimePosSec: 32,
+      url: 'https://cdn.example.com/movie-a.mkv',
+    });
+    await flushAsync();
+    assert.equal(h.controller.getActiveSession()?.mediaUrl, 'https://cdn.example.com/movie-b.mkv');
+    assert.equal(
+      h.sentMessages.some(
+        (m) =>
+          m.tabId === 30 &&
+          (m.message as { type?: string; timePosSec?: number }).type === 'floatplay:syncTime' &&
+          (m.message as { timePosSec?: number }).timePosSec === 32,
+      ),
+      true,
+      'non-YouTube prevSession A should receive closed(A) sync without clearing B',
+    );
+    assert.equal(
+      h.sentMessages.some(
+        (m) => m.tabId === 40 && (m.message as { type?: string }).type === 'floatplay:syncTime',
+      ),
+      false,
+    );
+
+    // 4. Non-wake open error clears unstarted nextSession instead of stranding it
+    openShouldReject = true;
+    const failedPop = await h.controller.handlePopOut(
+      {
+        type: 'floatplay:popOut',
+        pageUrl: 'https://www.youtube.com/watch?v=vidFailed1',
+        startTimeSec: 99,
+      },
+      { id: 20, url: 'https://www.youtube.com/watch?v=vidFailed1' } as chrome.tabs.Tab,
+    );
+    assert.equal(failedPop.ok, false);
+    assert.equal(h.controller.getActiveSession(), null);
   });
 });

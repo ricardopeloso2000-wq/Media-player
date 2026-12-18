@@ -561,11 +561,11 @@ mod win32_backend {
             if pid == 0 {
                 return false;
             }
-            let handle =
-                match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-                    Ok(h) => h,
-                    Err(_) => return false,
-                };
+            let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            {
+                Ok(h) => h,
+                Err(_) => return false,
+            };
             let _guard = HandleGuard(handle);
             let mut exit_code = 0_u32;
             unsafe { GetExitCodeProcess(handle, &mut exit_code) }
@@ -1158,8 +1158,14 @@ mod tests {
                 assert!(candidate.attached);
                 assert!(backend.is_attached_process_alive());
                 assert_eq!(backend.input_mode(), InGameInputMode::PassThrough);
-                assert_eq!(backend.toggle_input_mode().unwrap(), InGameInputMode::Captured);
-                assert_eq!(backend.toggle_input_mode().unwrap(), InGameInputMode::PassThrough);
+                assert_eq!(
+                    backend.toggle_input_mode().unwrap(),
+                    InGameInputMode::Captured
+                );
+                assert_eq!(
+                    backend.toggle_input_mode().unwrap(),
+                    InGameInputMode::PassThrough
+                );
                 backend.detach().unwrap();
                 assert!(backend.attached_game().is_none());
                 assert!(!backend.is_attached_process_alive());

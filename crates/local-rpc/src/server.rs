@@ -2754,6 +2754,7 @@ mod tests {
                 YtDlpMediaInfo {
                     video_url: "https://video-weaver.example/chunked.m3u8".to_string(),
                     audio_url: None,
+                    audio_tracks: Vec::new(),
                     http_headers: BTreeMap::new(),
                     chapters: Vec::new(),
                     subtitles: Vec::new(),

@@ -51,7 +51,14 @@ import {
   type FloatPlayDesktopBridge,
 } from '../lib/ipc.ts';
 import {
-  findActiveSkipSegment,
+  formatEpisodeTag,
+  formatResumeProgress,
+  formatResumeTitle,
+  isResumeWatched,
+} from '../lib/resume.ts';
+import {
+  NEXT_EPISODE_COUNTDOWN_SEC,
+  evaluateOverlayPrompts,
   formatTimestamp,
   getSkipCategoryVisual,
 } from '../lib/timeline.ts';
@@ -82,6 +89,8 @@ export function PlayerOverlay({
     stremioAuth,
     stremioContext,
     stremioPlayerFallback,
+    skipPrefs,
+    recentResumes,
     keybinds,
     platformCapabilities,
   } = snapshot;
@@ -95,11 +104,17 @@ export function PlayerOverlay({
   const [paletteMounted, setPaletteMounted] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [hoveringControls, setHoveringControls] = useState(false);
+  const [hoveringPrompts, setHoveringPrompts] = useState(false);
   const [pointerActive, setPointerActive] = useState(true);
   const [openUrlDraft, setOpenUrlDraft] = useState('');
   const [nextEpisodeLoading, setNextEpisodeLoading] = useState(false);
   const [nextEpisodeError, setNextEpisodeError] = useState<string | null>(null);
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
   const [dismissedSkipIds, setDismissedSkipIds] = useState<string[]>([]);
+  const [dismissedNextEpisodeKey, setDismissedNextEpisodeKey] = useState<string | null>(null);
+  const [nextEpisodeCountdownSec, setNextEpisodeCountdownSec] = useState<number | null>(null);
+  const [failedNextThumbKey, setFailedNextThumbKey] = useState<string | null>(null);
+  const autoTriggeredEpisodeKeyRef = useRef<string | null>(null);
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastNonFullscreenModeRef = useRef<'overlay' | 'standard'>(
     state.windowMode === 'standard' ? 'standard' : 'overlay',
@@ -116,22 +131,94 @@ export function PlayerOverlay({
     setDismissedSkipIds([]);
   }, [mediaUrl]);
 
-  const activeSkipSegment = useMemo(
-    () => findActiveSkipSegment(state.skipSegments, state.timePosSec),
-    [state.skipSegments, state.timePosSec],
-  );
-  const showManualSkipPill =
-    !state.idle &&
-    !state.loading &&
-    activeSkipSegment !== null &&
-    !dismissedSkipIds.includes(activeSkipSegment.id) &&
-    !undoSkipToast;
+  useEffect(() => {
+    setDismissedError(null);
+  }, [state.error]);
+
+  const episodeKey = `${mediaUrl ?? ''}|${stremioContext?.imdbId ?? ''}|${stremioContext?.activeSeason ?? ''}|${stremioContext?.activeEpisode ?? ''}`;
+  useEffect(() => {
+    setDismissedNextEpisodeKey(null);
+    setNextEpisodeCountdownSec(null);
+    setFailedNextThumbKey(null);
+    autoTriggeredEpisodeKeyRef.current = null;
+  }, [episodeKey]);
+
   const isFullscreen = state.windowMode === 'fullscreen';
 
+  const dismissedSkipSet = useMemo(() => new Set(dismissedSkipIds), [dismissedSkipIds]);
   const nextStremioEpisode = useMemo(
     () => (stremioSeriesReady ? findNextStremioEpisode(stremioContext) : null),
     [stremioSeriesReady, stremioContext],
   );
+  const promptDecision = useMemo(
+    () =>
+      evaluateOverlayPrompts({
+        timePosSec: state.timePosSec,
+        durationSec: state.durationSec,
+        segments: state.skipSegments,
+        skippedSegmentIds: dismissedSkipSet,
+        activeUndoToast: undoSkipToast !== null,
+        nextEpisodeAvailable: Boolean(stremioSeriesReady && nextStremioEpisode),
+        nextEpisodePromptEnabled: skipPrefs.nextEpisodePromptEnabled,
+        dismissedNextEpisode: dismissedNextEpisodeKey === episodeKey,
+        eofReached: state.eofReached,
+        isIdle: state.idle,
+        isLoading: Boolean(state.loading),
+        hasPlayerFallback: activePlayerFallback !== null,
+      }),
+    [
+      state.timePosSec,
+      state.durationSec,
+      state.skipSegments,
+      dismissedSkipSet,
+      undoSkipToast,
+      stremioSeriesReady,
+      nextStremioEpisode,
+      skipPrefs.nextEpisodePromptEnabled,
+      dismissedNextEpisodeKey,
+      episodeKey,
+      state.eofReached,
+      state.idle,
+      state.loading,
+      activePlayerFallback,
+    ],
+  );
+  const { manualSkipSegment, manualSkipLabel, showNextEpisodeCard } = promptDecision;
+  const showManualSkipPill = manualSkipSegment !== null && manualSkipLabel !== null;
+  const showNextEpisodePrompt = Boolean(showNextEpisodeCard && nextStremioEpisode);
+  const autoPlayNextEnabled = skipPrefs.autoPlayNextEpisode;
+  const countdownPaused = state.paused && !state.eofReached;
+
+  useEffect(() => {
+    if (!showManualSkipPill && !showNextEpisodePrompt) {
+      setHoveringPrompts(false);
+    }
+  }, [showManualSkipPill, showNextEpisodePrompt]);
+
+  const nextEpisodeThumbUrl = useMemo(() => {
+    if (!nextStremioEpisode) return null;
+    if (nextStremioEpisode.thumbnail) return nextStremioEpisode.thumbnail;
+    if (stremioContext?.imdbId.startsWith('tt')) {
+      return `https://episodes.metahub.space/${stremioContext.imdbId}/${nextStremioEpisode.season}/${nextStremioEpisode.episode}/w780.jpg`;
+    }
+    return null;
+  }, [nextStremioEpisode, stremioContext?.imdbId]);
+
+  const handleTriggerSkipSegment = useCallback(
+    (segment: SkipSegment) => {
+      setDismissedSkipIds((prev) =>
+        prev.includes(segment.id) ? prev : [...prev, segment.id],
+      );
+      void bridge.triggerSkipSegment(segment);
+    },
+    [bridge],
+  );
+
+  const handleDismissNextEpisode = useCallback(() => {
+    setDismissedNextEpisodeKey(episodeKey);
+    setNextEpisodeCountdownSec(null);
+    autoTriggeredEpisodeKeyRef.current = episodeKey;
+  }, [episodeKey]);
 
   const handleNextEpisode = useCallback(async () => {
     if (!stremioSeriesReady || !nextStremioEpisode || nextEpisodeLoading) return;
@@ -160,6 +247,64 @@ export function PlayerOverlay({
     stremioContext?.activeSeason,
     stremioContext?.activeEpisode,
     activePlayerFallback,
+  ]);
+
+  useEffect(() => {
+    if (!showNextEpisodePrompt || !autoPlayNextEnabled) {
+      setNextEpisodeCountdownSec(null);
+      return;
+    }
+    setNextEpisodeCountdownSec((prev) => prev ?? NEXT_EPISODE_COUNTDOWN_SEC);
+  }, [showNextEpisodePrompt, autoPlayNextEnabled, episodeKey]);
+
+  useEffect(() => {
+    if (
+      !showNextEpisodePrompt ||
+      !autoPlayNextEnabled ||
+      countdownPaused ||
+      nextEpisodeLoading ||
+      nextEpisodeError !== null
+    ) {
+      return;
+    }
+    const timer = setInterval(() => {
+      setNextEpisodeCountdownSec((prev) => {
+        if (prev === null) return null;
+        return prev > 0 ? prev - 1 : 0;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [
+    showNextEpisodePrompt,
+    autoPlayNextEnabled,
+    countdownPaused,
+    nextEpisodeLoading,
+    nextEpisodeError,
+  ]);
+
+  useEffect(() => {
+    if (
+      !showNextEpisodePrompt ||
+      !autoPlayNextEnabled ||
+      countdownPaused ||
+      nextEpisodeCountdownSec !== 0 ||
+      nextEpisodeLoading ||
+      nextEpisodeError !== null ||
+      autoTriggeredEpisodeKeyRef.current === episodeKey
+    ) {
+      return;
+    }
+    autoTriggeredEpisodeKeyRef.current = episodeKey;
+    void handleNextEpisode();
+  }, [
+    showNextEpisodePrompt,
+    autoPlayNextEnabled,
+    countdownPaused,
+    nextEpisodeCountdownSec,
+    nextEpisodeLoading,
+    nextEpisodeError,
+    episodeKey,
+    handleNextEpisode,
   ]);
 
   const openCommandPalette = useCallback(
@@ -203,7 +348,7 @@ export function PlayerOverlay({
   const hudVisible = shouldKeepHudVisible({
     idleMedia: state.idle,
     pointerActive,
-    hoveringControls,
+    hoveringControls: hoveringControls || hoveringPrompts,
     paused: state.paused,
     menuOpen: contextMenu !== null,
     paletteOpen,
@@ -212,11 +357,18 @@ export function PlayerOverlay({
     hasUndoToast: undoSkipToast !== null,
     hasPlayerFallbackToast: activePlayerFallback !== null,
   });
+  const isIdleScreen = state.idle && !state.loading;
+  const showBottomBar = hudVisible && !isIdleScreen;
+  const lastResume = recentResumes[0] ?? null;
+  const visibleStateError =
+    state.error && dismissedError !== state.error && !activePlayerFallback
+      ? state.error
+      : null;
 
   const openGamePicker = useCallback(async () => {
     await bridge.refreshGameProcesses();
-    onOpenInspectorTab?.('sync');
-    await bridge.toggleInspector(true, 'sync');
+    onOpenInspectorTab?.('overlay');
+    await bridge.toggleInspector(true, 'overlay');
   }, [bridge, onOpenInspectorTab]);
 
   const commands = useMemo(
@@ -287,6 +439,34 @@ export function PlayerOverlay({
           void bridge.setWindowMode(lastNonFullscreenModeRef.current);
         }
         return;
+      }
+
+      if (
+        event.key === 'Enter' &&
+        !event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        !contextMenu
+      ) {
+        const targetEl = event.target instanceof Element ? event.target : null;
+        const interactiveTarget = targetEl?.closest(
+          'button, a, select, input, textarea, [contenteditable], [role="button"], [role="menuitem"], [role="switch"]',
+        );
+        if (!interactiveTarget) {
+          if (showManualSkipPill && manualSkipSegment) {
+            event.preventDefault();
+            registerActivity();
+            handleTriggerSkipSegment(manualSkipSegment);
+            return;
+          }
+          if (showNextEpisodePrompt && !nextEpisodeLoading) {
+            event.preventDefault();
+            registerActivity();
+            void handleNextEpisode();
+            return;
+          }
+        }
       }
 
       if (
@@ -372,13 +552,19 @@ export function PlayerOverlay({
   }, [
     bridge,
     contextMenu,
+    handleNextEpisode,
+    handleTriggerSkipSegment,
     keybinds,
+    manualSkipSegment,
     mods.audio.volume,
     mods.speed,
+    nextEpisodeLoading,
     openCommandPalette,
     paletteOpen,
     primaryMod,
     registerActivity,
+    showManualSkipPill,
+    showNextEpisodePrompt,
     state.windowMode,
   ]);
 
@@ -596,23 +782,23 @@ export function PlayerOverlay({
           </div>
         )}
 
-        {/* Idle / Empty State Drop & Quick Open Card */}
-        {state.idle && !state.loading && (
-          <div className="absolute inset-0 flex items-center justify-center p-4 bg-zinc-950/75 backdrop-blur-xl">
+        {/* Idle / Empty State Drop, Quick Open & Play Again Card */}
+        {isIdleScreen && (
+          <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/75 px-3 pt-11 pb-3 backdrop-blur-xl [@media(max-height:220px)]:px-2 [@media(max-height:220px)]:pt-9 [@media(max-height:220px)]:pb-2">
             <div
               data-hud-control="true"
-              className="w-full max-w-sm rounded-2xl border border-white/12 bg-zinc-900/90 p-4 shadow-2xl"
+              className="flex max-h-full w-full max-w-sm flex-col overflow-hidden rounded-2xl border border-white/12 bg-zinc-900/90 p-3 shadow-2xl [@media(max-height:240px)]:rounded-xl [@media(max-height:240px)]:p-2"
             >
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <div className="flex h-7 w-7 items-center justify-center rounded-xl bg-cyan-500/20 text-cyan-300">
-                    <Film className="h-4 w-4" />
+              <div className="flex shrink-0 items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2 [@media(max-height:240px)]:gap-1.5">
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-cyan-500/20 text-cyan-300 [@media(max-height:240px)]:h-5 [@media(max-height:240px)]:w-5 [@media(max-height:240px)]:rounded-md">
+                    <Film className="h-4 w-4 [@media(max-height:240px)]:h-3 [@media(max-height:240px)]:w-3" />
                   </div>
-                  <div>
-                    <h1 className="text-xs font-semibold text-zinc-100">
-                      FloatPlay Overlay
+                  <div className="min-w-0">
+                    <h1 className="truncate text-xs font-semibold text-zinc-100 [@media(max-height:240px)]:text-[11px] [@media(max-height:240px)]:leading-tight">
+                      FloatPlay<span className="max-[360px]:hidden"> Overlay</span>
                     </h1>
-                    <p className="text-[10px] text-zinc-400">
+                    <p className="truncate text-[10px] text-zinc-400 [@media(max-height:240px)]:hidden">
                       {snapshot.wsConnected
                         ? 'Connected to localhost RPC (21470)'
                         : `Open stream URL, Stremio .m3u, or press ${primaryMod}+K`}
@@ -622,14 +808,14 @@ export function PlayerOverlay({
                 <button
                   type="button"
                   onClick={() => void bridge.toggleInspector(true)}
-                  className="rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-zinc-300 hover:bg-white/10"
+                  className="shrink-0 rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-zinc-300 hover:bg-white/10 [@media(max-height:240px)]:px-1.5 [@media(max-height:240px)]:py-0.5 [@media(max-height:240px)]:text-[10px]"
                 >
                   Inspector
                 </button>
               </div>
 
               <form
-                className="mt-3 flex gap-1.5"
+                className="mt-2 flex shrink-0 gap-1.5 [@media(max-height:240px)]:mt-1.5"
                 onSubmit={(e) => {
                   e.preventDefault();
                   const url = openUrlDraft.trim();
@@ -643,15 +829,90 @@ export function PlayerOverlay({
                   value={openUrlDraft}
                   onChange={(e) => setOpenUrlDraft(e.target.value)}
                   placeholder="https://… or http://127.0.0.1:11470/…"
-                  className="min-w-0 flex-1 rounded-lg border border-white/10 bg-black/40 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-cyan-400/50 focus:outline-none"
+                  className="h-8 min-w-0 flex-1 rounded-lg border border-white/10 bg-black/40 px-2.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-cyan-400/50 focus:outline-none [@media(max-height:240px)]:h-7 [@media(max-height:240px)]:px-2 [@media(max-height:240px)]:text-[11px]"
                 />
                 <button
                   type="submit"
-                  className="rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-cyan-400"
+                  className="h-8 shrink-0 rounded-lg bg-cyan-500 px-3 text-xs font-semibold text-zinc-950 hover:bg-cyan-400 [@media(max-height:240px)]:h-7 [@media(max-height:240px)]:px-2.5 [@media(max-height:240px)]:text-[11px]"
                 >
                   Play
                 </button>
               </form>
+
+              {lastResume &&
+                (() => {
+                  const title = formatResumeTitle(lastResume);
+                  const epTag = formatEpisodeTag(lastResume);
+                  const watched = isResumeWatched(lastResume);
+                  const progress = formatResumeProgress(lastResume);
+                  return (
+                    <div className="mt-2 shrink-0 border-t border-white/10 pt-2 [@media(max-height:240px)]:mt-1.5 [@media(max-height:240px)]:pt-1.5">
+                      <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400 [@media(max-height:240px)]:mb-0.5 [@media(max-height:240px)]:text-[9px] [@media(max-height:240px)]:leading-none">
+                        Play Again
+                      </div>
+                      <div className="group relative flex items-center gap-1 rounded-xl border border-white/8 bg-white/[0.04] transition-colors hover:border-cyan-400/35 hover:bg-white/[0.08] [@media(max-height:240px)]:rounded-lg">
+                        <button
+                          type="button"
+                          aria-label={`Play again: ${title}${epTag ? ` (${epTag})` : ''}`}
+                          title={`${title}${epTag ? ` · ${epTag}` : ''} — ${progress.label}`}
+                          onClick={() => void bridge.resumeMedia(lastResume.mediaKey, false)}
+                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-1.5 pl-2 text-left [@media(max-height:240px)]:gap-1.5 [@media(max-height:240px)]:py-1 [@media(max-height:240px)]:pl-1.5"
+                        >
+                          {watched ? (
+                            <RotateCcw className="h-3 w-3 shrink-0 text-zinc-400 transition-colors group-hover:text-cyan-300" />
+                          ) : (
+                            <Play className="h-3 w-3 shrink-0 fill-current text-cyan-300" />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex min-w-0 items-center gap-1.5 [@media(max-height:240px)]:gap-1">
+                              <span className="truncate text-[11px] font-medium text-zinc-100">
+                                {title}
+                              </span>
+                              {epTag && (
+                                <span className="shrink-0 rounded bg-cyan-500/20 px-1 py-0.5 font-mono text-[9px] font-semibold text-cyan-200">
+                                  {epTag}
+                                </span>
+                              )}
+                              {lastResume.playbackBackend === 'webview' && (
+                                <span className="shrink-0 rounded bg-violet-500/20 px-1 py-0.5 text-[8px] font-semibold uppercase text-violet-200">
+                                  Web
+                                </span>
+                              )}
+                              <span className="ml-auto shrink-0 font-mono text-[9px] text-zinc-400">
+                                <span className="inline [@media(min-width:381px)]:hidden">
+                                  {progress.compactLabel}
+                                </span>
+                                <span className="hidden [@media(min-width:381px)]:inline">
+                                  {progress.label}
+                                </span>
+                              </span>
+                            </div>
+                            {lastResume.durationSec > 0 && (
+                              <div className="mt-1 h-[2px] w-full overflow-hidden rounded-full bg-white/10 [@media(max-height:240px)]:mt-0.5">
+                                <div
+                                  className="h-full rounded-full bg-cyan-400/80"
+                                  style={{ width: `${progress.percent}%` }}
+                                />
+                              </div>
+                            )}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="Clear Play Again"
+                          title="Clear Play Again"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void bridge.clearResumes();
+                          }}
+                          className="mr-1 shrink-0 cursor-pointer rounded-full p-1 text-zinc-500 transition-colors hover:bg-white/10 hover:text-zinc-200 [@media(max-height:240px)]:mr-0.5 [@media(max-height:240px)]:p-0.5"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
             </div>
           </div>
         )}
@@ -683,7 +944,7 @@ export function PlayerOverlay({
 
         {/* Top Bar: Drag Region + Media Title + Top-Right Window Posture Pill */}
         <div
-          className={`absolute inset-x-0 top-0 z-30 flex items-start justify-between gap-2 p-2.5 transition-opacity duration-300 ${
+          className={`absolute inset-x-0 top-0 z-30 flex items-start justify-between gap-2 p-2.5 transition-opacity duration-300 [@media(max-height:220px)]:p-1.5 ${
             hudVisible
               ? 'opacity-100'
               : 'pointer-events-none opacity-0'
@@ -848,187 +1109,315 @@ export function PlayerOverlay({
           </div>
         </div>
 
-        {/* Toasts Stack (1-Time RPC Origin Approval + 5-Second Undo Skip) */}
-        <div
-          data-hud-control="true"
-          onPointerEnter={() => setHoveringControls(true)}
-          onPointerLeave={() => setHoveringControls(false)}
-          className="pointer-events-none absolute inset-x-3 bottom-20 z-30 flex flex-col items-end gap-2"
-        >
-          {(nextEpisodeError || (state.error && !activePlayerFallback)) && (
-            <div className="pointer-events-auto flex max-w-sm items-start gap-2 rounded-2xl border border-rose-400/35 bg-zinc-950/92 px-3 py-2 text-xs text-rose-100 shadow-2xl backdrop-blur-xl">
-              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-              <div className="min-w-0 flex-1 break-words text-[11px] leading-snug">
-                {nextEpisodeError ?? state.error}
-              </div>
-              {nextEpisodeError && (
-                <button
-                  type="button"
-                  aria-label="Dismiss error"
-                  onClick={() => setNextEpisodeError(null)}
-                  className="rounded-full p-0.5 text-rose-300 hover:bg-white/10 hover:text-white"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              )}
-            </div>
-          )}
-
-          {activePlayerFallback && (
-            <div className="pointer-events-auto flex max-w-sm items-start gap-2.5 rounded-2xl border border-amber-400/40 bg-zinc-950/92 px-3 py-2.5 text-xs shadow-2xl backdrop-blur-xl">
-              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
-              <div className="min-w-0 flex-1 space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-amber-200">
-                    Player unavailable · S{String(activePlayerFallback.season).padStart(2, '0')}E
-                    {String(activePlayerFallback.episode).padStart(2, '0')}
-                  </span>
-                  <button
-                    type="button"
-                    aria-label="Dismiss player fallback"
-                    onClick={() => void bridge.dismissStremioPlayerFallback()}
-                    className="rounded-full p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </div>
-                <p className="break-words text-[11px] leading-snug text-zinc-200">
-                  {activePlayerFallback.message}
-                </p>
-                <div className="flex items-center gap-1.5 pt-0.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onOpenInspectorTab?.('episodes');
-                      void bridge.toggleInspector(true, 'episodes');
-                    }}
-                    className="rounded-lg bg-cyan-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-cyan-400"
-                  >
-                    Choose Player
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void bridge.dismissStremioPlayerFallback()}
-                    className="rounded-lg bg-white/10 px-2.5 py-1 text-[11px] font-medium text-zinc-300 hover:bg-white/20"
-                  >
-                    Dismiss
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {authPrompt && (
-            <div className="pointer-events-auto flex max-w-xs items-center gap-2.5 rounded-2xl border border-amber-400/30 bg-zinc-950/92 px-3 py-2 text-xs shadow-2xl backdrop-blur-xl">
-              <ShieldAlert className="h-4 w-4 shrink-0 text-amber-300" />
-              <div className="min-w-0 flex-1">
-                <div className="truncate font-semibold text-zinc-100">
-                  Allow {authPrompt.origin}?
-                </div>
-                <div className="truncate text-[10px] text-zinc-400">
-                  {authPrompt.message}
-                </div>
-              </div>
-              <div className="flex shrink-0 items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => void bridge.respondAuthPrompt(authPrompt.origin, true)}
-                  className="rounded-lg bg-cyan-500 px-2 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-cyan-400"
-                >
-                  Allow
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void bridge.respondAuthPrompt(authPrompt.origin, false)}
-                  className="rounded-lg bg-white/10 px-2 py-1 text-[11px] font-medium text-zinc-300 hover:bg-white/20"
-                >
-                  Deny
-                </button>
-              </div>
-            </div>
-          )}
-
-          {showManualSkipPill &&
-            activeSkipSegment &&
-            (() => {
-              const visual = getSkipCategoryVisual(activeSkipSegment.category);
-              const label = activeSkipSegment.label ?? visual.label;
-              return (
-                <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-white/15 bg-zinc-950/92 px-3 py-1.5 text-xs shadow-2xl backdrop-blur-xl">
-                  <span
-                    className="h-2.5 w-2.5 shrink-0 rounded-full"
-                    style={{ backgroundColor: visual.hexColor }}
-                  />
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[11px] font-semibold text-zinc-100">
-                      {label}
-                    </span>
-                    <span className="font-mono text-[10px] text-zinc-400">
-                      {formatTimestamp(activeSkipSegment.startSec)} –{' '}
-                      {formatTimestamp(activeSkipSegment.endSec)}
-                    </span>
+        {/* Unified Bottom-Right Toasts & Skip / Next Episode Prompts Stack */}
+        {(nextEpisodeError ||
+          visibleStateError ||
+          activePlayerFallback ||
+          authPrompt ||
+          undoSkipToast ||
+          showManualSkipPill ||
+          showNextEpisodePrompt) && (
+          <div
+            className={`pointer-events-none absolute inset-x-3 z-30 flex flex-col items-end gap-1.5 transition-all duration-300 ${
+              showBottomBar ? 'bottom-16' : 'bottom-2.5'
+            }`}
+          >
+            {(nextEpisodeError ||
+              visibleStateError ||
+              activePlayerFallback ||
+              authPrompt ||
+              undoSkipToast) && (
+              <div
+                data-hud-control="true"
+                onPointerEnter={() => setHoveringControls(true)}
+                onPointerLeave={() => setHoveringControls(false)}
+                className="flex max-w-full flex-col items-end gap-1.5"
+              >
+                {(nextEpisodeError || visibleStateError) && (
+                  <div className="pointer-events-auto flex max-w-sm items-start gap-2 rounded-2xl border border-rose-400/35 bg-zinc-950/92 px-3 py-2 text-xs text-rose-100 shadow-2xl backdrop-blur-xl">
+                    <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                    <div className="min-w-0 flex-1 break-words text-[11px] leading-snug">
+                      {nextEpisodeError ?? visibleStateError}
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="Dismiss error"
+                      onClick={() => {
+                        if (nextEpisodeError) {
+                          setNextEpisodeError(null);
+                        } else if (state.error) {
+                          setDismissedError(state.error);
+                        }
+                      }}
+                      className="rounded-full p-0.5 text-rose-300 hover:bg-white/10 hover:text-white"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.currentTarget.blur();
-                      void bridge.triggerSkipSegment(activeSkipSegment);
-                    }}
-                    className="flex items-center gap-1 rounded-full bg-cyan-400 px-2.5 py-0.5 text-[11px] font-bold text-zinc-950 shadow hover:bg-cyan-300"
-                  >
-                    <SkipForward className="h-3 w-3 fill-current" />
-                    Skip {label}
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Dismiss skip prompt"
-                    onClick={() =>
-                      setDismissedSkipIds((prev) =>
-                        prev.includes(activeSkipSegment.id)
-                          ? prev
-                          : [...prev, activeSkipSegment.id],
-                      )
-                    }
-                    className="rounded-full p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </div>
-              );
-            })()}
+                )}
 
-          {undoSkipToast && (
-            <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-cyan-400/30 bg-zinc-950/90 px-3 py-1.5 text-xs shadow-2xl backdrop-blur-xl">
-              <span className="text-[11px] text-zinc-200">
-                Skipped{' '}
-                <strong className="font-semibold text-cyan-300">
-                  {undoSkipToast.segment.label ?? undoSkipToast.segment.category}
-                </strong>
-              </span>
-              <button
-                type="button"
-                onClick={() => void bridge.undoLastSkip()}
-                className="flex items-center gap-1 rounded-full bg-cyan-400/20 px-2 py-0.5 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-400/30"
+                {activePlayerFallback && (
+                  <div className="pointer-events-auto flex max-w-sm items-start gap-2.5 rounded-2xl border border-amber-400/40 bg-zinc-950/92 px-3 py-2.5 text-xs shadow-2xl backdrop-blur-xl">
+                    <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-amber-200">
+                          Player unavailable · S{String(activePlayerFallback.season).padStart(2, '0')}E
+                          {String(activePlayerFallback.episode).padStart(2, '0')}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label="Dismiss player fallback"
+                          onClick={() => void bridge.dismissStremioPlayerFallback()}
+                          className="rounded-full p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                      <p className="break-words text-[11px] leading-snug text-zinc-200">
+                        {activePlayerFallback.message}
+                      </p>
+                      <div className="flex items-center gap-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onOpenInspectorTab?.('episodes');
+                            void bridge.toggleInspector(true, 'episodes');
+                          }}
+                          className="rounded-lg bg-cyan-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-cyan-400"
+                        >
+                          Choose Player
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void bridge.dismissStremioPlayerFallback()}
+                          className="rounded-lg bg-white/10 px-2.5 py-1 text-[11px] font-medium text-zinc-300 hover:bg-white/20"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {authPrompt && (
+                  <div className="pointer-events-auto flex max-w-xs items-center gap-2.5 rounded-2xl border border-amber-400/30 bg-zinc-950/92 px-3 py-2 text-xs shadow-2xl backdrop-blur-xl">
+                    <ShieldAlert className="h-4 w-4 shrink-0 text-amber-300" />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-semibold text-zinc-100">
+                        Allow {authPrompt.origin}?
+                      </div>
+                      <div className="truncate text-[10px] text-zinc-400">
+                        {authPrompt.message}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => void bridge.respondAuthPrompt(authPrompt.origin, true)}
+                        className="rounded-lg bg-cyan-500 px-2 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-cyan-400"
+                      >
+                        Allow
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void bridge.respondAuthPrompt(authPrompt.origin, false)}
+                        className="rounded-lg bg-white/10 px-2 py-1 text-[11px] font-medium text-zinc-300 hover:bg-white/20"
+                      >
+                        Deny
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {undoSkipToast && (
+                  <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-cyan-400/30 bg-zinc-950/90 px-3 py-1 text-xs shadow-2xl backdrop-blur-xl sm:py-1.5">
+                    <span className="text-[11px] text-zinc-200">
+                      Skipped{' '}
+                      <strong className="font-semibold text-cyan-300">
+                        {undoSkipToast.segment.label ?? undoSkipToast.segment.category}
+                      </strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void bridge.undoLastSkip()}
+                      className="flex items-center gap-1 rounded-full bg-cyan-400/20 px-2 py-0.5 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-400/30"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Undo Skip
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Dismiss undo skip"
+                      onClick={() => bridge.dismissUndoToast()}
+                      className="rounded-full p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {(showManualSkipPill || showNextEpisodePrompt) && (
+              <div
+                data-hud-control="true"
+                onPointerEnter={() => setHoveringPrompts(true)}
+                onPointerLeave={() => setHoveringPrompts(false)}
+                className="flex max-w-full cursor-pointer flex-col items-end gap-1.5"
               >
-                <RotateCcw className="h-3 w-3" />
-                Undo Skip
-              </button>
-              <button
-                type="button"
-                aria-label="Dismiss undo skip"
-                onClick={() => bridge.dismissUndoToast()}
-                className="rounded-full p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            </div>
-          )}
-        </div>
+                {showManualSkipPill &&
+                  manualSkipSegment &&
+                  manualSkipLabel &&
+                  (() => {
+                    const visual = getSkipCategoryVisual(manualSkipSegment.category);
+                    return (
+                      <div className="pointer-events-auto flex cursor-pointer items-center gap-1 rounded-full border border-white/20 bg-zinc-950/92 p-1 pl-2 shadow-2xl backdrop-blur-xl">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.currentTarget.blur();
+                            handleTriggerSkipSegment(manualSkipSegment);
+                          }}
+                          className="flex cursor-pointer items-center gap-2 rounded-full py-1 pr-2 text-xs font-semibold text-zinc-100 transition-colors hover:text-white"
+                        >
+                          <span
+                            className="h-2 w-2 shrink-0 rounded-full"
+                            style={{ backgroundColor: visual.hexColor }}
+                          />
+                          <SkipForward className="h-3.5 w-3.5 fill-current text-cyan-300" />
+                          <span>{manualSkipLabel}</span>
+                          <span className="hidden rounded bg-white/10 px-1.5 py-0.5 font-mono text-[9px] font-medium text-zinc-300 sm:inline-block">
+                            Enter
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="Dismiss skip prompt"
+                          onClick={(e) => {
+                            e.currentTarget.blur();
+                            setDismissedSkipIds((prev) =>
+                              prev.includes(manualSkipSegment.id)
+                                ? prev
+                                : [...prev, manualSkipSegment.id],
+                            );
+                          }}
+                          className="cursor-pointer rounded-full p-1 text-zinc-400 transition-colors hover:bg-white/10 hover:text-white"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    );
+                  })()}
+
+                {showNextEpisodePrompt &&
+                  nextStremioEpisode &&
+                  (() => {
+                    const sPad = String(nextStremioEpisode.season).padStart(2, '0');
+                    const ePad = String(nextStremioEpisode.episode).padStart(2, '0');
+                    const showThumb =
+                      Boolean(nextEpisodeThumbUrl) && failedNextThumbKey !== episodeKey;
+                    const progressPct =
+                      autoPlayNextEnabled && nextEpisodeCountdownSec !== null
+                        ? Math.max(
+                            0,
+                            Math.min(
+                              100,
+                              Math.round(
+                                (nextEpisodeCountdownSec / NEXT_EPISODE_COUNTDOWN_SEC) * 100,
+                              ),
+                            ),
+                          )
+                        : 0;
+                    return (
+                      <div className="pointer-events-auto w-[296px] max-w-[calc(100vw-1.5rem)] cursor-pointer overflow-hidden rounded-2xl border border-white/15 bg-zinc-950/92 p-2.5 shadow-2xl backdrop-blur-xl sm:w-[352px] sm:p-3">
+                        <div className="flex items-start gap-2.5 sm:gap-3">
+                          {showThumb && nextEpisodeThumbUrl && (
+                            <div className="hidden h-14 w-24 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-zinc-900 sm:block">
+                              <img
+                                src={nextEpisodeThumbUrl}
+                                alt={nextStremioEpisode.title}
+                                onError={() => setFailedNextThumbKey(episodeKey)}
+                                className="h-full w-full object-cover"
+                              />
+                            </div>
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wider">
+                              <span className="text-cyan-300">
+                                Up Next · S{sPad}E{ePad}
+                              </span>
+                              {autoPlayNextEnabled && nextEpisodeCountdownSec !== null && (
+                                <span className="font-mono text-zinc-300">
+                                  {countdownPaused
+                                    ? `Paused (${nextEpisodeCountdownSec}s)`
+                                    : `in ${nextEpisodeCountdownSec}s`}
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 truncate text-xs font-semibold text-zinc-100">
+                              {nextStremioEpisode.title}
+                            </div>
+                            {stremioContext?.seriesTitle && (
+                              <div className="truncate text-[10px] text-zinc-400">
+                                {stremioContext.seriesTitle}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {autoPlayNextEnabled && nextEpisodeCountdownSec !== null && (
+                          <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-white/10 sm:mt-2.5">
+                            <div
+                              className="h-full rounded-full bg-cyan-400 transition-all duration-500"
+                              style={{ width: `${progressPct}%` }}
+                            />
+                          </div>
+                        )}
+
+                        <div className="mt-2 flex items-center gap-2 sm:mt-2.5">
+                          <button
+                            type="button"
+                            disabled={nextEpisodeLoading}
+                            onClick={(e) => {
+                              e.currentTarget.blur();
+                              void handleNextEpisode();
+                            }}
+                            className="flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white px-3 py-1.5 text-xs font-bold text-zinc-950 shadow transition-colors hover:bg-cyan-200 disabled:opacity-60"
+                          >
+                            {nextEpisodeLoading ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <SkipForward className="h-3.5 w-3.5 fill-current" />
+                            )}
+                            <span>Next Episode</span>
+                            <span className="hidden rounded bg-zinc-900/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-zinc-800 sm:inline-block">
+                              Enter
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.currentTarget.blur();
+                              handleDismissNextEpisode();
+                            }}
+                            className="cursor-pointer rounded-xl border border-white/15 bg-white/8 px-3 py-1.5 text-[11px] font-medium text-zinc-200 transition-colors hover:bg-white/15 hover:text-white"
+                          >
+                            Watch Credits
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Frosted-Glass Bottom Control Pill */}
         <div
           className={`absolute inset-x-0 bottom-0 z-30 p-2.5 transition-opacity duration-300 ${
-            hudVisible
+            showBottomBar
               ? 'opacity-100'
               : 'pointer-events-none opacity-0'
           }`}

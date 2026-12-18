@@ -335,13 +335,29 @@ pub fn find_vlc_entry_insertion_index(content: &str) -> Option<usize> {
     best.map(|(_, idx)| idx)
 }
 
+fn format_external_player_path(exe_path: &Path, force_quotes: bool) -> Result<String, String> {
+    let exe_str = exe_path.to_string_lossy();
+    let clean_exe = exe_str.trim().trim_matches('"');
+    let formatted = if force_quotes || clean_exe.chars().any(char::is_whitespace) {
+        format!("\"{clean_exe}\"")
+    } else {
+        clean_exe.to_string()
+    };
+    serde_json::to_string(&formatted)
+        .map_err(|e| format!("failed to serialize executable path: {e}"))
+}
+
 fn build_floatplay_external_player_snippet(
     exe_path: &Path,
     indent: Option<&str>,
 ) -> Result<String, String> {
-    let exe_str = exe_path.to_string_lossy();
-    let exe_json = serde_json::to_string(exe_str.as_ref())
-        .map_err(|e| format!("failed to serialize executable path: {e}"))?;
+    // Wrap Windows paths in literal double quotes so `server.js` `child.exec(fullCmd)`
+    // (`cmd.exe`) does not split paths containing spaces (e.g. `Program Files` or repo dirs).
+    // Note: Stremio's `server.js` concatenates `subArg + subsFile` with no suffix hook, so
+    // `subArg` stays `--sub-file=` (an unclosed quote would swallow `playCmd`'s opening quote);
+    // space-split or quoted `--sub-file` values are handled in `parse_external_player_cli_options`.
+    let posix_exe_json = format_external_player_path(exe_path, false)?;
+    let win32_exe_json = format_external_player_path(exe_path, true)?;
 
     if let Some(ind) = indent {
         let inner = format!("{ind}    ");
@@ -352,15 +368,15 @@ fn build_floatplay_external_player_snippet(
 {inner}subArg: \"--sub-file=\",\n\
 {inner}timeArg: \"--start-time=\",\n\
 {inner}playArg: \"\",\n\
-{inner}darwin: {{ path: [{exe_json}] }},\n\
-{inner}linux: {{ path: [{exe_json}] }},\n\
-{inner}win32: {{ path: [{exe_json}] }}\n\
+{inner}darwin: {{ path: [{posix_exe_json}] }},\n\
+{inner}linux: {{ path: [{posix_exe_json}] }},\n\
+{inner}win32: {{ path: [{win32_exe_json}] }}\n\
 {ind}}},\n\
 {ind}{FLOATPLAY_EXTERNAL_PLAYER_END}"
         ))
     } else {
         Ok(format!(
-            "{FLOATPLAY_EXTERNAL_PLAYER_START}floatplay:{{title:\"FloatPlay\",args:[\"--stremio-desktop\"],subArg:\"--sub-file=\",timeArg:\"--start-time=\",playArg:\"\",darwin:{{path:[{exe_json}]}},linux:{{path:[{exe_json}]}},win32:{{path:[{exe_json}]}}}},{FLOATPLAY_EXTERNAL_PLAYER_END}"
+            "{FLOATPLAY_EXTERNAL_PLAYER_START}floatplay:{{title:\"FloatPlay\",args:[\"--stremio-desktop\"],subArg:\"--sub-file=\",timeArg:\"--start-time=\",playArg:\"\",darwin:{{path:[{posix_exe_json}]}},linux:{{path:[{posix_exe_json}]}},win32:{{path:[{win32_exe_json}]}}}},{FLOATPLAY_EXTERNAL_PLAYER_END}"
         ))
     }
 }
@@ -420,15 +436,18 @@ pub fn is_stremio_server_js_patched(content: &str, exe_path: &Path) -> bool {
     if !block.contains("floatplay") || !block.contains("FloatPlay") {
         return false;
     }
-    let Ok(exe_json) = serde_json::to_string(exe_path.to_string_lossy().as_ref()) else {
+    let Ok(win32_exe_json) = format_external_player_path(exe_path, true) else {
         return false;
     };
     if cfg!(target_os = "windows") {
         block
             .to_ascii_lowercase()
-            .contains(&exe_json.to_ascii_lowercase())
+            .contains(&win32_exe_json.to_ascii_lowercase())
     } else {
-        block.contains(&exe_json)
+        let Ok(posix_exe_json) = format_external_player_path(exe_path, false) else {
+            return false;
+        };
+        block.contains(&posix_exe_json) && block.contains(&win32_exe_json)
     }
 }
 
@@ -497,6 +516,26 @@ pub fn unpatch_server_js_file(path: &Path) -> Result<bool, String> {
     let clean = unpatch_stremio_server_js(&content);
     write_file_atomic(path, &clean)?;
     Ok(true)
+}
+
+fn resolve_m3u_user_choice_prog_id(
+    user_choice_latest: Option<&str>,
+    user_choice: Option<&str>,
+) -> Option<String> {
+    user_choice_latest
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| user_choice.map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string)
+}
+
+fn is_external_m3u_user_choice(prog_id: Option<&str>) -> bool {
+    prog_id.is_some_and(|prog| {
+        let p = prog.trim();
+        !p.is_empty()
+            && !p.eq_ignore_ascii_case("FloatPlay.M3U")
+            && !p.eq_ignore_ascii_case("M3U Media Playlist")
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -690,16 +729,15 @@ mod win_m3u_registry {
     }
 
     pub fn current_m3u_user_choice() -> Option<String> {
-        read_reg_sz(
+        let latest = read_reg_sz(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.m3u\UserChoiceLatest\ProgId",
+            Some("ProgId"),
+        );
+        let legacy = read_reg_sz(
             r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.m3u\UserChoice",
             Some("ProgId"),
-        )
-        .or_else(|| {
-            read_reg_sz(
-                r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.m3u\UserChoiceLatest\ProgId",
-                Some("ProgId"),
-            )
-        })
+        );
+        super::resolve_m3u_user_choice_prog_id(latest.as_deref(), legacy.as_deref())
     }
 
     pub fn is_m3u_associated(exe_path: &Path) -> bool {
@@ -937,24 +975,22 @@ pub fn get_status() -> StremioDesktopIntegrationStatus {
     let m3u_user_choice_other = {
         #[cfg(target_os = "windows")]
         {
-            win_m3u_registry::current_m3u_user_choice().filter(|prog| {
-                let p = prog.trim();
-                !p.is_empty()
-                    && !p.eq_ignore_ascii_case("FloatPlay.M3U")
-                    && !p.eq_ignore_ascii_case("M3U Media Playlist")
-            })
+            is_external_m3u_user_choice(win_m3u_registry::current_m3u_user_choice().as_deref())
         }
         #[cfg(not(target_os = "windows"))]
         {
-            None::<String>
+            false
         }
     };
     let message = if !stremio_installed {
         Some("Stremio Desktop was not detected in default install folders.".to_string())
     } else if !paths.is_empty() && all_patched {
-        Some("FloatPlay is added to Stremio Desktop's right-click Watch menu.".to_string())
+        Some(
+            "FloatPlay is added to Stremio Desktop's player menu (\"Play in FloatPlay\" inside the player '...' / right-click menu)."
+                .to_string(),
+        )
     } else if paths.is_empty() && m3u_associated {
-        if m3u_user_choice_other.is_some() {
+        if m3u_user_choice_other {
             Some("FloatPlay is registered in Windows 'Open with' for .m3u/.m3u8. Set Stremio's 'Play in external player' to M3U Playlist and pick FloatPlay (or set it in Default Apps).".to_string())
         } else {
             Some(
@@ -1009,7 +1045,7 @@ pub fn install_integration() -> Result<StremioDesktopIntegrationStatus, String> 
     if modified_server_js {
         status.needs_stremio_restart = true;
         status.message = Some(
-            "Added \"Watch in FloatPlay\" to Stremio Desktop. Restart Stremio Desktop for the menu item to appear."
+            "Added \"Play in FloatPlay\" to Stremio Desktop's player menu. Restart Stremio Desktop for the option to appear."
                 .to_string(),
         );
     } else if paths.is_empty() {
@@ -1126,7 +1162,7 @@ var externalPlayers = {
         assert!(patched.contains("args: [\"--stremio-desktop\"]"));
         assert!(patched.contains("subArg: \"--sub-file=\""));
         assert!(patched.contains("timeArg: \"--start-time=\""));
-        assert!(patched.contains(r"C:\\Program Files\\FloatPlay\\floatplay.exe"));
+        assert!(patched.contains(r#""\"C:\\Program Files\\FloatPlay\\floatplay.exe\"""#));
 
         let float_pos = patched.find("floatplay:").unwrap();
         let vlc_pos = patched.find("vlc:").unwrap();
@@ -1135,6 +1171,53 @@ var externalPlayers = {
         let unpatched = unpatch_stremio_server_js(&patched);
         assert_eq!(unpatched, original);
         assert!(!is_stremio_server_js_patched(&unpatched, exe));
+    }
+
+    #[test]
+    fn legacy_unquoted_server_js_patch_upgrades_and_unpatches_cleanly() {
+        let original = "var players={vlc:{title:\"VLC\",win32:{path:['\"C:\\\\Program Files\\\\VideoLAN\\\\VLC\\\\vlc.exe\"']}}};";
+        let exe = Path::new(
+            r"C:\Users\Rick\Desktop\cuck folder\project 1\target\release\floatplay-desktop.exe",
+        );
+        let exe_json = serde_json::to_string(exe.to_string_lossy().as_ref()).unwrap();
+        let legacy_patched = format!(
+            "var players={{{FLOATPLAY_EXTERNAL_PLAYER_START}floatplay:{{title:\"FloatPlay\",args:[\"--stremio-desktop\"],subArg:\"--sub-file=\",timeArg:\"--start-time=\",playArg:\"\",darwin:{{path:[{exe_json}]}},linux:{{path:[{exe_json}]}},win32:{{path:[{exe_json}]}}}},{FLOATPLAY_EXTERNAL_PLAYER_END}vlc:{{title:\"VLC\",win32:{{path:['\"C:\\\\Program Files\\\\VideoLAN\\\\VLC\\\\vlc.exe\"']}}}}}};"
+        );
+
+        assert!(
+            !is_stremio_server_js_patched(&legacy_patched, exe),
+            "legacy unquoted win32.path must trigger upgrade on Windows/cross-platform check"
+        );
+
+        let upgraded = patch_stremio_server_js(&legacy_patched, exe).expect("upgrade legacy patch");
+        assert!(is_stremio_server_js_patched(&upgraded, exe));
+        let expected_quoted_win32 =
+            serde_json::to_string(&format!("\"{}\"", exe.to_string_lossy())).unwrap();
+        assert!(upgraded.contains(&format!("win32:{{path:[{expected_quoted_win32}]}}")));
+        assert_eq!(unpatch_stremio_server_js(&upgraded), original);
+        assert_eq!(unpatch_stremio_server_js(&legacy_patched), original);
+    }
+
+    #[test]
+    fn win11_user_choice_latest_overrides_stale_legacy_user_choice() {
+        assert_eq!(
+            resolve_m3u_user_choice_prog_id(
+                Some("FloatPlay.M3U"),
+                Some("AppXqj98qxeaynz6dv4459ayz6bnqxbyaqcs")
+            ),
+            Some("FloatPlay.M3U".to_string())
+        );
+        assert_eq!(
+            resolve_m3u_user_choice_prog_id(None, Some("VLC.m3u")),
+            Some("VLC.m3u".to_string())
+        );
+        assert_eq!(
+            resolve_m3u_user_choice_prog_id(Some("  "), Some("VLC.m3u")),
+            Some("VLC.m3u".to_string())
+        );
+        assert!(!is_external_m3u_user_choice(Some("FloatPlay.M3U")));
+        assert!(!is_external_m3u_user_choice(Some("M3U Media Playlist")));
+        assert!(is_external_m3u_user_choice(Some("VLC.m3u")));
     }
 
     #[test]
