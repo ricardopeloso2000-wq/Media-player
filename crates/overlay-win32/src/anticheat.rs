@@ -259,80 +259,90 @@ pub fn enumerate_active_services() -> Result<Vec<ServiceStatus>, OverlayError> {
             .map_err(|err| OverlayError::win32("OpenSCManagerW", err))?;
     let _guard = ScmGuard(scm);
 
+    const INITIAL_CHUNK_BYTES: usize = 64 * 1024;
+    const MAX_SINGLE_CHUNK_BYTES: usize = 256 * 1024;
+    const MAX_CHUNKS: usize = 1024;
+
     let service_types = SERVICE_WIN32 | SERVICE_DRIVER;
-    let mut bytes_needed = 0_u32;
-    let mut services_returned = 0_u32;
+    let entry_size = size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+    let mut buf = vec![0_u8; INITIAL_CHUNK_BYTES];
+    let mut resume_handle = 0_u32;
+    let mut out = Vec::new();
 
-    let first = unsafe {
-        EnumServicesStatusExW(
-            scm,
-            SC_ENUM_PROCESS_INFO,
-            service_types,
-            SERVICE_ACTIVE,
-            None,
-            &mut bytes_needed,
-            &mut services_returned,
-            None,
-            PCWSTR::null(),
-        )
-    };
+    for _ in 0..MAX_CHUNKS {
+        let mut bytes_needed = 0_u32;
+        let mut services_returned = 0_u32;
+        let prev_resume = resume_handle;
 
-    if let Err(err) = first {
-        if err.code() != ERROR_MORE_DATA.to_hresult() && bytes_needed == 0 {
-            return Err(OverlayError::win32("EnumServicesStatusExW(size)", err));
+        let res = unsafe {
+            EnumServicesStatusExW(
+                scm,
+                SC_ENUM_PROCESS_INFO,
+                service_types,
+                SERVICE_ACTIVE,
+                Some(&mut buf),
+                &mut bytes_needed,
+                &mut services_returned,
+                Some(&mut resume_handle),
+                PCWSTR::null(),
+            )
+        };
+
+        let has_more = match res {
+            Ok(()) => false,
+            Err(err) if err.code() == ERROR_MORE_DATA.to_hresult() => true,
+            Err(err) => return Err(OverlayError::win32("EnumServicesStatusExW", err)),
+        };
+
+        let count = (services_returned as usize).min(buf.len() / entry_size);
+        out.reserve(count);
+        for idx in 0..count {
+            let offset = idx * entry_size;
+            // Safety: offset + entry_size <= buf.len(); read_unaligned avoids alignment UB.
+            // Strings point inside `buf`, so we copy them into owned Strings before reusing `buf`.
+            let entry = unsafe {
+                std::ptr::read_unaligned(
+                    buf.as_ptr()
+                        .add(offset)
+                        .cast::<ENUM_SERVICE_STATUS_PROCESSW>(),
+                )
+            };
+            let name = unsafe { pwstr_to_string(entry.lpServiceName) };
+            let display_name = unsafe { pwstr_to_string(entry.lpDisplayName) };
+            let pid = entry.ServiceStatusProcess.dwProcessId;
+            out.push(ServiceStatus {
+                name,
+                display_name,
+                active: true,
+                pid: if pid == 0 { None } else { Some(pid) },
+            });
+        }
+
+        if !has_more {
+            return Ok(out);
+        }
+
+        if count == 0 {
+            // Single entry exceeded current buffer (or SCM wants a larger chunk); grow once up to 256 KiB.
+            let requested = (bytes_needed as usize).min(MAX_SINGLE_CHUNK_BYTES);
+            if requested > buf.len() {
+                buf.resize(requested, 0);
+            } else if resume_handle == prev_resume {
+                return Err(OverlayError::Win32 {
+                    operation: "EnumServicesStatusExW",
+                    code: ERROR_MORE_DATA.to_hresult().0 as u32,
+                    message: "EnumServicesStatusExW returned ERROR_MORE_DATA without advancing"
+                        .to_string(),
+                });
+            }
         }
     }
 
-    if bytes_needed == 0 {
-        return Ok(Vec::new());
-    }
-
-    // Add slack in case another service starts before the second call.
-    let mut buf = vec![0_u8; (bytes_needed as usize).saturating_add(4096)];
-    let mut bytes_needed_second = 0_u32;
-    services_returned = 0;
-
-    unsafe {
-        EnumServicesStatusExW(
-            scm,
-            SC_ENUM_PROCESS_INFO,
-            service_types,
-            SERVICE_ACTIVE,
-            Some(&mut buf),
-            &mut bytes_needed_second,
-            &mut services_returned,
-            None,
-            PCWSTR::null(),
-        )
-    }
-    .map_err(|err| OverlayError::win32("EnumServicesStatusExW", err))?;
-
-    let entry_size = size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
-    let count = (services_returned as usize).min(buf.len() / entry_size);
-    let mut out = Vec::with_capacity(count);
-
-    for idx in 0..count {
-        let offset = idx * entry_size;
-        // Safety: offset + entry_size <= buf.len(); read_unaligned avoids alignment UB.
-        let entry = unsafe {
-            std::ptr::read_unaligned(
-                buf.as_ptr()
-                    .add(offset)
-                    .cast::<ENUM_SERVICE_STATUS_PROCESSW>(),
-            )
-        };
-        let name = unsafe { pwstr_to_string(entry.lpServiceName) };
-        let display_name = unsafe { pwstr_to_string(entry.lpDisplayName) };
-        let pid = entry.ServiceStatusProcess.dwProcessId;
-        out.push(ServiceStatus {
-            name,
-            display_name,
-            active: true,
-            pid: if pid == 0 { None } else { Some(pid) },
-        });
-    }
-
-    Ok(out)
+    Err(OverlayError::Win32 {
+        operation: "EnumServicesStatusExW",
+        code: ERROR_MORE_DATA.to_hresult().0 as u32,
+        message: "EnumServicesStatusExW exceeded maximum pagination iterations".to_string(),
+    })
 }
 
 #[cfg(target_os = "windows")]
