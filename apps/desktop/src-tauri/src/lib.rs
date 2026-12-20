@@ -5246,8 +5246,9 @@ mod tests {
     #[tokio::test]
     async fn resume_enrichment_dedupes_url_key_to_imdb_and_rejects_stale_seq() {
         use mpv_bridge::OpenMediaPayload;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
+
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
 
         let cinemeta = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cinemeta_addr = cinemeta.local_addr().unwrap();
@@ -5256,10 +5257,10 @@ mod tests {
                 let Ok((mut stream, _)) = cinemeta.accept().await else {
                     break;
                 };
+                let mut rx = release_rx.clone();
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_mock_http_request(&mut stream).await;
+                    let _ = rx.wait_for(|released| *released).await;
                     let body = if req.contains("/catalog/series/top/search=") {
                         r#"{"metas":[{"id":"tt0903747","type":"series","name":"Breaking Bad","releaseInfo":"2008-2013"}]}"#
                     } else if req.contains("/meta/series/tt0903747.json") {
@@ -5267,13 +5268,7 @@ mod tests {
                     } else {
                         "{}"
                     };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.shutdown().await;
+                    write_mock_http_json(&mut stream, body).await;
                 });
             }
         });
@@ -5286,16 +5281,8 @@ mod tests {
                     break;
                 };
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let _ = stream.read(&mut buf).await;
-                    let body = r#"{"result":[]}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.shutdown().await;
+                    let _ = read_mock_http_request(&mut stream).await;
+                    write_mock_http_json(&mut stream, r#"{"result":[]}"#).await;
                 });
             }
         });
@@ -5320,7 +5307,7 @@ mod tests {
         let store_dir = state.app_data_dir.clone();
 
         let payload = OpenMediaPayload {
-            url: "https://debrid.example.com/Breaking.Bad.S01E02.1080p.mkv".to_string(),
+            url: "http://127.0.0.1:0/Breaking.Bad.S01E02.1080p.mkv".to_string(),
             source_origin: Some("stremio-desktop".to_string()),
             ..Default::default()
         };
@@ -5335,19 +5322,26 @@ mod tests {
         )
         .await
         .expect("open stremio video");
-        let seq_a = state.current_stremio_enrich_seq();
+        let stale_seq = state.current_stremio_enrich_seq();
+        let seq_a = state.bump_stremio_enrich_seq();
+        state
+            .active_resume
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("active_resume")
+            .load_seq = seq_a;
+        let _ = release_tx.send(true);
 
         // Stale seq must NOT modify or overwrite active_resume.
-        let stale_seq = seq_a.saturating_sub(1);
         crate::player::enrich_loaded_media_with_seq(None, &state, &payload, None, false, stale_seq)
             .await;
         let url_key = media_intel::compute_media_key(None, None, None, &payload.url);
-        assert!(state
-            .profile_store
-            .lock()
-            .await
-            .get_resume(&url_key)
-            .is_some());
+        {
+            let st = state.profile_store.lock().await;
+            assert!(st.get_resume(&url_key).is_some());
+            assert!(st.get_resume("imdb:tt0903747:s01e02").is_none());
+        }
 
         // Matching seq enriches to imdb:tt0903747:s01e02 and deletes old url: key.
         crate::player::enrich_loaded_media_with_seq(None, &state, &payload, None, false, seq_a)
