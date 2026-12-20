@@ -1,5 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChevronDown,
   Film,
   Gamepad2,
   Layers,
@@ -30,6 +31,7 @@ import {
 } from '@floatplay/protocol';
 import { EdgeGestureZone } from '../components/EdgeGestureZone.tsx';
 import { TimelineScrubber } from '../components/TimelineScrubber.tsx';
+import { VolumeSlider } from '../components/VolumeSlider.tsx';
 import {
   matchesKeyCombo,
   shouldHandlePlayPauseInGlobalKeydown,
@@ -49,12 +51,14 @@ import {
   isTauriRuntime,
   type DesktopBridgeSnapshot,
   type FloatPlayDesktopBridge,
+  type ResumeEntryDto,
 } from '../lib/ipc.ts';
 import {
   formatEpisodeTag,
   formatResumeProgress,
   formatResumeTitle,
   isResumeWatched,
+  partitionRecentResumes,
 } from '../lib/resume.ts';
 import {
   NEXT_EPISODE_COUNTDOWN_SEC,
@@ -98,6 +102,15 @@ export function PlayerOverlay({
   const mods = state.modifiers;
   const inTauri = isTauriRuntime();
   const stremioSeriesReady = Boolean(stremioAuth.connected && stremioContext);
+  const isStremioMovie = Boolean(
+    stremioSeriesReady && stremioContext?.mediaType === 'movie',
+  );
+  const isStremioSeries = Boolean(
+    stremioSeriesReady &&
+      stremioContext &&
+      stremioContext.mediaType !== 'movie' &&
+      stremioContext.episodes.length > 0,
+  );
   const activePlayerFallback = stremioAuth.connected ? stremioPlayerFallback : null;
 
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -114,6 +127,7 @@ export function PlayerOverlay({
   const [dismissedNextEpisodeKey, setDismissedNextEpisodeKey] = useState<string | null>(null);
   const [nextEpisodeCountdownSec, setNextEpisodeCountdownSec] = useState<number | null>(null);
   const [failedNextThumbKey, setFailedNextThumbKey] = useState<string | null>(null);
+  const [olderResumesOpen, setOlderResumesOpen] = useState(false);
   const autoTriggeredEpisodeKeyRef = useRef<string | null>(null);
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastNonFullscreenModeRef = useRef<'overlay' | 'standard'>(
@@ -147,8 +161,8 @@ export function PlayerOverlay({
 
   const dismissedSkipSet = useMemo(() => new Set(dismissedSkipIds), [dismissedSkipIds]);
   const nextStremioEpisode = useMemo(
-    () => (stremioSeriesReady ? findNextStremioEpisode(stremioContext) : null),
-    [stremioSeriesReady, stremioContext],
+    () => (isStremioSeries ? findNextStremioEpisode(stremioContext) : null),
+    [isStremioSeries, stremioContext],
   );
   const promptDecision = useMemo(
     () =>
@@ -158,7 +172,7 @@ export function PlayerOverlay({
         segments: state.skipSegments,
         skippedSegmentIds: dismissedSkipSet,
         activeUndoToast: undoSkipToast !== null,
-        nextEpisodeAvailable: Boolean(stremioSeriesReady && nextStremioEpisode),
+        nextEpisodeAvailable: Boolean(isStremioSeries && nextStremioEpisode),
         nextEpisodePromptEnabled: skipPrefs.nextEpisodePromptEnabled,
         dismissedNextEpisode: dismissedNextEpisodeKey === episodeKey,
         eofReached: state.eofReached,
@@ -172,7 +186,7 @@ export function PlayerOverlay({
       state.skipSegments,
       dismissedSkipSet,
       undoSkipToast,
-      stremioSeriesReady,
+      isStremioSeries,
       nextStremioEpisode,
       skipPrefs.nextEpisodePromptEnabled,
       dismissedNextEpisodeKey,
@@ -221,7 +235,7 @@ export function PlayerOverlay({
   }, [episodeKey]);
 
   const handleNextEpisode = useCallback(async () => {
-    if (!stremioSeriesReady || !nextStremioEpisode || nextEpisodeLoading) return;
+    if (!isStremioSeries || !nextStremioEpisode || nextEpisodeLoading) return;
     setNextEpisodeError(null);
     setNextEpisodeLoading(true);
     try {
@@ -238,7 +252,7 @@ export function PlayerOverlay({
     } finally {
       setNextEpisodeLoading(false);
     }
-  }, [bridge, nextEpisodeLoading, nextStremioEpisode, stremioSeriesReady]);
+  }, [bridge, isStremioSeries, nextEpisodeLoading, nextStremioEpisode]);
 
   useEffect(() => {
     setNextEpisodeError(null);
@@ -359,7 +373,89 @@ export function PlayerOverlay({
   });
   const isIdleScreen = state.idle && !state.loading;
   const showBottomBar = hudVisible && !isIdleScreen;
-  const lastResume = recentResumes[0] ?? null;
+  const {
+    latest: lastResume,
+    older: olderResumes,
+    visible: playAgainEntries,
+  } = useMemo(() => partitionRecentResumes(recentResumes), [recentResumes]);
+
+  useEffect(() => {
+    if (olderResumes.length === 0 && olderResumesOpen) {
+      setOlderResumesOpen(false);
+    }
+  }, [olderResumes.length, olderResumesOpen]);
+
+  const renderResumeRow = (entry: ResumeEntryDto) => {
+    const title = formatResumeTitle(entry);
+    const epTag = formatEpisodeTag(entry);
+    const watched = isResumeWatched(entry);
+    const progress = formatResumeProgress(entry);
+    return (
+      <div
+        key={entry.mediaKey}
+        className="group relative flex items-center gap-1 rounded-xl border border-white/8 bg-white/[0.04] transition-colors hover:border-cyan-400/35 hover:bg-white/[0.08] [@media(max-height:240px)]:rounded-lg"
+      >
+        <button
+          type="button"
+          aria-label={`Play again: ${title}${epTag ? ` (${epTag})` : ''}`}
+          title={`${title}${epTag ? ` · ${epTag}` : ''} — ${progress.label}`}
+          onClick={() => void bridge.resumeMedia(entry.mediaKey, false)}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-1.5 pl-2 text-left [@media(max-height:240px)]:gap-1.5 [@media(max-height:240px)]:py-1 [@media(max-height:240px)]:pl-1.5"
+        >
+          {watched ? (
+            <RotateCcw className="h-3 w-3 shrink-0 text-zinc-400 transition-colors group-hover:text-cyan-300" />
+          ) : (
+            <Play className="h-3 w-3 shrink-0 fill-current text-cyan-300" />
+          )}
+          <div className="min-w-0 flex-1">
+            <div className="flex min-w-0 items-center gap-1.5 [@media(max-height:240px)]:gap-1">
+              <span className="truncate text-[11px] font-medium text-zinc-100">
+                {title}
+              </span>
+              {epTag && (
+                <span className="shrink-0 rounded bg-cyan-500/20 px-1 py-0.5 font-mono text-[9px] font-semibold text-cyan-200">
+                  {epTag}
+                </span>
+              )}
+              {entry.playbackBackend === 'webview' && (
+                <span className="shrink-0 rounded bg-violet-500/20 px-1 py-0.5 text-[8px] font-semibold uppercase text-violet-200">
+                  Web
+                </span>
+              )}
+              <span className="ml-auto shrink-0 font-mono text-[9px] tabular-nums text-zinc-400">
+                <span className="inline [@media(min-width:381px)]:hidden">
+                  {progress.compactLabel}
+                </span>
+                <span className="hidden [@media(min-width:381px)]:inline">
+                  {progress.label}
+                </span>
+              </span>
+            </div>
+            {entry.durationSec > 0 && (
+              <div className="mt-1 h-[2px] w-full overflow-hidden rounded-full bg-white/10 [@media(max-height:240px)]:mt-0.5">
+                <div
+                  className="h-full rounded-full bg-cyan-400/80"
+                  style={{ width: `${progress.percent}%` }}
+                />
+              </div>
+            )}
+          </div>
+        </button>
+        <button
+          type="button"
+          aria-label={`Remove ${title} from Play Again`}
+          title="Remove from Play Again"
+          onClick={(e) => {
+            e.stopPropagation();
+            void bridge.removeResume(entry.mediaKey);
+          }}
+          className="mr-1 shrink-0 cursor-pointer rounded-full p-1 text-zinc-500 transition-colors hover:bg-white/10 hover:text-zinc-200 [@media(max-height:240px)]:mr-0.5 [@media(max-height:240px)]:p-0.5"
+        >
+          <X className="h-3 w-3" />
+        </button>
+      </div>
+    );
+  };
   const visibleStateError =
     state.error && dismissedError !== state.error && !activePlayerFallback
       ? state.error
@@ -784,10 +880,10 @@ export function PlayerOverlay({
 
         {/* Idle / Empty State Drop, Quick Open & Play Again Card */}
         {isIdleScreen && (
-          <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/75 px-3 pt-11 pb-3 backdrop-blur-xl [@media(max-height:220px)]:px-2 [@media(max-height:220px)]:pt-9 [@media(max-height:220px)]:pb-2">
+          <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/75 px-3 pt-11 pb-3 backdrop-blur-xl [@media(max-height:220px)]:px-2 [@media(max-height:220px)]:pt-9 [@media(max-height:220px)]:pb-1.5">
             <div
               data-hud-control="true"
-              className="flex max-h-full w-full max-w-sm flex-col overflow-hidden rounded-2xl border border-white/12 bg-zinc-900/90 p-3 shadow-2xl [@media(max-height:240px)]:rounded-xl [@media(max-height:240px)]:p-2"
+              className="flex max-h-full w-full max-w-sm flex-col overflow-hidden rounded-2xl border border-white/12 bg-zinc-900/90 p-3 shadow-2xl [@media(max-height:240px)]:rounded-xl [@media(max-height:240px)]:p-1.5"
             >
               <div className="flex shrink-0 items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2 [@media(max-height:240px)]:gap-1.5">
@@ -815,7 +911,7 @@ export function PlayerOverlay({
               </div>
 
               <form
-                className="mt-2 flex shrink-0 gap-1.5 [@media(max-height:240px)]:mt-1.5"
+                className="mt-2 flex shrink-0 gap-1.5 [@media(max-height:240px)]:mt-1"
                 onSubmit={(e) => {
                   e.preventDefault();
                   const url = openUrlDraft.trim();
@@ -829,90 +925,74 @@ export function PlayerOverlay({
                   value={openUrlDraft}
                   onChange={(e) => setOpenUrlDraft(e.target.value)}
                   placeholder="https://… or http://127.0.0.1:11470/…"
-                  className="h-8 min-w-0 flex-1 rounded-lg border border-white/10 bg-black/40 px-2.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-cyan-400/50 focus:outline-none [@media(max-height:240px)]:h-7 [@media(max-height:240px)]:px-2 [@media(max-height:240px)]:text-[11px]"
+                  className="h-8 min-w-0 flex-1 rounded-lg border border-white/10 bg-black/40 px-2.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-cyan-400/50 focus:outline-none [@media(max-height:240px)]:h-6 [@media(max-height:240px)]:px-2 [@media(max-height:240px)]:text-[11px]"
                 />
                 <button
                   type="submit"
-                  className="h-8 shrink-0 rounded-lg bg-cyan-500 px-3 text-xs font-semibold text-zinc-950 hover:bg-cyan-400 [@media(max-height:240px)]:h-7 [@media(max-height:240px)]:px-2.5 [@media(max-height:240px)]:text-[11px]"
+                  className="h-8 shrink-0 rounded-lg bg-cyan-500 px-3 text-xs font-semibold text-zinc-950 hover:bg-cyan-400 [@media(max-height:240px)]:h-6 [@media(max-height:240px)]:px-2.5 [@media(max-height:240px)]:text-[11px]"
                 >
                   Play
                 </button>
               </form>
 
-              {lastResume &&
-                (() => {
-                  const title = formatResumeTitle(lastResume);
-                  const epTag = formatEpisodeTag(lastResume);
-                  const watched = isResumeWatched(lastResume);
-                  const progress = formatResumeProgress(lastResume);
-                  return (
-                    <div className="mt-2 shrink-0 border-t border-white/10 pt-2 [@media(max-height:240px)]:mt-1.5 [@media(max-height:240px)]:pt-1.5">
-                      <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400 [@media(max-height:240px)]:mb-0.5 [@media(max-height:240px)]:text-[9px] [@media(max-height:240px)]:leading-none">
-                        Play Again
-                      </div>
-                      <div className="group relative flex items-center gap-1 rounded-xl border border-white/8 bg-white/[0.04] transition-colors hover:border-cyan-400/35 hover:bg-white/[0.08] [@media(max-height:240px)]:rounded-lg">
+              {lastResume && (
+                <div className="mt-2 flex min-h-0 flex-col border-t border-white/10 pt-2 [@media(max-height:240px)]:mt-1 [@media(max-height:240px)]:pt-1">
+                  <div className="mb-1 flex shrink-0 items-center justify-between gap-2 [@media(max-height:240px)]:mb-0.5">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 [@media(max-height:240px)]:text-[9px] [@media(max-height:240px)]:leading-none">
+                      Play Again
+                    </span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {olderResumes.length > 0 && (
                         <button
                           type="button"
-                          aria-label={`Play again: ${title}${epTag ? ` (${epTag})` : ''}`}
-                          title={`${title}${epTag ? ` · ${epTag}` : ''} — ${progress.label}`}
-                          onClick={() => void bridge.resumeMedia(lastResume.mediaKey, false)}
-                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-1.5 pl-2 text-left [@media(max-height:240px)]:gap-1.5 [@media(max-height:240px)]:py-1 [@media(max-height:240px)]:pl-1.5"
+                          aria-expanded={olderResumesOpen}
+                          aria-label={
+                            olderResumesOpen
+                              ? `Hide ${olderResumes.length} older videos`
+                              : `Show ${olderResumes.length} older videos`
+                          }
+                          onClick={() => setOlderResumesOpen((open) => !open)}
+                          className="flex cursor-pointer items-center gap-0.5 rounded-md border border-white/10 bg-white/[0.05] px-1.5 py-0.5 text-[9px] font-medium text-zinc-300 transition-colors hover:border-cyan-400/35 hover:bg-white/10 hover:text-cyan-200 [@media(max-height:240px)]:py-0"
                         >
-                          {watched ? (
-                            <RotateCcw className="h-3 w-3 shrink-0 text-zinc-400 transition-colors group-hover:text-cyan-300" />
-                          ) : (
-                            <Play className="h-3 w-3 shrink-0 fill-current text-cyan-300" />
-                          )}
-                          <div className="min-w-0 flex-1">
-                            <div className="flex min-w-0 items-center gap-1.5 [@media(max-height:240px)]:gap-1">
-                              <span className="truncate text-[11px] font-medium text-zinc-100">
-                                {title}
-                              </span>
-                              {epTag && (
-                                <span className="shrink-0 rounded bg-cyan-500/20 px-1 py-0.5 font-mono text-[9px] font-semibold text-cyan-200">
-                                  {epTag}
-                                </span>
-                              )}
-                              {lastResume.playbackBackend === 'webview' && (
-                                <span className="shrink-0 rounded bg-violet-500/20 px-1 py-0.5 text-[8px] font-semibold uppercase text-violet-200">
-                                  Web
-                                </span>
-                              )}
-                              <span className="ml-auto shrink-0 font-mono text-[9px] text-zinc-400">
-                                <span className="inline [@media(min-width:381px)]:hidden">
-                                  {progress.compactLabel}
-                                </span>
-                                <span className="hidden [@media(min-width:381px)]:inline">
-                                  {progress.label}
-                                </span>
-                              </span>
-                            </div>
-                            {lastResume.durationSec > 0 && (
-                              <div className="mt-1 h-[2px] w-full overflow-hidden rounded-full bg-white/10 [@media(max-height:240px)]:mt-0.5">
-                                <div
-                                  className="h-full rounded-full bg-cyan-400/80"
-                                  style={{ width: `${progress.percent}%` }}
-                                />
-                              </div>
-                            )}
-                          </div>
+                          <span className="max-[360px]:hidden">
+                            Older ({olderResumes.length})
+                          </span>
+                          <span className="hidden max-[360px]:inline">
+                            +{olderResumes.length}
+                          </span>
+                          <ChevronDown
+                            className={`h-3 w-3 transition-transform duration-200 ${
+                              olderResumesOpen ? 'rotate-180' : ''
+                            }`}
+                          />
                         </button>
+                      )}
+                      {playAgainEntries.length > 1 && (
                         <button
                           type="button"
-                          aria-label="Clear Play Again"
-                          title="Clear Play Again"
-                          onClick={(e) => {
-                            e.stopPropagation();
+                          aria-label="Clear all Play Again history"
+                          title="Clear all saved videos"
+                          onClick={() => {
+                            setOlderResumesOpen(false);
                             void bridge.clearResumes();
                           }}
-                          className="mr-1 shrink-0 cursor-pointer rounded-full p-1 text-zinc-500 transition-colors hover:bg-white/10 hover:text-zinc-200 [@media(max-height:240px)]:mr-0.5 [@media(max-height:240px)]:p-0.5"
+                          className="cursor-pointer rounded px-1 py-0.5 text-[9px] font-medium text-zinc-400 transition-colors hover:bg-white/10 hover:text-rose-300 [@media(max-height:240px)]:py-0"
                         >
-                          <X className="h-3 w-3" />
+                          Clear all
                         </button>
-                      </div>
+                      )}
                     </div>
-                  );
-                })()}
+                  </div>
+                  <div className="fp-scroll flex min-h-0 flex-col [@media(max-height:240px)]:overflow-y-auto [@media(max-height:240px)]:pr-0.5">
+                    <div className="shrink-0">{renderResumeRow(lastResume)}</div>
+                    {olderResumesOpen && olderResumes.length > 0 && (
+                      <div className="fp-scroll mt-1 max-h-36 space-y-1 overflow-y-auto pr-0.5 [@media(max-height:240px)]:max-h-none [@media(max-height:240px)]:shrink-0 [@media(max-height:240px)]:overflow-visible [@media(max-height:240px)]:pr-0">
+                        {olderResumes.map((entry) => renderResumeRow(entry))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -1044,7 +1124,7 @@ export function PlayerOverlay({
               <span className="hidden md:inline">Attach to Game</span>
             </button>
 
-            {stremioSeriesReady && stremioContext && (
+            {isStremioSeries && stremioContext && (
               <button
                 type="button"
                 title={`Episodes (${stremioContext.seriesTitle})`}
@@ -1057,6 +1137,22 @@ export function PlayerOverlay({
               >
                 <ListVideo className="h-3 w-3" />
                 <span className="hidden sm:inline">Episodes</span>
+              </button>
+            )}
+
+            {isStremioMovie && stremioContext && (
+              <button
+                type="button"
+                title={`Players (${stremioContext.seriesTitle})`}
+                aria-label="Open Players"
+                onClick={() => {
+                  onOpenInspectorTab?.('players');
+                  void bridge.toggleInspector(true, 'players');
+                }}
+                className="flex items-center gap-1 rounded-full bg-cyan-500/15 px-2 py-1 text-[10px] font-semibold text-cyan-200 transition-colors hover:bg-cyan-500/25"
+              >
+                <Layers className="h-3 w-3" />
+                <span className="hidden sm:inline">Players</span>
               </button>
             )}
 
@@ -1119,7 +1215,9 @@ export function PlayerOverlay({
           showNextEpisodePrompt) && (
           <div
             className={`pointer-events-none absolute inset-x-3 z-30 flex flex-col items-end gap-1.5 transition-all duration-300 ${
-              showBottomBar ? 'bottom-16' : 'bottom-2.5'
+              showBottomBar
+                ? 'bottom-[72px] [@media(max-height:240px)]:bottom-14'
+                : 'bottom-2.5'
             }`}
           >
             {(nextEpisodeError ||
@@ -1162,8 +1260,10 @@ export function PlayerOverlay({
                     <div className="min-w-0 flex-1 space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-semibold text-amber-200">
-                          Player unavailable · S{String(activePlayerFallback.season).padStart(2, '0')}E
-                          {String(activePlayerFallback.episode).padStart(2, '0')}
+                          {activePlayerFallback.season === 0 &&
+                          activePlayerFallback.episode === 0
+                            ? 'Player unavailable'
+                            : `Player unavailable · S${String(activePlayerFallback.season).padStart(2, '0')}E${String(activePlayerFallback.episode).padStart(2, '0')}`}
                         </span>
                         <button
                           type="button"
@@ -1181,8 +1281,8 @@ export function PlayerOverlay({
                         <button
                           type="button"
                           onClick={() => {
-                            onOpenInspectorTab?.('episodes');
-                            void bridge.toggleInspector(true, 'episodes');
+                            onOpenInspectorTab?.('players');
+                            void bridge.toggleInspector(true, 'players');
                           }}
                           className="rounded-lg bg-cyan-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-cyan-400"
                         >
@@ -1414,9 +1514,9 @@ export function PlayerOverlay({
           </div>
         )}
 
-        {/* Frosted-Glass Bottom Control Pill */}
+        {/* Frosted-Glass Two-Row Bottom Control Pill */}
         <div
-          className={`absolute inset-x-0 bottom-0 z-30 p-2.5 transition-opacity duration-300 ${
+          className={`absolute inset-x-0 bottom-0 z-30 px-2 pb-1.5 pt-0 transition-opacity duration-300 sm:px-2.5 sm:pb-2 [@media(max-height:240px)]:px-1.5 [@media(max-height:240px)]:pb-1 ${
             showBottomBar
               ? 'opacity-100'
               : 'pointer-events-none opacity-0'
@@ -1426,48 +1526,10 @@ export function PlayerOverlay({
             data-hud-control="true"
             onPointerEnter={() => setHoveringControls(true)}
             onPointerLeave={() => setHoveringControls(false)}
-            className="mx-auto flex w-full items-center gap-2 rounded-2xl border border-white/12 bg-zinc-950/78 px-3 py-2 shadow-[0_12px_40px_rgba(0,0,0,0.65)] backdrop-blur-xl"
+            className="mx-auto flex w-full flex-col rounded-2xl border border-white/12 bg-zinc-950/80 px-2.5 pt-0.5 pb-1.5 shadow-[0_12px_40px_rgba(0,0,0,0.65)] backdrop-blur-xl sm:px-3 [@media(max-height:240px)]:rounded-xl [@media(max-height:240px)]:px-2 [@media(max-height:240px)]:py-0.5"
           >
-            {/* Play / Pause */}
-            <button
-              type="button"
-              aria-label={state.paused ? 'Play' : 'Pause'}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                void bridge.togglePause();
-              }}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-cyan-400 text-zinc-950 shadow hover:bg-cyan-300"
-            >
-              {state.paused ? (
-                <Play className="h-3.5 w-3.5 translate-x-[0.5px] fill-current" />
-              ) : (
-                <Pause className="h-3.5 w-3.5 fill-current" />
-              )}
-            </button>
-
-            {/* Next Episode (Stremio Series) */}
-            {stremioSeriesReady && nextStremioEpisode && (
-              <button
-                type="button"
-                disabled={nextEpisodeLoading}
-                aria-label="Next Episode"
-                title={`Next Episode: S${String(nextStremioEpisode.season).padStart(2, '0')}E${String(nextStremioEpisode.episode).padStart(2, '0')} — ${nextStremioEpisode.title}`}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  void handleNextEpisode();
-                }}
-                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/15 bg-white/8 text-zinc-100 transition-colors hover:border-cyan-400/50 hover:bg-cyan-500/25 hover:text-cyan-100 disabled:opacity-50"
-              >
-                <SkipForward className="h-3.5 w-3.5 fill-current" />
-              </button>
-            )}
-
-            {/* Time Readout + Timeline Scrubber */}
-            <div className="flex min-w-0 flex-1 items-center gap-2">
-              <span className="shrink-0 font-mono text-[10px] text-zinc-300">
-                {formatTimestamp(state.timePosSec)}
-              </span>
-
+            {/* Row 1: Full-width Timeline Scrubber */}
+            <div className="w-full [@media(max-height:240px)]:-mt-0.5 [@media(max-height:240px)]:-mb-1">
               <TimelineScrubber
                 timePosSec={state.timePosSec}
                 durationSec={state.durationSec}
@@ -1480,128 +1542,183 @@ export function PlayerOverlay({
                   void bridge.triggerSkipSegment(seg)
                 }
               />
+            </div>
 
-              {state.isLive ? (
+            {/* Row 2: Transport & Time (left) | Badges, Volume, Opacity, Inspector (right) */}
+            <div className="flex items-center justify-between gap-2 [@media(max-height:240px)]:gap-1.5">
+              {/* Left cluster */}
+              <div className="flex min-w-0 items-center gap-1.5 [@media(max-height:240px)]:gap-1">
+                {/* Play / Pause */}
                 <button
                   type="button"
-                  title={
-                    state.durationSec > 0 ? 'Jump to live edge' : 'Live stream'
-                  }
-                  onClick={() => {
-                    if (state.durationSec > 0) {
-                      void bridge.seek(state.durationSec, false);
-                    }
+                  aria-label={state.paused ? 'Play' : 'Pause'}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    void bridge.togglePause();
                   }}
-                  className="flex shrink-0 items-center gap-1 rounded-full border border-rose-500/45 bg-rose-500/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-rose-200"
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-cyan-400 text-zinc-950 shadow hover:bg-cyan-300 [@media(max-height:240px)]:h-6 [@media(max-height:240px)]:w-6"
                 >
-                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-rose-400" />
-                  LIVE
+                  {state.paused ? (
+                    <Play className="h-3.5 w-3.5 translate-x-[0.5px] fill-current [@media(max-height:240px)]:h-3 [@media(max-height:240px)]:w-3" />
+                  ) : (
+                    <Pause className="h-3.5 w-3.5 fill-current [@media(max-height:240px)]:h-3 [@media(max-height:240px)]:w-3" />
+                  )}
                 </button>
-              ) : (
-                <span className="shrink-0 font-mono text-[10px] text-zinc-400">
-                  {formatTimestamp(state.durationSec)}
-                </span>
-              )}
-            </div>
 
-            {/* Silence-Skip Active Pulse Badge */}
-            {mods.silenceSkip.enabled && (
-              <button
-                type="button"
-                title="Smart Silence Skipper active"
-                onClick={() =>
-                  void bridge.setModifiers({
-                    silenceSkip: { enabled: false },
-                  })
-                }
-                className={`flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                  state.silenceActive
-                    ? 'border-emerald-400/60 bg-emerald-400/20 text-emerald-200'
-                    : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
-                }`}
-              >
-                <span
-                  className={`h-1.5 w-1.5 rounded-full bg-emerald-400 ${
-                    state.silenceActive ? 'animate-ping' : ''
-                  }`}
-                />
-                <span className="hidden sm:inline">Silence</span>
-              </button>
-            )}
-
-            {/* Hold-to-Boost Badge */}
-            {state.holdBoostActive && (
-              <span className="flex shrink-0 items-center gap-1 rounded-full border border-amber-400/50 bg-amber-400/20 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
-                <Zap className="h-3 w-3 fill-current" />
-                Boost
-              </span>
-            )}
-
-            {/* Volume Mute + Slider (main player) */}
-            <div
-              title={`Volume: ${mods.audio.volume}%`}
-              className="flex shrink-0 items-center gap-1"
-            >
-              <button
-                type="button"
-                aria-label="Toggle Mute"
-                onClick={() => void bridge.toggleMute()}
-                className="rounded-full p-1 text-zinc-300 hover:bg-white/10 hover:text-white"
-              >
-                {mods.audio.volume === 0 ? (
-                  <VolumeX className="h-3.5 w-3.5 text-rose-300" />
-                ) : (
-                  <Volume2 className="h-3.5 w-3.5" />
+                {/* Next Episode (Stremio Series) */}
+                {isStremioSeries && nextStremioEpisode && (
+                  <button
+                    type="button"
+                    disabled={nextEpisodeLoading}
+                    aria-label="Next Episode"
+                    title={`Next Episode: S${String(nextStremioEpisode.season).padStart(2, '0')}E${String(nextStremioEpisode.episode).padStart(2, '0')} — ${nextStremioEpisode.title}`}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      void handleNextEpisode();
+                    }}
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/15 bg-white/8 text-zinc-100 transition-colors hover:border-cyan-400/50 hover:bg-cyan-500/25 hover:text-cyan-100 disabled:opacity-50 [@media(max-height:240px)]:h-6 [@media(max-height:240px)]:w-6"
+                  >
+                    <SkipForward className="h-3.5 w-3.5 fill-current [@media(max-height:240px)]:h-3 [@media(max-height:240px)]:w-3" />
+                  </button>
                 )}
-              </button>
-              <input
-                type="range"
-                aria-label="Volume"
-                min={VOLUME_MIN}
-                max={VOLUME_MAX}
-                step={5}
-                value={mods.audio.volume}
-                onChange={(e) =>
-                  void bridge.setModifiers({
-                    audio: { volume: Number(e.target.value) },
-                  })
-                }
-                className="fp-slider w-14"
-              />
-            </div>
 
-            {/* Opacity Mini-Slider */}
-            <div
-              title={`Overlay Opacity: ${Math.round(state.opacity * 100)}%`}
-              className="hidden shrink-0 items-center gap-1.5 md:flex"
-            >
-              <span className="text-[10px] text-zinc-400">α</span>
-              <input
-                type="range"
-                aria-label="Overlay Opacity"
-                min={OPACITY_MIN}
-                max={OPACITY_MAX}
-                step={0.01}
-                value={state.opacity}
-                onChange={(e) => void bridge.setOpacity(Number(e.target.value))}
-                className="fp-slider w-14"
-              />
-            </div>
+                {/* Time / Duration or LIVE */}
+                {state.isLive ? (
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate font-mono text-[10px] tabular-nums text-zinc-300">
+                      {formatTimestamp(state.timePosSec)}
+                    </span>
+                    <button
+                      type="button"
+                      title={
+                        state.durationSec > 0 ? 'Jump to live edge' : 'Live stream'
+                      }
+                      onClick={() => {
+                        if (state.durationSec > 0) {
+                          void bridge.seek(state.durationSec, false);
+                        }
+                      }}
+                      className="flex shrink-0 items-center gap-1 rounded-full border border-rose-500/45 bg-rose-500/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-rose-200 [@media(max-height:240px)]:px-1.5 [@media(max-height:240px)]:text-[9px]"
+                    >
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-rose-400" />
+                      LIVE
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex min-w-0 items-baseline gap-1 font-mono text-[10px] tabular-nums [@media(max-height:240px)]:text-[9.5px]">
+                    <span className="shrink-0 text-zinc-200">
+                      {formatTimestamp(state.timePosSec)}
+                    </span>
+                    <span className="truncate text-zinc-500">
+                      / {formatTimestamp(state.durationSec)}
+                    </span>
+                  </div>
+                )}
+              </div>
 
-            {/* Inspector Popover Toggle */}
-            <button
-              type="button"
-              title="Toggle Inspector Popover"
-              aria-label="Toggle Inspector Popover"
-              onClick={() => void bridge.toggleInspector()}
-              className={`shrink-0 rounded-full border p-1.5 transition-colors ${
-                inspectorOpen
-                  ? 'border-cyan-400/50 bg-cyan-400/20 text-cyan-200'
-                  : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/12 hover:text-white'
-              }`}
-            >
-              <Sliders className="h-3.5 w-3.5" />
-            </button>
+              {/* Right cluster */}
+              <div className="flex shrink-0 items-center gap-1.5 [@media(max-height:240px)]:gap-1">
+                {/* Silence-Skip Active Pulse Badge */}
+                {mods.silenceSkip.enabled && (
+                  <button
+                    type="button"
+                    title="Smart Silence Skipper active"
+                    onClick={() =>
+                      void bridge.setModifiers({
+                        silenceSkip: { enabled: false },
+                      })
+                    }
+                    className={`flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-semibold sm:px-2 ${
+                      state.silenceActive
+                        ? 'border-emerald-400/60 bg-emerald-400/20 text-emerald-200'
+                        : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full bg-emerald-400 ${
+                        state.silenceActive ? 'animate-ping' : ''
+                      }`}
+                    />
+                    <span className="hidden sm:inline">Silence</span>
+                  </button>
+                )}
+
+                {/* Hold-to-Boost Badge */}
+                {state.holdBoostActive && (
+                  <span
+                    title="Hold-to-Boost active"
+                    className="flex shrink-0 items-center gap-1 rounded-full border border-amber-400/50 bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200 sm:px-2"
+                  >
+                    <Zap className="h-3 w-3 fill-current" />
+                    <span className="hidden sm:inline">Boost</span>
+                  </span>
+                )}
+
+                {/* Volume Mute + Dynamic Piecewise Volume Slider */}
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <button
+                    type="button"
+                    title={
+                      mods.audio.volume === 0
+                        ? 'Unmute'
+                        : `Mute (Volume: ${Math.round(mods.audio.volume)}%)`
+                    }
+                    aria-label="Toggle Mute"
+                    onClick={() => void bridge.toggleMute()}
+                    className="rounded-full p-1 text-zinc-300 hover:bg-white/10 hover:text-white [@media(max-height:240px)]:p-0.5"
+                  >
+                    {mods.audio.volume === 0 ? (
+                      <VolumeX className="h-3.5 w-3.5 text-rose-300" />
+                    ) : (
+                      <Volume2 className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                  <VolumeSlider
+                    volume={mods.audio.volume}
+                    min={VOLUME_MIN}
+                    max={VOLUME_MAX}
+                    onChange={(volume) =>
+                      void bridge.setModifiers({
+                        audio: { volume },
+                      })
+                    }
+                  />
+                </div>
+
+                {/* Opacity Mini-Slider */}
+                <div
+                  title={`Overlay Opacity: ${Math.round(state.opacity * 100)}%`}
+                  className="hidden shrink-0 items-center gap-1.5 md:flex"
+                >
+                  <span className="text-[10px] text-zinc-400">α</span>
+                  <input
+                    type="range"
+                    aria-label="Overlay Opacity"
+                    min={OPACITY_MIN}
+                    max={OPACITY_MAX}
+                    step={0.01}
+                    value={state.opacity}
+                    onChange={(e) => void bridge.setOpacity(Number(e.target.value))}
+                    className="fp-slider w-14"
+                  />
+                </div>
+
+                {/* Inspector Popover Toggle */}
+                <button
+                  type="button"
+                  title="Toggle Inspector Popover"
+                  aria-label="Toggle Inspector Popover"
+                  onClick={() => void bridge.toggleInspector()}
+                  className={`shrink-0 rounded-full border p-1.5 transition-colors [@media(max-height:240px)]:p-1 ${
+                    inspectorOpen
+                      ? 'border-cyan-400/50 bg-cyan-400/20 text-cyan-200'
+                      : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/12 hover:text-white'
+                  }`}
+                >
+                  <Sliders className="h-3.5 w-3.5 [@media(max-height:240px)]:h-3 [@media(max-height:240px)]:w-3" />
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </EdgeGestureZone>

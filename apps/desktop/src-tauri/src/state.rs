@@ -333,14 +333,22 @@ pub struct StremioUserAddonDto {
     pub source: StremioAddonSource,
     pub enabled: bool,
     pub supports_series_streams: bool,
+    #[serde(default)]
+    pub supports_movie_streams: bool,
 }
 
-/// Stremio series context DTO matching `StremioSeriesContext` in `apps/desktop/src/lib/ipc.ts`.
+fn default_stremio_media_type() -> String {
+    "series".to_string()
+}
+
+/// Stremio series or movie context DTO matching `StremioSeriesContext` in `apps/desktop/src/lib/ipc.ts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StremioSeriesContextDto {
     pub imdb_id: String,
     pub series_title: String,
+    #[serde(default = "default_stremio_media_type")]
+    pub media_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_info_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -387,7 +395,7 @@ pub struct StremioEpisodeStreamsPartialDto {
     pub errors: Vec<String>,
 }
 
-pub type EpisodeStreamsCacheKey = (String, u32, u32, Vec<String>);
+pub type EpisodeStreamsCacheKey = (String, String, u32, u32, Vec<String>);
 
 #[derive(Debug, Clone)]
 pub struct CachedEpisodeStreams {
@@ -416,13 +424,14 @@ impl EpisodeStreamsCache {
             return Some(entry.response.clone());
         }
         // If querying a subset of addons (e.g., locked-addon-first), check whether a larger
-        // superset entry for the same episode is already cached and filter its streams.
-        let (imdb, season, episode, requested_addons) = key;
+        // superset entry for the same episode/movie is already cached and filter its streams.
+        let (imdb, media_type, season, episode, requested_addons) = key;
         if requested_addons.is_empty() {
             return None;
         }
-        for ((c_imdb, c_s, c_e, c_addons), entry) in &self.entries {
+        for ((c_imdb, c_type, c_s, c_e, c_addons), entry) in &self.entries {
             if c_imdb == imdb
+                && c_type == media_type
                 && *c_s == *season
                 && *c_e == *episode
                 && requested_addons.iter().all(|req| c_addons.contains(req))

@@ -1,7 +1,97 @@
+import { VOLUME_MAX, VOLUME_MIN } from '@floatplay/protocol';
 import type { ResumeEntryDto } from './ipc.ts';
 import { formatTimestamp, timeToPercent } from './timeline.ts';
 
 export const RESUME_WATCHED_THRESHOLD = 0.95;
+export const PLAY_AGAIN_MAX_ENTRIES = 5;
+
+export interface PlayAgainPartition<T> {
+  latest: T | null;
+  older: T[];
+  visible: T[];
+}
+
+export function partitionRecentResumes<T>(
+  entries: readonly T[],
+  maxEntries: number = PLAY_AGAIN_MAX_ENTRIES,
+): PlayAgainPartition<T> {
+  const limit = Number.isFinite(maxEntries)
+    ? Math.max(0, Math.floor(maxEntries))
+    : PLAY_AGAIN_MAX_ENTRIES;
+  const visible = entries.slice(0, limit);
+  return {
+    latest: visible[0] ?? null,
+    older: visible.slice(1),
+    visible,
+  };
+}
+
+/**
+ * Piecewise volume slider scale helpers (re-exported by VolumeSlider.tsx so
+ * Node's native .ts test runner can exercise them directly without a .tsx loader).
+ * Normal 0-100% spans 60% of the track; 100-300% boost spans the remaining 40%.
+ */
+export const VOLUME_SLIDER_SPLIT_RATIO = 0.6;
+export const VOLUME_SLIDER_NORMAL_MAX = 100;
+
+export function volumeToSliderRatio(
+  volume: number,
+  min: number = VOLUME_MIN,
+  max: number = VOLUME_MAX,
+  normalMax: number = VOLUME_SLIDER_NORMAL_MAX,
+  splitRatio: number = VOLUME_SLIDER_SPLIT_RATIO,
+): number {
+  if (!Number.isFinite(volume) || max <= min) {
+    return 0;
+  }
+  const clamped = Math.min(max, Math.max(min, volume));
+  if (
+    normalMax <= min ||
+    normalMax >= max ||
+    splitRatio <= 0 ||
+    splitRatio >= 1
+  ) {
+    return (clamped - min) / (max - min);
+  }
+  if (clamped <= normalMax) {
+    return ((clamped - min) / (normalMax - min)) * splitRatio;
+  }
+  return splitRatio + ((clamped - normalMax) / (max - normalMax)) * (1 - splitRatio);
+}
+
+export function sliderRatioToVolume(
+  ratio: number,
+  min: number = VOLUME_MIN,
+  max: number = VOLUME_MAX,
+  normalMax: number = VOLUME_SLIDER_NORMAL_MAX,
+  splitRatio: number = VOLUME_SLIDER_SPLIT_RATIO,
+  step: number = 1,
+): number {
+  if (!Number.isFinite(ratio) || max <= min) {
+    return min;
+  }
+  const clampedRatio = Math.min(1, Math.max(0, ratio));
+  let raw: number;
+  if (
+    normalMax <= min ||
+    normalMax >= max ||
+    splitRatio <= 0 ||
+    splitRatio >= 1
+  ) {
+    raw = min + clampedRatio * (max - min);
+  } else if (clampedRatio <= splitRatio) {
+    raw = min + (clampedRatio / splitRatio) * (normalMax - min);
+  } else {
+    raw =
+      normalMax +
+      ((clampedRatio - splitRatio) / (1 - splitRatio)) * (max - normalMax);
+  }
+  const snapped =
+    Number.isFinite(step) && step > 0
+      ? min + Math.round((raw - min) / step) * step
+      : raw;
+  return Math.min(max, Math.max(min, snapped));
+}
 
 function decodeSafe(value: string): string {
   try {

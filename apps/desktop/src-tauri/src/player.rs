@@ -21,10 +21,11 @@ use media_intel::{
     normalize_sub_lang_code, parse_release_info, parse_stremio_local_url,
     parse_stremio_m3u_payloads, parse_stremio_video_id, rank_subtitles,
     save_stremio_addons_cache_async, stremio_addons_cache_path, write_snapshot_bytes_async,
-    CinemetaSeriesMeta, ResumeEntry, StremioAddonDescriptor, StremioAddonManifest,
-    StremioAddonResource, StremioAddonStream, StremioAddonsDiskCache, StremioLibraryItem,
-    StremioLibraryItemState, StremioPlayerPreference, StremioSession, StremioSubtitleQuery,
-    StremioTorrentFile, SubtitleCandidate, SubtitleSourceKind, STREMIO_OPENSUBTITLES_V3_BASE_URL,
+    CinemetaMediaType, CinemetaSeriesMeta, ResumeEntry, StremioAddonDescriptor,
+    StremioAddonManifest, StremioAddonResource, StremioAddonStream, StremioAddonsDiskCache,
+    StremioLibraryItem, StremioLibraryItemState, StremioPlayerPreference, StremioSession,
+    StremioSubtitleQuery, StremioTorrentFile, SubtitleCandidate, SubtitleSourceKind,
+    DEFAULT_RECENT_RESUMES_LIMIT, STREMIO_OPENSUBTITLES_V3_BASE_URL,
 };
 use mpv_bridge::{
     BufferPreset, ChapterInfo, EngineEvent, FrameStepDirection, LazyMpvEngine, LibMpvConfig,
@@ -243,7 +244,7 @@ pub fn flush_active_resume_sync(
             return None;
         }
         store
-            .recent_resumes(1)
+            .recent_resumes(DEFAULT_RECENT_RESUMES_LIMIT)
             .into_iter()
             .cloned()
             .collect::<Vec<_>>()
@@ -278,7 +279,7 @@ async fn record_active_resume_in_memory(
         }
         store.upsert_resume(entry);
         store
-            .recent_resumes(1)
+            .recent_resumes(DEFAULT_RECENT_RESUMES_LIMIT)
             .into_iter()
             .cloned()
             .collect::<Vec<_>>()
@@ -1001,44 +1002,53 @@ async fn open_media_unified_impl(
                     } else {
                         None
                     };
-                    let (mut next_season, mut next_episode) = (payload.season, payload.episode);
-                    if next_season.is_none() && next_episode.is_none() {
-                        if let Some(ref rel) = incoming_title_rel {
-                            if rel.season.is_some() || rel.episode.is_some() {
-                                next_season = rel.season;
-                                next_episode = rel.episode;
+                    if ctx.media_type == "movie" {
+                        ctx.active_season = None;
+                        ctx.active_episode = None;
+                        ctx.active_info_hash = next_hash;
+                        ctx.active_file_index = next_file_idx;
+                        ctx.active_player = next_active_player;
+                        ctx.active_binge_group = next_binge_group;
+                    } else {
+                        let (mut next_season, mut next_episode) = (payload.season, payload.episode);
+                        if next_season.is_none() && next_episode.is_none() {
+                            if let Some(ref rel) = incoming_title_rel {
+                                if rel.season.is_some() || rel.episode.is_some() {
+                                    next_season = rel.season;
+                                    next_episode = rel.episode;
+                                }
                             }
                         }
-                    }
-                    if next_season.is_none() && next_episode.is_none() && is_stremio_local {
-                        if let Some(f_idx) = next_file_idx {
-                            if let Some(matched_ep) = ctx
-                                .episodes
-                                .iter()
-                                .find(|ep| ep.local_file_index == Some(f_idx))
-                            {
-                                next_season = Some(matched_ep.season);
-                                next_episode = Some(matched_ep.episode);
+                        if next_season.is_none() && next_episode.is_none() && is_stremio_local {
+                            if let Some(f_idx) = next_file_idx {
+                                if let Some(matched_ep) = ctx
+                                    .episodes
+                                    .iter()
+                                    .find(|ep| ep.local_file_index == Some(f_idx))
+                                {
+                                    next_season = Some(matched_ep.season);
+                                    next_episode = Some(matched_ep.episode);
+                                }
                             }
                         }
-                    }
 
-                    ctx.active_season = next_season;
-                    ctx.active_episode = next_episode;
-                    ctx.active_info_hash = next_hash;
-                    ctx.active_file_index = next_file_idx;
-                    ctx.active_player = next_active_player;
-                    ctx.active_binge_group = next_binge_group;
-                    let has_explicit_se =
-                        ctx.active_season.is_some() || ctx.active_episode.is_some();
-                    for ep in &mut ctx.episodes {
-                        ep.is_current = if has_explicit_se {
-                            ctx.active_season == Some(ep.season)
-                                && ctx.active_episode == Some(ep.episode)
-                        } else {
-                            ctx.active_file_index.is_some()
-                                && ep.local_file_index == ctx.active_file_index
-                        };
+                        ctx.active_season = next_season;
+                        ctx.active_episode = next_episode;
+                        ctx.active_info_hash = next_hash;
+                        ctx.active_file_index = next_file_idx;
+                        ctx.active_player = next_active_player;
+                        ctx.active_binge_group = next_binge_group;
+                        let has_explicit_se =
+                            ctx.active_season.is_some() || ctx.active_episode.is_some();
+                        for ep in &mut ctx.episodes {
+                            ep.is_current = if has_explicit_se {
+                                ctx.active_season == Some(ep.season)
+                                    && ctx.active_episode == Some(ep.episode)
+                            } else {
+                                ctx.active_file_index.is_some()
+                                    && ep.local_file_index == ctx.active_file_index
+                            };
+                        }
                     }
                     preserved_ctx = Some(ctx.clone());
                 }
@@ -1046,8 +1056,13 @@ async fn open_media_unified_impl(
                 ov.stremio_context = None;
             }
 
+            let is_same_movie = ov.stremio_context.as_ref().is_some_and(|ctx| {
+                ctx.media_type == "movie"
+                    && incoming_series_id.is_some_and(|id| ctx.imdb_id.eq_ignore_ascii_case(id))
+            });
             let next_target = match (incoming_series_id, payload.season, payload.episode) {
                 (Some(id), Some(s), Some(e)) => Some((id.to_ascii_lowercase(), s, e)),
+                (Some(id), None, None) if is_same_movie => Some((id.to_ascii_lowercase(), 0, 0)),
                 _ => None,
             };
             let current_failed_target = ov
@@ -1584,6 +1599,7 @@ async fn enrich_loaded_media_with_seq_inner(
         // (e) recent Stremio libraryItem (within 10m) for Stremio local/desktop/Debrid streams
         //     when all catalog/alias lookups fail (unless a newer movie was opened).
         let mut library_item: Option<StremioLibraryItem> = None;
+        let mut resolved_media_type: Option<&'static str> = None;
         let mut pre_resolved_addons: Option<Result<Vec<ResolvedUserAddon>, String>> = None;
         if let Some(ref sid) = resolved_series_id {
             library_item = match state
@@ -1597,6 +1613,13 @@ async fn enrich_loaded_media_with_seq_inner(
                     None
                 }
             };
+            if let Some(ref item) = library_item {
+                if is_movie_library_item(item) {
+                    resolved_media_type = Some("movie");
+                } else if is_series_library_item(item) {
+                    resolved_media_type = Some("series");
+                }
+            }
         } else {
             let (library_res, addons_res) = tokio::join!(
                 state.stremio_api.get_library_items(&session.auth_key),
@@ -1611,11 +1634,44 @@ async fn enrich_loaded_media_with_seq_inner(
             };
             pre_resolved_addons = Some(addons_res);
 
-            if let Some(matched_item) =
-                match_library_item_by_titles(&library_items, &parsed_titles, has_episode_hint)
-            {
-                resolved_series_id = Some(matched_item.id.clone());
-                library_item = Some(matched_item);
+            let matched_series = match_library_item_by_titles_scored(
+                &library_items,
+                &parsed_titles,
+                has_episode_hint,
+                is_series_library_item,
+            );
+            let matched_movie = if !has_explicit_episode_hint {
+                match_movie_library_item_by_titles(
+                    &library_items,
+                    &parsed_titles,
+                    is_stremio_local || source_is_stremio,
+                )
+            } else {
+                None
+            };
+            match (matched_series, matched_movie) {
+                (Some((s_item, s_key)), Some((m_item, m_key))) => {
+                    if m_key > s_key {
+                        resolved_series_id = Some(m_item.id.clone());
+                        library_item = Some(m_item);
+                        resolved_media_type = Some("movie");
+                    } else {
+                        resolved_series_id = Some(s_item.id.clone());
+                        library_item = Some(s_item);
+                        resolved_media_type = Some("series");
+                    }
+                }
+                (Some((s_item, _)), None) => {
+                    resolved_series_id = Some(s_item.id.clone());
+                    library_item = Some(s_item);
+                    resolved_media_type = Some("series");
+                }
+                (None, Some((m_item, _))) => {
+                    resolved_series_id = Some(m_item.id.clone());
+                    library_item = Some(m_item);
+                    resolved_media_type = Some("movie");
+                }
+                (None, None) => {}
             }
 
             let mut deferred_cinemeta: Vec<(String, media_intel::CinemetaMeta)> = Vec::new();
@@ -1637,6 +1693,7 @@ async fn enrich_loaded_media_with_seq_inner(
                                     .iter()
                                     .find(|it| it.id.eq_ignore_ascii_case(&meta.id))
                                     .cloned();
+                                resolved_media_type = Some("series");
                                 break;
                             }
                             if has_episode_hint {
@@ -1654,6 +1711,33 @@ async fn enrich_loaded_media_with_seq_inner(
                         }
                         Err(err) => {
                             debug!(title = %cand_title, error = %err, "Cinemeta resolve_series_by_name failed");
+                        }
+                    }
+                }
+            }
+
+            if resolved_series_id.is_none() && !has_explicit_episode_hint {
+                for (cand_title, cand_year) in &parsed_titles {
+                    if !(is_stremio_local || source_is_stremio || cand_year.is_some()) {
+                        continue;
+                    }
+                    match state
+                        .cinemeta
+                        .resolve_movie_by_name(cand_title, *cand_year)
+                        .await
+                    {
+                        Ok(Some(meta)) => {
+                            resolved_series_id = Some(meta.id.clone());
+                            library_item = library_items
+                                .iter()
+                                .find(|it| it.id.eq_ignore_ascii_case(&meta.id))
+                                .cloned();
+                            resolved_media_type = Some("movie");
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            debug!(title = %cand_title, error = %err, "Cinemeta resolve_movie_by_name failed");
                         }
                     }
                 }
@@ -1684,6 +1768,7 @@ async fn enrich_loaded_media_with_seq_inner(
                             })
                             .cloned();
                         resolved_series_id = Some(hit.resolved_id);
+                        resolved_media_type = Some("series");
                     }
                 }
             }
@@ -1700,6 +1785,7 @@ async fn enrich_loaded_media_with_seq_inner(
                             .iter()
                             .find(|it| it.id.eq_ignore_ascii_case(&raw_meta.id))
                             .cloned();
+                        resolved_media_type = Some("series");
                         break;
                     }
                 }
@@ -1709,32 +1795,44 @@ async fn enrich_loaded_media_with_seq_inner(
                 let now = Utc::now();
                 let recent_series =
                     find_recent_stremio_series_library_item(&library_items, now, 600);
-                let movie_is_newer = !has_explicit_episode_hint
-                    && recent_series.as_ref().is_some_and(|series_item| {
-                        let series_ts = parse_library_item_timestamp(series_item);
-                        library_items.iter().any(|it| {
-                            !it.removed
-                                && it
-                                    .media_type
-                                    .as_deref()
-                                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("movie"))
-                                && parse_library_item_timestamp(it).is_some_and(|movie_ts| {
-                                    let age = now.signed_duration_since(movie_ts).num_seconds();
-                                    (-60..=600).contains(&age)
-                                        && series_ts.is_none_or(|sts| movie_ts > sts)
-                                })
-                        })
-                    });
-                if !movie_is_newer {
-                    if let Some(recent_item) = recent_series {
-                        resolved_series_id = Some(recent_item.id.clone());
-                        library_item = Some(recent_item);
+                let recent_movie = if !has_explicit_episode_hint {
+                    find_recent_stremio_movie_library_item(&library_items, now, 600)
+                } else {
+                    None
+                };
+                match (recent_series, recent_movie) {
+                    (Some(s_item), Some(m_item)) => {
+                        let s_ts = parse_library_item_timestamp(&s_item);
+                        let m_ts = parse_library_item_timestamp(&m_item);
+                        if m_ts.is_some_and(|mt| s_ts.is_none_or(|st| mt > st)) {
+                            resolved_series_id = Some(m_item.id.clone());
+                            library_item = Some(m_item);
+                            resolved_media_type = Some("movie");
+                        } else {
+                            resolved_series_id = Some(s_item.id.clone());
+                            library_item = Some(s_item);
+                            resolved_media_type = Some("series");
+                        }
                     }
+                    (None, Some(m_item)) => {
+                        resolved_series_id = Some(m_item.id.clone());
+                        library_item = Some(m_item);
+                        resolved_media_type = Some("movie");
+                    }
+                    (Some(s_item), None) => {
+                        resolved_series_id = Some(s_item.id.clone());
+                        library_item = Some(s_item);
+                        resolved_media_type = Some("series");
+                    }
+                    (None, None) => {}
                 }
             }
         }
 
-        if (season.is_none() || episode.is_none()) && (is_stremio_local || source_is_stremio) {
+        if resolved_media_type != Some("movie")
+            && (season.is_none() || episode.is_none())
+            && (is_stremio_local || source_is_stremio)
+        {
             if let (Some(ref sid), Some(ref item)) = (&resolved_series_id, &library_item) {
                 if let Some((vid_series, vid_season, vid_ep)) = item
                     .state
@@ -1753,10 +1851,11 @@ async fn enrich_loaded_media_with_seq_inner(
             }
         }
 
-        // Fetch Stremio DB series metadata (Cinemeta first, fallback to user meta addons),
+        // Fetch Stremio DB series or movie metadata (Cinemeta first, fallback to user meta addons),
         // hydrate/check user addons, and auto-attach subtitles concurrently (deferring subs
         // only when `season` needs inference from `series_meta.videos`).
-        let should_defer_subs = season.is_none() && episode.is_some();
+        let is_known_movie = resolved_media_type == Some("movie");
+        let should_defer_subs = !is_known_movie && season.is_none() && episode.is_some();
         let addons_fut = async {
             if let Some(pre) = pre_resolved_addons {
                 pre
@@ -1765,6 +1864,9 @@ async fn enrich_loaded_media_with_seq_inner(
             }
         };
         let cinemeta_series_fut = async {
+            if is_known_movie {
+                return None;
+            }
             let series_id = resolved_series_id.as_ref()?;
             if series_id.to_ascii_lowercase().starts_with("kitsu:") {
                 return None;
@@ -1773,6 +1875,23 @@ async fn enrich_loaded_media_with_seq_inner(
                 Ok(meta) => meta,
                 Err(err) => {
                     debug!(series_id = %series_id, error = %err, "Cinemeta series meta lookup failed");
+                    None
+                }
+            }
+        };
+        let cinemeta_movie_fut = async {
+            if !is_known_movie {
+                return None;
+            }
+            let movie_id = resolved_series_id.as_ref()?;
+            match state
+                .cinemeta
+                .get_meta(CinemetaMediaType::Movie, movie_id)
+                .await
+            {
+                Ok(meta) => meta,
+                Err(err) => {
+                    debug!(movie_id = %movie_id, error = %err, "Cinemeta movie meta lookup failed");
                     None
                 }
             }
@@ -1797,8 +1916,8 @@ async fn enrich_loaded_media_with_seq_inner(
                 state,
                 payload,
                 &imdb_id,
-                season,
-                episode,
+                if is_known_movie { None } else { season },
+                if is_known_movie { None } else { episode },
                 release_hint.clone(),
                 expected_enrich_seq,
                 None,
@@ -1807,11 +1926,15 @@ async fn enrich_loaded_media_with_seq_inner(
             .await;
         };
 
-        let (resolved_addons_res, cinemeta_meta, ()) =
-            tokio::join!(addons_fut, cinemeta_series_fut, subs_fut);
+        let (resolved_addons_res, cinemeta_meta, mut movie_meta, ()) = tokio::join!(
+            addons_fut,
+            cinemeta_series_fut,
+            cinemeta_movie_fut,
+            subs_fut
+        );
 
         let mut series_meta = cinemeta_meta;
-        if series_meta.as_ref().is_none_or(|m| m.videos.is_empty()) {
+        if !is_known_movie && series_meta.as_ref().is_none_or(|m| m.videos.is_empty()) {
             if let (Some(ref series_id), Ok(ref resolved_addons)) =
                 (&resolved_series_id, &resolved_addons_res)
             {
@@ -1831,14 +1954,40 @@ async fn enrich_loaded_media_with_seq_inner(
             }
         }
 
-        if let Some(ref meta) = series_meta {
-            let (inferred_season, inferred_episode) =
-                infer_season_episode_from_series_meta(meta, season, episode);
-            season = inferred_season;
-            episode = inferred_episode;
+        let treat_as_movie = if is_known_movie {
+            true
+        } else if !has_explicit_episode_hint
+            && resolved_media_type != Some("series")
+            && series_meta.as_ref().is_none_or(|m| m.videos.is_empty())
+        {
+            if let Some(ref movie_id) = resolved_series_id {
+                if let Ok(Some(fetched_movie)) = state
+                    .cinemeta
+                    .get_meta(CinemetaMediaType::Movie, movie_id)
+                    .await
+                {
+                    movie_meta = Some(fetched_movie);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !treat_as_movie {
+            if let Some(ref meta) = series_meta {
+                let (inferred_season, inferred_episode) =
+                    infer_season_episode_from_series_meta(meta, season, episode);
+                season = inferred_season;
+                episode = inferred_episode;
+            }
         }
 
-        if should_defer_subs {
+        if should_defer_subs && !treat_as_movie {
             let imdb_for_subs = resolved_series_id
                 .as_deref()
                 .filter(|s| s.to_ascii_lowercase().starts_with("tt"))
@@ -1893,8 +2042,8 @@ async fn enrich_loaded_media_with_seq_inner(
                     },
                     Some(item),
                     series_id,
-                    season,
-                    episode,
+                    if treat_as_movie { None } else { season },
+                    if treat_as_movie { None } else { episode },
                     current_pos_sec,
                 ) {
                     if let Err(err) = state.engine.seek(seek_sec, false).await {
@@ -1908,16 +2057,42 @@ async fn enrich_loaded_media_with_seq_inner(
             .as_ref()
             .and_then(|item| item.state.video_id.as_deref());
         let addon_streams_available = match &resolved_addons_res {
-            Ok(list) => list
-                .iter()
-                .any(|a| a.dto.enabled && a.dto.supports_series_streams),
+            Ok(list) => list.iter().any(|a| {
+                a.dto.enabled
+                    && if treat_as_movie {
+                        a.dto.supports_movie_streams
+                    } else {
+                        a.dto.supports_series_streams
+                    }
+            }),
             Err(_) => true,
         };
 
-        let series_title = series_meta
-            .as_ref()
-            .map(|m| m.name.trim().to_string())
-            .filter(|t| !t.is_empty());
+        let series_title = if treat_as_movie {
+            movie_meta
+                .as_ref()
+                .map(|m| m.name.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .or_else(|| {
+                    library_item
+                        .as_ref()
+                        .and_then(|it| it.name.as_deref())
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(ToString::to_string)
+                })
+                .or_else(|| {
+                    parsed_titles
+                        .first()
+                        .map(|(t, _)| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                })
+        } else {
+            series_meta
+                .as_ref()
+                .map(|m| m.name.trim().to_string())
+                .filter(|t| !t.is_empty())
+        };
 
         if let Some(ref series_id) = resolved_series_id {
             let (active_player, active_binge_group) = state
@@ -1926,18 +2101,31 @@ async fn enrich_loaded_media_with_seq_inner(
                 .map(|ov| (ov.active_player.clone(), ov.active_binge_group.clone()))
                 .unwrap_or((None, None));
 
-            if let Some(mut ctx) = build_stremio_series_context(
-                series_id,
-                series_meta.as_ref(),
-                &torrent_files,
-                info_hash.as_deref().filter(|_| is_stremio_local),
-                active_file_index.filter(|_| is_stremio_local),
-                season,
-                episode,
-                watched_video_id,
-                addon_streams_available,
-                active_player,
-            ) {
+            let built_ctx = if treat_as_movie {
+                Some(build_stremio_movie_context(
+                    series_id,
+                    series_title.as_deref().unwrap_or(series_id.as_str()),
+                    info_hash.as_deref().filter(|_| is_stremio_local),
+                    active_file_index.filter(|_| is_stremio_local),
+                    addon_streams_available,
+                    active_player,
+                ))
+            } else {
+                build_stremio_series_context(
+                    series_id,
+                    series_meta.as_ref(),
+                    &torrent_files,
+                    info_hash.as_deref().filter(|_| is_stremio_local),
+                    active_file_index.filter(|_| is_stremio_local),
+                    season,
+                    episode,
+                    watched_video_id,
+                    addon_streams_available,
+                    active_player,
+                )
+            };
+
+            if let Some(mut ctx) = built_ctx {
                 if ctx.active_binge_group.is_none() {
                     ctx.active_binge_group = active_binge_group;
                 }
@@ -3661,6 +3849,14 @@ fn is_series_library_item(item: &StremioLibraryItem) -> bool {
     }
 }
 
+fn is_movie_library_item(item: &StremioLibraryItem) -> bool {
+    !item.removed
+        && item
+            .media_type
+            .as_deref()
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("movie"))
+}
+
 fn parse_library_item_timestamp(item: &StremioLibraryItem) -> Option<chrono::DateTime<Utc>> {
     item.state
         .last_watched
@@ -3671,11 +3867,15 @@ fn parse_library_item_timestamp(item: &StremioLibraryItem) -> Option<chrono::Dat
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-fn match_library_item_by_titles(
+fn match_library_item_by_titles_scored<F>(
     items: &[StremioLibraryItem],
     parsed_titles: &[(String, Option<u32>)],
     has_episode_hint: bool,
-) -> Option<StremioLibraryItem> {
+    predicate: F,
+) -> Option<(StremioLibraryItem, (i32, i32, i64))>
+where
+    F: Fn(&StremioLibraryItem) -> bool,
+{
     let norm_targets: Vec<String> = parsed_titles
         .iter()
         .map(|(t, _)| normalize_series_title_cmp(t))
@@ -3688,7 +3888,7 @@ fn match_library_item_by_titles(
 
     items
         .iter()
-        .filter(|item| is_series_library_item(item))
+        .filter(|item| predicate(item))
         .filter_map(|item| {
             let item_name = item.name.as_deref()?;
             let norm_item = normalize_series_title_cmp(item_name);
@@ -3733,10 +3933,22 @@ fn match_library_item_by_titles(
             let canonical_bonus = i32::from(
                 item.id.starts_with("tt") || item.id.to_ascii_lowercase().starts_with("kitsu:"),
             );
-            Some(((best_score, canonical_bonus, ts), item.clone()))
+            Some((item.clone(), (best_score, canonical_bonus, ts)))
         })
-        .max_by_key(|(key, _)| *key)
-        .map(|(_, item)| item)
+        .max_by_key(|(_, key)| *key)
+}
+
+fn match_movie_library_item_by_titles(
+    items: &[StremioLibraryItem],
+    parsed_titles: &[(String, Option<u32>)],
+    relaxed_threshold: bool,
+) -> Option<(StremioLibraryItem, (i32, i32, i64))> {
+    match_library_item_by_titles_scored(
+        items,
+        parsed_titles,
+        relaxed_threshold,
+        is_movie_library_item,
+    )
 }
 
 fn find_recent_stremio_series_library_item(
@@ -3747,6 +3959,27 @@ fn find_recent_stremio_series_library_item(
     items
         .iter()
         .filter(|item| is_series_library_item(item))
+        .filter_map(|item| {
+            let ts = parse_library_item_timestamp(item)?;
+            let age_secs = now.signed_duration_since(ts).num_seconds();
+            if (-60..=max_age_secs).contains(&age_secs) {
+                Some((ts, item.clone()))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(ts, _)| *ts)
+        .map(|(_, item)| item)
+}
+
+fn find_recent_stremio_movie_library_item(
+    items: &[StremioLibraryItem],
+    now: chrono::DateTime<Utc>,
+    max_age_secs: i64,
+) -> Option<StremioLibraryItem> {
+    items
+        .iter()
+        .filter(|item| is_movie_library_item(item))
         .filter_map(|item| {
             let ts = parse_library_item_timestamp(item)?;
             let age_secs = now.signed_duration_since(ts).num_seconds();
@@ -4066,6 +4299,7 @@ fn normalize_inspector_tab(raw: &str) -> Option<&'static str> {
         "overlay" => Some("overlay"),
         "keys" => Some("keys"),
         "episodes" => Some("episodes"),
+        "players" => Some("players"),
         _ => None,
     }
 }
@@ -5034,6 +5268,7 @@ pub async fn process_engine_event(
                         &pending.stream_key,
                         StremioPlayerFallbackReason::PlaybackError,
                         Some(err),
+                        None,
                     )
                     .await;
                 }
@@ -5962,6 +6197,7 @@ pub fn build_stremio_series_context(
     Some(StremioSeriesContextDto {
         imdb_id: imdb_id.to_string(),
         series_title,
+        media_type: "series".to_string(),
         active_info_hash: normalized_hash,
         active_file_index,
         active_season: eff_active_season,
@@ -5974,11 +6210,46 @@ pub fn build_stremio_series_context(
     })
 }
 
+/// Builds a movie [`StremioSeriesContextDto`] for the Inspector `Players` tab.
+pub fn build_stremio_movie_context(
+    imdb_id: &str,
+    movie_title: &str,
+    info_hash: Option<&str>,
+    active_file_index: Option<u32>,
+    addon_streams_available: bool,
+    active_player: Option<StremioPlayerPreference>,
+) -> StremioSeriesContextDto {
+    let normalized_hash = info_hash
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_string);
+    let clean_title = if movie_title.trim().is_empty() {
+        imdb_id.to_string()
+    } else {
+        movie_title.trim().to_string()
+    };
+    let active_binge_group = active_player.as_ref().and_then(|p| p.binge_group.clone());
+    StremioSeriesContextDto {
+        imdb_id: imdb_id.to_string(),
+        series_title: clean_title,
+        media_type: "movie".to_string(),
+        active_info_hash: normalized_hash,
+        active_file_index,
+        active_season: None,
+        active_episode: None,
+        seasons: Vec::new(),
+        episodes: Vec::new(),
+        addon_streams_available,
+        active_binge_group,
+        active_player,
+    }
+}
+
 /// Strictly selects the immediate next episode in ascending `(season, episode)` order,
 /// skipping Season 0 specials unless `ctx.active_season == Some(0)` and prioritizing
 /// `(ctx.active_season, ctx.active_episode)` before `ep.is_current`.
 pub fn find_next_stremio_episode(ctx: &StremioSeriesContextDto) -> Option<StremioEpisodeItemDto> {
-    if ctx.episodes.is_empty() {
+    if ctx.media_type == "movie" || ctx.episodes.is_empty() {
         return None;
     }
     let include_specials = ctx.active_season == Some(0);
@@ -6149,6 +6420,7 @@ fn descriptor_to_user_addon_dto(
         source,
         enabled,
         supports_series_streams: desc.supports_any_series_stream(),
+        supports_movie_streams: desc.supports_any_movie_stream(),
     }
 }
 
@@ -6436,10 +6708,15 @@ pub async fn warmup_stremio_addons(app: Option<&AppHandle>, state: &Arc<AppState
         Ok(resolved) => {
             let dtos: Vec<StremioUserAddonDto> = resolved.iter().map(|r| r.dto.clone()).collect();
             emit_stremio_addons(app, &dtos);
-            let has_stream_addon = dtos.iter().any(|a| a.enabled && a.supports_series_streams);
+            let has_series_stream = dtos.iter().any(|a| a.enabled && a.supports_series_streams);
+            let has_movie_stream = dtos.iter().any(|a| a.enabled && a.supports_movie_streams);
             let updated_ctx = state.overlay.write().ok().and_then(|mut ov| {
                 let ctx = ov.stremio_context.as_mut()?;
-                ctx.addon_streams_available = has_stream_addon;
+                ctx.addon_streams_available = if ctx.media_type == "movie" {
+                    has_movie_stream
+                } else {
+                    has_series_stream
+                };
                 Some(ctx.clone())
             });
             if let Some(ctx) = updated_ctx {
@@ -6465,6 +6742,37 @@ pub async fn fetch_episode_streams_internal(
         .await
 }
 
+fn resolve_effective_stremio_media_type(
+    state: &Arc<AppState>,
+    imdb_id: &str,
+    season: u32,
+    episode: u32,
+    explicit_media_type: Option<&str>,
+) -> &'static str {
+    if let Some(mt) = explicit_media_type {
+        if mt.trim().eq_ignore_ascii_case("movie") {
+            return "movie";
+        }
+        return "series";
+    }
+    if season == 0 && episode == 0 {
+        let is_movie_ctx = state
+            .overlay
+            .read()
+            .ok()
+            .and_then(|ov| {
+                ov.stremio_context.as_ref().map(|ctx| {
+                    ctx.imdb_id.eq_ignore_ascii_case(imdb_id) && ctx.media_type == "movie"
+                })
+            })
+            .unwrap_or(false);
+        if is_movie_ctx {
+            return "movie";
+        }
+    }
+    "series"
+}
+
 /// Progressive variant of [`fetch_episode_streams_internal`] that emits
 /// `floatplay://stremio-episode-streams-partial` as each addon responds and supports `force_refresh`.
 pub async fn fetch_episode_streams_with_options(
@@ -6476,6 +6784,31 @@ pub async fn fetch_episode_streams_with_options(
     addon_ids: Option<&[String]>,
     force_refresh: bool,
 ) -> Result<StremioEpisodeStreamsResponseDto, String> {
+    fetch_episode_streams_with_media_type(
+        app,
+        state,
+        imdb_id,
+        season,
+        episode,
+        addon_ids,
+        force_refresh,
+        None,
+    )
+    .await
+}
+
+/// Queries enabled user addons (or explicit `addon_ids` subset) for a series episode or movie.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_episode_streams_with_media_type(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    imdb_id: &str,
+    season: u32,
+    episode: u32,
+    addon_ids: Option<&[String]>,
+    force_refresh: bool,
+    media_type: Option<&str>,
+) -> Result<StremioEpisodeStreamsResponseDto, String> {
     let is_signed_in = {
         let store = state.profile_store.lock().await;
         store.stremio_session().is_some()
@@ -6483,6 +6816,11 @@ pub async fn fetch_episode_streams_with_options(
     if !is_signed_in {
         return Err("Sign in to your Stremio account in Sync to load episode streams.".to_string());
     }
+
+    let eff_media_type =
+        resolve_effective_stremio_media_type(state, imdb_id, season, episode, media_type);
+    let is_movie = eff_media_type == "movie";
+    let (eff_season, eff_episode) = if is_movie { (0, 0) } else { (season, episode) };
 
     let resolved = resolve_user_addons(None, state, false).await?;
     let requested_set: Option<HashSet<String>> = addon_ids.and_then(|ids| {
@@ -6509,12 +6847,13 @@ pub async fn fetch_episode_streams_with_options(
 
     if target_addons.is_empty() {
         if let Ok(mut ov) = state.overlay.write() {
-            ov.last_episode_streams = Some(((imdb_id.to_string(), season, episode), Vec::new()));
+            ov.last_episode_streams =
+                Some(((imdb_id.to_string(), eff_season, eff_episode), Vec::new()));
         }
         let resp = StremioEpisodeStreamsResponseDto {
             imdb_id: imdb_id.to_string(),
-            season,
-            episode,
+            season: eff_season,
+            episode: eff_episode,
             streams: Vec::new(),
             queried_addons: 0,
             errors: Vec::new(),
@@ -6523,8 +6862,8 @@ pub async fn fetch_episode_streams_with_options(
             app,
             &StremioEpisodeStreamsPartialDto {
                 imdb_id: imdb_id.to_string(),
-                season,
-                episode,
+                season: eff_season,
+                episode: eff_episode,
                 streams: Vec::new(),
                 queried_addons: 0,
                 total_addons: 0,
@@ -6540,8 +6879,9 @@ pub async fn fetch_episode_streams_with_options(
     addon_key_list.dedup();
     let cache_key: EpisodeStreamsCacheKey = (
         imdb_id.trim().to_ascii_lowercase(),
-        season,
-        episode,
+        eff_media_type.to_string(),
+        eff_season,
+        eff_episode,
         addon_key_list,
     );
 
@@ -6553,8 +6893,10 @@ pub async fn fetch_episode_streams_with_options(
             .and_then(|mut c| c.get(&cache_key));
         if let Some(resp) = cached {
             if let Ok(mut ov) = state.overlay.write() {
-                ov.last_episode_streams =
-                    Some(((imdb_id.to_string(), season, episode), resp.streams.clone()));
+                ov.last_episode_streams = Some((
+                    (imdb_id.to_string(), eff_season, eff_episode),
+                    resp.streams.clone(),
+                ));
             }
             emit_stremio_episode_streams_partial(
                 app,
@@ -6575,41 +6917,80 @@ pub async fn fetch_episode_streams_with_options(
 
     let total_addons = target_addons
         .iter()
-        .filter(|a| a.supports_series_stream(imdb_id) && !a.base_url().is_empty())
+        .filter(|a| {
+            let supports = if is_movie {
+                a.supports_movie_stream(imdb_id)
+            } else {
+                a.supports_series_stream(imdb_id)
+            };
+            supports && !a.base_url().is_empty()
+        })
         .count();
 
     let mut acc_streams: Vec<StremioAddonStream> = Vec::new();
     let mut acc_errors: Vec<String> = Vec::new();
     let mut queried_count = 0usize;
 
-    let report = state
-        .stremio_api
-        .fetch_episode_streams_streaming(&target_addons, imdb_id, season, episode, |_addon, res| {
-            queried_count += 1;
-            match res {
-                Ok(streams) => acc_streams.extend_from_slice(streams),
-                Err(err) => acc_errors.push(err.to_string()),
-            }
-            emit_stremio_episode_streams_partial(
-                app,
-                &StremioEpisodeStreamsPartialDto {
-                    imdb_id: imdb_id.to_string(),
-                    season,
-                    episode,
-                    streams: acc_streams.clone(),
-                    queried_addons: queried_count,
-                    total_addons,
-                    done: false,
-                    errors: acc_errors.clone(),
+    let report = if is_movie {
+        state
+            .stremio_api
+            .fetch_movie_streams_streaming(&target_addons, imdb_id, |_addon, res| {
+                queried_count += 1;
+                match res {
+                    Ok(streams) => acc_streams.extend_from_slice(streams),
+                    Err(err) => acc_errors.push(err.to_string()),
+                }
+                emit_stremio_episode_streams_partial(
+                    app,
+                    &StremioEpisodeStreamsPartialDto {
+                        imdb_id: imdb_id.to_string(),
+                        season: eff_season,
+                        episode: eff_episode,
+                        streams: acc_streams.clone(),
+                        queried_addons: queried_count,
+                        total_addons,
+                        done: false,
+                        errors: acc_errors.clone(),
+                    },
+                );
+            })
+            .await
+    } else {
+        state
+            .stremio_api
+            .fetch_episode_streams_streaming(
+                &target_addons,
+                imdb_id,
+                eff_season,
+                eff_episode,
+                |_addon, res| {
+                    queried_count += 1;
+                    match res {
+                        Ok(streams) => acc_streams.extend_from_slice(streams),
+                        Err(err) => acc_errors.push(err.to_string()),
+                    }
+                    emit_stremio_episode_streams_partial(
+                        app,
+                        &StremioEpisodeStreamsPartialDto {
+                            imdb_id: imdb_id.to_string(),
+                            season: eff_season,
+                            episode: eff_episode,
+                            streams: acc_streams.clone(),
+                            queried_addons: queried_count,
+                            total_addons,
+                            done: false,
+                            errors: acc_errors.clone(),
+                        },
+                    );
                 },
-            );
-        })
-        .await;
+            )
+            .await
+    };
 
     let response = StremioEpisodeStreamsResponseDto {
         imdb_id: imdb_id.to_string(),
-        season,
-        episode,
+        season: eff_season,
+        episode: eff_episode,
         streams: report.streams,
         queried_addons: report.queried_addons,
         errors: report.errors,
@@ -6623,7 +7004,7 @@ pub async fn fetch_episode_streams_with_options(
 
     if let Ok(mut ov) = state.overlay.write() {
         ov.last_episode_streams = Some((
-            (imdb_id.to_string(), season, episode),
+            (imdb_id.to_string(), eff_season, eff_episode),
             response.streams.clone(),
         ));
     }
@@ -6718,10 +7099,52 @@ pub async fn build_stremio_fallback_dto(
     failed_keys: &[String],
     error_detail: Option<&str>,
 ) -> StremioPlayerFallbackDto {
+    build_stremio_fallback_dto_with_media_type(
+        state,
+        imdb_id,
+        season,
+        episode,
+        episode_title,
+        reason_kind,
+        failed_addon_id,
+        failed_addon_name,
+        failed_player_label,
+        candidate_streams,
+        failed_keys,
+        error_detail,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_stremio_fallback_dto_with_media_type(
+    state: &Arc<AppState>,
+    imdb_id: &str,
+    season: u32,
+    episode: u32,
+    episode_title: &str,
+    reason_kind: StremioPlayerFallbackReason,
+    failed_addon_id: Option<&str>,
+    failed_addon_name: Option<&str>,
+    failed_player_label: Option<&str>,
+    candidate_streams: Option<Vec<StremioAddonStream>>,
+    failed_keys: &[String],
+    error_detail: Option<&str>,
+    media_type: Option<&str>,
+) -> StremioPlayerFallbackDto {
+    let eff_media_type =
+        resolve_effective_stremio_media_type(state, imdb_id, season, episode, media_type);
+    let is_movie = eff_media_type == "movie";
     let has_disabled_addons = match resolve_user_addons(None, state, false).await {
-        Ok(list) => list
-            .iter()
-            .any(|a| a.dto.supports_series_streams && !a.dto.enabled),
+        Ok(list) => list.iter().any(|a| {
+            let supports = if is_movie {
+                a.dto.supports_movie_streams
+            } else {
+                a.dto.supports_series_streams
+            };
+            supports && !a.dto.enabled
+        }),
         Err(_) => false,
     };
 
@@ -6738,10 +7161,19 @@ pub async fn build_stremio_fallback_dto(
         });
         match cached {
             Some(list) => list,
-            None => fetch_episode_streams_internal(state, imdb_id, season, episode, None)
-                .await
-                .map(|r| r.streams)
-                .unwrap_or_default(),
+            None => fetch_episode_streams_with_media_type(
+                None,
+                state,
+                imdb_id,
+                season,
+                episode,
+                None,
+                false,
+                Some(eff_media_type),
+            )
+            .await
+            .map(|r| r.streams)
+            .unwrap_or_default(),
         }
     };
 
@@ -6840,6 +7272,7 @@ async fn handle_addon_playback_failure(
     stream_key: &str,
     reason_kind: StremioPlayerFallbackReason,
     error_detail: Option<&str>,
+    media_type: Option<&str>,
 ) -> StremioPlayerFallbackDto {
     let failed_keys = if let Ok(mut ov) = state.overlay.write() {
         let target = (imdb_id.to_ascii_lowercase(), season, episode);
@@ -6862,7 +7295,7 @@ async fn handle_addon_playback_failure(
         .or_else(|| stream.player_signature.clone())
         .unwrap_or_else(|| stream.addon_name.clone());
 
-    let fallback = build_stremio_fallback_dto(
+    let fallback = build_stremio_fallback_dto_with_media_type(
         state,
         imdb_id,
         season,
@@ -6875,6 +7308,7 @@ async fn handle_addon_playback_failure(
         None,
         &failed_keys,
         error_detail,
+        media_type,
     )
     .await;
 
@@ -6946,12 +7380,34 @@ pub async fn play_stremio_local_episode_internal(
 pub async fn play_stremio_addon_stream_internal(
     app: Option<&AppHandle>,
     state: &Arc<AppState>,
-    mut stream: StremioAddonStreamDto,
+    stream: StremioAddonStreamDto,
     imdb_id: String,
     season: u32,
     episode: u32,
     title: String,
 ) -> Result<PlaybackState, String> {
+    play_stremio_addon_stream_with_media_type(
+        app, state, stream, imdb_id, season, episode, title, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn play_stremio_addon_stream_with_media_type(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    mut stream: StremioAddonStreamDto,
+    imdb_id: String,
+    season: u32,
+    episode: u32,
+    title: String,
+    media_type: Option<&str>,
+) -> Result<PlaybackState, String> {
+    let eff_media_type =
+        resolve_effective_stremio_media_type(state, &imdb_id, season, episode, media_type);
+    let is_movie = eff_media_type == "movie";
+    let (eff_season, eff_episode) = if is_movie { (0, 0) } else { (season, episode) };
+
     let norm_addon_id = normalize_stremio_addon_id(&stream.addon_id);
     if !norm_addon_id.is_empty() {
         stream.addon_id = norm_addon_id;
@@ -6966,11 +7422,14 @@ pub async fn play_stremio_addon_stream_internal(
     }
 
     let pref = StremioPlayerPreference::from_stream(&stream);
-    let episode_title =
-        resolve_episode_title_for_fallback(state, &imdb_id, season, episode, &title);
+    let episode_title = if is_movie {
+        title.clone()
+    } else {
+        resolve_episode_title_for_fallback(state, &imdb_id, eff_season, eff_episode, &title)
+    };
 
     if let Ok(mut ov) = state.overlay.write() {
-        let target = (imdb_id.to_ascii_lowercase(), season, episode);
+        let target = (imdb_id.to_ascii_lowercase(), eff_season, eff_episode);
         if ov.failed_stream_target.as_ref() != Some(&target) {
             ov.failed_stream_keys.clear();
             ov.failed_stream_target = Some(target);
@@ -6994,8 +7453,8 @@ pub async fn play_stremio_addon_stream_internal(
                 &hash,
                 stream.file_idx,
                 &stream.sources,
-                Some(season),
-                Some(episode),
+                (!is_movie).then_some(eff_season),
+                (!is_movie).then_some(eff_episode),
             )
             .await
         {
@@ -7009,13 +7468,14 @@ pub async fn play_stremio_addon_stream_internal(
                     app,
                     state,
                     &imdb_id,
-                    season,
-                    episode,
+                    eff_season,
+                    eff_episode,
                     &episode_title,
                     &stream,
                     &stream_key,
                     StremioPlayerFallbackReason::StreamLaunchFailed,
                     Some(&err_msg),
+                    Some(eff_media_type),
                 )
                 .await;
                 return Err(err_msg);
@@ -7028,8 +7488,8 @@ pub async fn play_stremio_addon_stream_internal(
     if let Ok(mut ov) = state.overlay.write() {
         ov.pending_addon_playback = Some(PendingAddonPlayback {
             imdb_id: imdb_id.clone(),
-            season,
-            episode,
+            season: eff_season,
+            episode: eff_episode,
             episode_title: episode_title.clone(),
             stream: stream.clone(),
             stream_key: stream_key.clone(),
@@ -7043,8 +7503,8 @@ pub async fn play_stremio_addon_stream_internal(
         title: Some(title),
         headers: stream.proxy_headers.clone(),
         imdb_id: Some(imdb_id.clone()),
-        season: Some(season),
-        episode: Some(episode),
+        season: (!is_movie).then_some(eff_season),
+        episode: (!is_movie).then_some(eff_episode),
         source_origin: Some("stremio-addon".to_string()),
         ..Default::default()
     };
@@ -7059,13 +7519,14 @@ pub async fn play_stremio_addon_stream_internal(
                 app,
                 state,
                 &imdb_id,
-                season,
-                episode,
+                eff_season,
+                eff_episode,
                 &episode_title,
                 &stream,
                 &stream_key,
                 StremioPlayerFallbackReason::StreamLaunchFailed,
                 Some(&err_msg),
+                Some(eff_media_type),
             )
             .await;
             Err(err_msg)

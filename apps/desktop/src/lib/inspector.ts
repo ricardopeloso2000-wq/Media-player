@@ -4,6 +4,7 @@ import {
   type EqBandsDb,
   type ShaderPreset,
 } from '@floatplay/protocol';
+import type { StremioAddonStream, StremioEpisodeItem } from './ipc.ts';
 
 export type InspectorTabId =
   | 'speed'
@@ -14,7 +15,8 @@ export type InspectorTabId =
   | 'sync'
   | 'overlay'
   | 'keys'
-  | 'episodes';
+  | 'episodes'
+  | 'players';
 
 export type EqPresetId = 'flat' | 'vocal' | 'bass' | 'late_night';
 
@@ -146,4 +148,87 @@ export function formatDelayMs(ms: number): string {
 export function formatZoomMultiplier(log2Zoom: number): string {
   const scale = 2 ** (Number.isFinite(log2Zoom) ? log2Zoom : 0);
   return `${scale.toFixed(2)}×`;
+}
+
+export interface AddonStreamGroup {
+  key: string;
+  addonId: string;
+  addonName: string;
+  streams: StremioAddonStream[];
+  directCount: number;
+  p2pCount: number;
+}
+
+export function groupStreamsByAddon(
+  streams: readonly StremioAddonStream[],
+): AddonStreamGroup[] {
+  const groups: AddonStreamGroup[] = [];
+  const byKey = new Map<string, AddonStreamGroup>();
+
+  for (const stream of streams) {
+    const addonId = stream.addonId ?? '';
+    const addonName = stream.addonName ?? '';
+    const key = addonId || addonName;
+    let group = byKey.get(key);
+    if (!group) {
+      group = {
+        key,
+        addonId,
+        addonName: addonName || addonId || 'Unknown Addon',
+        streams: [],
+        directCount: 0,
+        p2pCount: 0,
+      };
+      byKey.set(key, group);
+      groups.push(group);
+    }
+    group.streams.push(stream);
+    if (Boolean(stream.url?.trim())) {
+      group.directCount += 1;
+    } else {
+      group.p2pCount += 1;
+    }
+  }
+
+  return groups;
+}
+
+export function resolveTargetPlayerEpisode(
+  episodes: readonly StremioEpisodeItem[],
+  selectedEpisodeId: string | null,
+  activeSeason?: number | null,
+  activeEpisode?: number | null,
+): StremioEpisodeItem | null {
+  if (selectedEpisodeId) {
+    const selected = episodes.find((ep) => ep.id === selectedEpisodeId);
+    if (selected) return selected;
+  }
+  const current = episodes.find((ep) => ep.isCurrent);
+  if (current) return current;
+  if (activeSeason != null && activeEpisode != null) {
+    const matchingActive = episodes.find(
+      (ep) => ep.season === activeSeason && ep.episode === activeEpisode,
+    );
+    if (matchingActive) return matchingActive;
+  }
+  return episodes[0] ?? null;
+}
+
+export function resolveVisibleStremioTabs(
+  stremioConnected: boolean,
+  stremioContext: {
+    mediaType?: 'series' | 'movie';
+    episodes: readonly unknown[];
+  } | null,
+): { showEpisodesTab: boolean; showPlayersTab: boolean } {
+  if (!stremioConnected || !stremioContext) {
+    return { showEpisodesTab: false, showPlayersTab: false };
+  }
+  if (stremioContext.mediaType === 'movie') {
+    return { showEpisodesTab: false, showPlayersTab: true };
+  }
+  return {
+    showEpisodesTab: stremioContext.episodes.length > 0,
+    showPlayersTab: true,
+  };
 }

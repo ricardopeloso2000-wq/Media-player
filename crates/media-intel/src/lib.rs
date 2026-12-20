@@ -19,7 +19,8 @@ pub use profiles::{
     store_path_in_app_data, stremio_addons_cache_path, write_snapshot_bytes_async, Bookmark,
     ContextProfile, ContextProfileKeyType, PersistedSkipPreferences, ProfileStore, QueueItem,
     ResumeEntry, StoreSnapshot, StremioAddonsDiskCache, UserPreferences, WindowBounds,
-    MAX_RESUME_ENTRIES, STORE_FILE_NAME, STORE_SCHEMA_VERSION, STREMIO_ADDONS_CACHE_FILE_NAME,
+    DEFAULT_RECENT_RESUMES_LIMIT, MAX_RESUME_ENTRIES, STORE_FILE_NAME, STORE_SCHEMA_VERSION,
+    STREMIO_ADDONS_CACHE_FILE_NAME,
 };
 pub use segments::{
     aniskip_label, chapters_to_skip_segments, merge_and_sort_segments, sponsorblock_label,

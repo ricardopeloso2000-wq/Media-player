@@ -297,6 +297,80 @@ impl StremioAddonDescriptor {
         false
     }
 
+    /// Returns `true` when this addon declares `"stream"`/`"streams"` support for `"movie"`.
+    #[must_use]
+    pub fn supports_any_movie_stream(&self) -> bool {
+        let is_movie = |t: &str| t.eq_ignore_ascii_case("movie");
+
+        for resource in &self.manifest.resources {
+            match resource {
+                StremioAddonResource::Name(name) if resource_name_is_stream(name) => {
+                    if self.manifest.types.iter().any(|t| is_movie(t)) {
+                        return true;
+                    }
+                }
+                StremioAddonResource::Detailed { name, types, .. }
+                    if resource_name_is_stream(name) =>
+                {
+                    let effective_types = if types.is_empty() {
+                        &self.manifest.types
+                    } else {
+                        types
+                    };
+                    if effective_types.iter().any(|t| is_movie(t)) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when this addon declares support for `"stream"` on `"movie"`
+    /// and its `idPrefixes` (if specified) match `imdb_id`.
+    #[must_use]
+    pub fn supports_movie_stream(&self, imdb_id: &str) -> bool {
+        let trimmed = imdb_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let is_movie = |t: &str| t.eq_ignore_ascii_case("movie");
+
+        for resource in &self.manifest.resources {
+            match resource {
+                StremioAddonResource::Name(name) if resource_name_is_stream(name) => {
+                    if self.manifest.types.iter().any(|t| is_movie(t))
+                        && id_matches_prefixes(self.manifest.id_prefixes.as_deref(), trimmed)
+                    {
+                        return true;
+                    }
+                }
+                StremioAddonResource::Detailed {
+                    name,
+                    types,
+                    id_prefixes,
+                } if resource_name_is_stream(name) => {
+                    let effective_types = if types.is_empty() {
+                        &self.manifest.types
+                    } else {
+                        types
+                    };
+                    let prefixes = id_prefixes
+                        .as_deref()
+                        .or(self.manifest.id_prefixes.as_deref());
+                    if effective_types.iter().any(|t| is_movie(t))
+                        && id_matches_prefixes(prefixes, trimmed)
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Returns `true` when this addon declares support for `"stream"` on `"series"`
     /// (or `"anime"` for `kitsu:` IDs) and its `idPrefixes` (if specified) match `imdb_id`.
     #[must_use]
@@ -1763,50 +1837,23 @@ impl StremioApiClient {
         run_search_pass(&self.http, &targets, &prefix_queries, &clean_queries).await
     }
 
-    /// Queries all installed series-stream addons concurrently with a `tokio::task::JoinSet`,
-    /// invoking `on_addon_done` immediately as each addon finishes so fast addons stream results
-    /// without waiting for slow/unreachable addons.
-    pub async fn fetch_episode_streams_streaming<F>(
+    async fn fetch_streams_for_jobs_streaming<F>(
         &self,
-        addons: &[StremioAddonDescriptor],
-        imdb_id: &str,
-        season: u32,
-        episode: u32,
+        jobs: Vec<(&StremioAddonDescriptor, String)>,
         mut on_addon_done: F,
     ) -> StremioAddonQueryReport
     where
         F: FnMut(&StremioAddonDescriptor, std::result::Result<&[StremioAddonStream], &str>),
     {
-        let trimmed_imdb = imdb_id.trim();
-        if trimmed_imdb.is_empty() {
-            return StremioAddonQueryReport::default();
-        }
-        let is_kitsu = trimmed_imdb.to_ascii_lowercase().starts_with("kitsu:");
-
-        let mut eligible: Vec<&StremioAddonDescriptor> = Vec::new();
+        let mut eligible: Vec<&StremioAddonDescriptor> = Vec::with_capacity(jobs.len());
         let mut set = tokio::task::JoinSet::new();
 
-        for addon in addons {
-            if !addon.supports_series_stream(trimmed_imdb) {
-                continue;
-            }
-            let base = addon.base_url();
-            if base.is_empty() {
-                continue;
-            }
+        for (addon, url) in jobs {
             let addon_idx = eligible.len();
             eligible.push(addon);
 
             let addon_id = addon.canonical_id();
             let addon_name = addon.display_name();
-            let (has_series, has_anime) =
-                addon.declared_series_and_anime_for_resource(resource_name_is_stream, trimmed_imdb);
-            let stream_type = if is_kitsu && has_anime && !has_series {
-                "anime"
-            } else {
-                "series"
-            };
-            let url = format!("{base}/stream/{stream_type}/{trimmed_imdb}:{season}:{episode}.json");
             let http = self.http.clone();
 
             set.spawn(async move {
@@ -1877,6 +1924,103 @@ impl StremioApiClient {
             queried_addons,
             errors,
         }
+    }
+
+    /// Queries all installed series-stream addons concurrently with a `tokio::task::JoinSet`,
+    /// invoking `on_addon_done` immediately as each addon finishes so fast addons stream results
+    /// without waiting for slow/unreachable addons.
+    pub async fn fetch_episode_streams_streaming<F>(
+        &self,
+        addons: &[StremioAddonDescriptor],
+        imdb_id: &str,
+        season: u32,
+        episode: u32,
+        on_addon_done: F,
+    ) -> StremioAddonQueryReport
+    where
+        F: FnMut(&StremioAddonDescriptor, std::result::Result<&[StremioAddonStream], &str>),
+    {
+        let trimmed_imdb = imdb_id.trim();
+        if trimmed_imdb.is_empty() {
+            return StremioAddonQueryReport::default();
+        }
+        let is_kitsu = trimmed_imdb.to_ascii_lowercase().starts_with("kitsu:");
+        let mut jobs = Vec::new();
+
+        for addon in addons {
+            if !addon.supports_series_stream(trimmed_imdb) {
+                continue;
+            }
+            let base = addon.base_url();
+            if base.is_empty() {
+                continue;
+            }
+            let (has_series, has_anime) =
+                addon.declared_series_and_anime_for_resource(resource_name_is_stream, trimmed_imdb);
+            let stream_type = if is_kitsu && has_anime && !has_series {
+                "anime"
+            } else {
+                "series"
+            };
+            let url = format!("{base}/stream/{stream_type}/{trimmed_imdb}:{season}:{episode}.json");
+            jobs.push((addon, url));
+        }
+
+        self.fetch_streams_for_jobs_streaming(jobs, on_addon_done)
+            .await
+    }
+
+    /// Queries all installed movie-stream addons concurrently with a `tokio::task::JoinSet`,
+    /// hitting `{base}/stream/movie/{imdb_id}.json` and invoking `on_addon_done` per addon.
+    pub async fn fetch_movie_streams_streaming<F>(
+        &self,
+        addons: &[StremioAddonDescriptor],
+        imdb_id: &str,
+        on_addon_done: F,
+    ) -> StremioAddonQueryReport
+    where
+        F: FnMut(&StremioAddonDescriptor, std::result::Result<&[StremioAddonStream], &str>),
+    {
+        let trimmed_imdb = imdb_id.trim();
+        if trimmed_imdb.is_empty() {
+            return StremioAddonQueryReport::default();
+        }
+        let mut jobs = Vec::new();
+        for addon in addons {
+            if !addon.supports_movie_stream(trimmed_imdb) {
+                continue;
+            }
+            let base = addon.base_url();
+            if base.is_empty() {
+                continue;
+            }
+            let url = format!("{base}/stream/movie/{trimmed_imdb}.json");
+            jobs.push((addon, url));
+        }
+
+        self.fetch_streams_for_jobs_streaming(jobs, on_addon_done)
+            .await
+    }
+
+    /// Queries all installed movie-stream addons concurrently and returns normalized streams plus errors.
+    pub async fn fetch_movie_streams_with_report(
+        &self,
+        addons: &[StremioAddonDescriptor],
+        imdb_id: &str,
+    ) -> StremioAddonQueryReport {
+        self.fetch_movie_streams_streaming(addons, imdb_id, |_, _| {})
+            .await
+    }
+
+    /// Queries all installed movie-stream addons concurrently and returns normalized [`StremioAddonStream`] results.
+    pub async fn fetch_movie_streams(
+        &self,
+        addons: &[StremioAddonDescriptor],
+        imdb_id: &str,
+    ) -> Vec<StremioAddonStream> {
+        self.fetch_movie_streams_with_report(addons, imdb_id)
+            .await
+            .streams
     }
 
     /// Queries all installed series-stream addons concurrently (with a per-addon timeout)
@@ -3139,5 +3283,106 @@ mod tests {
             .search_catalog_addons(&[legacy_kitsu], &["Completely Unrelated".to_string()])
             .await;
         assert!(miss.is_none());
+    }
+
+    #[tokio::test]
+    async fn supports_movie_stream_and_fetch_movie_streams_streaming_hit_movie_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_paths_srv = std::sync::Arc::clone(&seen_paths);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                seen_paths_srv.lock().unwrap().push(path.clone());
+
+                let body = if path == "/movie-addon/stream/movie/tt15239678.json" {
+                    r#"{"streams":[{"name":"MovieAddon 4K","title":"Dune.Part.Two.2024.2160p.mkv","url":"https://cdn.example.com/dune2.mkv"}]}"#
+                } else {
+                    r#"{"streams":[]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let movie_addon = StremioAddonDescriptor {
+            transport_url: format!("http://{addr}/movie-addon/manifest.json"),
+            transport_name: Some("Movie Addon".to_string()),
+            manifest: StremioAddonManifest {
+                id: "com.test.movies".to_string(),
+                name: "Movie Addon".to_string(),
+                resources: vec![StremioAddonResource::Name("stream".to_string())],
+                types: vec!["movie".to_string()],
+                id_prefixes: Some(vec!["tt".to_string()]),
+                ..Default::default()
+            },
+        };
+        let series_only_addon = StremioAddonDescriptor {
+            transport_url: format!("http://{addr}/series-addon/manifest.json"),
+            transport_name: Some("Series Only".to_string()),
+            manifest: StremioAddonManifest {
+                id: "com.test.series".to_string(),
+                name: "Series Only".to_string(),
+                resources: vec![StremioAddonResource::Name("stream".to_string())],
+                types: vec!["series".to_string()],
+                id_prefixes: Some(vec!["tt".to_string()]),
+                ..Default::default()
+            },
+        };
+
+        assert!(movie_addon.supports_any_movie_stream());
+        assert!(movie_addon.supports_movie_stream("tt15239678"));
+        assert!(!movie_addon.supports_movie_stream("kitsu:123"));
+        assert!(!movie_addon.supports_any_series_stream());
+        assert!(!series_only_addon.supports_any_movie_stream());
+        assert!(!series_only_addon.supports_movie_stream("tt15239678"));
+
+        let api = StremioApiClient::new().unwrap();
+        let mut callbacks = 0usize;
+        let report = api
+            .fetch_movie_streams_streaming(
+                &[movie_addon, series_only_addon],
+                "tt15239678",
+                |_addon, res| {
+                    callbacks += 1;
+                    assert!(res.is_ok());
+                    assert_eq!(res.unwrap().len(), 1);
+                },
+            )
+            .await;
+
+        assert_eq!(callbacks, 1);
+        assert_eq!(report.queried_addons, 1);
+        assert!(report.errors.is_empty());
+        assert_eq!(report.streams.len(), 1);
+        assert_eq!(
+            report.streams[0].url.as_deref(),
+            Some("https://cdn.example.com/dune2.mkv")
+        );
+        assert_eq!(
+            *seen_paths.lock().unwrap(),
+            vec!["/movie-addon/stream/movie/tt15239678.json".to_string()]
+        );
     }
 }

@@ -8,7 +8,8 @@ use media_intel::{
     compute_hash_for_url_fast, extract_youtube_video_id, fetch_subtitles_from_addons, generate_id,
     normalize_sub_lang_code, parse_release_info, parse_stremio_local_url, rank_subtitles,
     stremio_addons_cache_path, Bookmark, OpenSubtitlesSearchQuery, ResumeEntry,
-    StremioSubtitleQuery, TraktDevicePollOutcome, MAX_RESUME_ENTRIES, STREMIO_STREAM_PORT,
+    StremioSubtitleQuery, TraktDevicePollOutcome, DEFAULT_RECENT_RESUMES_LIMIT, MAX_RESUME_ENTRIES,
+    STREMIO_STREAM_PORT,
 };
 use mpv_bridge::{
     AbLoopState, BufferPreset, FrameStepDirection, GameProcessInfo, OpenMediaPayload,
@@ -25,10 +26,10 @@ use crate::player::{
     close_media_internal, collect_enabled_subtitle_addon_bases, detach_game_overlay_internal,
     emit_bookmarks_changed, emit_prefs_changed, emit_resumes_changed, emit_state_and_rpc,
     emit_stremio_addons, emit_stremio_auth, emit_stremio_context, emit_stremio_player_fallback,
-    fetch_episode_streams_with_options, flush_active_resume_async,
+    fetch_episode_streams_with_media_type, flush_active_resume_async,
     load_available_audio_track_internal, load_available_subtitle_internal,
     normalize_stremio_addon_id, open_media_unified, open_media_unified_with_options,
-    play_next_stremio_episode_internal, play_stremio_addon_stream_internal,
+    play_next_stremio_episode_internal, play_stremio_addon_stream_with_media_type,
     play_stremio_local_episode_internal, refresh_stremio_context_for_active_media,
     resolve_user_addons, session_to_auth_dto, set_preferred_sub_lang_internal,
     spawn_game_overlay_watcher, sync_inspector_window,
@@ -1662,6 +1663,7 @@ pub async fn play_stremio_local_episode(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_stremio_episode_streams(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -1670,8 +1672,9 @@ pub async fn fetch_stremio_episode_streams(
     episode: u32,
     addon_ids: Option<Vec<String>>,
     force_refresh: Option<bool>,
+    media_type: Option<String>,
 ) -> Result<StremioEpisodeStreamsResponseDto, String> {
-    fetch_episode_streams_with_options(
+    fetch_episode_streams_with_media_type(
         Some(&app),
         &state,
         &imdb_id,
@@ -1679,11 +1682,13 @@ pub async fn fetch_stremio_episode_streams(
         episode,
         addon_ids.as_deref(),
         force_refresh.unwrap_or(false),
+        media_type.as_deref(),
     )
     .await
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn play_stremio_addon_stream(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -1692,9 +1697,19 @@ pub async fn play_stremio_addon_stream(
     season: u32,
     episode: u32,
     title: String,
+    media_type: Option<String>,
 ) -> Result<PlaybackState, String> {
-    play_stremio_addon_stream_internal(Some(&app), &state, stream, imdb_id, season, episode, title)
-        .await
+    play_stremio_addon_stream_with_media_type(
+        Some(&app),
+        &state,
+        stream,
+        imdb_id,
+        season,
+        episode,
+        title,
+        media_type.as_deref(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1729,6 +1744,85 @@ pub(crate) async fn is_tcp_endpoint_reachable(addr: &str) -> bool {
     )
 }
 
+/// Ensures a Stremio local streaming server is reachable, launching Stremio if needed and polling until ready.
+pub(crate) async fn ensure_stremio_local_server_running<F>(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    socket_addr: &str,
+    launcher: F,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<String, String>,
+{
+    if is_tcp_endpoint_reachable(socket_addr).await {
+        return Ok(());
+    }
+
+    let start_seq = state.media_open_seq.load(Ordering::SeqCst);
+    let starting_label = "Starting Stremio…".to_string();
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.loading_media_label = Some(starting_label.clone());
+        ov.last_error = None;
+    }
+    emit_state_and_rpc(app, state).await;
+
+    if let Err(launch_err) = launcher() {
+        tracing::warn!(error = %launch_err, addr = %socket_addr, "failed to launch Stremio Desktop");
+        let msg = "Stremio's local streaming server isn't running and FloatPlay couldn't start Stremio automatically. Open Stremio Desktop first, then try Play Again.".to_string();
+        if state.media_open_seq.load(Ordering::SeqCst) == start_seq {
+            if let Ok(mut ov) = state.overlay.write() {
+                if ov.loading_media_label.as_deref() == Some(starting_label.as_str()) {
+                    ov.loading_media_label = None;
+                }
+                ov.last_error = Some(msg.clone());
+            }
+            emit_state_and_rpc(app, state).await;
+        }
+        return Err(msg);
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let safe_poll = poll_interval.max(std::time::Duration::from_millis(10));
+    loop {
+        if state.media_open_seq.load(Ordering::SeqCst) != start_seq {
+            return Err("Playback request was superseded by another video.".to_string());
+        }
+        if is_tcp_endpoint_reachable(socket_addr).await {
+            if poll_interval >= std::time::Duration::from_millis(100) {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            if state.media_open_seq.load(Ordering::SeqCst) != start_seq {
+                return Err("Playback request was superseded by another video.".to_string());
+            }
+            if let Ok(mut ov) = state.overlay.write() {
+                if ov.loading_media_label.as_deref() == Some(starting_label.as_str()) {
+                    ov.loading_media_label = None;
+                }
+            }
+            return Ok(());
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        tokio::time::sleep(safe_poll.min(deadline - now)).await;
+    }
+
+    let msg = "Started Stremio, but its local streaming server didn't become ready in time. Wait a moment for Stremio to finish loading, then try Play Again.".to_string();
+    if state.media_open_seq.load(Ordering::SeqCst) == start_seq {
+        if let Ok(mut ov) = state.overlay.write() {
+            if ov.loading_media_label.as_deref() == Some(starting_label.as_str()) {
+                ov.loading_media_label = None;
+            }
+            ov.last_error = Some(msg.clone());
+        }
+        emit_state_and_rpc(app, state).await;
+    }
+    Err(msg)
+}
+
 async fn remove_resume_and_persist(
     app: Option<&AppHandle>,
     state: &Arc<AppState>,
@@ -1748,7 +1842,11 @@ async fn remove_resume_and_persist(
         let removed = store.remove_resume(trimmed_key);
         let pruned = prune_ephemeral && store.prune_ephemeral_resumes();
         let changed = removed || pruned;
-        let recent: Vec<ResumeEntry> = store.recent_resumes(1).into_iter().cloned().collect();
+        let recent: Vec<ResumeEntry> = store
+            .recent_resumes(DEFAULT_RECENT_RESUMES_LIMIT)
+            .into_iter()
+            .cloned()
+            .collect();
         (changed, recent)
     };
     if changed {
@@ -1761,12 +1859,14 @@ async fn remove_resume_and_persist(
     Ok((changed, recent))
 }
 
-/// Lists up to `limit` (default `1`, max [`MAX_RESUME_ENTRIES`]) newest-first resume entries.
+/// Lists up to `limit` (default [`DEFAULT_RECENT_RESUMES_LIMIT`], max [`MAX_RESUME_ENTRIES`]) newest-first resume entries.
 pub async fn get_recent_resumes_internal(
     state: &Arc<AppState>,
     limit: Option<usize>,
 ) -> Vec<ResumeEntry> {
-    let cap = limit.unwrap_or(1).clamp(1, MAX_RESUME_ENTRIES);
+    let cap = limit
+        .unwrap_or(DEFAULT_RECENT_RESUMES_LIMIT)
+        .clamp(1, MAX_RESUME_ENTRIES);
     let store = state.profile_store.lock().await;
     store.recent_resumes(cap).into_iter().cloned().collect()
 }
@@ -1804,12 +1904,24 @@ pub async fn resume_media_internal(
     if parse_stremio_local_url(&entry.url).0 {
         let socket_addr = stremio_local_socket_addr(&entry.url);
         if !is_tcp_endpoint_reachable(&socket_addr).await {
-            let msg = "Stremio's local streaming server isn't running. Open Stremio Desktop first, then try Play Again.".to_string();
-            if let Ok(mut ov) = state.overlay.write() {
-                ov.last_error = Some(msg.clone());
+            if app.is_some() {
+                ensure_stremio_local_server_running(
+                    app,
+                    state,
+                    &socket_addr,
+                    crate::stremio_desktop::launch_stremio_desktop,
+                    std::time::Duration::from_secs(15),
+                    std::time::Duration::from_millis(300),
+                )
+                .await?;
+            } else {
+                let msg = "Stremio's local streaming server isn't running. Open Stremio Desktop first, then try Play Again.".to_string();
+                if let Ok(mut ov) = state.overlay.write() {
+                    ov.last_error = Some(msg.clone());
+                }
+                emit_state_and_rpc(app, state).await;
+                return Err(msg);
             }
-            emit_state_and_rpc(app, state).await;
-            return Err(msg);
         }
     }
 

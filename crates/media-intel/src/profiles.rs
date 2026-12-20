@@ -30,6 +30,9 @@ pub const STORE_SCHEMA_VERSION: u32 = 1;
 /// Maximum number of watch resume entries retained in `floatplay_store.json`.
 pub const MAX_RESUME_ENTRIES: usize = 50;
 
+/// Default number of newest-first resume entries surfaced in the Play Again list.
+pub const DEFAULT_RECENT_RESUMES_LIMIT: usize = 5;
+
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 

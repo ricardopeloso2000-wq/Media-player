@@ -238,6 +238,223 @@ fn detect_stremio_installed(server_js_paths: &[PathBuf]) -> bool {
     dirs.into_iter().any(|d| d.exists())
 }
 
+const WINDOWS_STREMIO_EXE_NAMES: &[&str] = &[
+    "stremio-shell-ng.exe",
+    "stremio.exe",
+    "Stremio.exe",
+    "stremio-service.exe",
+    "StremioService.exe",
+];
+
+fn push_windows_stremio_exes(out: &mut Vec<PathBuf>, dir: PathBuf) {
+    for exe in WINDOWS_STREMIO_EXE_NAMES {
+        out.push(dir.join(exe));
+    }
+}
+
+/// Builds candidate Stremio Desktop executable paths from explicit environment inputs (pure, testable).
+pub fn candidate_stremio_executable_paths_from_env(
+    local_app_data: Option<&Path>,
+    _app_data: Option<&Path>,
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+    home: Option<&Path>,
+    os: &str,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    match os {
+        "windows" => {
+            if let Some(lad) = local_app_data {
+                let programs = lad.join("Programs");
+                push_windows_stremio_exes(&mut out, programs.join("Stremio"));
+                push_windows_stremio_exes(&mut out, programs.join("Stremio-5"));
+                push_windows_stremio_exes(&mut out, programs.join("LNV").join("Stremio-4"));
+                push_windows_stremio_exes(&mut out, programs.join("stremio-service"));
+                push_windows_stremio_exes(&mut out, programs.join("Stremio Service"));
+                push_windows_stremio_exes(&mut out, programs.join("StremioService"));
+                push_windows_stremio_exes(&mut out, lad.join("Stremio"));
+                push_windows_stremio_exes(&mut out, lad.join("stremio-service"));
+            }
+            if let Some(pf) = program_files {
+                push_windows_stremio_exes(&mut out, pf.join("Stremio"));
+                push_windows_stremio_exes(&mut out, pf.join("LNV").join("Stremio-4"));
+                push_windows_stremio_exes(&mut out, pf.join("Stremio Service"));
+            }
+            if let Some(pf86) = program_files_x86 {
+                push_windows_stremio_exes(&mut out, pf86.join("Stremio"));
+                push_windows_stremio_exes(&mut out, pf86.join("LNV").join("Stremio-4"));
+            }
+        }
+        "macos" => {
+            out.push(PathBuf::from("/Applications/Stremio.app"));
+            out.push(PathBuf::from("/Applications/StremioService.app"));
+            if let Some(h) = home {
+                out.push(h.join("Applications").join("Stremio.app"));
+                out.push(h.join("Applications").join("StremioService.app"));
+            }
+        }
+        _ => {
+            out.push(PathBuf::from("/opt/stremio/stremio"));
+            out.push(PathBuf::from("/usr/bin/stremio"));
+            out.push(PathBuf::from("/usr/local/bin/stremio"));
+            out.push(PathBuf::from("/usr/bin/stremio-service"));
+            if let Some(h) = home {
+                out.push(h.join(".local/bin/stremio"));
+            }
+        }
+    }
+    out
+}
+
+/// Returns the first existing `.app` bundle directory on macOS or executable file on Windows/Linux.
+pub fn discover_stremio_executable_in(candidates: &[PathBuf], os: &str) -> Option<PathBuf> {
+    if os == "macos" {
+        candidates
+            .iter()
+            .find(|cand| {
+                let is_app = cand
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+                if is_app {
+                    cand.is_dir()
+                } else {
+                    cand.is_file()
+                }
+            })
+            .cloned()
+    } else {
+        candidates.iter().find(|cand| cand.is_file()).cloned()
+    }
+}
+
+/// Discovers the installed Stremio Desktop executable, checking standard locations and `server.js` parents.
+pub fn discover_stremio_executable() -> Option<PathBuf> {
+    let lad = env_path("LOCALAPPDATA");
+    let ad = env_path("APPDATA");
+    let pf = env_path("ProgramFiles");
+    let pf86 = env_path("ProgramFiles(x86)");
+    let home = env_path("HOME").or_else(|| env_path("USERPROFILE"));
+    let os = current_os_tag();
+    let mut candidates = candidate_stremio_executable_paths_from_env(
+        lad.as_deref(),
+        ad.as_deref(),
+        pf.as_deref(),
+        pf86.as_deref(),
+        home.as_deref(),
+        os,
+    );
+    for server_js in discover_stremio_server_js_paths() {
+        if let Some(parent) = server_js.parent() {
+            match os {
+                "windows" => push_windows_stremio_exes(&mut candidates, parent.to_path_buf()),
+                "macos" => {
+                    if let Some(app_bundle) = server_js.ancestors().find(|p| {
+                        p.extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+                    }) {
+                        candidates.push(app_bundle.to_path_buf());
+                    }
+                }
+                _ => {
+                    candidates.push(parent.join("stremio"));
+                    candidates.push(parent.join("stremio-service"));
+                }
+            }
+        }
+    }
+    discover_stremio_executable_in(&candidates, os)
+}
+
+/// Spawns Stremio Desktop detached so its local streaming server can start in the background.
+pub fn launch_stremio_desktop() -> Result<String, String> {
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(exe) = discover_stremio_executable() {
+            let mut cmd = Command::new(&exe);
+            if let Some(parent) = exe.parent() {
+                if !parent.as_os_str().is_empty() {
+                    cmd.current_dir(parent);
+                }
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("failed to launch {}: {e}", exe.display()))?;
+            return Ok(exe.display().to_string());
+        }
+        Command::new("stremio")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Stremio executable not found and fallback spawn failed: {e}"))?;
+        Ok("stremio".to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(app_bundle) = discover_stremio_executable() {
+            Command::new("open")
+                .arg("-a")
+                .arg(&app_bundle)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("failed to launch {}: {e}", app_bundle.display()))?;
+            return Ok(app_bundle.display().to_string());
+        }
+        Command::new("open")
+            .args(["-a", "Stremio"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to launch Stremio via open: {e}"))?;
+        Ok("Stremio".to_string())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(exe) = discover_stremio_executable() {
+            let mut cmd = Command::new(&exe);
+            if let Some(parent) = exe.parent() {
+                if !parent.as_os_str().is_empty() {
+                    cmd.current_dir(parent);
+                }
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("failed to launch {}: {e}", exe.display()))?;
+            return Ok(exe.display().to_string());
+        }
+        if Command::new("stremio")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return Ok("stremio".to_string());
+        }
+        Command::new("flatpak")
+            .args(["run", "com.stremio.Stremio"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to launch stremio or flatpak com.stremio.Stremio: {e}"))?;
+        Ok("com.stremio.Stremio".to_string())
+    }
+}
+
 /// Finds the byte offset of the `vlc` key in Stremio's external-players dictionary.
 /// Supports unquoted `vlc:`, double-quoted `"vlc":`, single-quoted `'vlc':`, and
 /// both formatted and minified JS.
@@ -1309,6 +1526,107 @@ var externalPlayers = {
         let found = discover_stremio_server_js_paths_in(&candidates);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0], server_js);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executable_candidates_and_discovery_cover_windows_macos_and_linux() {
+        let dir = std::env::temp_dir().join(format!(
+            "floatplay_stremio_exe_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let lad = dir.join("LocalAppData");
+        let pf = dir.join("ProgramFiles");
+        let pf86 = dir.join("ProgramFilesX86");
+        let home = dir.join("Home");
+
+        let win_cands = candidate_stremio_executable_paths_from_env(
+            Some(&lad),
+            None,
+            Some(&pf),
+            Some(&pf86),
+            Some(&home),
+            "windows",
+        );
+        let v5_exe = lad
+            .join("Programs")
+            .join("Stremio")
+            .join("stremio-shell-ng.exe");
+        let v4_exe = lad
+            .join("Programs")
+            .join("LNV")
+            .join("Stremio-4")
+            .join("stremio.exe");
+        let v5_pos = win_cands.iter().position(|p| p == &v5_exe).unwrap();
+        let v4_pos = win_cands.iter().position(|p| p == &v4_exe).unwrap();
+        assert!(
+            v5_pos < v4_pos,
+            "v5 stremio-shell-ng.exe must take priority"
+        );
+
+        // Windows v4 found when v5 is absent; v5 wins once both exist.
+        std::fs::create_dir_all(v4_exe.parent().unwrap()).unwrap();
+        std::fs::write(&v4_exe, "stub").unwrap();
+        assert_eq!(
+            discover_stremio_executable_in(&win_cands, "windows"),
+            Some(v4_exe.clone())
+        );
+
+        std::fs::create_dir_all(v5_exe.parent().unwrap()).unwrap();
+        std::fs::write(&v5_exe, "stub").unwrap();
+        assert_eq!(
+            discover_stremio_executable_in(&win_cands, "windows"),
+            Some(v5_exe)
+        );
+
+        // macOS candidates and .app directory matching.
+        let mac_cands = candidate_stremio_executable_paths_from_env(
+            None,
+            None,
+            None,
+            None,
+            Some(&home),
+            "macos",
+        );
+        assert!(mac_cands.contains(&PathBuf::from("/Applications/Stremio.app")));
+        assert!(mac_cands.contains(&home.join("Applications/Stremio.app")));
+        assert!(mac_cands.contains(&home.join("Applications/StremioService.app")));
+        let mac_app = dir.join("Stremio.app");
+        let mac_file_stub = dir.join("StremioService.app");
+        std::fs::create_dir_all(&mac_app).unwrap();
+        std::fs::write(&mac_file_stub, "not a bundle dir").unwrap();
+        assert_eq!(
+            discover_stremio_executable_in(&[mac_file_stub, mac_app.clone()], "macos"),
+            Some(mac_app)
+        );
+
+        // Linux candidates and regular-file matching.
+        let linux_cands = candidate_stremio_executable_paths_from_env(
+            None,
+            None,
+            None,
+            None,
+            Some(&home),
+            "linux",
+        );
+        assert!(linux_cands.contains(&PathBuf::from("/opt/stremio/stremio")));
+        assert!(linux_cands.contains(&PathBuf::from("/usr/bin/stremio")));
+        assert!(linux_cands.contains(&PathBuf::from("/usr/local/bin/stremio")));
+        assert!(linux_cands.contains(&PathBuf::from("/usr/bin/stremio-service")));
+        assert!(linux_cands.contains(&home.join(".local/bin/stremio")));
+        let linux_dir_stub = dir.join("stremio-dir");
+        let linux_bin = dir.join("stremio");
+        std::fs::create_dir_all(&linux_dir_stub).unwrap();
+        std::fs::write(&linux_bin, "#!/bin/sh\n").unwrap();
+        assert_eq!(
+            discover_stremio_executable_in(&[linux_dir_stub, linux_bin.clone()], "linux"),
+            Some(linux_bin)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

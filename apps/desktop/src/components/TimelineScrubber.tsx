@@ -78,32 +78,35 @@ export function TimelineScrubber({
       {/* Hover preview tooltip */}
       {hoverInfo && durationSec > 0 && !isLiveUnbounded && (
         <div
-          className="pointer-events-none absolute -top-10 z-30 -translate-x-1/2 whitespace-nowrap"
+          className="pointer-events-none absolute -top-9 z-40 max-w-[calc(100vw-2rem)] whitespace-nowrap"
           style={{
-            left: `${Math.min(90, Math.max(10, hoverInfo.percent))}%`,
+            left: `${hoverInfo.percent}%`,
+            transform: `translateX(-${hoverInfo.percent}%)`,
           }}
         >
-          <div className="flex items-center gap-1.5 rounded-lg border border-white/15 bg-zinc-950/95 px-2.5 py-1 text-[11px] font-medium text-zinc-100 shadow-xl backdrop-blur-md">
-            <span className="font-mono text-cyan-300">{hoverInfo.formattedTime}</span>
+          <div className="flex max-w-full items-center gap-1.5 overflow-hidden rounded-lg border border-white/15 bg-zinc-950/95 px-2 py-1 text-[11px] font-medium text-zinc-100 shadow-xl backdrop-blur-md">
+            <span className="shrink-0 font-mono tabular-nums text-cyan-300">
+              {hoverInfo.formattedTime}
+            </span>
             {hoverInfo.chapter && (
-              <span className="max-w-[140px] truncate text-zinc-300">
+              <span className="max-w-[100px] truncate text-zinc-300 [@media(min-width:420px)]:max-w-[160px]">
                 · {hoverInfo.chapter.title}
               </span>
             )}
             {hoverInfo.segment && (() => {
               const visual = getSkipCategoryVisual(hoverInfo.segment.category);
               return (
-                <span className="flex items-center gap-1.5 border-l border-white/15 pl-1.5">
+                <span className="flex min-w-0 items-center gap-1.5 border-l border-white/15 pl-1.5">
                   <span
-                    className="rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-zinc-950"
+                    className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-zinc-950"
                     style={{ backgroundColor: visual.hexColor }}
                   >
                     {hoverInfo.segment.label ?? visual.label}
                   </span>
-                  <span className="text-[10px] text-zinc-400">
+                  <span className="hidden text-[10px] text-zinc-400 [@media(min-width:420px)]:inline">
                     {formatSegmentSource(hoverInfo.segment.source)}
                   </span>
-                  <span className="font-mono text-[10px] text-zinc-200">
+                  <span className="hidden font-mono text-[10px] tabular-nums text-zinc-200 [@media(min-width:420px)]:inline">
                     {formatTimestamp(hoverInfo.segment.startSec)} –{' '}
                     {formatTimestamp(hoverInfo.segment.endSec)} ·{' '}
                     {formatSegmentDuration(
@@ -128,7 +131,7 @@ export function TimelineScrubber({
         aria-valuemax={isLiveUnbounded ? 100 : Math.round(durationSec)}
         aria-valuenow={isLiveUnbounded ? 100 : Math.round(timePosSec)}
         aria-disabled={isLiveUnbounded}
-        className={`group relative flex h-5 w-full items-center touch-none ${
+        className={`group relative flex h-6 w-full items-center rounded-full touch-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-400/50 ${
           isLiveUnbounded ? 'cursor-default' : 'cursor-pointer'
         }`}
         onPointerDown={(event) => {
@@ -154,6 +157,15 @@ export function TimelineScrubber({
             }
           }
         }}
+        onPointerCancel={(event) => {
+          if (dragging) {
+            setDragging(false);
+            if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+              event.currentTarget.releasePointerCapture(event.pointerId);
+            }
+            setHoverRatio(null);
+          }
+        }}
         onPointerLeave={() => {
           if (!dragging) {
             setHoverRatio(null);
@@ -171,7 +183,13 @@ export function TimelineScrubber({
         }}
       >
         {/* Track base */}
-        <div className="relative h-1.5 w-full overflow-visible rounded-full bg-white/15 transition-all group-hover:h-2">
+        <div
+          className={`relative w-full overflow-visible rounded-full bg-white/15 transition-all duration-150 ${
+            dragging
+              ? 'h-2.5 sm:h-3'
+              : 'h-1.5 group-hover:h-2.5 sm:group-hover:h-3'
+          }`}
+        >
           {/* Translucent buffered progress bar */}
           {!isLiveUnbounded && bufferedPct > 0 && (
             <div
@@ -239,7 +257,9 @@ export function TimelineScrubber({
 
           {/* Playhead thumb */}
           <div
-            className={`pointer-events-none absolute top-1/2 z-20 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-zinc-950 transition-transform group-hover:scale-125 ${
+            className={`pointer-events-none absolute top-1/2 z-20 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-zinc-950 transition-transform duration-150 ${
+              dragging ? 'scale-125' : 'group-hover:scale-125'
+            } ${
               isLiveUnbounded
                 ? 'bg-rose-400 shadow-[0_0_10px_rgba(244,63,94,0.8)]'
                 : 'bg-cyan-300 shadow-[0_0_10px_rgba(34,211,238,0.75)]'

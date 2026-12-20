@@ -1852,6 +1852,62 @@ impl CinemetaClient {
             raw_candidates: candidates,
         })
     }
+
+    /// Resolves a movie against Cinemeta's `movie` catalog by title and optional year,
+    /// guarding against weak substring noise before selecting the best match.
+    pub async fn resolve_movie_by_name(
+        &self,
+        raw_title: &str,
+        year: Option<u32>,
+    ) -> Result<Option<CinemetaMeta>> {
+        let trimmed = raw_title.trim();
+        let parsed = parse_release_info(trimmed);
+        let eff_year = year.or(parsed.year);
+        let cleaned_input = {
+            let from_parsed = clean_release_title(&parsed.title);
+            if !from_parsed.is_empty() && from_parsed.chars().any(|c| c.is_alphabetic()) {
+                from_parsed
+            } else {
+                clean_release_title(trimmed)
+            }
+        };
+        if cleaned_input.is_empty() || !cleaned_input.chars().any(|c| c.is_alphabetic()) {
+            return Ok(None);
+        }
+        let norm_primary = normalize_title_for_compare(&cleaned_input);
+        if norm_primary.is_empty() {
+            return Ok(None);
+        }
+        let target_titles = vec![norm_primary];
+        let candidates = self
+            .search_catalog(CinemetaMediaType::Movie, &cleaned_input)
+            .await?;
+        let Some(best_scored) =
+            score_best_cinemeta_candidate(&candidates, &target_titles, eff_year)
+        else {
+            return Ok(None);
+        };
+        if best_scored.title_score < 65 {
+            return Ok(None);
+        }
+        let info = ReleaseInfo {
+            raw: trimmed.to_string(),
+            title: cleaned_input,
+            year: eff_year,
+            season: None,
+            episode: None,
+            episode_end: None,
+            resolution: None,
+            source: None,
+            video_codec: None,
+            audio_codec: None,
+            hdr: Vec::new(),
+            release_group: None,
+            imdb_id: None,
+            is_anime: false,
+        };
+        Ok(pick_best_cinemeta_match(candidates, &info))
+    }
 }
 
 /// Result of [`CinemetaClient::resolve_series_by_name_with_candidates`].
@@ -2735,6 +2791,49 @@ https://download.real-debrid.com/d/XYZ/Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.At
             .unwrap()
             .unwrap();
         assert_eq!(tlou.id, "tt3581920");
+    }
+
+    #[tokio::test]
+    async fn cinemeta_resolve_movie_by_name_matches_year_and_rejects_noise() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+
+                let body = if req.contains("/catalog/movie/top/search=Dune%20Part%20Two.json") {
+                    r#"{"metas":[{"id":"tt9990001","type":"movie","name":"Dune Part Two","releaseInfo":"2020"},{"id":"tt15239678","type":"movie","name":"Dune: Part Two","releaseInfo":"2024","year":2024}]}"#
+                } else if req.contains("/catalog/movie/top/search=Dark.json") {
+                    r#"{"metas":[{"id":"tt4159076","type":"movie","name":"Dark Phoenix","releaseInfo":"2019"}]}"#
+                } else {
+                    r#"{"metas":[]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = CinemetaClient::with_base_url(format!("http://{addr}")).unwrap();
+        let matched = client
+            .resolve_movie_by_name("Dune Part Two 2024 1080p BluRay", Some(2024))
+            .await
+            .unwrap()
+            .expect("expected Dune: Part Two");
+        assert_eq!(matched.id, "tt15239678");
+
+        let noisy = client.resolve_movie_by_name("Dark", None).await.unwrap();
+        assert!(noisy.is_none());
     }
 
     #[tokio::test]

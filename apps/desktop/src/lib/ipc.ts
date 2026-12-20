@@ -219,6 +219,7 @@ export interface StremioUserAddon {
   source: 'account' | 'custom';
   enabled: boolean;
   supportsSeriesStreams: boolean;
+  supportsMovieStreams?: boolean;
 }
 
 export interface StremioPlayerPreference {
@@ -235,6 +236,7 @@ export interface StremioPlayerPreference {
 export interface StremioSeriesContext {
   imdbId: string;
   seriesTitle: string;
+  mediaType?: 'series' | 'movie';
   activeInfoHash?: string | null;
   activeFileIndex?: number | null;
   activeSeason?: number | null;
@@ -434,6 +436,7 @@ const VALID_INSPECTOR_TABS: readonly InspectorTabId[] = [
   'overlay',
   'keys',
   'episodes',
+  'players',
 ];
 
 export function detectInitialWindowLabel(): WindowLabel {
@@ -657,7 +660,7 @@ export function createDemoBookmarks(): Bookmark[] {
 export function findNextStremioEpisode(
   ctx: StremioSeriesContext | null | undefined,
 ): StremioEpisodeItem | null {
-  if (!ctx || ctx.episodes.length === 0) {
+  if (!ctx || ctx.mediaType === 'movie' || ctx.episodes.length === 0) {
     return null;
   }
   const includeSpecials = ctx.activeSeason === 0;
@@ -1862,7 +1865,7 @@ export class FloatPlayDesktopBridge {
             { fromInitHydration: true },
           );
         }),
-        this.invokeTauri<ResumeEntryDto[]>('get_recent_resumes', { limit: 1 }).then(
+        this.invokeTauri<ResumeEntryDto[]>('get_recent_resumes', { limit: 5 }).then(
           (recentResumes) => {
             if (!canApplyInit() || !Array.isArray(recentResumes)) return;
             this.updateSnapshot(
@@ -2451,7 +2454,7 @@ export class FloatPlayDesktopBridge {
     }
   }
 
-  async refreshRecentResumes(limit = 1): Promise<ResumeEntryDto[]> {
+  async refreshRecentResumes(limit = 5): Promise<ResumeEntryDto[]> {
     if (this.isTauriActive()) {
       const entries = await this.invokeTauri<ResumeEntryDto[]>(
         'get_recent_resumes',
@@ -3989,6 +3992,7 @@ export class FloatPlayDesktopBridge {
     episode: number,
     addonIds?: string[],
     forceRefresh?: boolean,
+    mediaType?: 'series' | 'movie',
   ): Promise<StremioEpisodeStreamsResponse> {
     if (this.isTauriActive()) {
       const args: Record<string, unknown> = { imdbId, season, episode };
@@ -3997,6 +4001,9 @@ export class FloatPlayDesktopBridge {
       }
       if (forceRefresh !== undefined) {
         args.forceRefresh = forceRefresh;
+      }
+      if (mediaType !== undefined) {
+        args.mediaType = mediaType;
       }
       return await this.invokeTauriStrict<StremioEpisodeStreamsResponse>(
         'fetch_stremio_episode_streams',
@@ -4008,12 +4015,16 @@ export class FloatPlayDesktopBridge {
       throw new Error('Sign in to Stremio to load episode streams.');
     }
 
+    const isMovie = mediaType === 'movie';
     const requestedIds =
       addonIds && addonIds.length > 0
         ? new Set(addonIds.map((id) => normalizeStremioAddonId(id)))
         : null;
     const targetAddons = this.snapshot.stremioAddons.filter((addon) => {
-      if (!addon.supportsSeriesStreams) return false;
+      const supports = isMovie
+        ? (addon.supportsMovieStreams ?? addon.supportsSeriesStreams)
+        : addon.supportsSeriesStreams;
+      if (!supports) return false;
       if (requestedIds) {
         return requestedIds.has(normalizeStremioAddonId(addon.id));
       }
@@ -4052,16 +4063,22 @@ export class FloatPlayDesktopBridge {
     season: number,
     episode: number,
     title: string,
+    mediaType?: 'series' | 'movie',
   ): Promise<PlaybackState> {
     const activePlayer = createStremioPlayerPreference(stream);
+    const isMovie = mediaType === 'movie';
     if (this.isTauriActive()) {
-      const next = await this.invokeTauriStrict<PlaybackState>('play_stremio_addon_stream', {
+      const args: Record<string, unknown> = {
         stream,
         imdbId,
         season,
         episode,
         title,
-      });
+      };
+      if (mediaType !== undefined) {
+        args.mediaType = mediaType;
+      }
+      const next = await this.invokeTauriStrict<PlaybackState>('play_stremio_addon_stream', args);
       this.updateSnapshot((prev) => ({
         ...prev,
         state: next,
@@ -4072,14 +4089,16 @@ export class FloatPlayDesktopBridge {
               ...prev.stremioContext,
               activeInfoHash: stream.infoHash ?? null,
               activeFileIndex: stream.fileIdx ?? null,
-              activeSeason: season,
-              activeEpisode: episode,
+              activeSeason: isMovie ? null : season,
+              activeEpisode: isMovie ? null : episode,
               activeBingeGroup: stream.bingeGroup ?? null,
               activePlayer,
-              episodes: prev.stremioContext.episodes.map((ep) => ({
-                ...ep,
-                isCurrent: ep.season === season && ep.episode === episode,
-              })),
+              episodes: isMovie
+                ? prev.stremioContext.episodes
+                : prev.stremioContext.episodes.map((ep) => ({
+                    ...ep,
+                    isCurrent: ep.season === season && ep.episode === episode,
+                  })),
             }
           : null,
       }));
@@ -4108,8 +4127,8 @@ export class FloatPlayDesktopBridge {
         url,
         title,
         imdbId,
-        season,
-        episode,
+        season: isMovie ? undefined : season,
+        episode: isMovie ? undefined : episode,
         sourceOrigin: 'stremio-addon',
       },
     };
@@ -4123,14 +4142,16 @@ export class FloatPlayDesktopBridge {
             ...prev.stremioContext,
             activeInfoHash: stream.infoHash ?? null,
             activeFileIndex: stream.fileIdx ?? null,
-            activeSeason: season,
-            activeEpisode: episode,
+            activeSeason: isMovie ? null : season,
+            activeEpisode: isMovie ? null : episode,
             activeBingeGroup: stream.bingeGroup ?? null,
             activePlayer,
-            episodes: prev.stremioContext.episodes.map((ep) => ({
-              ...ep,
-              isCurrent: ep.season === season && ep.episode === episode,
-            })),
+            episodes: isMovie
+              ? prev.stremioContext.episodes
+              : prev.stremioContext.episodes.map((ep) => ({
+                  ...ep,
+                  isCurrent: ep.season === season && ep.episode === episode,
+                })),
           }
         : null,
     }));

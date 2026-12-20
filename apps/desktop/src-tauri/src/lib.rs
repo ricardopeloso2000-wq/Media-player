@@ -1813,6 +1813,7 @@ mod tests {
         let mut ctx = StremioSeriesContextDto {
             imdb_id: "tt0944947".to_string(),
             series_title: "Game of Thrones".to_string(),
+            media_type: "series".to_string(),
             active_info_hash: None,
             active_file_index: None,
             active_season: Some(1),
@@ -2158,6 +2159,7 @@ mod tests {
             ov.stremio_context = Some(StremioSeriesContextDto {
                 imdb_id: "tt0903747".to_string(),
                 series_title: "Breaking Bad".to_string(),
+                media_type: "series".to_string(),
                 active_info_hash: None,
                 active_file_index: None,
                 active_season: Some(1),
@@ -2460,6 +2462,7 @@ mod tests {
             ov.stremio_context = Some(StremioSeriesContextDto {
                 imdb_id: "tt0903747".to_string(),
                 series_title: "Breaking Bad".to_string(),
+                media_type: "series".to_string(),
                 active_info_hash: None,
                 active_file_index: None,
                 active_season: Some(1),
@@ -3305,6 +3308,10 @@ mod tests {
         assert_eq!(
             crate::player::build_inspector_window_url(Some("episodes"), "speed"),
             "index.html?window=inspector&tab=episodes"
+        );
+        assert_eq!(
+            crate::player::build_inspector_window_url(Some("players"), "speed"),
+            "index.html?window=inspector&tab=players"
         );
         assert_eq!(
             crate::player::build_inspector_window_url(Some("COLOR"), "speed"),
@@ -4212,6 +4219,7 @@ mod tests {
             ov.stremio_context = Some(crate::state::StremioSeriesContextDto {
                 imdb_id: "tt0903747".to_string(),
                 series_title: "Breaking Bad".to_string(),
+                media_type: "series".to_string(),
                 active_info_hash: None,
                 active_file_index: None,
                 active_season: Some(1),
@@ -4366,6 +4374,7 @@ mod tests {
             ov.stremio_context = Some(crate::state::StremioSeriesContextDto {
                 imdb_id: "tt0903747".to_string(),
                 series_title: "Breaking Bad".to_string(),
+                media_type: "series".to_string(),
                 active_info_hash: None,
                 active_file_index: None,
                 active_season: Some(2),
@@ -5874,49 +5883,71 @@ mod tests {
 
         {
             let mut store = state.profile_store.lock().await;
-            store.upsert_resume(ResumeEntry {
-                media_key: "youtube:oldervideo1".to_string(),
-                url: "https://www.youtube.com/watch?v=oldervideo1".to_string(),
-                title: Some("Older Video".to_string()),
-                imdb_id: None,
-                season: None,
-                episode: None,
-                time_pos_sec: 15.0,
-                duration_sec: 120.0,
-                updated_at: "2026-12-16T00:00:00Z".to_string(),
-                playback_backend: Some("mpv".to_string()),
-                source_origin: Some("youtube.com".to_string()),
-                resolve_with_ytdlp: true,
-                completed: false,
-            });
-            store.upsert_resume(ResumeEntry {
-                media_key: "youtube:newervideo2".to_string(),
-                url: "https://www.youtube.com/watch?v=newervideo2".to_string(),
-                title: Some("Newer Video".to_string()),
-                imdb_id: None,
-                season: None,
-                episode: None,
-                time_pos_sec: 45.0,
-                duration_sec: 300.0,
-                updated_at: "2026-12-17T00:00:00Z".to_string(),
-                playback_backend: Some("mpv".to_string()),
-                source_origin: Some("youtube.com".to_string()),
-                resolve_with_ytdlp: true,
-                completed: false,
-            });
+            for idx in 1..=6 {
+                store.upsert_resume(ResumeEntry {
+                    media_key: format!("youtube:video{idx}"),
+                    url: format!("https://www.youtube.com/watch?v=video{idx}"),
+                    title: Some(format!("Video {idx}")),
+                    imdb_id: None,
+                    season: None,
+                    episode: None,
+                    time_pos_sec: (idx as f64) * 15.0,
+                    duration_sec: 300.0,
+                    updated_at: format!("2026-12-{:02}T00:00:00Z", 11 + idx),
+                    playback_backend: Some("mpv".to_string()),
+                    source_origin: Some("youtube.com".to_string()),
+                    resolve_with_ytdlp: true,
+                    completed: false,
+                });
+            }
             store.save().unwrap();
         }
 
-        // Default limit (None) must return only the single newest video while keeping full per-video map.
+        // Default limit (None) must return the 5 newest videos descending while keeping full per-video map.
         let default_recent = crate::commands::get_recent_resumes_internal(&state, None).await;
-        assert_eq!(default_recent.len(), 1);
-        assert_eq!(default_recent[0].media_key, "youtube:newervideo2");
+        let recent_keys: Vec<&str> = default_recent
+            .iter()
+            .map(|r| r.media_key.as_str())
+            .collect();
+        assert_eq!(
+            recent_keys,
+            vec![
+                "youtube:video6",
+                "youtube:video5",
+                "youtube:video4",
+                "youtube:video3",
+                "youtube:video2",
+            ]
+        );
         assert!(state
             .profile_store
             .lock()
             .await
-            .get_resume("youtube:oldervideo1")
+            .get_resume("youtube:video1")
             .is_some());
+
+        // Removing one entry returns the remaining list (up to 5), pulling the 6th oldest in.
+        let after_remove = crate::commands::remove_resume_internal(None, &state, "youtube:video4")
+            .await
+            .unwrap();
+        let after_remove_keys: Vec<&str> =
+            after_remove.iter().map(|r| r.media_key.as_str()).collect();
+        assert_eq!(
+            after_remove_keys,
+            vec![
+                "youtube:video6",
+                "youtube:video5",
+                "youtube:video3",
+                "youtube:video2",
+                "youtube:video1",
+            ]
+        );
+        assert!(state
+            .profile_store
+            .lock()
+            .await
+            .get_resume("youtube:video4")
+            .is_none());
 
         // Stremio local socket extraction & unbound endpoint reachability check.
         let stremio_url = "http://localhost:11470/e126d449000ba2cb8c705d846cea183afb58c0b4/0";
@@ -5967,6 +5998,258 @@ mod tests {
                 "unreachable Stremio local resume entry must be preserved"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_stremio_local_server_launches_polls_and_handles_failures() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let state = unique_test_app_state(None, None);
+        let store_dir = state.app_data_dir.clone();
+
+        // 1. Initially closed port -> launcher called -> mock TcpListener binds asynchronously -> Ok(()).
+        let temp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = temp_listener.local_addr().unwrap().to_string();
+        drop(temp_listener);
+
+        let launch_count = Arc::new(AtomicUsize::new(0));
+        let launch_count_cb = Arc::clone(&launch_count);
+        let held_listener: Arc<std::sync::Mutex<Option<tokio::net::TcpListener>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let held_listener_cb = Arc::clone(&held_listener);
+        let addr_for_task = mock_addr.clone();
+
+        let res = crate::commands::ensure_stremio_local_server_running(
+            None,
+            &state,
+            &mock_addr,
+            move || {
+                launch_count_cb.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let listener = tokio::net::TcpListener::bind(&addr_for_task).await.unwrap();
+                    *held_listener_cb.lock().unwrap() = Some(listener);
+                });
+                Ok("mock-stremio".to_string())
+            },
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(
+            res.is_ok(),
+            "expected mock server launch to succeed: {res:?}"
+        );
+        assert_eq!(launch_count.load(Ordering::SeqCst), 1);
+        assert!(state.overlay.read().unwrap().loading_media_label.is_none());
+        assert!(state.overlay.read().unwrap().last_error.is_none());
+        drop(held_listener);
+
+        // 2. Launcher failure -> clear error, loading_media_label cleared, last_error set.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap().to_string();
+        drop(closed_listener);
+
+        let launch_err = crate::commands::ensure_stremio_local_server_running(
+            None,
+            &state,
+            &closed_addr,
+            || Err("binary not found".to_string()),
+            Duration::from_millis(150),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert!(launch_err.contains("couldn't start Stremio automatically"));
+        assert!(state.overlay.read().unwrap().loading_media_label.is_none());
+        assert_eq!(
+            state.overlay.read().unwrap().last_error.as_deref(),
+            Some(launch_err.as_str())
+        );
+
+        // 3. Timeout when launcher succeeds but server never binds.
+        let timeout_err = crate::commands::ensure_stremio_local_server_running(
+            None,
+            &state,
+            &closed_addr,
+            || Ok("mock-stremio".to_string()),
+            Duration::from_millis(150),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert!(timeout_err.contains("didn't become ready in time"));
+        assert!(state.overlay.read().unwrap().loading_media_label.is_none());
+        assert_eq!(
+            state.overlay.read().unwrap().last_error.as_deref(),
+            Some(timeout_err.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[tokio::test]
+    async fn stremio_movie_enrich_fetch_and_play_preserve_movie_context() {
+        use media_intel::{StremioAddonStream, StremioSession};
+        use mpv_bridge::OpenMediaPayload;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let seen_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_paths_srv = Arc::clone(&seen_paths);
+        let base_url_srv = base_url.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                seen_paths_srv.lock().unwrap().push(path.clone());
+
+                let body = if path == "/api/addonCollectionGet" {
+                    format!(
+                        r#"{{"result":{{"addons":[{{"transportUrl":"{base_url_srv}/movie-addon/manifest.json","manifest":{{"id":"com.test.movie","name":"MovieAddon","resources":["stream"],"types":["movie"],"idPrefixes":["tt"]}}}}]}}}}"#
+                    )
+                } else if path == "/api/datastoreGet" {
+                    r#"{"result":[{"_id":"tt15239678","type":"movie","name":"Dune: Part Two","removed":false,"state":{"timeOffset":120000,"duration":9960000,"lastWatched":"2026-12-19T22:00:00Z"}}]}"#.to_string()
+                } else if path == "/catalog/series/top/search=Dune%20Part%20Two.json" {
+                    r#"{"metas":[]}"#.to_string()
+                } else if path == "/catalog/movie/top/search=Dune%20Part%20Two.json" {
+                    r#"{"metas":[{"id":"tt15239678","type":"movie","name":"Dune: Part Two","releaseInfo":"2024","year":2024}]}"#.to_string()
+                } else if path == "/meta/movie/tt15239678.json" {
+                    r#"{"meta":{"id":"tt15239678","type":"movie","name":"Dune: Part Two","releaseInfo":"2024"}}"#.to_string()
+                } else if path == "/movie-addon/stream/movie/tt15239678.json" {
+                    r#"{"streams":[{"name":"MovieAddon 4K","title":"Dune.Part.Two.2024.2160p.mkv","url":"https://cdn.example.com/dune-part-two-4k.mkv"}]}"#.to_string()
+                } else {
+                    r#"{"result":[]}"#.to_string()
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let state = unique_test_app_state(Some(&base_url), Some(&base_url));
+        let store_dir = state.app_data_dir.clone();
+        {
+            let mut store = state.profile_store.lock().await;
+            store.set_stremio_session(StremioSession {
+                auth_key: "movie-auth-key".to_string(),
+                email: "movie@example.com".to_string(),
+                user_id: None,
+                sync_progress_enabled: false,
+            });
+        }
+
+        // 1. Movie enrichment produces media_type == "movie" with empty seasons/episodes and no S/E.
+        let payload = OpenMediaPayload {
+            url: "https://cdn.example.com/dune-part-two.mkv".to_string(),
+            title: Some("Dune Part Two 2024 1080p".to_string()),
+            source_origin: Some("stremio-desktop".to_string()),
+            ..Default::default()
+        };
+        let seq = state.bump_stremio_enrich_seq();
+        crate::player::enrich_loaded_media_with_seq(None, &state, &payload, None, false, seq).await;
+
+        let ctx = state
+            .overlay
+            .read()
+            .unwrap()
+            .stremio_context
+            .clone()
+            .expect("movie stremio_context");
+        assert_eq!(ctx.media_type, "movie");
+        assert_eq!(ctx.imdb_id, "tt15239678");
+        assert_eq!(ctx.series_title, "Dune: Part Two");
+        assert!(ctx.seasons.is_empty());
+        assert!(ctx.episodes.is_empty());
+        assert!(ctx.active_season.is_none());
+        assert!(ctx.active_episode.is_none());
+        assert!(ctx.addon_streams_available);
+        assert!(crate::player::find_next_stremio_episode(&ctx).is_none());
+
+        // 2. fetch_episode_streams_with_media_type(..., Some("movie")) hits /stream/movie/{id}.json.
+        let streams_resp = crate::player::fetch_episode_streams_with_media_type(
+            None,
+            &state,
+            "tt15239678",
+            0,
+            0,
+            None,
+            true,
+            Some("movie"),
+        )
+        .await
+        .expect("movie streams");
+        assert_eq!(streams_resp.streams.len(), 1);
+        assert_eq!(streams_resp.season, 0);
+        assert_eq!(streams_resp.episode, 0);
+        assert!(seen_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == "/movie-addon/stream/movie/tt15239678.json"));
+
+        // 3. play_stremio_addon_stream_with_media_type preserves season/episode = None and movie context.
+        let stream: StremioAddonStream = streams_resp.streams[0].clone();
+        let played = crate::player::play_stremio_addon_stream_with_media_type(
+            None,
+            &state,
+            stream,
+            "tt15239678".to_string(),
+            0,
+            0,
+            "Dune: Part Two".to_string(),
+            Some("movie"),
+        )
+        .await
+        .expect("play movie addon stream");
+        let played_media = played.media.expect("played media");
+        assert_eq!(played_media.imdb_id.as_deref(), Some("tt15239678"));
+        assert_eq!(played_media.season, None);
+        assert_eq!(played_media.episode, None);
+
+        let after_ctx = state
+            .overlay
+            .read()
+            .unwrap()
+            .stremio_context
+            .clone()
+            .expect("movie context preserved");
+        assert_eq!(after_ctx.media_type, "movie");
+        assert_eq!(after_ctx.imdb_id, "tt15239678");
+        assert_eq!(after_ctx.active_season, None);
+        assert_eq!(after_ctx.active_episode, None);
+        assert_eq!(
+            after_ctx
+                .active_player
+                .as_ref()
+                .map(|p| p.addon_name.as_str()),
+            Some("MovieAddon")
+        );
 
         let _ = std::fs::remove_dir_all(&store_dir);
     }

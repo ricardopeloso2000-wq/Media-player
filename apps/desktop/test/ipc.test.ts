@@ -958,6 +958,15 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     });
     assert.equal(finale, null);
 
+    // Movies never produce a next episode
+    const movieNext = findNextStremioEpisode({
+      ...ctx,
+      mediaType: 'movie',
+      activeSeason: null,
+      activeEpisode: null,
+    });
+    assert.equal(movieNext, null);
+
     // 2. Player signature & strict same-addon path matching
     assert.equal(
       computeStremioPlayerSignature('Torrentio 1080p S01E02', null),
@@ -1349,6 +1358,15 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       assert.equal(bridge.getSnapshot().inspectorTab, 'episodes');
       bridge.dispose();
 
+      // Accepts 'players' query tab
+      g.window = {
+        location: {
+          search: '?window=inspector&tab=players',
+          hash: '',
+        },
+      };
+      assert.equal(detectInitialInspectorTab(), 'players');
+
       // Accepts 'tracks' and 'overlay' query tabs
       g.window = {
         location: {
@@ -1645,6 +1663,84 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
           c.args?.forceRefresh === true,
       ),
     );
+
+    // Movie mediaType forwarding for fetchStremioEpisodeStreams & playStremioAddonStream
+    await bridge.fetchStremioEpisodeStreams('tt15239678', 0, 0, undefined, true, 'movie');
+    assert.ok(
+      tauriCalls.some(
+        (c) =>
+          c.command === 'fetch_stremio_episode_streams' &&
+          c.args?.imdbId === 'tt15239678' &&
+          c.args?.mediaType === 'movie',
+      ),
+    );
+
+    const movieCalls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+    const movieListeners = new Map<string, (ev: { payload: unknown }) => void>();
+    const movieBridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: {
+        invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+          movieCalls.push({ command, args });
+          if (command === 'play_stremio_addon_stream') {
+            return {
+              ...createInitialPlaybackState(),
+              idle: false,
+              media: {
+                url: 'https://cdn.example.com/dune2.mkv',
+                title: 'Dune: Part Two',
+                imdbId: 'tt15239678',
+              },
+            } as unknown as T;
+          }
+          return undefined as unknown as T;
+        },
+        listen: async <T>(event: string, handler: (ev: { payload: T }) => void) => {
+          movieListeners.set(event, handler as (ev: { payload: unknown }) => void);
+          return () => undefined;
+        },
+      },
+    });
+    await movieBridge.start();
+    movieListeners.get('floatplay://stremio-context')?.({
+      payload: {
+        imdbId: 'tt15239678',
+        seriesTitle: 'Dune: Part Two',
+        mediaType: 'movie',
+        seasons: [],
+        episodes: [],
+        addonStreamsAvailable: true,
+      },
+    });
+    await movieBridge.playStremioAddonStream(
+      {
+        addonId: 'https://movie-addon.example.com',
+        addonName: 'MovieAddon',
+        name: 'MovieAddon 4K',
+        url: 'https://cdn.example.com/dune2.mkv',
+        streamKey: 'movie-4k',
+        sources: [],
+      },
+      'tt15239678',
+      0,
+      0,
+      'Dune: Part Two',
+      'movie',
+    );
+    assert.ok(
+      movieCalls.some(
+        (c) =>
+          c.command === 'play_stremio_addon_stream' &&
+          c.args?.imdbId === 'tt15239678' &&
+          c.args?.mediaType === 'movie',
+      ),
+    );
+    assert.equal(movieBridge.getSnapshot().stremioContext?.mediaType, 'movie');
+    assert.equal(movieBridge.getSnapshot().stremioContext?.activeSeason, null);
+    assert.equal(movieBridge.getSnapshot().stremioContext?.activeEpisode, null);
+    movieBridge.dispose();
 
     // Stremio Desktop integration install & uninstall
     const installedStatus = await bridge.installStremioDesktopIntegration();
@@ -2038,7 +2134,7 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
 
     assert.ok(
       tauriCalls.some(
-        (c) => c.command === 'get_recent_resumes' && c.args?.limit === 1,
+        (c) => c.command === 'get_recent_resumes' && c.args?.limit === 5,
       ),
     );
     // Live resume entry must NOT be clobbered by stale initial invoke

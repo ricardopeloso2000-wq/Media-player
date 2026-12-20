@@ -2,8 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
-  ChevronDown,
-  ChevronUp,
+  ChevronRight,
   Command,
   Crop,
   FlipHorizontal,
@@ -38,10 +37,14 @@ import { formatTimestamp, getSkipCategoryVisual } from '../lib/timeline.ts';
 import {
   formatDelayMs,
   formatZoomMultiplier,
+  groupStreamsByAddon,
   parseCropInputs,
+  resolveTargetPlayerEpisode,
+  resolveVisibleStremioTabs,
   stepDelayMs,
   type InspectorTabId,
 } from '../lib/inspector.ts';
+import { CollapsibleSection } from '../components/CollapsibleSection.tsx';
 import {
   DEFAULT_KEYBINDS,
   KEYBIND_DEFINITIONS,
@@ -123,14 +126,19 @@ const AUTO_SKIP_CATEGORY_CHIPS: ReadonlyArray<{
 ];
 
 function normalizeVisibleTab(
-  tab?: InspectorTabId,
-  allowEpisodes = false,
+  tab: InspectorTabId | undefined,
+  showEpisodesTab: boolean,
+  showPlayersTab: boolean,
+  stremioConnected: boolean,
 ): InspectorTabId {
   if (!tab || tab === 'audio' || tab === 'color') {
     return 'speed';
   }
-  if (tab === 'episodes' && !allowEpisodes) {
-    return 'sync';
+  if (tab === 'episodes' && !showEpisodesTab) {
+    return showPlayersTab ? 'players' : stremioConnected ? 'speed' : 'sync';
+  }
+  if (tab === 'players' && !showPlayersTab) {
+    return stremioConnected ? 'speed' : 'sync';
   }
   return tab;
 }
@@ -141,6 +149,13 @@ interface EpisodeStreamsEntry {
   totalAddons?: number;
   response: StremioEpisodeStreamsResponse | null;
   error: string | null;
+}
+
+function formatAddonStreamSummary(directCount: number, p2pCount: number): string {
+  const parts: string[] = [];
+  if (directCount > 0) parts.push(`${directCount} Direct`);
+  if (p2pCount > 0) parts.push(`${p2pCount} P2P`);
+  return parts.join(' · ') || '0 streams';
 }
 
 export function InspectorPopover({
@@ -172,19 +187,30 @@ export function InspectorPopover({
   } = snapshot;
   const mods = state.modifiers;
 
-  const hasSignedInEpisodes = Boolean(stremioAuth.connected && stremioContext);
-  const allowEpisodesTab =
-    hasSignedInEpisodes ||
-    stremioAuth.connected ||
-    initialTab === 'episodes' ||
-    snapshot.inspectorTab === 'episodes';
+  const hasSignedInContext = Boolean(stremioAuth.connected && stremioContext);
+  const isMovieContext = hasSignedInContext && stremioContext?.mediaType === 'movie';
+  const { showEpisodesTab, showPlayersTab } = resolveVisibleStremioTabs(
+    stremioAuth.connected,
+    stremioContext,
+  );
   const activeFallback = stremioAuth.connected ? stremioPlayerFallback : null;
-  const visibleTabs = allowEpisodesTab
-    ? [...TABS, { id: 'episodes' as InspectorTabId, label: 'Episodes', icon: ListVideo }]
-    : TABS;
+  const visibleTabs = [
+    ...TABS,
+    ...(showEpisodesTab
+      ? [{ id: 'episodes' as InspectorTabId, label: 'Episodes', icon: ListVideo }]
+      : []),
+    ...(showPlayersTab
+      ? [{ id: 'players' as InspectorTabId, label: 'Players', icon: Layers }]
+      : []),
+  ];
 
   const [activeTab, setActiveTab] = useState<InspectorTabId>(
-    normalizeVisibleTab(initialTab ?? snapshot.inspectorTab, allowEpisodesTab),
+    normalizeVisibleTab(
+      initialTab ?? snapshot.inspectorTab,
+      showEpisodesTab,
+      showPlayersTab,
+      stremioAuth.connected,
+    ),
   );
   const [cropW, setCropW] = useState('1920');
   const [cropH, setCropH] = useState('804');
@@ -213,7 +239,19 @@ export function InspectorPopover({
   const [addonsStripOpen, setAddonsStripOpen] = useState(false);
   const [addonsRefreshing, setAddonsRefreshing] = useState(false);
   const [togglingAddonId, setTogglingAddonId] = useState<string | null>(null);
-  const [expandedEpisodeId, setExpandedEpisodeId] = useState<string | null>(null);
+  const [selectedPlayerEpisodeId, setSelectedPlayerEpisodeId] = useState<string | null>(
+    null,
+  );
+  const [expandedAddonGroups, setExpandedAddonGroups] = useState<Record<string, boolean>>({});
+  const [openSubtitlesOpen, setOpenSubtitlesOpen] = useState(
+    openSubtitlesResults.length > 0,
+  );
+  const prevOpenSubResultsRef = useRef(openSubtitlesResults);
+  const [traktOpen, setTraktOpen] = useState(
+    Boolean(trakt.pendingCode && !trakt.connected),
+  );
+  const prevTraktPendingCodeRef = useRef(trakt.pendingCode);
+  const [desktopIntegrationOpen, setDesktopIntegrationOpen] = useState(false);
   const [episodeStreamsById, setEpisodeStreamsById] = useState<
     Record<string, EpisodeStreamsEntry>
   >({});
@@ -229,12 +267,17 @@ export function InspectorPopover({
   const [showAuthKeyInput, setShowAuthKeyInput] = useState(false);
   const [stremioLoading, setStremioLoading] = useState(false);
   const [stremioError, setStremioError] = useState<string | null>(null);
-  const nextStremioEpisode = hasSignedInEpisodes
-    ? findNextStremioEpisode(stremioContext)
-    : null;
+  const nextStremioEpisode =
+    hasSignedInContext && !isMovieContext
+      ? findNextStremioEpisode(stremioContext)
+      : null;
 
-  const streamCapableAddons = stremioAddons.filter((a) => a.supportsSeriesStreams);
+  const streamCapableAddons = isMovieContext
+    ? stremioAddons.filter((a) => a.supportsMovieStreams ?? a.supportsSeriesStreams)
+    : stremioAddons.filter((a) => a.supportsSeriesStreams);
   const enabledStreamAddonsCount = streamCapableAddons.filter((a) => a.enabled).length;
+  const movieStreamKey =
+    isMovieContext && stremioContext ? `${stremioContext.imdbId}:movie` : null;
   const effectiveSearchLang = resolveEffectiveSubLang(
     preferredSubLang,
     systemSubLang,
@@ -267,6 +310,7 @@ export function InspectorPopover({
           ep.episode,
           undefined,
           forceRefresh,
+          'series',
         )
         .then((response) => {
           setEpisodeStreamsById((prev) => ({
@@ -294,16 +338,60 @@ export function InspectorPopover({
     [bridge],
   );
 
+  const loadMovieStreams = useCallback(
+    (imdbId: string, forceRefresh = false) => {
+      const cacheKey = `${imdbId}:movie`;
+      setEpisodeStreamsById((prev) => ({
+        ...prev,
+        [cacheKey]: {
+          loading: true,
+          response: forceRefresh ? null : (prev[cacheKey]?.response ?? null),
+          error: null,
+        },
+      }));
+      void bridge
+        .fetchStremioEpisodeStreams(imdbId, 0, 0, undefined, forceRefresh, 'movie')
+        .then((response) => {
+          setEpisodeStreamsById((prev) => ({
+            ...prev,
+            [cacheKey]: {
+              loading: false,
+              queriedAddons: response.queriedAddons,
+              totalAddons: prev[cacheKey]?.totalAddons,
+              response,
+              error: null,
+            },
+          }));
+        })
+        .catch((err) => {
+          setEpisodeStreamsById((prev) => ({
+            ...prev,
+            [cacheKey]: {
+              loading: false,
+              response: null,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          }));
+        });
+    },
+    [bridge],
+  );
+
   useEffect(() => {
     return bridge.onStremioEpisodeStreamsPartial(
       (partial: StremioEpisodeStreamsPartialDto) => {
         if (!stremioContext || partial.imdbId !== stremioContext.imdbId) {
           return;
         }
-        const epId =
-          stremioContext.episodes.find(
-            (ep) => ep.season === partial.season && ep.episode === partial.episode,
-          )?.id ?? `${partial.imdbId}:${partial.season}:${partial.episode}`;
+        const isPartialMovie =
+          stremioContext.mediaType === 'movie' &&
+          partial.season === 0 &&
+          partial.episode === 0;
+        const epId = isPartialMovie
+          ? `${partial.imdbId}:movie`
+          : (stremioContext.episodes.find(
+              (ep) => ep.season === partial.season && ep.episode === partial.episode,
+            )?.id ?? `${partial.imdbId}:${partial.season}:${partial.episode}`);
         setEpisodeStreamsById((prev) => ({
           ...prev,
           [epId]: {
@@ -337,31 +425,86 @@ export function InspectorPopover({
     }
   }, [activeTab, bridge]);
 
-  // Redirect off Episodes only when a previously signed-in Stremio session signs out.
+  const targetPlayerEpisode =
+    stremioContext && !isMovieContext
+      ? resolveTargetPlayerEpisode(
+          stremioContext.episodes,
+          selectedPlayerEpisodeId,
+          stremioContext.activeSeason,
+          stremioContext.activeEpisode,
+        )
+      : null;
+  const currentPlayingEpisode =
+    stremioContext && !isMovieContext
+      ? (stremioContext.episodes.find((ep) => ep.isCurrent) ??
+        (stremioContext.activeSeason != null && stremioContext.activeEpisode != null
+          ? stremioContext.episodes.find(
+              (ep) =>
+                ep.season === stremioContext.activeSeason &&
+                ep.episode === stremioContext.activeEpisode,
+            )
+          : null) ??
+        null)
+      : null;
+
+  // Redirect away from Episodes/Players whenever tab visibility changes (sign-out, movie/series switch, non-Stremio).
   useEffect(() => {
     const wasConnected = wasStremioConnectedRef.current;
     wasStremioConnectedRef.current = stremioAuth.connected;
-    if (activeTab === 'episodes' && wasConnected && !stremioAuth.connected) {
-      setActiveTab('sync');
-      bridge.setInspectorTab('sync');
+    const nextTab =
+      (activeTab === 'episodes' || activeTab === 'players') &&
+      wasConnected &&
+      !stremioAuth.connected
+        ? 'sync'
+        : normalizeVisibleTab(
+            activeTab,
+            showEpisodesTab,
+            showPlayersTab,
+            stremioAuth.connected,
+          );
+    if (nextTab !== activeTab) {
+      setActiveTab(nextTab);
+      bridge.setInspectorTab(nextTab);
     }
-  }, [activeTab, bridge, stremioAuth.connected]);
+  }, [activeTab, bridge, showEpisodesTab, showPlayersTab, stremioAuth.connected]);
 
-  // Clear per-episode stream cache when series changes or user disconnects.
+  // Clear per-episode/movie stream cache and addon expand overrides when title or auth changes.
   useEffect(() => {
-    setExpandedEpisodeId(null);
+    setSelectedPlayerEpisodeId(null);
     setEpisodeStreamsById({});
+    setExpandedAddonGroups({});
     setStreamsError(null);
-  }, [stremioAuth.connected, stremioContext?.imdbId]);
+  }, [stremioAuth.connected, stremioContext?.imdbId, stremioContext?.mediaType]);
 
-  // Hydrate synced addons once per signed-in session when viewing Sync or Episodes.
+  useEffect(() => {
+    if (
+      prevOpenSubResultsRef.current !== openSubtitlesResults &&
+      openSubtitlesResults.length > 0
+    ) {
+      setOpenSubtitlesOpen(true);
+    }
+    prevOpenSubResultsRef.current = openSubtitlesResults;
+  }, [openSubtitlesResults]);
+
+  useEffect(() => {
+    if (
+      trakt.pendingCode &&
+      !trakt.connected &&
+      prevTraktPendingCodeRef.current !== trakt.pendingCode
+    ) {
+      setTraktOpen(true);
+    }
+    prevTraktPendingCodeRef.current = trakt.pendingCode;
+  }, [trakt.connected, trakt.pendingCode]);
+
+  // Hydrate synced addons once per signed-in session when viewing Sync, Episodes, or Players.
   useEffect(() => {
     if (!stremioAuth.connected) {
       hydratedAddonsForEmailRef.current = null;
       return;
     }
     if (
-      (activeTab === 'sync' || activeTab === 'episodes') &&
+      (activeTab === 'sync' || activeTab === 'episodes' || activeTab === 'players') &&
       stremioAddons.length === 0
     ) {
       const sessionKey = stremioAuth.email ?? '__connected__';
@@ -375,8 +518,33 @@ export function InspectorPopover({
     }
   }, [activeTab, bridge, stremioAddons.length, stremioAuth.connected, stremioAuth.email]);
 
+  // Auto-fetch streams for the target movie or episode when opening or switching within the Players tab.
   useEffect(() => {
-    if (!stremioContext) return;
+    if (activeTab !== 'players' || !stremioAuth.connected || !stremioContext) {
+      return;
+    }
+    if (isMovieContext && movieStreamKey) {
+      if (episodeStreamsById[movieStreamKey]) return;
+      loadMovieStreams(stremioContext.imdbId);
+      return;
+    }
+    if (!targetPlayerEpisode) return;
+    if (episodeStreamsById[targetPlayerEpisode.id]) return;
+    loadEpisodeStreams(stremioContext.imdbId, targetPlayerEpisode);
+  }, [
+    activeTab,
+    episodeStreamsById,
+    isMovieContext,
+    loadEpisodeStreams,
+    loadMovieStreams,
+    movieStreamKey,
+    stremioAuth.connected,
+    stremioContext,
+    targetPlayerEpisode,
+  ]);
+
+  useEffect(() => {
+    if (!stremioContext || isMovieContext) return;
     const derivedSeasons =
       stremioContext.seasons.length > 0
         ? stremioContext.seasons
@@ -391,13 +559,14 @@ export function InspectorPopover({
       );
     }
   }, [
+    isMovieContext,
     stremioContext?.imdbId,
     stremioContext?.activeSeason,
     stremioContext?.seasons,
     stremioContext?.episodes,
   ]);
 
-  // Auto-switch season and auto-expand the target episode when a player fallback arrives.
+  // Auto-switch season and target episode/movie when a player fallback arrives.
   useEffect(() => {
     if (!activeFallback || !stremioContext) {
       lastFallbackKeyRef.current = null;
@@ -408,14 +577,20 @@ export function InspectorPopover({
       return;
     }
     lastFallbackKeyRef.current = fallbackKey;
-    setSelectedSeason(activeFallback.season);
-    const matchingEp = stremioContext.episodes.find(
-      (ep) =>
-        ep.season === activeFallback.season && ep.episode === activeFallback.episode,
-    );
-    if (matchingEp) {
-      setExpandedEpisodeId(matchingEp.id);
-      loadEpisodeStreams(stremioContext.imdbId, matchingEp);
+    if (isMovieContext) {
+      loadMovieStreams(stremioContext.imdbId);
+    } else {
+      if (activeFallback.season > 0) {
+        setSelectedSeason(activeFallback.season);
+      }
+      const matchingEp = stremioContext.episodes.find(
+        (ep) =>
+          ep.season === activeFallback.season && ep.episode === activeFallback.episode,
+      );
+      if (matchingEp) {
+        setSelectedPlayerEpisodeId(matchingEp.id);
+        loadEpisodeStreams(stremioContext.imdbId, matchingEp);
+      }
     }
     if (
       activeFallback.hasDisabledAddons &&
@@ -424,7 +599,7 @@ export function InspectorPopover({
     ) {
       setAddonsStripOpen(true);
     }
-  }, [activeFallback, loadEpisodeStreams, stremioContext]);
+  }, [activeFallback, isMovieContext, loadEpisodeStreams, loadMovieStreams, stremioContext]);
 
   useEffect(() => {
     if (!recordingKeybind) return;
@@ -451,27 +626,48 @@ export function InspectorPopover({
 
   useEffect(() => {
     if (initialTab) {
-      setActiveTab(normalizeVisibleTab(initialTab, allowEpisodesTab));
+      setActiveTab(
+        normalizeVisibleTab(
+          initialTab,
+          showEpisodesTab,
+          showPlayersTab,
+          stremioAuth.connected,
+        ),
+      );
     }
-  }, [allowEpisodesTab, initialTab]);
+  }, [initialTab, showEpisodesTab, showPlayersTab, stremioAuth.connected]);
 
   useEffect(() => {
-    setActiveTab(normalizeVisibleTab(snapshot.inspectorTab, allowEpisodesTab));
-  }, [allowEpisodesTab, snapshot.inspectorTab]);
+    setActiveTab(
+      normalizeVisibleTab(
+        snapshot.inspectorTab,
+        showEpisodesTab,
+        showPlayersTab,
+        stremioAuth.connected,
+      ),
+    );
+  }, [showEpisodesTab, showPlayersTab, snapshot.inspectorTab, stremioAuth.connected]);
 
   const handleRefreshAddons = useCallback(() => {
     if (addonsRefreshing) return;
     setAddonsRefreshing(true);
     setStremioError(null);
     setStreamsError(null);
+    const activeTargetKey = isMovieContext ? movieStreamKey : targetPlayerEpisode?.id;
+    const shouldReloadTarget = Boolean(
+      activeTargetKey &&
+        stremioContext &&
+        (activeTab === 'players' || episodeStreamsById[activeTargetKey]),
+    );
     void bridge
       .listStremioAddons(true)
       .then(() => {
         setEpisodeStreamsById({});
-        if (expandedEpisodeId && stremioContext) {
-          const ep = stremioContext.episodes.find((item) => item.id === expandedEpisodeId);
-          if (ep) {
-            loadEpisodeStreams(stremioContext.imdbId, ep, true);
+        if (shouldReloadTarget && stremioContext) {
+          if (isMovieContext) {
+            loadMovieStreams(stremioContext.imdbId, true);
+          } else if (targetPlayerEpisode) {
+            loadEpisodeStreams(stremioContext.imdbId, targetPlayerEpisode, true);
           }
         }
       })
@@ -481,7 +677,18 @@ export function InspectorPopover({
         setStreamsError(msg);
       })
       .finally(() => setAddonsRefreshing(false));
-  }, [addonsRefreshing, bridge, expandedEpisodeId, loadEpisodeStreams, stremioContext]);
+  }, [
+    activeTab,
+    addonsRefreshing,
+    bridge,
+    episodeStreamsById,
+    isMovieContext,
+    loadEpisodeStreams,
+    loadMovieStreams,
+    movieStreamKey,
+    stremioContext,
+    targetPlayerEpisode,
+  ]);
 
   const handleToggleAddon = useCallback(
     (addon: StremioUserAddon) => {
@@ -489,16 +696,21 @@ export function InspectorPopover({
       setTogglingAddonId(addon.id);
       setStremioError(null);
       setStreamsError(null);
+      const activeTargetKey = isMovieContext ? movieStreamKey : targetPlayerEpisode?.id;
+      const shouldReloadTarget = Boolean(
+        activeTargetKey &&
+          stremioContext &&
+          (activeTab === 'players' || episodeStreamsById[activeTargetKey]),
+      );
       void bridge
         .setStremioAddonEnabled(addon.id, !addon.enabled)
         .then(() => {
           setEpisodeStreamsById({});
-          if (expandedEpisodeId && stremioContext) {
-            const ep = stremioContext.episodes.find(
-              (item) => item.id === expandedEpisodeId,
-            );
-            if (ep) {
-              loadEpisodeStreams(stremioContext.imdbId, ep, true);
+          if (shouldReloadTarget && stremioContext) {
+            if (isMovieContext) {
+              loadMovieStreams(stremioContext.imdbId, true);
+            } else if (targetPlayerEpisode) {
+              loadEpisodeStreams(stremioContext.imdbId, targetPlayerEpisode, true);
             }
           }
         })
@@ -509,7 +721,18 @@ export function InspectorPopover({
         })
         .finally(() => setTogglingAddonId(null));
     },
-    [bridge, expandedEpisodeId, loadEpisodeStreams, stremioContext, togglingAddonId],
+    [
+      activeTab,
+      bridge,
+      episodeStreamsById,
+      isMovieContext,
+      loadEpisodeStreams,
+      loadMovieStreams,
+      movieStreamKey,
+      stremioContext,
+      targetPlayerEpisode,
+      togglingAddonId,
+    ],
   );
 
   const handlePlayAddonStream = useCallback(
@@ -521,19 +744,27 @@ export function InspectorPopover({
       episodeTitle: string,
     ) => {
       if (!stremioContext) return;
-      const sPad = String(season).padStart(2, '0');
-      const ePad = String(episode).padStart(2, '0');
-      const fullTitle = `${stremioContext.seriesTitle} · S${sPad}E${ePad} — ${episodeTitle}`;
+      const playAsMovie = isMovieContext;
+      const fullTitle = playAsMovie
+        ? stremioContext.seriesTitle
+        : `${stremioContext.seriesTitle} · S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')} — ${episodeTitle}`;
       setSwitchingStreamKey(stream.streamKey || `${stream.addonId}:${stream.name ?? ''}`);
       setStreamsError(null);
       void bridge
-        .playStremioAddonStream(stream, imdbId, season, episode, fullTitle)
+        .playStremioAddonStream(
+          stream,
+          imdbId,
+          playAsMovie ? 0 : season,
+          playAsMovie ? 0 : episode,
+          fullTitle,
+          playAsMovie ? 'movie' : 'series',
+        )
         .catch((err) => {
           setStreamsError(err instanceof Error ? err.message : String(err));
         })
         .finally(() => setSwitchingStreamKey(null));
     },
-    [bridge, stremioContext],
+    [bridge, isMovieContext, stremioContext],
   );
 
   useEffect(() => {
@@ -552,6 +783,90 @@ export function InspectorPopover({
 
   const audioTracks = state.tracks.filter((t) => t.type === 'audio');
   const subTracks = state.tracks.filter((t) => t.type === 'sub');
+  const audioTrackCount =
+    availableAudioTracks.length > 0 ? availableAudioTracks.length : audioTracks.length;
+  const activeAvailableAudio = availableAudioTracks.find(
+    (track) =>
+      track.selected ||
+      (track.loadedTrackId != null &&
+        audioTracks.some((tr) => tr.id === track.loadedTrackId && tr.selected)),
+  );
+  const selectedAudioTrack = audioTracks.find((tr) => tr.selected);
+  const activeAudioLabel =
+    activeAvailableAudio?.label ??
+    (selectedAudioTrack
+      ? (selectedAudioTrack.title ??
+        selectedAudioTrack.lang ??
+        `Track ${selectedAudioTrack.id}`)
+      : audioTrackCount === 0
+        ? 'None'
+        : 'Default');
+
+  const selectedSubTrack = subTracks.find((tr) => tr.selected);
+  const activeAvailableSub = availableSubtitles.find(
+    (sub) =>
+      sub.loadedTrackId != null &&
+      subTracks.some((tr) => tr.id === sub.loadedTrackId && tr.selected),
+  );
+  const hasActiveSub = Boolean(selectedSubTrack || activeAvailableSub);
+  const activeSubLabel = selectedSubTrack
+    ? (selectedSubTrack.title ??
+      selectedSubTrack.lang ??
+      `Subtitle ${selectedSubTrack.id}`)
+    : (activeAvailableSub?.label ?? 'Off');
+  const unloadedAvailableSubCount = availableSubtitles.filter(
+    (sub) =>
+      sub.loadedTrackId == null || !subTracks.some((tr) => tr.id === sub.loadedTrackId),
+  ).length;
+  const subTrackCount = subTracks.length + unloadedAvailableSubCount;
+
+  const isSpeedLive =
+    state.silenceActive ||
+    state.holdBoostActive ||
+    Math.abs(state.effectiveSpeed - mods.speed) > 0.01;
+  const enabledSkipProviders = [
+    skipPrefs.sponsorBlockEnabled && 'SponsorBlock',
+    skipPrefs.aniSkipEnabled && 'AniSkip',
+    skipPrefs.introDbEnabled && 'IntroDB',
+    skipPrefs.chapterAutoSkipEnabled && 'Chapters',
+  ].filter(Boolean) as string[];
+  const skipSummary = [
+    enabledSkipProviders.length > 0 ? enabledSkipProviders.join(', ') : 'No providers',
+    skipPrefs.autoSkipEnabled ? 'Auto-Skip' : 'Manual',
+    state.skipSegments.length > 0 ? `${state.skipSegments.length} detected` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const activeBufferLabel =
+    BUFFER_PRESET_OPTIONS.find((p) => p.id === snapshot.bufferPreset)?.label ??
+    'Balanced';
+  const cropSummary =
+    mods.crop === 'auto'
+      ? 'Auto'
+      : mods.crop
+        ? `${mods.crop.w}×${mods.crop.h} @ (${mods.crop.x}, ${mods.crop.y})`
+        : 'None';
+  const rotateFlipSummary = [
+    `${mods.rotateDeg}°`,
+    mods.flipH ? 'Flip H' : null,
+    mods.flipV ? 'Flip V' : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const enabledOverlayFlags = [
+    autoRestoreLastMedia && 'Auto-restore',
+    state.excludeFromCapture && 'Hidden from capture',
+    platformCapabilities.supportsScreenShareMode && state.screenShareMode && 'Share Mode',
+  ].filter(Boolean) as string[];
+  const startupPrivacySummary =
+    enabledOverlayFlags.length > 0 ? enabledOverlayFlags.join(' · ') : 'All off';
+  const attachedGame = games.find((g) => g.attached);
+  const gameOverlaySummary = !platformCapabilities.supportsGameHook
+    ? 'Windows only'
+    : attachedGame
+      ? `Attached: ${attachedGame.exeName}`
+      : `${games.length} game${games.length === 1 ? '' : 's'} detected`;
+  const activeAddonId = stremioContext?.activePlayer?.addonId ?? null;
 
   const handleClose = () => {
     if (onClose) {
@@ -664,31 +979,31 @@ export function InspectorPopover({
       <div className="fp-scroll min-h-0 flex-1 overflow-y-auto p-3 text-xs">
         {/* TAB 1: SPEED & SKIP */}
         {activeTab === 'speed' && (
-          <div className="space-y-3">
+          <div className="space-y-2.5">
             {/* Speed slider + presets */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
-              <div className="mb-1.5 flex items-center justify-between gap-2">
-                <span className="font-medium text-zinc-200">Playback Speed</span>
-                <div className="flex items-center gap-1.5">
-                  {(state.silenceActive ||
-                    state.holdBoostActive ||
-                    Math.abs(state.effectiveSpeed - mods.speed) > 0.01) && (
-                    <span
-                      title="Live effective playback speed"
-                      className={`rounded-full border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                        state.holdBoostActive
-                          ? 'border-amber-400/50 bg-amber-400/20 text-amber-200'
-                          : 'border-emerald-400/50 bg-emerald-400/20 text-emerald-200'
-                      }`}
-                    >
-                      Live {state.effectiveSpeed.toFixed(2)}×
-                    </span>
-                  )}
-                  <span className="font-mono text-xs font-semibold text-cyan-300">
-                    {mods.speed.toFixed(2)}×
+            <CollapsibleSection
+              title="Playback Speed"
+              defaultOpen={true}
+              summary={
+                <span className="font-mono text-cyan-300">
+                  {mods.speed.toFixed(2)}×
+                </span>
+              }
+              badge={
+                isSpeedLive ? (
+                  <span
+                    title="Live effective playback speed"
+                    className={`rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${
+                      state.holdBoostActive
+                        ? 'border-amber-400/50 bg-amber-400/20 text-amber-200'
+                        : 'border-emerald-400/50 bg-emerald-400/20 text-emerald-200'
+                    }`}
+                  >
+                    Live {state.effectiveSpeed.toFixed(2)}×
                   </span>
-                </div>
-              </div>
+                ) : undefined
+              }
+            >
               <input
                 type="range"
                 aria-label="Playback speed"
@@ -719,66 +1034,76 @@ export function InspectorPopover({
               </div>
 
               {/* Pitch correction & Hold-to-Boost multiplier */}
-              <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-white/10 pt-2">
-                <span className="text-[11px] text-zinc-400">Pitch Engine</span>
-                <div className="flex rounded-lg border border-white/10 bg-black/30 p-0.5">
-                  {(['scaletempo2', 'rubberband'] as const).map((mode) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() =>
-                        void bridge.setModifiers({ pitchCorrection: mode })
-                      }
-                      className={`rounded-md px-2 py-0.5 text-[10px] font-medium ${
-                        mods.pitchCorrection === mode
-                          ? 'bg-cyan-400/25 text-cyan-200'
-                          : 'text-zinc-400 hover:text-zinc-200'
-                      }`}
-                    >
-                      {mode}
-                    </button>
-                  ))}
+              <CollapsibleSection
+                variant="nested"
+                title="Pitch & Hold-to-Boost"
+                defaultOpen={false}
+                summary={`${mods.pitchCorrection} · ${snapshot.holdBoostMultiplier.toFixed(1)}×`}
+                className="mt-2.5"
+                bodyClassName="space-y-2 px-2 py-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-zinc-400">Pitch Engine</span>
+                  <div className="flex rounded-lg border border-white/10 bg-black/30 p-0.5">
+                    {(['scaletempo2', 'rubberband'] as const).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() =>
+                          void bridge.setModifiers({ pitchCorrection: mode })
+                        }
+                        className={`rounded-md px-2 py-0.5 text-[10px] font-medium ${
+                          mods.pitchCorrection === mode
+                            ? 'bg-cyan-400/25 text-cyan-200'
+                            : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {mode}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
 
-              <div className="mt-2 flex items-center justify-between gap-2">
-                <span className="text-[11px] text-zinc-400">
-                  Hold-to-Boost (Space / R-Click)
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <input
-                    type="range"
-                    aria-label="Hold-to-Boost multiplier"
-                    min={1.25}
-                    max={5.0}
-                    step={0.25}
-                    value={snapshot.holdBoostMultiplier}
-                    onChange={(e) =>
-                      void bridge.setHoldBoostMultiplier(Number(e.target.value))
-                    }
-                    className="fp-slider w-16"
-                  />
-                  <span className="w-9 text-right font-mono text-[10px] text-amber-300">
-                    {snapshot.holdBoostMultiplier.toFixed(1)}×
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-zinc-400">
+                    Hold-to-Boost (Space / R-Click)
                   </span>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="range"
+                      aria-label="Hold-to-Boost multiplier"
+                      min={1.25}
+                      max={5.0}
+                      step={0.25}
+                      value={snapshot.holdBoostMultiplier}
+                      onChange={(e) =>
+                        void bridge.setHoldBoostMultiplier(Number(e.target.value))
+                      }
+                      className="fp-slider w-16"
+                    />
+                    <span className="w-9 text-right font-mono text-[10px] text-amber-300">
+                      {snapshot.holdBoostMultiplier.toFixed(1)}×
+                    </span>
+                  </div>
                 </div>
-              </div>
-            </section>
+              </CollapsibleSection>
+            </CollapsibleSection>
 
             {/* Smart Silence Skipper */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5">
-                  <span className="font-medium text-zinc-200">
-                    Smart Silence Skipper
-                  </span>
-                  {state.silenceActive && (
-                    <span className="inline-flex h-2 w-2 animate-ping rounded-full bg-emerald-400" />
-                  )}
-                </div>
+            <CollapsibleSection
+              title="Smart Silence Skipper"
+              defaultOpen={mods.silenceSkip.enabled}
+              summary={`${mods.silenceSkip.thresholdDb} dB · ${mods.silenceSkip.skipSpeed.toFixed(1)}×`}
+              badge={
+                state.silenceActive ? (
+                  <span className="inline-flex h-2 w-2 animate-ping rounded-full bg-emerald-400" />
+                ) : undefined
+              }
+              headerAction={
                 <button
                   type="button"
                   role="switch"
+                  aria-label="Smart Silence Skipper"
                   aria-checked={mods.silenceSkip.enabled}
                   onClick={() =>
                     void bridge.setModifiers({
@@ -793,9 +1118,9 @@ export function InspectorPopover({
                 >
                   {mods.silenceSkip.enabled ? 'On' : 'Off'}
                 </button>
-              </div>
-
-              <div className="mt-2 space-y-1.5 text-[11px]">
+              }
+            >
+              <div className="space-y-1.5 text-[11px]">
                 <div className="flex items-center justify-between">
                   <span className="text-zinc-400">Threshold</span>
                   <span className="font-mono text-zinc-200">
@@ -859,15 +1184,14 @@ export function InspectorPopover({
                   className="fp-slider w-full"
                 />
               </div>
-            </section>
+            </CollapsibleSection>
 
             {/* Skip Sources, Auto-Skip & Next Episode Prompt */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
-              <div className="mb-1.5 flex items-center justify-between gap-2">
-                <span className="font-medium text-zinc-200">
-                  Skip Sections &amp; Providers
-                </span>
-              </div>
+            <CollapsibleSection
+              title="Skip Sections & Providers"
+              defaultOpen={false}
+              summary={skipSummary}
+            >
               <div className="grid grid-cols-2 gap-1.5 text-[10px]">
                 <button
                   type="button"
@@ -1062,10 +1386,13 @@ export function InspectorPopover({
               </div>
 
               {state.skipSegments.length > 0 && (
-                <div className="mt-2.5 space-y-1 border-t border-white/10 pt-2">
-                  <div className="text-[10px] font-medium text-zinc-400">
-                    Detected Sections ({state.skipSegments.length})
-                  </div>
+                <CollapsibleSection
+                  variant="nested"
+                  title="Detected Sections"
+                  count={state.skipSegments.length}
+                  defaultOpen={false}
+                  className="mt-2.5"
+                >
                   <div className="fp-scroll max-h-28 space-y-1 overflow-y-auto pr-0.5">
                     {state.skipSegments.map((seg) => {
                       const visual = getSkipCategoryVisual(seg.category);
@@ -1104,19 +1431,16 @@ export function InspectorPopover({
                       );
                     })}
                   </div>
-                </div>
+                </CollapsibleSection>
               )}
-            </section>
+            </CollapsibleSection>
 
             {/* Network Buffer Preset */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
-              <div className="mb-1.5 flex items-center justify-between">
-                <span className="font-medium text-zinc-200">Network Buffer</span>
-                <span className="text-[10px] text-zinc-400">
-                  {BUFFER_PRESET_OPTIONS.find((p) => p.id === snapshot.bufferPreset)?.label ??
-                    'Balanced'}
-                </span>
-              </div>
+            <CollapsibleSection
+              title="Network Buffer"
+              defaultOpen={false}
+              summary={activeBufferLabel}
+            >
               <div className="grid grid-cols-3 gap-1.5 text-[10px]">
                 {BUFFER_PRESET_OPTIONS.map((opt) => {
                   const active = snapshot.bufferPreset === opt.id;
@@ -1141,35 +1465,35 @@ export function InspectorPopover({
               <p className="mt-1.5 text-[10px] text-zinc-400">
                 Higher readahead buffers more video ahead to prevent stalls on slow internet.
               </p>
-            </section>
+            </CollapsibleSection>
           </div>
         )}
 
         {/* TAB 2: TRANSFORM & CROP */}
         {activeTab === 'transform' && (
-          <div className="space-y-3">
+          <div className="space-y-2.5">
             {/* Zoom & Pan */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
-              <div className="flex items-center justify-between">
-                <div>
-                  <div className="font-medium text-zinc-200">
-                    Cursor-Focal Zoom & Pan
-                  </div>
-                  <div className="font-mono text-[10px] text-zinc-400">
-                    Scale {formatZoomMultiplier(mods.zoom)} · Pan ({mods.panX.toFixed(2)},{' '}
-                    {mods.panY.toFixed(2)})
-                  </div>
-                </div>
+            <CollapsibleSection
+              title="Zoom & Pan"
+              defaultOpen={true}
+              summary={
+                <span className="font-mono">
+                  Scale {formatZoomMultiplier(mods.zoom)} · Pan ({mods.panX.toFixed(2)},{' '}
+                  {mods.panY.toFixed(2)})
+                </span>
+              }
+              headerAction={
                 <button
                   type="button"
                   onClick={() =>
                     void bridge.setModifiers({ zoom: 0, panX: 0, panY: 0 })
                   }
-                  className="rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:bg-white/10"
+                  className="rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[10px] font-medium text-zinc-200 hover:bg-white/10"
                 >
                   Reset
                 </button>
-              </div>
+              }
+            >
               <input
                 type="range"
                 aria-label="Zoom level"
@@ -1180,33 +1504,28 @@ export function InspectorPopover({
                 onChange={(e) =>
                   void bridge.setModifiers({ zoom: Number(e.target.value) })
                 }
-                className="fp-slider mt-2 w-full"
+                className="fp-slider w-full"
               />
-            </section>
+            </CollapsibleSection>
 
             {/* Crop + Auto Black-Bar Crop */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-zinc-200">Crop</span>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => void bridge.autoBlackBarCrop()}
-                    className="rounded-lg border border-cyan-400/40 bg-cyan-400/20 px-2 py-1 text-[10px] font-semibold text-cyan-200 hover:bg-cyan-400/30"
-                  >
-                    Auto Black-Bar Crop
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void bridge.setModifiers({ crop: undefined })}
-                    className="rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[10px] text-zinc-300 hover:bg-white/10"
-                  >
-                    Clear
-                  </button>
-                </div>
-              </div>
-
-              <div className="mt-2 grid grid-cols-4 gap-1.5">
+            <CollapsibleSection
+              title="Crop"
+              defaultOpen={Boolean(mods.crop)}
+              summary={cropSummary}
+              headerAction={
+                <button
+                  type="button"
+                  title="Auto Black-Bar Crop"
+                  aria-label="Auto Black-Bar Crop"
+                  onClick={() => void bridge.autoBlackBarCrop()}
+                  className="rounded-lg border border-cyan-400/40 bg-cyan-400/20 px-2 py-1 text-[10px] font-semibold text-cyan-200 hover:bg-cyan-400/30"
+                >
+                  Auto
+                </button>
+              }
+            >
+              <div className="grid grid-cols-4 gap-1.5">
                 {[
                   { label: 'W', value: cropW, set: setCropW },
                   { label: 'H', value: cropH, set: setCropH },
@@ -1224,23 +1543,35 @@ export function InspectorPopover({
                   </label>
                 ))}
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  const rect = parseCropInputs(cropW, cropH, cropX, cropY);
-                  if (rect) {
-                    void bridge.setModifiers({ crop: rect });
-                  }
-                }}
-                className="mt-2 w-full rounded-lg border border-white/10 bg-white/8 py-1 text-[11px] font-medium text-zinc-200 hover:bg-white/15"
-              >
-                Apply Manual Crop
-              </button>
-            </section>
+              <div className="mt-2 flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const rect = parseCropInputs(cropW, cropH, cropX, cropY);
+                    if (rect) {
+                      void bridge.setModifiers({ crop: rect });
+                    }
+                  }}
+                  className="flex-1 rounded-lg border border-white/10 bg-white/8 py-1 text-[11px] font-medium text-zinc-200 hover:bg-white/15"
+                >
+                  Apply Manual Crop
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void bridge.setModifiers({ crop: undefined })}
+                  className="shrink-0 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[10px] text-zinc-300 hover:bg-white/10"
+                >
+                  Clear
+                </button>
+              </div>
+            </CollapsibleSection>
 
             {/* Aspect Ratio Pills */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
-              <div className="mb-1.5 font-medium text-zinc-200">Aspect Ratio</div>
+            <CollapsibleSection
+              title="Aspect Ratio"
+              defaultOpen={false}
+              summary={mods.aspectOverride ?? 'auto'}
+            >
               <div className="grid grid-cols-4 gap-1.5">
                 {ASPECT_RATIO_PRESETS.map((ratio) => {
                   const active = (mods.aspectOverride ?? 'auto') === ratio;
@@ -1262,10 +1593,29 @@ export function InspectorPopover({
                   );
                 })}
               </div>
-            </section>
+            </CollapsibleSection>
 
             {/* Rotate Dial + Flip H/V */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
+            <CollapsibleSection
+              title="Rotate & Flip"
+              defaultOpen={false}
+              summary={rotateFlipSummary}
+              headerAction={
+                <button
+                  type="button"
+                  aria-label="Rotate +90 degrees"
+                  onClick={() =>
+                    void bridge.setModifiers({
+                      rotateDeg: (mods.rotateDeg + 90) % 360,
+                    })
+                  }
+                  className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[10px] text-zinc-200 hover:bg-white/10"
+                >
+                  <RotateCw className="h-3 w-3" />
+                  +90°
+                </button>
+              }
+            >
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   {/* Visual Rotary Dial */}
@@ -1284,27 +1634,13 @@ export function InspectorPopover({
                     </div>
                   </div>
                 </div>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void bridge.setModifiers({
-                        rotateDeg: (mods.rotateDeg + 90) % 360,
-                      })
-                    }
-                    className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[10px] hover:bg-white/10"
-                  >
-                    <RotateCw className="h-3 w-3" />
-                    +90°
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void bridge.setModifiers({ rotateDeg: 0 })}
-                    className="rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[10px] text-zinc-400 hover:text-white"
-                  >
-                    0°
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => void bridge.setModifiers({ rotateDeg: 0 })}
+                  className="rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[10px] text-zinc-400 hover:text-white"
+                >
+                  0°
+                </button>
               </div>
               <input
                 type="range"
@@ -1345,23 +1681,20 @@ export function InspectorPopover({
                   Flip V
                 </button>
               </div>
-            </section>
+            </CollapsibleSection>
           </div>
         )}
 
         {/* TAB 3: TRACKS & SUBTITLES */}
         {activeTab === 'tracks' && (
-          <div className="space-y-3">
-            {/* Audio & Subtitle Track Switchers */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
-              <div className="mb-1.5 flex items-center justify-between font-medium text-zinc-200">
-                <span>Audio Tracks</span>
-                {availableAudioTracks.length > 0 && (
-                  <span className="font-mono text-[10px] text-zinc-400">
-                    ({availableAudioTracks.length})
-                  </span>
-                )}
-              </div>
+          <div className="space-y-2.5">
+            {/* Audio Tracks */}
+            <CollapsibleSection
+              title="Audio Tracks"
+              defaultOpen={false}
+              count={audioTrackCount}
+              summary={activeAudioLabel}
+            >
               {availableAudioTracks.length > 0 ? (
                 <div className="space-y-1">
                   <div className="fp-scroll max-h-44 space-y-1 overflow-y-auto pr-0.5">
@@ -1471,18 +1804,26 @@ export function InspectorPopover({
                   )}
                 </div>
               )}
+            </CollapsibleSection>
 
-              <div className="mb-1.5 mt-3 flex items-center justify-between border-t border-white/10 pt-2">
-                <span className="font-medium text-zinc-200">Subtitle Tracks</span>
-                <button
-                  type="button"
-                  onClick={() => void bridge.selectTrack('sub', null)}
-                  className="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:text-white"
-                >
-                  Sub Off
-                </button>
-              </div>
-
+            {/* Subtitles */}
+            <CollapsibleSection
+              title="Subtitles"
+              defaultOpen={false}
+              count={subTrackCount}
+              summary={activeSubLabel}
+              headerAction={
+                hasActiveSub ? (
+                  <button
+                    type="button"
+                    onClick={() => void bridge.selectTrack('sub', null)}
+                    className="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] text-zinc-300 hover:bg-white/10 hover:text-white"
+                  >
+                    Sub Off
+                  </button>
+                ) : undefined
+              }
+            >
               <div className="mb-2 flex items-center justify-between gap-2">
                 <label
                   htmlFor="preferred-sub-lang"
@@ -1558,10 +1899,13 @@ export function InspectorPopover({
               </div>
 
               {availableSubtitles.length > 0 && (
-                <div className="mt-2.5 space-y-1 border-t border-white/10 pt-2">
-                  <div className="text-[10px] font-medium text-zinc-400">
-                    Available Subtitles ({availableSubtitles.length})
-                  </div>
+                <CollapsibleSection
+                  variant="nested"
+                  title="Available Subtitles"
+                  count={availableSubtitles.length}
+                  defaultOpen={false}
+                  className="mt-2.5"
+                >
                   <div className="fp-scroll max-h-44 space-y-1 overflow-y-auto pr-0.5">
                     {availableSubtitles.map((sub) => {
                       const loadedTrack =
@@ -1645,7 +1989,7 @@ export function InspectorPopover({
                       );
                     })}
                   </div>
-                </div>
+                </CollapsibleSection>
               )}
 
               {/* Subtitle Delay (±50ms) */}
@@ -1683,13 +2027,22 @@ export function InspectorPopover({
                   </button>
                 </div>
               </div>
-            </section>
+            </CollapsibleSection>
 
             {/* OpenSubtitles 1-Click Search/Fetch */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
-              <div className="mb-1.5 font-medium text-zinc-200">
-                OpenSubtitles 1-Click Search
-              </div>
+            <CollapsibleSection
+              title="OpenSubtitles Search"
+              open={openSubtitlesOpen}
+              onOpenChange={setOpenSubtitlesOpen}
+              count={
+                openSubtitlesResults.length > 0 ? openSubtitlesResults.length : undefined
+              }
+              summary={
+                openSubtitlesResults.length > 0
+                  ? `${openSubtitlesResults.length} result${openSubtitlesResults.length === 1 ? '' : 's'} · ${effectiveSearchLang}`
+                  : `Lang: ${effectiveSearchLang}`
+              }
+            >
               <form
                 className="flex gap-1"
                 onSubmit={(e) => {
@@ -1760,28 +2113,25 @@ export function InspectorPopover({
                   ))}
                 </div>
               )}
-            </section>
+            </CollapsibleSection>
           </div>
         )}
 
         {/* TAB 4: SYNC (Stremio & Trakt) */}
         {activeTab === 'sync' && (
-          <div className="space-y-3">
+          <div className="space-y-2.5">
             {/* Stremio Account Card */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="font-medium text-zinc-200">
-                    Stremio Account
-                  </div>
-                  <div className="truncate text-[10px] text-zinc-400">
-                    {stremioAuth.connected
-                      ? `Connected as ${stremioAuth.email ?? 'Stremio User'}`
-                      : stremioAuth.statusMessage ??
-                        'Exact timestamp sync & addon episode streams'}
-                  </div>
-                </div>
-                {stremioAuth.connected && (
+            <CollapsibleSection
+              title="Stremio Account"
+              defaultOpen={true}
+              summary={
+                stremioAuth.connected
+                  ? `Connected as ${stremioAuth.email ?? 'Stremio User'}`
+                  : (stremioAuth.statusMessage ??
+                    'Exact timestamp sync & addon episode streams')
+              }
+              headerAction={
+                stremioAuth.connected ? (
                   <button
                     type="button"
                     disabled={stremioLoading}
@@ -1801,9 +2151,10 @@ export function InspectorPopover({
                   >
                     Disconnect
                   </button>
-                )}
-              </div>
-
+                ) : undefined
+              }
+              bodyClassName="space-y-2 px-2.5 py-2"
+            >
               {stremioAuth.connected ? (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2 rounded-lg border border-white/8 bg-black/25 px-2.5 py-1.5">
@@ -1840,17 +2191,13 @@ export function InspectorPopover({
                   </div>
 
                   {/* Synced Stremio Addons */}
-                  <div className="space-y-1.5 rounded-lg border border-white/8 bg-black/25 p-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5">
-                        <Layers className="h-3 w-3 text-cyan-300" />
-                        <span className="text-[10px] font-semibold text-zinc-200">
-                          Synced Stremio Addons
-                        </span>
-                        <span className="rounded bg-white/10 px-1 py-0.5 font-mono text-[9px] text-zinc-300">
-                          {stremioAddons.filter((a) => a.enabled).length}/{stremioAddons.length}
-                        </span>
-                      </div>
+                  <CollapsibleSection
+                    variant="nested"
+                    title="Synced Stremio Addons"
+                    icon={<Layers className="h-3 w-3 text-cyan-300" />}
+                    count={`${stremioAddons.filter((a) => a.enabled).length}/${stremioAddons.length}`}
+                    defaultOpen={false}
+                    headerAction={
                       <button
                         type="button"
                         disabled={addonsRefreshing}
@@ -1862,8 +2209,8 @@ export function InspectorPopover({
                         />
                         Refresh
                       </button>
-                    </div>
-
+                    }
+                  >
                     {stremioAddons.length === 0 ? (
                       <p className="text-[10px] text-zinc-400">
                         {addonsRefreshing
@@ -1928,7 +2275,7 @@ export function InspectorPopover({
                         ))}
                       </div>
                     )}
-                  </div>
+                  </CollapsibleSection>
                 </div>
               ) : (
                 <div className="space-y-1.5">
@@ -2037,12 +2384,13 @@ export function InspectorPopover({
               )}
 
               {/* Custom Stremio Addon Manifest URLs (e.g. Torrentio) */}
-              <div className="space-y-1.5 border-t border-white/10 pt-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[10px] font-medium text-zinc-300">
-                    Custom Stremio Addons (Torrentio, etc.)
-                  </span>
-                </div>
+              <CollapsibleSection
+                variant="nested"
+                title="Custom Stremio Addons"
+                count={(stremioAuth.customAddons ?? []).length}
+                defaultOpen={false}
+                bodyClassName="space-y-1.5 px-2 py-1.5"
+              >
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
@@ -2099,46 +2447,32 @@ export function InspectorPopover({
                     ))}
                   </div>
                 )}
-              </div>
+              </CollapsibleSection>
 
               {/* Stremio Desktop Right-Click Integration */}
-              <div className="space-y-1.5 border-t border-white/10 pt-2">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[10px] font-medium text-zinc-200">
-                        &ldquo;Play in FloatPlay&rdquo; in Stremio Desktop
-                      </span>
-                      <span
-                        className={`shrink-0 rounded px-1.5 py-0.5 text-[8px] font-semibold uppercase ${
-                          stremioDesktopIntegration?.installed
-                            ? 'bg-emerald-500/20 text-emerald-300'
-                            : stremioDesktopIntegration?.m3uAssociated
-                              ? 'bg-cyan-500/20 text-cyan-200'
-                              : 'bg-white/10 text-zinc-400'
-                        }`}
-                      >
-                        {stremioDesktopIntegration?.installed
-                          ? 'Installed'
-                          : stremioDesktopIntegration?.m3uAssociated
-                            ? 'M3U Ready'
-                            : 'Not Installed'}
-                      </span>
-                    </div>
-                    <p className="mt-0.5 text-[9px] leading-snug text-zinc-400">
-                      {stremioDesktopIntegration?.message ??
-                        "Adds 'Play in FloatPlay' to Stremio's active player menu (··· / player right-click or press R; creates server.js.floatplay.bak)."}
-                    </p>
-                    <p className="mt-0.5 text-[9px] leading-snug text-zinc-500">
-                      In Stremio v5, start playback and click &ldquo;&middot;&middot;&middot;&rdquo;, right-click the player, or press R (stream-card right-click only copies or downloads).
-                    </p>
-                    {stremioDesktopIntegration?.needsStremioRestart &&
-                      desktopIntegrationActive && (
-                        <p className="mt-0.5 text-[9px] text-amber-300">
-                          Restart Stremio Desktop to apply menu changes.
-                        </p>
-                      )}
-                  </div>
+              <CollapsibleSection
+                variant="nested"
+                title={'\u201CPlay in FloatPlay\u201D in Stremio Desktop'}
+                open={desktopIntegrationOpen}
+                onOpenChange={setDesktopIntegrationOpen}
+                badge={
+                  <span
+                    className={`shrink-0 rounded px-1.5 py-0.5 text-[8px] font-semibold uppercase ${
+                      stremioDesktopIntegration?.installed
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : stremioDesktopIntegration?.m3uAssociated
+                          ? 'bg-cyan-500/20 text-cyan-200'
+                          : 'bg-white/10 text-zinc-400'
+                    }`}
+                  >
+                    {stremioDesktopIntegration?.installed
+                      ? 'Installed'
+                      : stremioDesktopIntegration?.m3uAssociated
+                        ? 'M3U Ready'
+                        : 'Not Installed'}
+                  </span>
+                }
+                headerAction={
                   <button
                     type="button"
                     disabled={desktopIntegrationLoading}
@@ -2149,14 +2483,24 @@ export function InspectorPopover({
                         ? bridge.uninstallStremioDesktopIntegration()
                         : bridge.installStremioDesktopIntegration();
                       void action
+                        .then((status) => {
+                          const willBeActive = Boolean(
+                            status.installed ||
+                              (status.m3uAssociated && status.serverJsPaths.length === 0),
+                          );
+                          if (status.needsStremioRestart && willBeActive) {
+                            setDesktopIntegrationOpen(true);
+                          }
+                        })
                         .catch((err) => {
                           setDesktopIntegrationError(
                             err instanceof Error ? err.message : String(err),
                           );
+                          setDesktopIntegrationOpen(true);
                         })
                         .finally(() => setDesktopIntegrationLoading(false));
                     }}
-                    className={`shrink-0 rounded-lg border px-2.5 py-1 text-[10px] font-semibold disabled:opacity-50 ${
+                    className={`shrink-0 rounded-lg border px-2 py-0.5 text-[10px] font-semibold disabled:opacity-50 ${
                       desktopIntegrationActive
                         ? 'border-rose-400/35 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
                         : 'border-cyan-400/40 bg-cyan-500/20 text-cyan-200 hover:bg-cyan-500/30'
@@ -2168,7 +2512,22 @@ export function InspectorPopover({
                         ? 'Remove'
                         : 'Install'}
                   </button>
-                </div>
+                }
+                bodyClassName="space-y-1.5 px-2 py-1.5"
+              >
+                <p className="text-[9px] leading-snug text-zinc-400">
+                  {stremioDesktopIntegration?.message ??
+                    "Adds 'Play in FloatPlay' to Stremio's active player menu (··· / player right-click or press R; creates server.js.floatplay.bak)."}
+                </p>
+                <p className="text-[9px] leading-snug text-zinc-500">
+                  In Stremio v5, start playback and click &ldquo;&middot;&middot;&middot;&rdquo;, right-click the player, or press R (stream-card right-click only copies or downloads).
+                </p>
+                {stremioDesktopIntegration?.needsStremioRestart &&
+                  desktopIntegrationActive && (
+                    <p className="text-[9px] text-amber-300">
+                      Restart Stremio Desktop to apply menu changes.
+                    </p>
+                  )}
                 {stremioDesktopIntegration?.m3uAssociated &&
                   snapshot.platformCapabilities.os === 'windows' && (
                     <div className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-white/[0.03] px-2 py-1">
@@ -2189,23 +2548,21 @@ export function InspectorPopover({
                     {desktopIntegrationError}
                   </div>
                 )}
-              </div>
-            </section>
+              </CollapsibleSection>
+            </CollapsibleSection>
 
             {/* Trakt OAuth2 Device-Code Card */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
-              <div className="flex items-center justify-between">
-                <div>
-                  <div className="font-medium text-zinc-200">
-                    Trakt Scrobble & Resume
-                  </div>
-                  <div className="text-[10px] text-zinc-400">
-                    {trakt.connected
-                      ? `Connected as ${trakt.username ?? 'Trakt User'}`
-                      : trakt.statusMessage ?? 'Sync progress with Stremio & Trakt'}
-                  </div>
-                </div>
-                {trakt.connected ? (
+            <CollapsibleSection
+              title="Trakt Scrobble & Resume"
+              open={traktOpen}
+              onOpenChange={setTraktOpen}
+              summary={
+                trakt.connected
+                  ? `Connected as ${trakt.username ?? 'Trakt User'}`
+                  : (trakt.statusMessage ?? 'Sync progress with Stremio & Trakt')
+              }
+              headerAction={
+                trakt.connected ? (
                   <button
                     type="button"
                     onClick={() => void bridge.disconnectTrakt()}
@@ -2221,11 +2578,11 @@ export function InspectorPopover({
                   >
                     Connect Trakt
                   </button>
-                )}
-              </div>
-
-              {trakt.pendingCode && !trakt.connected && (
-                <div className="mt-2 flex items-center justify-between rounded-lg border border-white/10 bg-black/40 px-2.5 py-1.5">
+                )
+              }
+            >
+              {trakt.pendingCode && !trakt.connected ? (
+                <div className="flex items-center justify-between rounded-lg border border-white/10 bg-black/40 px-2.5 py-1.5">
                   <div>
                     <div className="text-[10px] text-zinc-400">
                       Visit {trakt.pendingCode.verificationUrl}
@@ -2243,16 +2600,27 @@ export function InspectorPopover({
                     Verify
                   </button>
                 </div>
+              ) : (
+                <p className="text-[10px] text-zinc-400">
+                  {trakt.connected
+                    ? 'Scrobbling and resume progress are synced with your Trakt account.'
+                    : 'Click Connect Trakt to pair this device with a verification code.'}
+                </p>
               )}
-            </section>
+            </CollapsibleSection>
           </div>
         )}
 
         {/* TAB 5: OVERLAY & PRIVACY */}
         {activeTab === 'overlay' && (
-          <div className="space-y-3">
-            {/* Startup & Resume */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
+          <div className="space-y-2.5">
+            {/* Startup & Privacy */}
+            <CollapsibleSection
+              title="Startup & Privacy"
+              defaultOpen={true}
+              summary={startupPrivacySummary}
+              bodyClassName="space-y-2 px-2.5 py-2"
+            >
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <div className="text-[11px] font-medium text-zinc-200">
@@ -2279,15 +2647,8 @@ export function InspectorPopover({
                   {autoRestoreLastMedia ? 'On' : 'Off'}
                 </button>
               </div>
-            </section>
 
-            {/* Screen Sharing & Privacy */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5 space-y-2">
-              <div className="font-medium text-zinc-200">
-                Screen Sharing &amp; Privacy
-              </div>
-
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center justify-between gap-2 border-t border-white/10 pt-2">
                 <div className="min-w-0">
                   <div className="text-[11px] font-medium text-zinc-200">
                     Hide from Screen Capture
@@ -2359,18 +2720,16 @@ export function InspectorPopover({
                   </div>
                 </div>
               )}
-            </section>
+            </CollapsibleSection>
 
             {/* Opt-In Fullscreen Game Process Picker */}
-            <section className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5">
-                  <Gamepad2 className="h-3.5 w-3.5 text-cyan-300" />
-                  <span className="font-medium text-zinc-200">
-                    Fullscreen Game Overlay
-                  </span>
-                </div>
-                {platformCapabilities.supportsGameHook ? (
+            <CollapsibleSection
+              title="Fullscreen Game Overlay"
+              icon={<Gamepad2 className="h-3.5 w-3.5 text-cyan-300" />}
+              defaultOpen={true}
+              summary={gameOverlaySummary}
+              headerAction={
+                platformCapabilities.supportsGameHook ? (
                   <button
                     type="button"
                     title="Refresh game processes"
@@ -2386,16 +2745,16 @@ export function InspectorPopover({
                   <span className="rounded bg-white/10 px-1.5 py-0.5 text-[9px] font-medium text-zinc-400">
                     Windows only
                   </span>
-                )}
-              </div>
-
+                )
+              }
+            >
               {!platformCapabilities.supportsGameHook ? (
-                <p className="mt-1.5 text-[10px] text-zinc-400">
+                <p className="text-[10px] text-zinc-400">
                   Windows only (DirectX/Vulkan). Use Always-on-Top overlay mode on this platform.
                 </p>
               ) : (
                 <>
-                  <div className="mt-1.5 flex items-center gap-1.5 rounded-lg border border-cyan-400/20 bg-cyan-500/10 px-2 py-1 text-[10px] text-cyan-200">
+                  <div className="flex items-center gap-1.5 rounded-lg border border-cyan-400/20 bg-cyan-500/10 px-2 py-1 text-[10px] text-cyan-200">
                     <Keyboard className="h-3 w-3 shrink-0" />
                     <span>
                       Opt-in hook · Press{' '}
@@ -2434,7 +2793,7 @@ export function InspectorPopover({
                           </div>
                           <div className="truncate text-[10px] text-zinc-400">
                             {game.blockedByAntiCheat
-                              ? game.antiCheatReason ?? 'Anti-cheat protected'
+                              ? (game.antiCheatReason ?? 'Anti-cheat protected')
                               : game.windowTitle}
                           </div>
                         </div>
@@ -2476,12 +2835,12 @@ export function InspectorPopover({
                   </div>
                 </>
               )}
-            </section>
+            </CollapsibleSection>
           </div>
         )}
 
         {activeTab === 'keys' && (
-          <div className="space-y-4">
+          <div className="space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="text-[11px] font-medium text-white/75">
                 Click a shortcut to rebind. Press <span className="text-white">Esc</span> to cancel.
@@ -2506,20 +2865,28 @@ export function InspectorPopover({
               </div>
             )}
 
-            {(['player', 'global'] as const).map((category) => (
-              <section key={category} className="space-y-1.5">
-                <div className="text-[10px] font-semibold tracking-wider text-white/50 uppercase">
-                  {category === 'player' ? 'Player Hotkeys' : 'Global Desktop Shortcuts'}
-                </div>
-                <div className="space-y-1.5">
-                  {KEYBIND_DEFINITIONS.filter((def) => def.category === category).map((def) => {
+            {(['player', 'global'] as const).map((category) => {
+              const defs = KEYBIND_DEFINITIONS.filter((def) => def.category === category);
+              return (
+                <CollapsibleSection
+                  key={category}
+                  title={
+                    category === 'player'
+                      ? 'Player Hotkeys'
+                      : 'Global Desktop Shortcuts'
+                  }
+                  count={defs.length}
+                  defaultOpen={category === 'player'}
+                  bodyClassName="space-y-1.5 px-2.5 py-2"
+                >
+                  {defs.map((def) => {
                     const isRecording = recordingKeybind === def.id;
                     const currentCombo = keybinds[def.id] ?? DEFAULT_KEYBINDS[def.id];
                     const isModified = currentCombo !== def.defaultCombo;
                     return (
                       <div
                         key={def.id}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5"
+                        className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/30 px-2.5 py-1.5"
                       >
                         <span className="truncate text-[11px] font-medium text-white/85">
                           {def.label}
@@ -2564,26 +2931,23 @@ export function InspectorPopover({
                       </div>
                     );
                   })}
-                </div>
-              </section>
-            ))}
+                </CollapsibleSection>
+              );
+            })}
           </div>
         )}
 
-        {/* TAB 6: EPISODES (Dynamic Stremio Series) */}
+        {/* TAB 6: EPISODES (Dynamic Stremio Series — episodes only) */}
         {activeTab === 'episodes' && (
           <div className="space-y-2.5">
             {!stremioAuth.connected ? (
               <div className="space-y-2 rounded-xl border border-white/10 bg-white/[0.03] p-4 text-center text-[11px] text-zinc-300">
                 <p>
-                  Sign in to your Stremio account in the Sync tab to view series episodes and addon players.
+                  Sign in to your Stremio account in the Sync tab to view series episodes.
                 </p>
                 <button
                   type="button"
-                  onClick={() => {
-                    setActiveTab('sync');
-                    bridge.setInspectorTab('sync');
-                  }}
+                  onClick={() => selectTab('sync')}
                   className="rounded-lg border border-cyan-400/40 bg-cyan-500/20 px-3 py-1 text-[10px] font-semibold text-cyan-100 hover:bg-cyan-500/30"
                 >
                   Open Sync Tab
@@ -2598,17 +2962,14 @@ export function InspectorPopover({
                 </div>
                 <p className="text-[10px] leading-snug text-zinc-400">
                   {state.loading
-                    ? 'Resolving Stremio series metadata, seasons, and episode streams.'
+                    ? 'Resolving Stremio series metadata and seasons.'
                     : state.idle
-                      ? 'Play a series episode from Stremio (or open a series stream) to browse seasons and episode players.'
+                      ? 'Play a series episode from Stremio (or open a series stream) to browse seasons and episodes.'
                       : 'Series metadata has not resolved for the current playback yet. Play a series episode from Stremio or check Sync & Addons.'}
                 </p>
                 <button
                   type="button"
-                  onClick={() => {
-                    setActiveTab('sync');
-                    bridge.setInspectorTab('sync');
-                  }}
+                  onClick={() => selectTab('sync')}
                   className="rounded-lg border border-white/15 bg-white/10 px-3 py-1 text-[10px] font-medium text-zinc-200 hover:bg-white/15"
                 >
                   Open Sync &amp; Addons
@@ -2660,310 +3021,6 @@ export function InspectorPopover({
                   )}
                 </div>
 
-                {/* Active Player Path Pill */}
-                {stremioContext.activePlayer && (
-                  <div className="flex items-center justify-between gap-2 rounded-lg border border-cyan-400/30 bg-cyan-500/10 px-2.5 py-1.5 text-[10px]">
-                    <div className="min-w-0 flex-1 truncate">
-                      <span className="font-semibold text-cyan-300">Active Player: </span>
-                      <span className="text-zinc-100">
-                        {stremioContext.activePlayer.addonName}
-                        {' · '}
-                        {stremioContext.activePlayer.streamName ??
-                          stremioContext.activePlayer.resolution ??
-                          stremioContext.activePlayer.playerSignature ??
-                          'Default'}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      title="Clear locked addon player"
-                      aria-label="Clear active player"
-                      onClick={() => void bridge.clearStremioActivePlayer()}
-                      className="shrink-0 rounded p-0.5 text-cyan-200 hover:bg-white/10 hover:text-white"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </div>
-                )}
-
-                {/* Collapsible User Addons Filter Strip */}
-                <div className="rounded-xl border border-white/10 bg-white/[0.03]">
-                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
-                    <button
-                      type="button"
-                      aria-expanded={addonsStripOpen}
-                      onClick={() => setAddonsStripOpen((prev) => !prev)}
-                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[10px] font-semibold text-zinc-200 hover:text-white"
-                    >
-                      <Layers className="h-3 w-3 shrink-0 text-cyan-300" />
-                      <span>
-                        Addons ({enabledStreamAddonsCount}/{streamCapableAddons.length})
-                      </span>
-                      {addonsStripOpen ? (
-                        <ChevronUp className="h-3 w-3 text-zinc-400" />
-                      ) : (
-                        <ChevronDown className="h-3 w-3 text-zinc-400" />
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      title="Refresh Stremio addons"
-                      aria-label="Refresh Stremio addons"
-                      disabled={addonsRefreshing}
-                      onClick={handleRefreshAddons}
-                      className="rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-white disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`h-3 w-3 ${addonsRefreshing ? 'animate-spin' : ''}`}
-                      />
-                    </button>
-                  </div>
-
-                  {addonsStripOpen && (
-                    <div className="border-t border-white/10 px-2.5 py-2">
-                      {streamCapableAddons.length === 0 ? (
-                        <p className="text-[10px] text-zinc-400">
-                          No stream-capable addons found. Add a custom addon in the Sync tab or click Refresh.
-                        </p>
-                      ) : (
-                        <div className="flex flex-wrap gap-1.5">
-                          {streamCapableAddons.map((addon) => (
-                            <button
-                              key={addon.id}
-                              type="button"
-                              role="switch"
-                              aria-checked={addon.enabled}
-                              aria-label={`Toggle ${addon.name} addon`}
-                              disabled={togglingAddonId === addon.id}
-                              onClick={() => handleToggleAddon(addon)}
-                              className={`flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors disabled:opacity-50 ${
-                                addon.enabled
-                                  ? 'border-cyan-400/45 bg-cyan-500/20 text-cyan-100 hover:bg-cyan-500/30'
-                                  : 'border-white/10 bg-white/5 text-zinc-400 hover:bg-white/10 hover:text-zinc-200'
-                              }`}
-                            >
-                              <span
-                                className={`h-1.5 w-1.5 rounded-full ${
-                                  addon.enabled ? 'bg-emerald-400' : 'bg-zinc-500'
-                                }`}
-                              />
-                              <span className="max-w-[120px] truncate">{addon.name}</span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {/* Player Fallback Suggestion Banner */}
-                {activeFallback && (
-                  <div className="space-y-2 rounded-xl border border-amber-400/40 bg-amber-500/10 p-2.5">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex min-w-0 items-start gap-1.5">
-                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
-                        <div className="min-w-0">
-                          <div className="text-[11px] font-semibold text-amber-200">
-                            Player Fallback · S
-                            {String(activeFallback.season).padStart(2, '0')}E
-                            {String(activeFallback.episode).padStart(2, '0')}
-                          </div>
-                          <p className="mt-0.5 break-words text-[10px] leading-snug text-amber-100/90">
-                            {activeFallback.message}
-                          </p>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        aria-label="Dismiss fallback suggestion"
-                        onClick={() => void bridge.dismissStremioPlayerFallback()}
-                        className="shrink-0 rounded p-0.5 text-amber-200/80 hover:bg-white/10 hover:text-white"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </div>
-
-                    {activeFallback.sameAddonStreams.length > 0 && (
-                      <div className="space-y-1">
-                        <div className="text-[10px] font-semibold text-amber-200">
-                          Try another player from{' '}
-                          {activeFallback.failedAddonName ?? 'same addon'}
-                        </div>
-                        <div className="space-y-1">
-                          {activeFallback.sameAddonStreams.slice(0, 6).map((stream) => {
-                            const isDirect = Boolean(stream.url && stream.url.trim());
-                            const busy = switchingStreamKey === stream.streamKey;
-                            return (
-                              <div
-                                key={stream.streamKey}
-                                className="flex items-center justify-between gap-2 rounded-lg border border-amber-400/25 bg-black/35 px-2 py-1.5"
-                              >
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-1">
-                                    <span className="truncate text-[10px] font-semibold text-zinc-100">
-                                      {stream.name ?? stream.addonName}
-                                    </span>
-                                    <span
-                                      className={`shrink-0 rounded px-1 py-0.5 text-[8px] font-semibold ${
-                                        isDirect
-                                          ? 'bg-emerald-500/20 text-emerald-300'
-                                          : 'bg-violet-500/20 text-violet-200'
-                                      }`}
-                                    >
-                                      {isDirect ? 'Direct' : 'P2P'}
-                                    </span>
-                                  </div>
-                                  {(stream.title || stream.description) && (
-                                    <p className="truncate text-[9px] text-zinc-400">
-                                      {stream.title ?? stream.description}
-                                    </p>
-                                  )}
-                                </div>
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    handlePlayAddonStream(
-                                      stream,
-                                      activeFallback.imdbId,
-                                      activeFallback.season,
-                                      activeFallback.episode,
-                                      activeFallback.episodeTitle,
-                                    )
-                                  }
-                                  className="flex shrink-0 items-center gap-1 rounded-md bg-cyan-500/25 px-2 py-1 text-[10px] font-semibold text-cyan-100 hover:bg-cyan-500/35 disabled:opacity-50"
-                                >
-                                  <Play className="h-2.5 w-2.5 fill-current" />
-                                  {busy ? '…' : 'Play'}
-                                </button>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-
-                    {activeFallback.otherAddonStreams.length > 0 && (
-                      <div className="space-y-1">
-                        <div className="text-[10px] font-semibold text-zinc-200">
-                          Switch to a different addon
-                        </div>
-                        <div className="space-y-1">
-                          {activeFallback.otherAddonStreams.slice(0, 8).map((stream) => {
-                            const isDirect = Boolean(stream.url && stream.url.trim());
-                            const busy = switchingStreamKey === stream.streamKey;
-                            return (
-                              <div
-                                key={stream.streamKey}
-                                className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/35 px-2 py-1.5"
-                              >
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-1">
-                                    <span className="shrink-0 rounded bg-cyan-500/20 px-1 py-0.5 text-[8px] font-semibold text-cyan-200">
-                                      {stream.addonName}
-                                    </span>
-                                    <span className="truncate text-[10px] font-semibold text-zinc-100">
-                                      {stream.name ?? 'Stream'}
-                                    </span>
-                                    <span
-                                      className={`shrink-0 rounded px-1 py-0.5 text-[8px] font-semibold ${
-                                        isDirect
-                                          ? 'bg-emerald-500/20 text-emerald-300'
-                                          : 'bg-violet-500/20 text-violet-200'
-                                      }`}
-                                    >
-                                      {isDirect ? 'Direct' : 'P2P'}
-                                    </span>
-                                  </div>
-                                  {(stream.title || stream.description) && (
-                                    <p className="truncate text-[9px] text-zinc-400">
-                                      {stream.title ?? stream.description}
-                                    </p>
-                                  )}
-                                </div>
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    handlePlayAddonStream(
-                                      stream,
-                                      activeFallback.imdbId,
-                                      activeFallback.season,
-                                      activeFallback.episode,
-                                      activeFallback.episodeTitle,
-                                    )
-                                  }
-                                  className="flex shrink-0 items-center gap-1 rounded-md bg-cyan-500/25 px-2 py-1 text-[10px] font-semibold text-cyan-100 hover:bg-cyan-500/35 disabled:opacity-50"
-                                >
-                                  <Play className="h-2.5 w-2.5 fill-current" />
-                                  {busy ? '…' : 'Play'}
-                                </button>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-
-                    {(activeFallback.hasDisabledAddons ||
-                      (activeFallback.sameAddonStreams.length === 0 &&
-                        activeFallback.otherAddonStreams.length === 0)) && (
-                      <div className="flex items-center gap-1.5 pt-0.5">
-                        <button
-                          type="button"
-                          onClick={() => setAddonsStripOpen(true)}
-                          className="rounded-md border border-amber-400/40 bg-amber-500/20 px-2 py-1 text-[10px] font-semibold text-amber-100 hover:bg-amber-500/30"
-                        >
-                          Manage Addons
-                        </button>
-                        <button
-                          type="button"
-                          disabled={switchingEpisodeId !== null}
-                          onClick={() => {
-                            const targetId = `${activeFallback.imdbId}:${activeFallback.season}:${activeFallback.episode}`;
-                            setStreamsError(null);
-                            if (
-                              stremioContext.activeSeason === activeFallback.season &&
-                              stremioContext.activeEpisode === activeFallback.episode
-                            ) {
-                              const matchingEp = stremioContext.episodes.find(
-                                (ep) =>
-                                  ep.season === activeFallback.season &&
-                                  ep.episode === activeFallback.episode,
-                              );
-                              const targetEp = matchingEp ?? {
-                                id: targetId,
-                                season: activeFallback.season,
-                                episode: activeFallback.episode,
-                              };
-                              setExpandedEpisodeId(targetEp.id);
-                              loadEpisodeStreams(activeFallback.imdbId, targetEp, true);
-                              return;
-                            }
-                            setSwitchingEpisodeId(targetId);
-                            void bridge
-                              .playNextStremioEpisode()
-                              .then((res) => {
-                                if (!res.switched && !res.fallback && res.message) {
-                                  setStreamsError(res.message);
-                                }
-                              })
-                              .catch((err) =>
-                                setStreamsError(
-                                  err instanceof Error ? err.message : String(err),
-                                ),
-                              )
-                              .finally(() => setSwitchingEpisodeId(null));
-                          }}
-                          className="rounded-md border border-white/15 bg-white/10 px-2 py-1 text-[10px] font-medium text-zinc-100 hover:bg-white/15 disabled:opacity-50"
-                        >
-                          Retry
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
-
                 {/* Season Selector Pills */}
                 {(() => {
                   const availableSeasons =
@@ -3004,7 +3061,7 @@ export function InspectorPopover({
                   </div>
                 )}
 
-                {/* Episode List with Inline Per-Episode Player Picker */}
+                {/* Clean Episode List (clicking selects episode and opens Players tab) */}
                 <div className="space-y-1.5">
                   {(() => {
                     const filteredEpisodes = stremioContext.episodes
@@ -3031,21 +3088,18 @@ export function InspectorPopover({
                         : null;
                       const thumbUrl = ep.thumbnail || fallbackThumb;
                       const thumbFailed = Boolean(failedThumbnails[ep.id]);
-                      const isExpanded = expandedEpisodeId === ep.id;
-                      const streamsEntry = episodeStreamsById[ep.id];
+                      const isSelectedForPlayers = targetPlayerEpisode?.id === ep.id;
 
-                      const handleToggleExpand = () => {
-                        if (isExpanded) {
-                          setExpandedEpisodeId(null);
-                          return;
-                        }
-                        setExpandedEpisodeId(ep.id);
+                      const handleOpenInPlayers = () => {
+                        setSelectedPlayerEpisodeId(ep.id);
                         setStreamsError(null);
                         const existing = episodeStreamsById[ep.id];
-                        if (existing?.loading || (existing?.response && !existing.error)) {
-                          return;
+                        if (
+                          !(existing?.loading || (existing?.response && !existing.error))
+                        ) {
+                          loadEpisodeStreams(stremioContext.imdbId, ep);
                         }
-                        loadEpisodeStreams(stremioContext.imdbId, ep);
+                        selectTab('players');
                       };
 
                       const handleInstantPlay = () => {
@@ -3072,185 +3126,755 @@ export function InspectorPopover({
                       return (
                         <div
                           key={ep.id}
-                          className={`rounded-xl border transition-colors ${
+                          className={`flex items-center gap-1.5 rounded-xl border p-2 transition-colors ${
                             ep.isCurrent
                               ? 'border-cyan-400/45 bg-cyan-500/12'
-                              : isExpanded
-                                ? 'border-white/20 bg-white/[0.05]'
-                                : 'border-white/10 bg-white/[0.03] hover:border-white/20'
+                              : isSelectedForPlayers
+                                ? 'border-white/25 bg-white/[0.06]'
+                                : 'border-white/10 bg-white/[0.03] hover:border-white/20 hover:bg-white/[0.05]'
                           }`}
                         >
-                          <div className="flex items-center gap-1.5 p-2">
-                            <button
-                              type="button"
-                              aria-expanded={isExpanded}
-                              onClick={handleToggleExpand}
-                              className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                            >
-                              {thumbUrl && !thumbFailed ? (
-                                <img
-                                  src={thumbUrl}
-                                  alt={ep.title}
-                                  loading="lazy"
-                                  onError={(e) => {
-                                    const img = e.currentTarget;
-                                    const posterFallback = stremioContext.imdbId.startsWith('tt')
-                                      ? `https://images.metahub.space/background/medium/${stremioContext.imdbId}/img`
-                                      : null;
-                                    if (
-                                      posterFallback &&
-                                      img.dataset.fallbackApplied !== '1' &&
-                                      img.src !== posterFallback
-                                    ) {
-                                      img.dataset.fallbackApplied = '1';
-                                      img.src = posterFallback;
-                                    } else {
-                                      setFailedThumbnails((prev) => ({
-                                        ...prev,
-                                        [ep.id]: true,
-                                      }));
-                                    }
-                                  }}
-                                  className="h-9 w-16 shrink-0 rounded-md object-cover bg-black/40"
-                                />
-                              ) : (
-                                <div className="flex h-9 w-16 shrink-0 items-center justify-center rounded-md border border-white/10 bg-black/40 font-mono text-[10px] font-bold text-zinc-300">
-                                  E{ePad}
-                                </div>
-                              )}
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="font-mono text-[10px] font-semibold text-cyan-300">
-                                    E{ePad}
-                                  </span>
-                                  {ep.isCurrent && (
-                                    <span className="rounded bg-cyan-400/20 px-1.5 py-0.5 text-[9px] font-semibold text-cyan-200">
-                                      Now Playing
-                                    </span>
-                                  )}
-                                  {ep.watched && !ep.isCurrent && (
-                                    <span className="rounded bg-white/10 px-1.5 py-0.5 text-[9px] text-zinc-400">
-                                      Watched
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="truncate text-[11px] font-medium text-zinc-100">
-                                  {ep.title}
-                                </div>
+                          <button
+                            type="button"
+                            onClick={handleOpenInPlayers}
+                            aria-label={`Choose player for S${sPad}E${ePad} ${ep.title}`}
+                            className="group flex min-w-0 flex-1 items-center gap-2 text-left"
+                          >
+                            {thumbUrl && !thumbFailed ? (
+                              <img
+                                src={thumbUrl}
+                                alt={ep.title}
+                                loading="lazy"
+                                onError={(e) => {
+                                  const img = e.currentTarget;
+                                  const posterFallback = stremioContext.imdbId.startsWith('tt')
+                                    ? `https://images.metahub.space/background/medium/${stremioContext.imdbId}/img`
+                                    : null;
+                                  if (
+                                    posterFallback &&
+                                    img.dataset.fallbackApplied !== '1' &&
+                                    img.src !== posterFallback
+                                  ) {
+                                    img.dataset.fallbackApplied = '1';
+                                    img.src = posterFallback;
+                                  } else {
+                                    setFailedThumbnails((prev) => ({
+                                      ...prev,
+                                      [ep.id]: true,
+                                    }));
+                                  }
+                                }}
+                                className="h-9 w-16 shrink-0 rounded-md object-cover bg-black/40"
+                              />
+                            ) : (
+                              <div className="flex h-9 w-16 shrink-0 items-center justify-center rounded-md border border-white/10 bg-black/40 font-mono text-[10px] font-bold text-zinc-300">
+                                E{ePad}
                               </div>
-                            </button>
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-mono text-[10px] font-semibold text-cyan-300">
+                                  E{ePad}
+                                </span>
+                                {ep.isCurrent && (
+                                  <span className="rounded bg-cyan-400/20 px-1.5 py-0.5 text-[9px] font-semibold text-cyan-200">
+                                    Now Playing
+                                  </span>
+                                )}
+                                {ep.watched && !ep.isCurrent && (
+                                  <span className="rounded bg-white/10 px-1.5 py-0.5 text-[9px] text-zinc-400">
+                                    Watched
+                                  </span>
+                                )}
+                              </div>
+                              <div className="truncate text-[11px] font-medium text-zinc-100 group-hover:text-white">
+                                {ep.title}
+                              </div>
+                            </div>
+                          </button>
 
-                            <div className="flex shrink-0 items-center gap-1">
-                              {hasInstant && (
-                                <button
-                                  type="button"
-                                  disabled={switchingEpisodeId === ep.id}
-                                  title="Play instant local torrent file"
-                                  onClick={handleInstantPlay}
-                                  className="flex items-center gap-0.5 rounded-md border border-emerald-400/40 bg-emerald-500/20 px-1.5 py-1 text-[9px] font-semibold text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-50"
-                                >
-                                  <Play className="h-2.5 w-2.5 fill-current" />
-                                  Instant
-                                </button>
-                              )}
+                          <div className="flex shrink-0 items-center gap-1">
+                            {hasInstant && (
                               <button
                                 type="button"
-                                aria-label={
-                                  isExpanded
-                                    ? `Collapse players for E${ePad}`
-                                    : `Show players for E${ePad}`
-                                }
-                                onClick={handleToggleExpand}
-                                className="rounded-md p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100"
+                                disabled={switchingEpisodeId === ep.id}
+                                title="Play instant local torrent file"
+                                onClick={handleInstantPlay}
+                                className="flex items-center gap-0.5 rounded-md border border-emerald-400/40 bg-emerald-500/20 px-1.5 py-1 text-[9px] font-semibold text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-50"
                               >
-                                {isExpanded ? (
-                                  <ChevronUp className="h-3.5 w-3.5" />
-                                ) : (
-                                  <ChevronDown className="h-3.5 w-3.5" />
-                                )}
+                                <Play className="h-2.5 w-2.5 fill-current" />
+                                Instant
                               </button>
-                            </div>
+                            )}
+                            <button
+                              type="button"
+                              aria-label={`Open players for E${ePad}`}
+                              onClick={handleOpenInPlayers}
+                              className="rounded-md p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100"
+                            >
+                              <ChevronRight className="h-3.5 w-3.5" />
+                            </button>
                           </div>
+                        </div>
+                      );
+                    });
+                  })()}
+                </div>
+              </>
+            )}
+          </div>
+        )}
 
-                          {/* Inline Per-Episode Stream / Player Picker */}
-                          {isExpanded && (
-                            <div className="space-y-1.5 border-t border-white/10 bg-black/30 px-2.5 py-2">
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-[10px] font-semibold text-zinc-300">
-                                  {streamsEntry?.loading
-                                    ? streamsEntry.totalAddons
-                                      ? `Querying addons (${streamsEntry.queriedAddons ?? 0}/${streamsEntry.totalAddons})…`
-                                      : 'Querying enabled addons…'
-                                    : streamsEntry?.response
-                                      ? `Players (${streamsEntry.response.streams.length} from ${streamsEntry.response.queriedAddons} addon${streamsEntry.response.queriedAddons === 1 ? '' : 's'})`
-                                      : 'Addon Players'}
-                                </span>
-                                <button
-                                  type="button"
-                                  title="Refresh episode streams"
-                                  aria-label={`Refresh streams for E${ePad}`}
-                                  disabled={streamsEntry?.loading}
-                                  onClick={() =>
-                                    loadEpisodeStreams(stremioContext.imdbId, ep, true)
-                                  }
-                                  className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] text-zinc-400 hover:bg-white/10 hover:text-white disabled:opacity-50"
+        {/* TAB 7: PLAYERS (Dedicated Stremio Addon Player Switcher) */}
+        {activeTab === 'players' && (
+          <div className="space-y-2.5">
+            {!stremioAuth.connected ? (
+              <div className="space-y-2 rounded-xl border border-white/10 bg-white/[0.03] p-4 text-center text-[11px] text-zinc-300">
+                <p>
+                  Sign in to your Stremio account in the Sync tab to switch players between addons.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => selectTab('sync')}
+                  className="rounded-lg border border-cyan-400/40 bg-cyan-500/20 px-3 py-1 text-[10px] font-semibold text-cyan-100 hover:bg-cyan-500/30"
+                >
+                  Open Sync Tab
+                </button>
+              </div>
+            ) : !stremioContext ? (
+              <div className="space-y-2 rounded-xl border border-white/10 bg-white/[0.03] p-4 text-center text-[11px] text-zinc-300">
+                <div className="font-semibold text-zinc-100">
+                  {state.loading
+                    ? 'Loading series players…'
+                    : 'No active series episode resolved'}
+                </div>
+                <p className="text-[10px] leading-snug text-zinc-400">
+                  {state.loading
+                    ? 'Resolving Stremio series metadata and addon players.'
+                    : state.idle
+                      ? 'Play a series episode from Stremio (or open a series stream) to switch players between addons.'
+                      : 'Series metadata has not resolved for the current playback yet. Play a series episode from Stremio or check Sync & Addons.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => selectTab('sync')}
+                  className="rounded-lg border border-white/15 bg-white/10 px-3 py-1 text-[10px] font-medium text-zinc-200 hover:bg-white/15"
+                >
+                  Open Sync &amp; Addons
+                </button>
+              </div>
+            ) : (
+              <>
+                {/* Selected / Target Movie or Episode Header Card */}
+                {isMovieContext ? (
+                  <div className="space-y-1.5 rounded-xl border border-white/10 bg-white/[0.04] p-2.5">
+                    <div className="flex items-center gap-1.5">
+                      <span className="shrink-0 rounded border border-violet-400/35 bg-violet-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-violet-200">
+                        Movie
+                      </span>
+                      <span className="truncate font-mono text-[10px] text-zinc-400">
+                        {stremioContext.imdbId}
+                      </span>
+                    </div>
+                    <div className="truncate text-xs font-semibold text-zinc-100">
+                      {stremioContext.seriesTitle}
+                    </div>
+                  </div>
+                ) : targetPlayerEpisode ? (() => {
+                  const sPad = String(targetPlayerEpisode.season).padStart(2, '0');
+                  const ePad = String(targetPlayerEpisode.episode).padStart(2, '0');
+                  const epTitle = `${stremioContext.seriesTitle} · S${sPad}E${ePad} — ${targetPlayerEpisode.title}`;
+                  const hasInstant =
+                    targetPlayerEpisode.localFileIndex != null &&
+                    Boolean(stremioContext.activeInfoHash);
+                  const isViewingOtherEpisode = Boolean(
+                    currentPlayingEpisode &&
+                      currentPlayingEpisode.id !== targetPlayerEpisode.id,
+                  );
+                  return (
+                    <div className="space-y-2 rounded-xl border border-white/10 bg-white/[0.04] p-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate text-[10px] text-zinc-400">
+                              {stremioContext.seriesTitle}
+                            </span>
+                            {targetPlayerEpisode.isCurrent && (
+                              <span className="shrink-0 rounded bg-cyan-400/20 px-1.5 py-0.5 text-[9px] font-semibold text-cyan-200">
+                                Now Playing
+                              </span>
+                            )}
+                          </div>
+                          <div className="truncate text-xs font-semibold text-zinc-100">
+                            S{sPad}E{ePad} — {targetPlayerEpisode.title}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => selectTab('episodes')}
+                          className="flex shrink-0 items-center gap-1 rounded-lg border border-white/12 bg-white/5 px-2 py-1 text-[10px] font-medium text-zinc-200 hover:bg-white/10"
+                        >
+                          <ListVideo className="h-3 w-3" />
+                          Episodes
+                        </button>
+                      </div>
+
+                      {(isViewingOtherEpisode || hasInstant) && (
+                        <div className="flex flex-wrap items-center gap-1.5 border-t border-white/8 pt-2">
+                          {isViewingOtherEpisode && currentPlayingEpisode && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedPlayerEpisodeId(currentPlayingEpisode.id);
+                                setSelectedSeason(currentPlayingEpisode.season);
+                                setStreamsError(null);
+                              }}
+                              className="rounded-md border border-cyan-400/35 bg-cyan-500/15 px-2 py-0.5 text-[10px] font-semibold text-cyan-200 hover:bg-cyan-500/25"
+                            >
+                              Current Ep
+                            </button>
+                          )}
+                          {hasInstant && (
+                            <button
+                              type="button"
+                              disabled={switchingEpisodeId === targetPlayerEpisode.id}
+                              title="Play instant local torrent file"
+                              onClick={() => {
+                                if (!stremioContext.activeInfoHash) return;
+                                setSwitchingEpisodeId(targetPlayerEpisode.id);
+                                setStreamsError(null);
+                                void bridge
+                                  .playStremioLocalEpisode(
+                                    stremioContext.activeInfoHash,
+                                    targetPlayerEpisode.localFileIndex!,
+                                    epTitle,
+                                    stremioContext.imdbId,
+                                    targetPlayerEpisode.season,
+                                    targetPlayerEpisode.episode,
+                                  )
+                                  .catch((err) =>
+                                    setStreamsError(
+                                      err instanceof Error ? err.message : String(err),
+                                    ),
+                                  )
+                                  .finally(() => setSwitchingEpisodeId(null));
+                              }}
+                              className="flex items-center gap-1 rounded-md border border-emerald-400/40 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-50"
+                            >
+                              <Play className="h-2.5 w-2.5 fill-current" />
+                              Instant
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })() : (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-[11px] text-zinc-400">
+                    <span>No episodes metadata available for this series yet.</span>
+                    <button
+                      type="button"
+                      onClick={() => selectTab('episodes')}
+                      className="flex shrink-0 items-center gap-1 rounded-lg border border-white/12 bg-white/5 px-2 py-1 text-[10px] font-medium text-zinc-200 hover:bg-white/10"
+                    >
+                      <ListVideo className="h-3 w-3" />
+                      Episodes
+                    </button>
+                  </div>
+                )}
+
+                {/* Active Player Path Pill */}
+                {stremioContext.activePlayer && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-cyan-400/30 bg-cyan-500/10 px-2.5 py-1.5 text-[10px]">
+                    <div className="min-w-0 flex-1 truncate">
+                      <span className="font-semibold text-cyan-300">Active Player: </span>
+                      <span className="text-zinc-100">
+                        {stremioContext.activePlayer.addonName}
+                        {' · '}
+                        {stremioContext.activePlayer.streamName ??
+                          stremioContext.activePlayer.resolution ??
+                          stremioContext.activePlayer.playerSignature ??
+                          'Default'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      title="Clear locked addon player"
+                      aria-label="Clear active player"
+                      onClick={() => void bridge.clearStremioActivePlayer()}
+                      className="shrink-0 rounded p-0.5 text-cyan-200 hover:bg-white/10 hover:text-white"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                )}
+
+                {/* Collapsible User Addons Filter Strip */}
+                <CollapsibleSection
+                  title="Addons"
+                  icon={<Layers className="h-3 w-3 shrink-0 text-cyan-300" />}
+                  count={`${enabledStreamAddonsCount}/${streamCapableAddons.length}`}
+                  open={addonsStripOpen}
+                  onOpenChange={setAddonsStripOpen}
+                  headerAction={
+                    <button
+                      type="button"
+                      title="Refresh Stremio addons"
+                      aria-label="Refresh Stremio addons"
+                      disabled={addonsRefreshing}
+                      onClick={handleRefreshAddons}
+                      className="rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-white disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 ${addonsRefreshing ? 'animate-spin' : ''}`}
+                      />
+                    </button>
+                  }
+                >
+                  {streamCapableAddons.length === 0 ? (
+                    <p className="text-[10px] text-zinc-400">
+                      No stream-capable addons found. Add a custom addon in the Sync tab or click Refresh.
+                    </p>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5">
+                      {streamCapableAddons.map((addon) => (
+                        <button
+                          key={addon.id}
+                          type="button"
+                          role="switch"
+                          aria-checked={addon.enabled}
+                          aria-label={`Toggle ${addon.name} addon`}
+                          disabled={togglingAddonId === addon.id}
+                          onClick={() => handleToggleAddon(addon)}
+                          className={`flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors disabled:opacity-50 ${
+                            addon.enabled
+                              ? 'border-cyan-400/45 bg-cyan-500/20 text-cyan-100 hover:bg-cyan-500/30'
+                              : 'border-white/10 bg-white/5 text-zinc-400 hover:bg-white/10 hover:text-zinc-200'
+                          }`}
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${
+                              addon.enabled ? 'bg-emerald-400' : 'bg-zinc-500'
+                            }`}
+                          />
+                          <span className="max-w-[120px] truncate">{addon.name}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </CollapsibleSection>
+
+                {/* Player Fallback Suggestion Banner */}
+                {activeFallback && (
+                  <div className="space-y-2 rounded-xl border border-amber-400/40 bg-amber-500/10 p-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex min-w-0 items-start gap-1.5">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
+                        <div className="min-w-0">
+                          <div className="text-[11px] font-semibold text-amber-200">
+                            {isMovieContext ||
+                            (activeFallback.season === 0 && activeFallback.episode === 0)
+                              ? 'Player Fallback'
+                              : `Player Fallback · S${String(activeFallback.season).padStart(2, '0')}E${String(activeFallback.episode).padStart(2, '0')}`}
+                          </div>
+                          <p className="mt-0.5 break-words text-[10px] leading-snug text-amber-100/90">
+                            {activeFallback.message}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        aria-label="Dismiss fallback suggestion"
+                        onClick={() => void bridge.dismissStremioPlayerFallback()}
+                        className="shrink-0 rounded p-0.5 text-amber-200/80 hover:bg-white/10 hover:text-white"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+
+                    {activeFallback.sameAddonStreams.length > 0 && (() => {
+                      const sameGroup = groupStreamsByAddon(
+                        activeFallback.sameAddonStreams,
+                      )[0];
+                      const sameDirect = sameGroup?.directCount ?? 0;
+                      const sameP2p = sameGroup?.p2pCount ?? 0;
+                      const sameKey = `fallback::${activeFallback.imdbId}:${activeFallback.season}:${activeFallback.episode}::same`;
+                      const sameOpen = expandedAddonGroups[sameKey] ?? true;
+                      return (
+                        <CollapsibleSection
+                          variant="nested"
+                          title={`Same addon · ${activeFallback.failedAddonName ?? 'Current'}`}
+                          count={activeFallback.sameAddonStreams.length}
+                          summary={formatAddonStreamSummary(sameDirect, sameP2p)}
+                          open={sameOpen}
+                          onOpenChange={(next) =>
+                            setExpandedAddonGroups((prev) => ({
+                              ...prev,
+                              [sameKey]: next,
+                            }))
+                          }
+                          className="border-amber-400/25 bg-black/25"
+                        >
+                          <div className="fp-scroll max-h-40 space-y-1 overflow-y-auto pr-0.5">
+                            {activeFallback.sameAddonStreams.map((stream) => {
+                              const isDirect = Boolean(stream.url?.trim());
+                              const busy = switchingStreamKey === stream.streamKey;
+                              return (
+                                <div
+                                  key={stream.streamKey}
+                                  className="flex items-center justify-between gap-2 rounded-lg border border-amber-400/25 bg-black/35 px-2 py-1.5"
                                 >
-                                  <RefreshCw
-                                    className={`h-2.5 w-2.5 ${streamsEntry?.loading ? 'animate-spin' : ''}`}
-                                  />
-                                  Refresh
-                                </button>
-                              </div>
-
-                              {streamsEntry?.error && (
-                                <div className="rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">
-                                  {streamsEntry.error}
-                                </div>
-                              )}
-
-                              {streamsEntry?.response &&
-                                streamsEntry.response.errors.length > 0 && (
-                                  <div className="rounded-md border border-amber-400/25 bg-amber-500/10 px-2 py-1 text-[9px] text-amber-200">
-                                    {streamsEntry.response.errors.join(' · ')}
-                                  </div>
-                                )}
-
-                              {!streamsEntry?.loading &&
-                                streamsEntry?.response &&
-                                streamsEntry.response.streams.length === 0 && (
-                                  <div className="flex items-center justify-between gap-2 rounded-lg border border-white/8 bg-white/[0.02] px-2 py-1.5 text-[10px] text-zinc-400">
-                                    <span>No streams found from enabled addons.</span>
-                                    {streamCapableAddons.some((a) => !a.enabled) && (
-                                      <button
-                                        type="button"
-                                        onClick={() => setAddonsStripOpen(true)}
-                                        className="shrink-0 rounded bg-cyan-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-cyan-200 hover:bg-cyan-500/30"
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-1">
+                                      <span className="truncate text-[10px] font-semibold text-zinc-100">
+                                        {stream.name ?? stream.addonName}
+                                      </span>
+                                      <span
+                                        className={`shrink-0 rounded px-1 py-0.5 text-[8px] font-semibold ${
+                                          isDirect
+                                            ? 'bg-emerald-500/20 text-emerald-300'
+                                            : 'bg-violet-500/20 text-violet-200'
+                                        }`}
                                       >
-                                        Enable Addons
-                                      </button>
+                                        {isDirect ? 'Direct' : 'P2P'}
+                                      </span>
+                                    </div>
+                                    {(stream.title || stream.description) && (
+                                      <p className="truncate text-[9px] text-zinc-400">
+                                        {stream.title ?? stream.description}
+                                      </p>
                                     )}
                                   </div>
-                                )}
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      handlePlayAddonStream(
+                                        stream,
+                                        activeFallback.imdbId,
+                                        activeFallback.season,
+                                        activeFallback.episode,
+                                        activeFallback.episodeTitle,
+                                      )
+                                    }
+                                    className="flex shrink-0 items-center gap-1 rounded-md bg-cyan-500/25 px-2 py-1 text-[10px] font-semibold text-cyan-100 hover:bg-cyan-500/35 disabled:opacity-50"
+                                  >
+                                    <Play className="h-2.5 w-2.5 fill-current" />
+                                    {busy ? '…' : 'Play'}
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </CollapsibleSection>
+                      );
+                    })()}
 
-                              {streamsEntry?.response &&
-                                streamsEntry.response.streams.length > 0 && (
-                                  <div className="max-h-48 space-y-1 overflow-y-auto pr-0.5">
-                                    {streamsEntry.response.streams.map((stream) => {
-                                      const isDirect = Boolean(
-                                        stream.url && stream.url.trim(),
-                                      );
-                                      const busy =
-                                        switchingStreamKey === stream.streamKey;
+                    {activeFallback.otherAddonStreams.length > 0 && (() => {
+                      const otherGroups = groupStreamsByAddon(
+                        activeFallback.otherAddonStreams,
+                      );
+                      return (
+                        <div className="space-y-1.5">
+                          <div className="text-[10px] font-semibold text-zinc-200">
+                            Switch to a different addon
+                          </div>
+                          {otherGroups.map((group) => {
+                            const isActiveAddon = Boolean(
+                              activeAddonId && group.addonId === activeAddonId,
+                            );
+                            const overrideKey = `fallback::${activeFallback.imdbId}:${activeFallback.season}:${activeFallback.episode}::${group.key}`;
+                            const isGroupOpen =
+                              expandedAddonGroups[overrideKey] ??
+                              (otherGroups.length === 1 || isActiveAddon);
+                            return (
+                              <CollapsibleSection
+                                key={group.key}
+                                variant="nested"
+                                title={group.addonName}
+                                count={group.streams.length}
+                                badge={
+                                  isActiveAddon ? (
+                                    <span className="rounded bg-cyan-400/20 px-1 py-0.5 text-[8px] font-semibold text-cyan-200">
+                                      Active
+                                    </span>
+                                  ) : undefined
+                                }
+                                summary={formatAddonStreamSummary(
+                                  group.directCount,
+                                  group.p2pCount,
+                                )}
+                                open={isGroupOpen}
+                                onOpenChange={(next) =>
+                                  setExpandedAddonGroups((prev) => ({
+                                    ...prev,
+                                    [overrideKey]: next,
+                                  }))
+                                }
+                              >
+                                <div className="fp-scroll max-h-40 space-y-1 overflow-y-auto pr-0.5">
+                                  {group.streams.map((stream) => {
+                                    const isDirect = Boolean(stream.url?.trim());
+                                    const busy =
+                                      switchingStreamKey === stream.streamKey;
+                                    return (
+                                      <div
+                                        key={stream.streamKey}
+                                        className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/35 px-2 py-1.5"
+                                      >
+                                        <div className="min-w-0 flex-1">
+                                          <div className="flex items-center gap-1">
+                                            <span className="truncate text-[10px] font-semibold text-zinc-100">
+                                              {stream.name ?? 'Stream'}
+                                            </span>
+                                            <span
+                                              className={`shrink-0 rounded px-1 py-0.5 text-[8px] font-semibold ${
+                                                isDirect
+                                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                                  : 'bg-violet-500/20 text-violet-200'
+                                              }`}
+                                            >
+                                              {isDirect ? 'Direct' : 'P2P'}
+                                            </span>
+                                          </div>
+                                          {(stream.title || stream.description) && (
+                                            <p className="truncate text-[9px] text-zinc-400">
+                                              {stream.title ?? stream.description}
+                                            </p>
+                                          )}
+                                        </div>
+                                        <button
+                                          type="button"
+                                          disabled={busy}
+                                          onClick={() =>
+                                            handlePlayAddonStream(
+                                              stream,
+                                              activeFallback.imdbId,
+                                              activeFallback.season,
+                                              activeFallback.episode,
+                                              activeFallback.episodeTitle,
+                                            )
+                                          }
+                                          className="flex shrink-0 items-center gap-1 rounded-md bg-cyan-500/25 px-2 py-1 text-[10px] font-semibold text-cyan-100 hover:bg-cyan-500/35 disabled:opacity-50"
+                                        >
+                                          <Play className="h-2.5 w-2.5 fill-current" />
+                                          {busy ? '…' : 'Play'}
+                                        </button>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </CollapsibleSection>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
+
+                    {(activeFallback.hasDisabledAddons ||
+                      (activeFallback.sameAddonStreams.length === 0 &&
+                        activeFallback.otherAddonStreams.length === 0)) && (
+                      <div className="flex items-center gap-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setAddonsStripOpen(true)}
+                          className="rounded-md border border-amber-400/40 bg-amber-500/20 px-2 py-1 text-[10px] font-semibold text-amber-100 hover:bg-amber-500/30"
+                        >
+                          Manage Addons
+                        </button>
+                        <button
+                          type="button"
+                          disabled={switchingEpisodeId !== null}
+                          onClick={() => {
+                            if (isMovieContext) {
+                              setStreamsError(null);
+                              loadMovieStreams(activeFallback.imdbId, true);
+                              return;
+                            }
+                            const targetId = `${activeFallback.imdbId}:${activeFallback.season}:${activeFallback.episode}`;
+                            setStreamsError(null);
+                            if (
+                              stremioContext.activeSeason === activeFallback.season &&
+                              stremioContext.activeEpisode === activeFallback.episode
+                            ) {
+                              const matchingEp = stremioContext.episodes.find(
+                                (ep) =>
+                                  ep.season === activeFallback.season &&
+                                  ep.episode === activeFallback.episode,
+                              );
+                              const targetEp = matchingEp ?? {
+                                id: targetId,
+                                season: activeFallback.season,
+                                episode: activeFallback.episode,
+                              };
+                              setSelectedPlayerEpisodeId(targetEp.id);
+                              loadEpisodeStreams(activeFallback.imdbId, targetEp, true);
+                              return;
+                            }
+                            setSwitchingEpisodeId(targetId);
+                            void bridge
+                              .playNextStremioEpisode()
+                              .then((res) => {
+                                if (!res.switched && !res.fallback && res.message) {
+                                  setStreamsError(res.message);
+                                }
+                              })
+                              .catch((err) =>
+                                setStreamsError(
+                                  err instanceof Error ? err.message : String(err),
+                                ),
+                              )
+                              .finally(() => setSwitchingEpisodeId(null));
+                          }}
+                          className="rounded-md border border-white/15 bg-white/10 px-2 py-1 text-[10px] font-medium text-zinc-100 hover:bg-white/15 disabled:opacity-50"
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {streamsError && (
+                  <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[10px] text-rose-200">
+                    {streamsError}
+                  </div>
+                )}
+
+                {/* Per-Addon Collapsible Stream Selection for Target Movie or Episode */}
+                {((isMovieContext && movieStreamKey) || targetPlayerEpisode) && (() => {
+                  const streamCacheKey = isMovieContext
+                    ? movieStreamKey!
+                    : targetPlayerEpisode!.id;
+                  const ePad = targetPlayerEpisode
+                    ? String(targetPlayerEpisode.episode).padStart(2, '0')
+                    : '';
+                  const streamsEntry = episodeStreamsById[streamCacheKey];
+                  const refreshAriaLabel = isMovieContext
+                    ? 'Refresh movie streams'
+                    : `Refresh streams for E${ePad}`;
+                  const refreshTitle = isMovieContext
+                    ? 'Refresh movie streams'
+                    : 'Refresh episode streams';
+                  const handleRefreshStreams = () => {
+                    if (isMovieContext) {
+                      loadMovieStreams(stremioContext.imdbId, true);
+                    } else if (targetPlayerEpisode) {
+                      loadEpisodeStreams(
+                        stremioContext.imdbId,
+                        targetPlayerEpisode,
+                        true,
+                      );
+                    }
+                  };
+                  return (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-semibold text-zinc-300">
+                          {streamsEntry?.loading
+                            ? streamsEntry.totalAddons
+                              ? `Querying addons (${streamsEntry.queriedAddons ?? 0}/${streamsEntry.totalAddons})…`
+                              : 'Querying enabled addons…'
+                            : streamsEntry?.response
+                              ? `Players (${streamsEntry.response.streams.length} from ${streamsEntry.response.queriedAddons} addon${streamsEntry.response.queriedAddons === 1 ? '' : 's'})`
+                              : 'Addon Players'}
+                        </span>
+                        <button
+                          type="button"
+                          title={refreshTitle}
+                          aria-label={refreshAriaLabel}
+                          disabled={streamsEntry?.loading}
+                          onClick={handleRefreshStreams}
+                          className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] text-zinc-400 hover:bg-white/10 hover:text-white disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`h-2.5 w-2.5 ${streamsEntry?.loading ? 'animate-spin' : ''}`}
+                          />
+                          Refresh
+                        </button>
+                      </div>
+
+                      {streamsEntry?.error && (
+                        <div className="rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">
+                          {streamsEntry.error}
+                        </div>
+                      )}
+
+                      {streamsEntry?.response &&
+                        streamsEntry.response.errors.length > 0 && (
+                          <div className="rounded-md border border-amber-400/25 bg-amber-500/10 px-2 py-1 text-[9px] text-amber-200">
+                            {streamsEntry.response.errors.join(' · ')}
+                          </div>
+                        )}
+
+                      {!streamsEntry?.loading &&
+                        streamsEntry?.response &&
+                        streamsEntry.response.streams.length === 0 && (
+                          <div className="flex items-center justify-between gap-2 rounded-lg border border-white/8 bg-white/[0.02] px-2.5 py-2 text-[10px] text-zinc-400">
+                            <span>No streams found from enabled addons.</span>
+                            {streamCapableAddons.some((a) => !a.enabled) && (
+                              <button
+                                type="button"
+                                onClick={() => setAddonsStripOpen(true)}
+                                className="shrink-0 rounded bg-cyan-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-cyan-200 hover:bg-cyan-500/30"
+                              >
+                                Enable Addons
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                      {streamsEntry?.response &&
+                        streamsEntry.response.streams.length > 0 && (() => {
+                          const addonGroups = groupStreamsByAddon(
+                            streamsEntry.response.streams,
+                          );
+                          return (
+                            <div className="space-y-2">
+                              {addonGroups.map((group) => {
+                                const isActiveAddon = Boolean(
+                                  activeAddonId && group.addonId === activeAddonId,
+                                );
+                                const overrideKey = `${streamCacheKey}::${group.key}`;
+                                const isGroupOpen =
+                                  expandedAddonGroups[overrideKey] ??
+                                  (addonGroups.length === 1 || isActiveAddon);
+                                return (
+                                  <CollapsibleSection
+                                    key={group.key}
+                                    variant="card"
+                                    title={group.addonName}
+                                    count={group.streams.length}
+                                    badge={
+                                      isActiveAddon ? (
+                                        <span className="rounded bg-cyan-400/20 px-1 py-0.5 text-[8px] font-semibold text-cyan-200">
+                                          Active
+                                        </span>
+                                      ) : undefined
+                                    }
+                                    summary={formatAddonStreamSummary(
+                                      group.directCount,
+                                      group.p2pCount,
+                                    )}
+                                    open={isGroupOpen}
+                                    onOpenChange={(next) =>
+                                      setExpandedAddonGroups((prev) => ({
+                                        ...prev,
+                                        [overrideKey]: next,
+                                      }))
+                                    }
+                                    bodyClassName="space-y-1.5 px-2.5 py-2"
+                                  >
+                                    {group.streams.map((stream) => {
+                                      const isDirect = Boolean(stream.url?.trim());
+                                      const busy = switchingStreamKey === stream.streamKey;
                                       return (
                                         <div
                                           key={stream.streamKey}
-                                          className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-zinc-950/65 px-2 py-1.5"
+                                          className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/35 px-2 py-1.5"
                                         >
                                           <div className="min-w-0 flex-1">
                                             <div className="flex items-center gap-1">
-                                              <span className="shrink-0 rounded bg-cyan-500/20 px-1 py-0.5 text-[8px] font-semibold text-cyan-200">
-                                                {stream.addonName}
-                                              </span>
                                               <span className="truncate text-[10px] font-semibold text-zinc-100">
                                                 {stream.name ?? 'Stream'}
                                               </span>
@@ -3277,9 +3901,15 @@ export function InspectorPopover({
                                               handlePlayAddonStream(
                                                 stream,
                                                 stremioContext.imdbId,
-                                                ep.season,
-                                                ep.episode,
-                                                ep.title,
+                                                isMovieContext
+                                                  ? 0
+                                                  : targetPlayerEpisode!.season,
+                                                isMovieContext
+                                                  ? 0
+                                                  : targetPlayerEpisode!.episode,
+                                                isMovieContext
+                                                  ? stremioContext.seriesTitle
+                                                  : targetPlayerEpisode!.title,
                                               )
                                             }
                                             className="flex shrink-0 items-center gap-1 rounded-md border border-cyan-400/40 bg-cyan-500/20 px-2 py-1 text-[10px] font-semibold text-cyan-100 hover:bg-cyan-500/30 disabled:opacity-50"
@@ -3290,15 +3920,15 @@ export function InspectorPopover({
                                         </div>
                                       );
                                     })}
-                                  </div>
-                                )}
+                                  </CollapsibleSection>
+                                );
+                              })}
                             </div>
-                          )}
-                        </div>
-                      );
-                    });
-                  })()}
-                </div>
+                          );
+                        })()}
+                    </div>
+                  );
+                })()}
               </>
             )}
           </div>
