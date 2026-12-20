@@ -997,6 +997,49 @@ mod tests {
     };
     use crate::state::AppState;
 
+    const UNREACHABLE_TEST_BASE: &str = "http://127.0.0.1:0";
+
+    fn stub_external_clients_for_test(
+        app_state: &mut AppState,
+        stremio_api_base: Option<&str>,
+        cinemeta_base: Option<&str>,
+    ) {
+        let http = app_state.http_client.clone();
+        app_state.stremio_api = media_intel::StremioApiClient::with_base_url_and_client(
+            stremio_api_base.unwrap_or(UNREACHABLE_TEST_BASE),
+            http.clone(),
+        );
+        app_state.cinemeta = media_intel::CinemetaClient::with_base_url_and_client(
+            cinemeta_base.unwrap_or(UNREACHABLE_TEST_BASE),
+            http.clone(),
+        );
+        app_state.stremio_subs = media_intel::StremioOpenSubtitlesClient::with_base_url_and_client(
+            UNREACHABLE_TEST_BASE,
+            http.clone(),
+        );
+        app_state.opensubs_rest = media_intel::OpenSubtitlesRestClient::with_client(
+            http.clone(),
+            media_intel::OpenSubtitlesRestConfig::default().with_base_url(UNREACHABLE_TEST_BASE),
+        );
+        app_state.stremio_local = media_intel::StremioLocalServerClient::with_base_url_and_client(
+            UNREACHABLE_TEST_BASE,
+            http.clone(),
+        );
+        app_state.sponsorblock = media_intel::SponsorBlockClient::with_base_url_and_client(
+            UNREACHABLE_TEST_BASE,
+            http.clone(),
+        );
+        app_state.aniskip = media_intel::AniSkipClient::with_base_url_and_client(
+            UNREACHABLE_TEST_BASE,
+            http.clone(),
+        )
+        .with_arm_base_url(UNREACHABLE_TEST_BASE)
+        .with_jikan_base_url(UNREACHABLE_TEST_BASE)
+        .with_kitsu_base_url(UNREACHABLE_TEST_BASE);
+        app_state.introdb =
+            media_intel::IntroDbClient::with_base_url_and_client(UNREACHABLE_TEST_BASE, http);
+    }
+
     fn test_app_state(
         mock_games: Vec<MockProcessEntry>,
         services: Vec<ServiceStatus>,
@@ -1015,20 +1058,20 @@ mod tests {
         let auth_store = OriginAuthStore::in_memory(AuthConfig::default());
         let ytdlp = Arc::new(YtDlpManager::system_only());
 
-        Arc::new(
-            AppState::new(
-                engine,
-                dir.clone(),
-                dir.join("shaders"),
-                host,
-                game_hook,
-                profile_store,
-                auth_store,
-                ytdlp,
-                fallback_error,
-            )
-            .expect("AppState::new"),
+        let mut app_state = AppState::new(
+            engine,
+            dir.clone(),
+            dir.join("shaders"),
+            host,
+            game_hook,
+            profile_store,
+            auth_store,
+            ytdlp,
+            fallback_error,
         )
+        .expect("AppState::new");
+        stub_external_clients_for_test(&mut app_state, None, None);
+        Arc::new(app_state)
     }
 
     #[tokio::test]
@@ -1621,29 +1664,7 @@ mod tests {
         )
         .expect("AppState::new");
 
-        if let Some(base) = stremio_api_base {
-            app_state.stremio_api = media_intel::StremioApiClient::with_base_url_and_client(
-                base,
-                app_state.http_client.clone(),
-            );
-        }
-        if let Some(base) = cinemeta_base {
-            app_state.cinemeta = media_intel::CinemetaClient::with_base_url_and_client(
-                base,
-                app_state.http_client.clone(),
-            );
-        }
-        app_state.aniskip = media_intel::AniSkipClient::with_base_url_and_client(
-            "http://127.0.0.1:1",
-            app_state.http_client.clone(),
-        )
-        .with_arm_base_url("http://127.0.0.1:1")
-        .with_jikan_base_url("http://127.0.0.1:1")
-        .with_kitsu_base_url("http://127.0.0.1:1");
-        app_state.introdb = media_intel::IntroDbClient::with_base_url_and_client(
-            "http://127.0.0.1:1",
-            app_state.http_client.clone(),
-        );
+        stub_external_clients_for_test(&mut app_state, stremio_api_base, cinemeta_base);
         Arc::new(app_state)
     }
 
@@ -3696,14 +3717,14 @@ mod tests {
         }
 
         let dummy_sub = vec![mpv_bridge::SubtitleInput {
-            url: "https://example.invalid/sub.srt".to_string(),
+            url: "http://127.0.0.1:0/sub.srt".to_string(),
             lang: "en".to_string(),
             label: "English".to_string(),
             is_default: Some(true),
             source: None,
         }];
         let bb_payload = OpenMediaPayload {
-            url: "https://cdn.example/bb_s01e01.mp4".to_string(),
+            url: "http://127.0.0.1:0/bb_s01e01.mp4".to_string(),
             imdb_id: Some("tt0903747".to_string()),
             season: Some(1),
             episode: Some(1),
@@ -3711,7 +3732,7 @@ mod tests {
             ..Default::default()
         };
         let got_payload = OpenMediaPayload {
-            url: "https://cdn.example/got_s01e01.mp4".to_string(),
+            url: "http://127.0.0.1:0/got_s01e01.mp4".to_string(),
             imdb_id: Some("tt0944947".to_string()),
             season: Some(1),
             episode: Some(1),
@@ -6095,7 +6116,6 @@ mod tests {
     async fn stremio_movie_enrich_fetch_and_play_preserve_movie_context() {
         use media_intel::{StremioAddonStream, StremioSession};
         use mpv_bridge::OpenMediaPayload;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6110,45 +6130,38 @@ mod tests {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
-                let mut buf = [0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    continue;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/")
-                    .to_string();
-                seen_paths_srv.lock().unwrap().push(path.clone());
+                let seen_paths_conn = Arc::clone(&seen_paths_srv);
+                let base_url_conn = base_url_srv.clone();
+                tokio::spawn(async move {
+                    let req = read_mock_http_request(&mut socket).await;
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    seen_paths_conn.lock().unwrap().push(path.clone());
 
-                let body = if path == "/api/addonCollectionGet" {
-                    format!(
-                        r#"{{"result":{{"addons":[{{"transportUrl":"{base_url_srv}/movie-addon/manifest.json","manifest":{{"id":"com.test.movie","name":"MovieAddon","resources":["stream"],"types":["movie"],"idPrefixes":["tt"]}}}}]}}}}"#
-                    )
-                } else if path == "/api/datastoreGet" {
-                    r#"{"result":[{"_id":"tt15239678","type":"movie","name":"Dune: Part Two","removed":false,"state":{"timeOffset":120000,"duration":9960000,"lastWatched":"2026-12-19T22:00:00Z"}}]}"#.to_string()
-                } else if path == "/catalog/series/top/search=Dune%20Part%20Two.json" {
-                    r#"{"metas":[]}"#.to_string()
-                } else if path == "/catalog/movie/top/search=Dune%20Part%20Two.json" {
-                    r#"{"metas":[{"id":"tt15239678","type":"movie","name":"Dune: Part Two","releaseInfo":"2024","year":2024}]}"#.to_string()
-                } else if path == "/meta/movie/tt15239678.json" {
-                    r#"{"meta":{"id":"tt15239678","type":"movie","name":"Dune: Part Two","releaseInfo":"2024"}}"#.to_string()
-                } else if path == "/movie-addon/stream/movie/tt15239678.json" {
-                    r#"{"streams":[{"name":"MovieAddon 4K","title":"Dune.Part.Two.2024.2160p.mkv","url":"https://cdn.example.com/dune-part-two-4k.mkv"}]}"#.to_string()
-                } else {
-                    r#"{"result":[]}"#.to_string()
-                };
+                    let body = if path == "/api/addonCollectionGet" {
+                        format!(
+                            r#"{{"result":{{"addons":[{{"transportUrl":"{base_url_conn}/movie-addon/manifest.json","manifest":{{"id":"com.test.movie","name":"MovieAddon","resources":["stream"],"types":["movie"],"idPrefixes":["tt"]}}}}]}}}}"#
+                        )
+                    } else if path == "/api/datastoreGet" {
+                        r#"{"result":[{"_id":"tt15239678","type":"movie","name":"Dune: Part Two","removed":false,"state":{"timeOffset":120000,"duration":9960000,"lastWatched":"2026-12-19T22:00:00Z"}}]}"#.to_string()
+                    } else if path == "/catalog/series/top/search=Dune%20Part%20Two.json" {
+                        r#"{"metas":[]}"#.to_string()
+                    } else if path == "/catalog/movie/top/search=Dune%20Part%20Two.json" {
+                        r#"{"metas":[{"id":"tt15239678","type":"movie","name":"Dune: Part Two","releaseInfo":"2024","year":2024}]}"#.to_string()
+                    } else if path == "/meta/movie/tt15239678.json" {
+                        r#"{"meta":{"id":"tt15239678","type":"movie","name":"Dune: Part Two","releaseInfo":"2024"}}"#.to_string()
+                    } else if path == "/movie-addon/stream/movie/tt15239678.json" {
+                        r#"{"streams":[{"name":"MovieAddon 4K","title":"Dune.Part.Two.2024.2160p.mkv","url":"https://cdn.example.com/dune-part-two-4k.mkv"}]}"#.to_string()
+                    } else {
+                        r#"{"result":[]}"#.to_string()
+                    };
 
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = socket.write_all(resp.as_bytes()).await;
-                let _ = socket.shutdown().await;
+                    write_mock_http_json(&mut socket, &body).await;
+                });
             }
         });
 
@@ -6166,7 +6179,7 @@ mod tests {
 
         // 1. Movie enrichment produces media_type == "movie" with empty seasons/episodes and no S/E.
         let payload = OpenMediaPayload {
-            url: "https://cdn.example.com/dune-part-two.mkv".to_string(),
+            url: "http://127.0.0.1:0/dune-part-two.mkv".to_string(),
             title: Some("Dune Part Two 2024 1080p".to_string()),
             source_origin: Some("stremio-desktop".to_string()),
             ..Default::default()
