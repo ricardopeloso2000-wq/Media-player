@@ -146,6 +146,7 @@ describe('@floatplay/web-sdk FloatPlayClient', () => {
     const createdSockets: MockWebSocket[] = [];
 
     const client = new FloatPlayClient({
+      fetch: null,
       wakeRetryIntervalMs: 15,
       wakeTimeoutMs: 500,
       launchUri: (uri) => {
@@ -225,6 +226,7 @@ describe('@floatplay/web-sdk FloatPlayClient', () => {
     const makeWakeClient = (options: { preloadedUrl?: string }) => {
       attempt = 0;
       return new FloatPlayClient({
+        fetch: null,
         origin: 'https://app.example.com',
         clientName: 'wake-app',
         wakeRetryIntervalMs: 10,
@@ -292,6 +294,102 @@ describe('@floatplay/web-sdk FloatPlayClient', () => {
     );
     assert.equal(preloadedClient.getCachedState()?.media?.url, 'https://cdn.example.com/already-loaded.mp4');
     preloadedClient.disconnect();
+
+    // Respect sendOpenAfterPlayUri: false even when resolveWithYtdlp is true (no duplicate yt-dlp).
+    let duplicateSent = false;
+    launchedUris.length = 0;
+    let noDupAttempt = 0;
+    const noDupClient = new FloatPlayClient({
+      fetch: null,
+      wakeRetryIntervalMs: 10,
+      wakeTimeoutMs: 500,
+      launchUri: (uri) => {
+        launchedUris.push(uri);
+      },
+      createWebSocket: (url) => {
+        noDupAttempt += 1;
+        const ws = new MockWebSocket(url);
+        const origSend = ws.send.bind(ws);
+        ws.send = (data: string) => {
+          origSend(data);
+          const req = JSON.parse(data) as RpcRequest;
+          if (req.type === 'openMedia') {
+            duplicateSent = true;
+          }
+        };
+        if (noDupAttempt === 1) {
+          queueMicrotask(() => ws.simulateFail());
+        } else {
+          queueMicrotask(() => {
+            ws.simulateOpen();
+            queueMicrotask(() => {
+              ws.simulateServerEvent({
+                type: 'ready',
+                version: '0.7.1',
+                rpcPort: FLOATPLAY_RPC_PORT,
+                authenticated: true,
+              });
+            });
+          });
+        }
+        return ws;
+      },
+    });
+    await noDupClient.open(
+      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' },
+      { wakeFallback: 'play', resolveWithYtdlp: true, sendOpenAfterPlayUri: false },
+    );
+    assert.equal(launchedUris.length, 1);
+    assert.match(launchedUris[0]!, /^floatplay:\/\/play\?/);
+    assert.equal(duplicateSent, false);
+    noDupClient.disconnect();
+
+    // When connect() succeeds and openMedia fails, do NOT fall back to floatplay:// wake launch.
+    let openFailWakeCount = 0;
+    const openFailClient = new FloatPlayClient({
+      wakeRetryIntervalMs: 10,
+      wakeTimeoutMs: 500,
+      fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+      launchUri: () => {
+        openFailWakeCount += 1;
+      },
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        const origSend = ws.send.bind(ws);
+        ws.send = (data: string) => {
+          origSend(data);
+          const req = JSON.parse(data) as RpcRequest;
+          if (req.type === 'openMedia' && req.requestId) {
+            queueMicrotask(() => {
+              ws.simulateServerEvent({
+                type: 'error',
+                requestId: req.requestId,
+                code: 'OPEN_FAILED',
+                message: 'Failed to open media',
+              });
+            });
+          }
+        };
+        queueMicrotask(() => {
+          ws.simulateOpen();
+          queueMicrotask(() => {
+            ws.simulateServerEvent({
+              type: 'ready',
+              version: '0.7.1',
+              rpcPort: FLOATPLAY_RPC_PORT,
+              authenticated: true,
+            });
+          });
+        });
+        return ws;
+      },
+    });
+    await assert.rejects(
+      () => openFailClient.open({ url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }, { wakeFallback: 'play' }),
+      (err: unknown) => err instanceof FloatPlayError && err.code === 'OPEN_FAILED',
+    );
+    assert.equal(openFailWakeCount, 0);
+    openFailClient.disconnect();
 
     await assert.rejects(
       () =>
@@ -383,6 +481,7 @@ describe('@floatplay/web-sdk FloatPlayClient', () => {
     assert.equal(wsState.media?.title, 'Movie');
     assert.equal(await client.ping(), 1732999999000);
     await client.close();
+    await client.close({ exitApp: true });
 
     const types = serverSocket.sent.map((r) => r.type);
     assert.deepEqual(types, [
@@ -402,7 +501,16 @@ describe('@floatplay/web-sdk FloatPlayClient', () => {
       'getState',
       'ping',
       'closeMedia',
+      'closeMedia',
     ]);
+    const closeRequests = serverSocket.sent.filter((r) => r.type === 'closeMedia') as Array<{
+      type: 'closeMedia';
+      requestId?: string;
+      exitApp?: boolean;
+    }>;
+    assert.equal(closeRequests.length, 2);
+    assert.equal('exitApp' in closeRequests[0]!, false);
+    assert.equal(closeRequests[1]!.exitApp, true);
 
     await assert.rejects(() => client.setOpacity(0.05), FloatPlayError);
     await assert.rejects(() => client.seek(-5, false), FloatPlayError);
@@ -920,5 +1028,243 @@ describe('@floatplay/web-sdk FloatPlayClient', () => {
     await client.connect();
     client.disconnect();
     assert.equal(disconnectedEvents.length, 1);
+  });
+
+  it('gates WS on /v1/health with cache: no-store, honors connect({ timeoutMs }), and falls back to POST /v1/open when WS fails while healthy', async () => {
+    const fetchInits: Array<RequestInit | undefined> = [];
+    const probeResponses = [
+      new Response(JSON.stringify({ ok: true, idle: false }), { status: 200 }),
+      new Response(JSON.stringify({ ok: true, idle: true }), { status: 200 }),
+    ];
+    let probeIdx = 0;
+    const probeClient = new FloatPlayClient({
+      fetch: async (_input, init) => {
+        fetchInits.push(init);
+        return probeResponses[probeIdx++] ?? new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    assert.deepEqual(await probeClient.probeHealthInfo(200), { status: 'up', idle: false });
+    assert.deepEqual(await probeClient.probeHealthInfo(200), { status: 'up', idle: true });
+    assert.equal(await probeClient.probeHealth(200), 'up');
+    assert.equal(fetchInits[0]?.cache, 'no-store');
+    assert.equal(fetchInits[1]?.cache, 'no-store');
+
+    // connect({ timeoutMs }) closes a stalled socket cleanly within the per-call budget.
+    const stalledSockets: MockWebSocket[] = [];
+    const timeoutClient = new FloatPlayClient({
+      connectTimeoutMs: 5_000,
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        stalledSockets.push(ws);
+        return ws;
+      },
+    });
+    const tTimeout = performance.now();
+    await assert.rejects(
+      () => timeoutClient.connect({ timeoutMs: 40 }),
+      (err: unknown) => err instanceof FloatPlayError && err.code === 'CONNECT_TIMEOUT',
+    );
+    const timeoutElapsed = performance.now() - tTimeout;
+    assert.ok(timeoutElapsed < 500, `expected short connect timeout, got ${timeoutElapsed.toFixed(1)}ms`);
+    assert.equal(stalledSockets[0]?.closed, true);
+
+    // When FloatPlay is closed (/v1/health fails), open() creates 0 WebSockets before launchUri,
+    // polls /v1/health without creating failed WebSockets while booting, and connects WS cleanly once up.
+    const origFetch = globalThis.fetch;
+    let healthUp = false;
+    let healthCalls = 0;
+    let wsAttemptsBeforeHealthy = 0;
+    let wsAttemptsTotal = 0;
+    let launchedCount = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/v1/health')) {
+        healthCalls += 1;
+        if (!healthUp) {
+          throw new Error('ECONNREFUSED');
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+    try {
+      const gatedClient = new FloatPlayClient({
+        wakeTimeoutMs: 1500,
+        wakeRetryIntervalMs: 15,
+        launchUri: () => {
+          launchedCount += 1;
+          setTimeout(() => {
+            healthUp = true;
+          }, 40);
+        },
+        createWebSocket: (url) => {
+          wsAttemptsTotal += 1;
+          if (!healthUp) {
+            wsAttemptsBeforeHealthy += 1;
+          }
+          const ws = new MockWebSocket(url);
+          const origSend = ws.send.bind(ws);
+          ws.send = (data: string) => {
+            origSend(data);
+            const req = JSON.parse(data) as RpcRequest;
+            if (req.type === 'openMedia' && req.requestId) {
+              queueMicrotask(() => {
+                ws.simulateServerEvent({ type: 'ack', requestId: req.requestId!, ok: true });
+              });
+            }
+          };
+          queueMicrotask(() => {
+            ws.simulateOpen();
+            queueMicrotask(() => {
+              ws.simulateServerEvent({
+                type: 'ready',
+                version: '0.7.1',
+                rpcPort: FLOATPLAY_RPC_PORT,
+                authenticated: true,
+              });
+            });
+          });
+          return ws;
+        },
+      });
+      await gatedClient.open({ url: 'https://cdn.example.com/gated-ws.mp4' });
+      assert.equal(launchedCount, 1);
+      assert.ok(healthCalls >= 2, `expected multiple /v1/health probes, got ${healthCalls}`);
+      assert.equal(
+        wsAttemptsBeforeHealthy,
+        0,
+        'must not open WebSockets before /v1/health returns 200 OK',
+      );
+      assert.equal(wsAttemptsTotal, 1);
+      gatedClient.disconnect();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // When /v1/health is 200 OK (already running) while WebSocket fails (Firefox backoff),
+    // open() falls back to POST /v1/open without throwing or waking twice.
+    let httpOpenCalls = 0;
+    let httpOpenBody: unknown;
+    let runningFallbackWakes = 0;
+    const runningHttpFallbackClient = new FloatPlayClient({
+      wakeTimeoutMs: 1000,
+      fetch: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/v1/health')) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (url.endsWith('/v1/open')) {
+          httpOpenCalls += 1;
+          httpOpenBody = JSON.parse(String(init?.body ?? '{}'));
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      },
+      launchUri: () => {
+        runningFallbackWakes += 1;
+      },
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        queueMicrotask(() => ws.simulateFail('WS backoff'));
+        return ws;
+      },
+    });
+    await runningHttpFallbackClient.open(
+      { url: 'https://www.youtube.com/watch?v=runningFallback1' },
+      { resolveWithYtdlp: true },
+    );
+    assert.equal(runningFallbackWakes, 0, 'must not wake again when /v1/health is already up');
+    assert.equal(httpOpenCalls, 1);
+    assert.deepEqual(httpOpenBody, {
+      payload: { url: 'https://www.youtube.com/watch?v=runningFallback1' },
+      resolveWithYtdlp: true,
+    });
+    runningHttpFallbackClient.disconnect();
+
+    // When /v1/health becomes 200 OK post-wake while WebSocket keeps failing, open() falls back
+    // to POST /v1/open instead of throwing WAKE_TIMEOUT.
+    let postWakeHealthUp = false;
+    let postWakeLaunches = 0;
+    let postWakeHttpOpens = 0;
+    let postWakeHttpBody: unknown;
+    const postWakeFallbackClient = new FloatPlayClient({
+      wakeTimeoutMs: 1500,
+      wakeRetryIntervalMs: 15,
+      fetch: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/v1/health')) {
+          if (!postWakeHealthUp) {
+            throw new Error('ECONNREFUSED');
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (url.endsWith('/v1/open')) {
+          postWakeHttpOpens += 1;
+          postWakeHttpBody = JSON.parse(String(init?.body ?? '{}'));
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      },
+      launchUri: () => {
+        postWakeLaunches += 1;
+        setTimeout(() => {
+          postWakeHealthUp = true;
+        }, 30);
+      },
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        queueMicrotask(() => ws.simulateFail('WS backoff'));
+        return ws;
+      },
+    });
+    await postWakeFallbackClient.open(
+      { url: 'https://cdn.example.com/post-wake-http.mp4' },
+      { resolveWithYtdlp: false },
+    );
+    assert.equal(postWakeLaunches, 1);
+    assert.equal(postWakeHttpOpens, 1);
+    assert.deepEqual(postWakeHttpBody, {
+      payload: { url: 'https://cdn.example.com/post-wake-http.mp4' },
+      resolveWithYtdlp: false,
+    });
+    postWakeFallbackClient.disconnect();
+  });
+
+  it('falls back to POST /v1/close when WS is disconnected and rejects with NOT_CONNECTED when fetch is null', async () => {
+    const closeCalls: Array<{ url: string; method?: string; cache?: RequestCache; body: unknown }> = [];
+    const httpCloseClient = new FloatPlayClient({
+      fetch: async (input, init) => {
+        closeCalls.push({
+          url: String(input),
+          method: init?.method,
+          cache: init?.cache,
+          body: JSON.parse(String(init?.body ?? '{}')),
+        });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+
+    await httpCloseClient.close({ exitApp: true });
+    await httpCloseClient.close();
+    assert.deepEqual(closeCalls, [
+      {
+        url: `${FLOATPLAY_RPC_HTTP_URL}/v1/close`,
+        method: 'POST',
+        cache: 'no-store',
+        body: { exitApp: true },
+      },
+      {
+        url: `${FLOATPLAY_RPC_HTTP_URL}/v1/close`,
+        method: 'POST',
+        cache: 'no-store',
+        body: {},
+      },
+    ]);
+
+    const noFetchClient = new FloatPlayClient({ fetch: null });
+    await assert.rejects(
+      () => noFetchClient.close({ exitApp: true }),
+      (err: unknown) => err instanceof FloatPlayError && err.code === 'NOT_CONNECTED',
+    );
   });
 });

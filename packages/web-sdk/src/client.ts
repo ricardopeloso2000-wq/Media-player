@@ -31,7 +31,7 @@ const DEFAULT_AVAILABILITY_TIMEOUT_MS = 1500;
 const DEFAULT_WAKE_TIMEOUT_MS = 8000;
 const DEFAULT_WAKE_RETRY_INTERVAL_MS = 50;
 /** Health-probe budget used before WebSocket connects in `open()` and the wake retry loop. */
-const FAST_HEALTH_PROBE_TIMEOUT_MS = 150;
+const FAST_HEALTH_PROBE_TIMEOUT_MS = 300;
 
 /** Stepped wake-retry schedule used when the caller does not pin `wakeRetryIntervalMs`. */
 const WAKE_RETRY_SCHEDULE: ReadonlyArray<{ untilElapsedMs: number; delayMs: number }> = [
@@ -62,6 +62,12 @@ export function computeWakeRetryDelayMs(elapsedMs: number): number {
  * - `unsupported`: no `fetch` implementation is available.
  */
 export type HealthProbeResult = 'up' | 'timeout' | 'error' | 'unsupported';
+
+/** Detailed outcome of a localhost `/v1/health` probe, including optional player `idle` state. */
+export interface HealthProbeInfo {
+  status: HealthProbeResult;
+  idle?: boolean;
+}
 const DEFAULT_TOKEN_STORAGE_KEY = 'floatplay:rpc-token';
 
 export interface FloatPlayDisconnectedEvent {
@@ -164,6 +170,11 @@ export interface FloatPlayClientOptions {
   launchUri?: UriLauncher;
 }
 
+export interface ConnectOptions {
+  /** Per-call timeout override for establishing the WebSocket RPC handshake (ms). */
+  timeoutMs?: number;
+}
+
 export interface OpenMediaOptions {
   /** Whether `local-rpc` should resolve page URLs (e.g. YouTube) using `yt-dlp`. */
   resolveWithYtdlp?: boolean;
@@ -238,7 +249,6 @@ export class FloatPlayClient {
   private readonly wakeTimeoutMs: number;
   private readonly wakeRetryIntervalMs?: number;
   private readonly fetchImpl?: typeof globalThis.fetch;
-  private readonly hasCustomFetch: boolean;
   private readonly wsFactory: WebSocketFactory;
   private readonly launchUriImpl?: UriLauncher;
 
@@ -267,7 +277,6 @@ export class FloatPlayClient {
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.wakeTimeoutMs = options.wakeTimeoutMs ?? DEFAULT_WAKE_TIMEOUT_MS;
     this.wakeRetryIntervalMs = options.wakeRetryIntervalMs;
-    this.hasCustomFetch = typeof options.fetch === 'function';
     if (options.fetch === null) {
       this.fetchImpl = undefined;
     } else {
@@ -379,33 +388,41 @@ export class FloatPlayClient {
   }
 
   /**
-   * Probes `/v1/health` and classifies the outcome. Always settles within `timeoutMs`, even when
-   * the `fetch` implementation ignores `AbortSignal`.
+   * Probes `/v1/health` and returns status plus optional `idle` state from the JSON response.
+   * Always settles within `timeoutMs`, even when the `fetch` implementation ignores `AbortSignal`.
    */
-  async probeHealth(timeoutMs = DEFAULT_AVAILABILITY_TIMEOUT_MS): Promise<HealthProbeResult> {
+  async probeHealthInfo(timeoutMs = DEFAULT_AVAILABILITY_TIMEOUT_MS): Promise<HealthProbeInfo> {
     const fetchImpl = this.fetchImpl;
     if (!fetchImpl) {
-      return 'unsupported';
+      return { status: 'unsupported' };
     }
 
     const controller = typeof AbortController === 'function' ? new AbortController() : undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<'timeout'>((resolve) => {
+    const timeout = new Promise<HealthProbeInfo>((resolve) => {
       timer = setTimeout(() => {
         controller?.abort();
-        resolve('timeout');
+        resolve({ status: 'timeout' });
       }, Math.max(0, timeoutMs));
     });
 
-    const request = (async (): Promise<HealthProbeResult> => {
+    const request = (async (): Promise<HealthProbeInfo> => {
       try {
         const response = await fetchImpl(`${this.httpUrl}/v1/health`, {
           method: 'GET',
+          cache: 'no-store',
           ...(controller ? { signal: controller.signal } : {}),
         });
-        return response.ok ? 'up' : 'error';
+        if (!response.ok) {
+          return { status: 'error' };
+        }
+        const json = (await response.json().catch(() => null)) as { idle?: unknown } | null;
+        if (json && typeof json === 'object' && typeof json.idle === 'boolean') {
+          return { status: 'up', idle: json.idle };
+        }
+        return { status: 'up' };
       } catch {
-        return controller?.signal.aborted ? 'timeout' : 'error';
+        return { status: controller?.signal.aborted ? 'timeout' : 'error' };
       }
     })();
 
@@ -416,14 +433,29 @@ export class FloatPlayClient {
     }
   }
 
+  /**
+   * Probes `/v1/health` and classifies the outcome. Always settles within `timeoutMs`, even when
+   * the `fetch` implementation ignores `AbortSignal`.
+   */
+  async probeHealth(timeoutMs = DEFAULT_AVAILABILITY_TIMEOUT_MS): Promise<HealthProbeResult> {
+    return (await this.probeHealthInfo(timeoutMs)).status;
+  }
+
   /** Opens a WebSocket RPC connection and completes the `hello` / `ready` handshake. */
-  connect(): Promise<void> {
+  connect(options?: ConnectOptions): Promise<void> {
     if (this.isConnected()) {
       return Promise.resolve();
     }
     if (this.connectPromise) {
       return this.connectPromise;
     }
+
+    const timeoutMs =
+      options?.timeoutMs !== undefined &&
+      Number.isFinite(options.timeoutMs) &&
+      options.timeoutMs > 0
+        ? options.timeoutMs
+        : this.connectTimeoutMs;
 
     this.connectPromise = new Promise<void>((resolve, reject) => {
       let settled = false;
@@ -484,10 +516,10 @@ export class FloatPlayClient {
         failConnect(
           new FloatPlayError(
             'CONNECT_TIMEOUT',
-            `Timed out connecting to FloatPlay RPC at ${this.wsUrl} after ${this.connectTimeoutMs}ms`,
+            `Timed out connecting to FloatPlay RPC at ${this.wsUrl} after ${timeoutMs}ms`,
           ),
         );
-      }, this.connectTimeoutMs);
+      }, timeoutMs);
 
       socket.onopen = () => {
         const hello: RpcRequest = {
@@ -631,39 +663,46 @@ export class FloatPlayClient {
     if (this.connectPromise) {
       try {
         await this.connectPromise;
-        if (this.isConnected()) {
-          await this.sendOpenMedia(payload, options.resolveWithYtdlp);
-          return;
-        }
       } catch (connectErr) {
         if (wakeFallback === 'none') {
           throw connectErr;
         }
       }
-    }
-
-    // Fast health probe: when nothing is listening on 127.0.0.1:21470 (Windows loopback keeps
-    // retrying SYNs for seconds), skip the full WebSocket connect timeout and launch
-    // `floatplay://` within FAST_HEALTH_PROBE_TIMEOUT_MS.
-    const probe: HealthProbeResult =
-      wakeFallback !== 'none' && this.fetchImpl
-        ? await this.probeHealth(FAST_HEALTH_PROBE_TIMEOUT_MS)
-        : 'unsupported';
-
-    const shouldAttemptInitialConnect =
-      probe === 'up' ||
-      probe === 'unsupported' ||
-      (probe === 'error' && !this.hasCustomFetch);
-
-    if (shouldAttemptInitialConnect) {
-      try {
-        await this.connect();
+      if (this.isConnected()) {
         await this.sendOpenMedia(payload, options.resolveWithYtdlp);
         return;
-      } catch (connectErr) {
-        if (wakeFallback === 'none') {
-          throw connectErr;
-        }
+      }
+    }
+
+    if (wakeFallback === 'none') {
+      await this.connect();
+      await this.sendOpenMedia(payload, options.resolveWithYtdlp);
+      return;
+    }
+
+    // Always probe HTTP /v1/health before opening a WebSocket when fetch is available so
+    // closed-port probes never trigger Firefox's exponential WebSocket reconnect backoff.
+    const probe: HealthProbeResult = this.fetchImpl
+      ? await this.probeHealth(FAST_HEALTH_PROBE_TIMEOUT_MS)
+      : 'unsupported';
+
+    if (probe === 'up' || probe === 'unsupported') {
+      let connected = false;
+      try {
+        await this.connect({
+          timeoutMs: Math.min(this.connectTimeoutMs, 1500),
+        });
+        connected = this.isConnected();
+      } catch {
+        // Handled below: if /v1/health is up, fall back to HTTP POST /v1/open instead of waking twice.
+      }
+      if (connected) {
+        await this.sendOpenMedia(payload, options.resolveWithYtdlp);
+        return;
+      }
+      if (probe === 'up' && this.fetchImpl) {
+        await this.sendOpenMediaHttp(payload, options.resolveWithYtdlp);
+        return;
       }
     }
 
@@ -679,16 +718,29 @@ export class FloatPlayClient {
 
     const wakeTimeoutMs = options.wakeTimeoutMs ?? this.wakeTimeoutMs;
     const retryIntervalMs = options.wakeRetryIntervalMs ?? this.wakeRetryIntervalMs;
-    await this.connectWithRetry(wakeTimeoutMs, retryIntervalMs);
+    const connectMode = await this.connectWithRetry(wakeTimeoutMs, retryIntervalMs);
 
-    if (wakeFallback === 'wake' || options.resolveWithYtdlp) {
+    if (connectMode === 'http-only') {
+      await this.sendOpenMediaHttp(payload, options.resolveWithYtdlp);
+      return;
+    }
+
+    if (wakeFallback === 'wake') {
+      await this.sendOpenMedia(payload, options.resolveWithYtdlp);
+      return;
+    }
+
+    if (options.sendOpenAfterPlayUri === false) {
+      return;
+    }
+
+    if (options.resolveWithYtdlp) {
       await this.sendOpenMedia(payload, options.resolveWithYtdlp);
       return;
     }
 
     const shouldSendOverWs =
-      options.sendOpenAfterPlayUri !== false &&
-      (!this.cachedState || this.cachedState.idle || this.cachedState.media?.url !== payload.url);
+      !this.cachedState || this.cachedState.idle || this.cachedState.media?.url !== payload.url;
     if (shouldSendOverWs) {
       await this.sendOpenMedia(payload, options.resolveWithYtdlp);
     }
@@ -810,9 +862,30 @@ export class FloatPlayClient {
     });
   }
 
-  /** Closes the currently active media in FloatPlay. */
-  async close(): Promise<void> {
-    await this.sendAckCommand({ type: 'closeMedia' });
+  /** Closes the currently active media in FloatPlay, optionally exiting the desktop app. */
+  async close(options?: { exitApp?: boolean }): Promise<void> {
+    if (this.isConnected()) {
+      try {
+        await this.sendAckCommand({
+          type: 'closeMedia',
+          ...(options?.exitApp ? { exitApp: true } : {}),
+        });
+        return;
+      } catch (err) {
+        if (!this.fetchImpl) {
+          throw err;
+        }
+        await this.sendCloseMediaHttp(options?.exitApp);
+        return;
+      }
+    }
+
+    if (this.fetchImpl) {
+      await this.sendCloseMediaHttp(options?.exitApp);
+      return;
+    }
+
+    throw new FloatPlayError('NOT_CONNECTED', 'Not connected to FloatPlay WebSocket RPC');
   }
 
   /** Measures RPC round-trip via `ping` and returns server timestamp in milliseconds. */
@@ -847,6 +920,7 @@ export class FloatPlayClient {
     try {
       const response = await this.fetchImpl(`${this.httpUrl}/v1/state`, {
         method: 'GET',
+        cache: 'no-store',
         ...(controller ? { signal: controller.signal } : {}),
       });
       if (!response.ok) {
@@ -915,35 +989,159 @@ export class FloatPlayClient {
     });
   }
 
+  private async sendOpenMediaHttp(
+    payload: OpenMediaPayload,
+    resolveWithYtdlp?: boolean,
+  ): Promise<void> {
+    const fetchImpl = this.fetchImpl;
+    if (!fetchImpl) {
+      throw new FloatPlayError(
+        'CONNECTION_FAILED',
+        'Cannot fall back to HTTP POST /v1/open without a fetch implementation',
+      );
+    }
+
+    const controller = typeof AbortController === 'function' ? new AbortController() : undefined;
+    const timer = setTimeout(() => {
+      controller?.abort();
+    }, this.requestTimeoutMs);
+
+    try {
+      const response = await fetchImpl(`${this.httpUrl}/v1/open`, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(this.token ? { 'X-FloatPlay-Token': this.token } : {}),
+        },
+        body: JSON.stringify({
+          payload,
+          ...(resolveWithYtdlp !== undefined ? { resolveWithYtdlp } : {}),
+        }),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+
+      const json = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        token?: unknown;
+        code?: string;
+        message?: string;
+      } | null;
+
+      if (!response.ok) {
+        throw new FloatPlayError(
+          json?.code || 'HTTP_ERROR',
+          json?.message || `POST /v1/open failed with status ${response.status}`,
+        );
+      }
+
+      if (typeof json?.token === 'string' && json.token.trim().length > 0) {
+        this.token = json.token;
+        if (this.persistToken) {
+          writeStoredToken(this.tokenStorageKey, json.token);
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async sendCloseMediaHttp(exitApp?: boolean): Promise<void> {
+    const fetchImpl = this.fetchImpl;
+    if (!fetchImpl) {
+      throw new FloatPlayError('NOT_CONNECTED', 'Not connected to FloatPlay WebSocket RPC');
+    }
+
+    const controller = typeof AbortController === 'function' ? new AbortController() : undefined;
+    const timer = setTimeout(() => {
+      controller?.abort();
+    }, this.requestTimeoutMs);
+
+    try {
+      const response = await fetchImpl(`${this.httpUrl}/v1/close`, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(this.token ? { 'X-FloatPlay-Token': this.token } : {}),
+        },
+        body: JSON.stringify(exitApp ? { exitApp: true } : {}),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+
+      const json = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        code?: string;
+        message?: string;
+      } | null;
+
+      if (!response.ok) {
+        throw new FloatPlayError(
+          json?.code || 'HTTP_ERROR',
+          json?.message || `POST /v1/close failed with status ${response.status}`,
+        );
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /**
-   * Reconnects after a `floatplay://` launch until the handshake succeeds or `timeoutMs` elapses.
+   * Reconnects after a launch until the handshake succeeds or `timeoutMs` elapses.
    * Uses a fixed delay when `fixedRetryIntervalMs` is provided, otherwise the fast stepped
-   * schedule from {@link computeWakeRetryDelayMs}. When `fetch` is available, each iteration first
-   * runs a short health probe so a still-closed port never costs a full WebSocket connect timeout.
+   * schedule from {@link computeWakeRetryDelayMs}. When `fetch` is available, only opens a
+   * WebSocket once `/v1/health` responds `200 OK` so closed ports never trigger Firefox's
+   * exponential WebSocket reconnect backoff; returns `'http-only'` if health is up while
+   * WebSocket fails so callers can deliver `POST /v1/open`.
    */
   private async connectWithRetry(
     timeoutMs: number,
     fixedRetryIntervalMs?: number,
-  ): Promise<void> {
+  ): Promise<'ws' | 'http-only'> {
     const startedAt = Date.now();
     const deadline = startedAt + timeoutMs;
     let lastError: unknown;
 
     while (true) {
-      let probe: HealthProbeResult = 'unsupported';
-      if (this.fetchImpl) {
-        const remainingForProbe = deadline - Date.now();
-        probe = await this.probeHealth(
-          Math.max(1, Math.min(FAST_HEALTH_PROBE_TIMEOUT_MS, remainingForProbe)),
-        );
+      if (this.isConnected()) {
+        return 'ws';
       }
 
-      if (probe !== 'timeout') {
+      if (!this.fetchImpl) {
+        const remainingForConnect = Math.max(1, deadline - Date.now());
         try {
-          await this.connect();
-          return;
+          await this.connect({
+            timeoutMs: Math.max(
+              200,
+              Math.min(this.connectTimeoutMs, 1500, remainingForConnect),
+            ),
+          });
+          return 'ws';
         } catch (err) {
           lastError = err;
+        }
+      } else {
+        const remainingForProbe = deadline - Date.now();
+        const probe = await this.probeHealth(
+          Math.max(1, Math.min(FAST_HEALTH_PROBE_TIMEOUT_MS, remainingForProbe)),
+        );
+
+        if (probe === 'up') {
+          const remainingForConnect = Math.max(1, deadline - Date.now());
+          try {
+            await this.connect({
+              timeoutMs: Math.max(
+                200,
+                Math.min(this.connectTimeoutMs, 1500, remainingForConnect),
+              ),
+            });
+            return 'ws';
+          } catch (err) {
+            lastError = err;
+            if ((await this.probeHealth(FAST_HEALTH_PROBE_TIMEOUT_MS)) === 'up') {
+              return 'http-only';
+            }
+          }
         }
       }
 

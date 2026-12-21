@@ -1,10 +1,13 @@
 export {
   FloatPlayClient,
   FloatPlayError,
+  type ConnectOptions,
   type FloatPlayClientOptions,
   type FloatPlayEventListener,
   type FloatPlayEventMap,
   type FloatPlayEventName,
+  type HealthProbeInfo,
+  type HealthProbeResult,
   type OpenMediaOptions,
   type PrefetchOptions,
   type PrefetchResult,

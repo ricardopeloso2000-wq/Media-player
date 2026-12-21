@@ -1,4 +1,9 @@
 import type { OpenMediaPayload, SubtitleInput } from '@floatplay/protocol';
+import {
+  getBrowserApi,
+  readStorageKeySafe,
+  sendRuntimeMessageSafe,
+} from '../lib/browserApi.ts';
 import type {
   ContextVideoCaptureResponse,
   ExtensionRuntimeMessage,
@@ -832,9 +837,7 @@ function initStremioWebAdapter(): void {
       stremio,
       payload,
     };
-    void chrome.runtime.sendMessage(msg)?.catch?.(() => {
-      // Service worker may be waking up.
-    });
+    void sendRuntimeMessageSafe(msg);
   };
 
   const scheduleReport = (): void => {
@@ -923,18 +926,8 @@ function initStremioWebAdapter(): void {
     };
 
     try {
-      const responsePromise = Promise.resolve(
-        chrome.runtime.sendMessage(popOutMsg) as unknown,
-      );
-      void responsePromise.then(
-        (rawResult) => {
-          const lastError = (chrome.runtime as { lastError?: { message?: string } })?.lastError;
-          if (lastError?.message) {
-            console.warn('[FloatPlay] Stremio pop-out runtime error:', lastError.message);
-            contextMenu.showError(lastError.message);
-            return;
-          }
-          const result = rawResult as PopOutResult | undefined;
+      void sendRuntimeMessageSafe<PopOutResult>(popOutMsg).then(
+        (result) => {
           if (result && result.ok === false) {
             const reason = result.error ?? 'Failed to open stream in FloatPlay';
             console.warn('[FloatPlay] Stremio pop-out failed:', reason);
@@ -957,12 +950,13 @@ function initStremioWebAdapter(): void {
   });
 
   try {
-    chrome.storage?.local?.get('extensionEnabled', (result) => {
+    const extApi = getBrowserApi();
+    void readStorageKeySafe(extApi?.storage?.local, 'extensionEnabled').then((result) => {
       if (typeof result?.extensionEnabled === 'boolean') {
         applyExtensionEnabled(result.extensionEnabled);
       }
     });
-    chrome.storage?.onChanged?.addListener((changes, area) => {
+    extApi?.storage?.onChanged?.addListener((changes, area) => {
       if (area === 'local' && changes.extensionEnabled) {
         const nextVal = changes.extensionEnabled.newValue;
         applyExtensionEnabled(typeof nextVal === 'boolean' ? nextVal : true);
@@ -1073,7 +1067,7 @@ function initStremioWebAdapter(): void {
     });
   }
 
-  chrome.runtime.onMessage.addListener(
+  getBrowserApi()?.runtime?.onMessage?.addListener(
     (
       message: TabInboundMessage,
       _sender: chrome.runtime.MessageSender,

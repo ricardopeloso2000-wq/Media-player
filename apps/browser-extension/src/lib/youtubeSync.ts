@@ -10,6 +10,11 @@ export interface YouTubePageSyncResult {
   flushed?: boolean;
 }
 
+export interface YouTubeFlushOptions {
+  holdMs?: number;
+  maxWaitMs?: number;
+}
+
 export interface SessionIdentityLike {
   mediaUrl: string;
   pageUrl?: string;
@@ -148,6 +153,7 @@ export function syncYouTubePlayerInPage(
   expectedVideoId: string,
   timePosSec: number,
   flushWatchtime: boolean,
+  flushOptions?: YouTubeFlushOptions,
 ): YouTubePageSyncResult {
   if (!expectedVideoId || !Number.isFinite(timePosSec) || timePosSec < 0) {
     return { ok: false, reason: 'invalid-time' };
@@ -155,6 +161,7 @@ export function syncYouTubePlayerInPage(
 
   type FlushablePlayer = HTMLElement & {
     __floatplayFlushing?: boolean;
+    __floatplayCancelFlush?: () => void;
     getVideoData?: () => { video_id?: string | null } | null | undefined;
     getPlayerState?: () => number;
     getDuration?: () => number;
@@ -232,6 +239,10 @@ export function syncYouTubePlayerInPage(
     return { ok: false, reason: 'ad-showing' };
   }
 
+  if (player.__floatplayFlushing) {
+    player.__floatplayCancelFlush?.();
+  }
+
   const video =
     (player.querySelector?.('video') as HTMLVideoElement | null) ??
     (document.querySelector?.('ytd-reel-video-renderer[is-active] video') as HTMLVideoElement | null) ??
@@ -306,7 +317,8 @@ export function syncYouTubePlayerInPage(
       const mutePlayer = () => {
         if (typeof player.mute === 'function') {
           player.mute();
-        } else if (video) {
+        }
+        if (video) {
           video.muted = true;
         }
       };
@@ -314,27 +326,50 @@ export function syncYouTubePlayerInPage(
         if (!wasMuted) {
           if (typeof player.unMute === 'function') {
             player.unMute();
-          } else if (video) {
+          }
+          if (video) {
             video.muted = false;
           }
         }
       };
 
+      const flushHoldMs =
+        typeof flushOptions?.holdMs === 'number' &&
+        Number.isFinite(flushOptions.holdMs) &&
+        flushOptions.holdMs >= 0
+          ? flushOptions.holdMs
+          : 1500;
+      const flushMaxWaitMs =
+        typeof flushOptions?.maxWaitMs === 'number' &&
+        Number.isFinite(flushOptions.maxWaitMs) &&
+        flushOptions.maxWaitMs > 0
+          ? flushOptions.maxWaitMs
+          : 5000;
+
       let cleaned = false;
-      let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+      let holdScheduled = false;
+      let maxWaitTimer: ReturnType<typeof setTimeout> | null = null;
+      let holdTimer: ReturnType<typeof setTimeout> | null = null;
       const cleanupFlush = (fromUserInteraction: boolean) => {
         if (cleaned) {
           return;
         }
         cleaned = true;
-        if (safetyTimer !== null) {
-          clearTimeout(safetyTimer);
-          safetyTimer = null;
+        if (maxWaitTimer !== null) {
+          clearTimeout(maxWaitTimer);
+          maxWaitTimer = null;
         }
-        video?.removeEventListener?.('playing', onPlaying);
+        if (holdTimer !== null) {
+          clearTimeout(holdTimer);
+          holdTimer = null;
+        }
+        video?.removeEventListener?.('playing', onPlaybackProgress);
+        video?.removeEventListener?.('seeked', onPlaybackProgress);
+        video?.removeEventListener?.('timeupdate', onPlaybackProgress);
         window.removeEventListener?.('pointerdown', onUserInteract, true);
         window.removeEventListener?.('keydown', onUserInteract, true);
         player.__floatplayFlushing = false;
+        player.__floatplayCancelFlush = undefined;
 
         try {
           if (!fromUserInteraction) {
@@ -356,22 +391,51 @@ export function syncYouTubePlayerInPage(
         }
       };
 
-      const onPlaying = () => {
-        cleanupFlush(false);
+      const onPlaybackProgress = (ev?: Event) => {
+        if (
+          player.classList?.contains('ad-showing') ||
+          player.classList?.contains('ad-interrupting')
+        ) {
+          cleanupFlush(false);
+          return;
+        }
+        if (video && video.seeking) {
+          return;
+        }
+        if ((ev?.type === 'seeked' || ev?.type === 'timeupdate') && video && video.paused) {
+          return;
+        }
+        if (holdScheduled) {
+          return;
+        }
+        holdScheduled = true;
+        if (flushHoldMs <= 0) {
+          cleanupFlush(false);
+        } else {
+          holdTimer = setTimeout(() => {
+            cleanupFlush(false);
+          }, flushHoldMs);
+        }
       };
       const onUserInteract = () => {
         cleanupFlush(true);
       };
 
+      player.__floatplayCancelFlush = () => {
+        cleanupFlush(false);
+      };
+
       if (!wasMuted) {
         mutePlayer();
       }
-      video?.addEventListener?.('playing', onPlaying, { once: true });
+      video?.addEventListener?.('playing', onPlaybackProgress);
+      video?.addEventListener?.('seeked', onPlaybackProgress);
+      video?.addEventListener?.('timeupdate', onPlaybackProgress);
       window.addEventListener?.('pointerdown', onUserInteract, { capture: true, once: true });
       window.addEventListener?.('keydown', onUserInteract, { capture: true, once: true });
-      safetyTimer = setTimeout(() => {
+      maxWaitTimer = setTimeout(() => {
         cleanupFlush(false);
-      }, 500);
+      }, flushMaxWaitMs);
 
       if (
         player.classList?.contains('ad-showing') ||

@@ -13,6 +13,11 @@ fn configure_linux_display_env() {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if floatplay_desktop_lib::native_messaging::is_native_host_invocation(&args) {
+        std::process::exit(floatplay_desktop_lib::native_messaging::run_native_host());
+    }
+
     #[cfg(target_os = "linux")]
     configure_linux_display_env();
 

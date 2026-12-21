@@ -47,6 +47,11 @@ import type {
   StorageAreaSubset,
 } from '../src/background.ts';
 import {
+  formatPipTimestamp,
+  readStorageKeySafe,
+  sendNativeMessageSafe,
+} from '../src/lib/browserApi.ts';
+import {
   evaluateRpcMediaAgainstSession,
   isEphemeralFloatPlayStreamUrl,
   syncYouTubePlayerInPage,
@@ -68,6 +73,7 @@ if (!fs.existsSync(sdkDistUrl)) {
 
 const {
   createBackgroundController,
+  FLOATPLAY_NATIVE_HOST_NAME,
   STREMIO_CONTEXT_MENU_DOCUMENT_URL_PATTERNS,
   STREMIO_CONTEXT_MENU_ID,
   STREMIO_CONTEXT_MENU_TITLE,
@@ -1295,6 +1301,8 @@ describe('@floatplay/browser-extension background warming & parallel RPC', () =>
       style: { cssText: '', display: 'none', top: '0px', left: '0px' },
       parentElement: null as unknown,
       setAttribute: () => {},
+      append: () => {},
+      remove: () => {},
       attachShadow: () => ({ append: () => {} }),
     };
 
@@ -1430,6 +1438,8 @@ describe('@floatplay/browser-extension background warming & parallel RPC', () =>
       assert.ok(popMsg);
       assert.equal(popMsg!.isLive, true);
       assert.equal(popMsg!.startTimeSec, undefined);
+      // Clear the overlay so the 2.5s heartbeat timer does not fire after globals are restored.
+      onMessage({ type: 'floatplay:pipOverlay', active: false }, {}, () => {});
     } finally {
       (globalThis as Record<string, unknown>).window = prevGlobals.window;
       (globalThis as Record<string, unknown>).document = prevGlobals.document;
@@ -1481,6 +1491,16 @@ describe('@floatplay/browser-extension background warming & parallel RPC', () =>
       Array.isArray(transformed.permissions) &&
         (transformed.permissions as unknown[]).includes('contextMenus'),
       'Firefox manifest must preserve contextMenus permission',
+    );
+    assert.ok(
+      Array.isArray(publicManifest.permissions) &&
+        publicManifest.permissions.includes('nativeMessaging'),
+      'Chrome manifest.json must include nativeMessaging permission',
+    );
+    assert.ok(
+      Array.isArray(transformed.permissions) &&
+        (transformed.permissions as unknown[]).includes('nativeMessaging'),
+      'Firefox manifest must preserve nativeMessaging permission',
     );
 
     const defaulted = transformManifestForFirefox({ manifest_version: 3, name: 'Test' });
@@ -2361,7 +2381,7 @@ describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
 
   it('background queries collectStremioMedia for content-script popOut on Stremio tabs when cache is empty and launches Firefox floatplay:// via active tab', async () => {
     const sentToTab: Array<{ tabId: number; message: unknown }> = [];
-    const createdTabs: Array<{ url: string; active?: boolean }> = [];
+    const createdTabs: Array<{ url: string; active?: boolean; openerTabId?: number }> = [];
     const removedTabIds: number[] = [];
     let onClickedListener:
       | ((info: chrome.contextMenus.OnClickData, tab?: chrome.tabs.Tab) => void)
@@ -2407,7 +2427,11 @@ describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
           return { ok: true };
         }) as unknown as ChromeApiSubset['tabs']['sendMessage'],
         create: (async (props: chrome.tabs.CreateProperties) => {
-          createdTabs.push({ url: props.url ?? '', active: props.active });
+          createdTabs.push({
+            url: props.url ?? '',
+            active: props.active,
+            openerTabId: props.openerTabId,
+          });
           return { id: 777 } as chrome.tabs.Tab;
         }) as unknown as ChromeApiSubset['tabs']['create'],
         remove: (async (tabId: number) => {
@@ -2549,15 +2573,34 @@ describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
     assert.equal(openedPayloads.at(-1)?.url, 'https://cdn.debrid.example/detail-link.mkv');
     assert.equal(openedPayloads.at(-1)?.imdbId, 'tt0133093');
 
-    // Verify background controller's real FloatPlayClient launchUri path opens active tab in Firefox (no iframe sendMessage)
+    // Verify real FloatPlayClient wakes desktop via Native Messaging (zero tabs, zero floatplay:// iframes).
     sentToTab.length = 0;
     createdTabs.length = 0;
     removedTabIds.length = 0;
-    let ffUriLaunched = false;
+    const nativeCalls: Array<{ host: string; message: unknown }> = [];
+    const openMediaPayloads: Array<{ payload: OpenMediaPayload; resolveWithYtdlp?: boolean }> = [];
+    let desktopListening = false;
+    let nativeResponse: { ok: boolean; error?: string } | Error = { ok: true };
     const origFetch = globalThis.fetch;
     const origWs = globalThis.WebSocket;
+    const origSendNative = chromeApi.runtime.sendNativeMessage;
+    const origSendMessage = chromeApi.tabs.sendMessage;
+    chromeApi.runtime.sendNativeMessage = (async (host: string, message: unknown) => {
+      nativeCalls.push({ host, message });
+      if (nativeResponse instanceof Error) {
+        throw nativeResponse;
+      }
+      if (nativeResponse.ok) {
+        desktopListening = true;
+      }
+      return nativeResponse;
+    }) as unknown as ChromeApiSubset['runtime']['sendNativeMessage'];
+    chromeApi.tabs.sendMessage = (async (tabId: number, message: unknown) => {
+      sentToTab.push({ tabId, message });
+      return { ok: true };
+    }) as unknown as ChromeApiSubset['tabs']['sendMessage'];
     globalThis.fetch = (async () => {
-      if (ffUriLaunched) {
+      if (desktopListening) {
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }
       throw new Error('ECONNREFUSED');
@@ -2570,18 +2613,39 @@ describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
       onclose: ((ev?: unknown) => void) | null = null;
       constructor() {
         queueMicrotask(() => {
-          if (!ffUriLaunched) {
+          if (!desktopListening) {
             this.readyState = 3;
             this.onerror?.();
             this.onclose?.({ reason: 'ECONNREFUSED' });
           } else {
             this.readyState = 1;
             this.onopen?.();
+            queueMicrotask(() => {
+              this.onmessage?.({
+                data: JSON.stringify({
+                  type: 'ready',
+                  version: '0.7.1',
+                  rpcPort: 21470,
+                  authenticated: true,
+                }),
+              });
+            });
           }
         });
       }
       send(raw: string) {
-        const msg = JSON.parse(raw) as { requestId?: string; type?: string };
+        const msg = JSON.parse(raw) as {
+          requestId?: string;
+          type?: string;
+          payload?: OpenMediaPayload;
+          resolveWithYtdlp?: boolean;
+        };
+        if (msg.type === 'openMedia' && msg.payload) {
+          openMediaPayloads.push({
+            payload: msg.payload,
+            resolveWithYtdlp: msg.resolveWithYtdlp,
+          });
+        }
         queueMicrotask(() => {
           this.onmessage?.({
             data: JSON.stringify({
@@ -2596,37 +2660,161 @@ describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
         this.readyState = 3;
       }
     };
-    const origTabsCreate = chromeApi.tabs.create;
-    chromeApi.tabs.create = (async (props: chrome.tabs.CreateProperties) => {
-      ffUriLaunched = true;
-      createdTabs.push({ url: props.url ?? '', active: props.active });
-      return { id: 777 } as chrome.tabs.Tab;
-    }) as unknown as ChromeApiSubset['tabs']['create'];
     try {
-      const realFfController = createBackgroundController({ chromeApi });
-      const res = await realFfController.handlePopOut({
-        type: 'floatplay:popOut',
-        pageUrl: 'https://web.stremio.com/#/player/series',
-        payload: {
-          url: 'https://cdn.debrid.example/ff-wake.mkv',
-          sourceOrigin: 'stremio-web',
+      // Case 1: Desktop closed -> Native Messaging wake spawns FloatPlay, 0 tabs, 0 launchUri, 1 full openMedia.
+      const nativeController = createBackgroundController({ chromeApi });
+      const res = await nativeController.handlePopOut(
+        {
+          type: 'floatplay:popOut',
+          pageUrl: 'https://www.youtube.com/watch?v=nmWake123',
+          startTimeSec: 44,
+          subtitles: [
+            {
+              url: 'https://subs.example.com/en.vtt',
+              lang: 'en',
+              label: 'English',
+              source: 'external',
+            },
+          ],
         },
-      });
+        {
+          id: 42,
+          url: 'https://www.youtube.com/watch?v=nmWake123',
+          title: 'NM Wake Test',
+        } as chrome.tabs.Tab,
+      );
       assert.equal(res.ok, true);
+      assert.deepEqual(nativeCalls, [
+        { host: FLOATPLAY_NATIVE_HOST_NAME, message: { type: 'wake' } },
+      ]);
+      assert.equal(createdTabs.length, 0, 'native messaging wake must never create browser tabs');
       assert.equal(
         sentToTab.some((m) => (m.message as { type?: string }).type === 'floatplay:launchUri'),
         false,
-        'Firefox runtime must skip hidden iframe floatplay:launchUri',
+        'native messaging wake must never emit floatplay:launchUri',
       );
-      assert.equal(createdTabs.length, 1);
-      assert.equal(createdTabs[0]?.active, true);
-      assert.ok(createdTabs[0]?.url.startsWith('floatplay://play?'));
-      assert.deepEqual(removedTabIds, [777]);
+      assert.equal(openMediaPayloads.length, 1);
+      assert.equal(openMediaPayloads[0]?.payload.url, 'https://www.youtube.com/watch?v=nmWake123');
+      assert.equal(openMediaPayloads[0]?.payload.startTimeSec, 44);
+      assert.equal(openMediaPayloads[0]?.payload.subtitles?.length, 1);
+      assert.equal(openMediaPayloads[0]?.resolveWithYtdlp, true);
+
+      // Case 2: Desktop already running -> connects over WS with 0 native host calls and 0 tabs.
+      nativeCalls.length = 0;
+      openMediaPayloads.length = 0;
+      createdTabs.length = 0;
+      desktopListening = true;
+      const alreadyOpenController = createBackgroundController({ chromeApi });
+      const resOpen = await alreadyOpenController.handlePopOut(
+        {
+          type: 'floatplay:popOut',
+          pageUrl: 'https://web.stremio.com/#/player/series',
+          payload: {
+            url: 'https://cdn.debrid.example/already-open.mkv',
+            sourceOrigin: 'stremio-web',
+          },
+        },
+        { id: 42, url: 'https://web.stremio.com/#/player/series', title: 'Stremio' } as chrome.tabs.Tab,
+      );
+      assert.equal(resOpen.ok, true);
+      assert.equal(nativeCalls.length, 0);
+      assert.equal(createdTabs.length, 0);
+      assert.equal(openMediaPayloads.length, 1);
+
+      // Case 3: Native host missing -> returns actionable error, clears activeSession & overlay, 0 tabs.
+      nativeCalls.length = 0;
+      openMediaPayloads.length = 0;
+      createdTabs.length = 0;
+      sentToTab.length = 0;
+      desktopListening = false;
+      nativeResponse = new Error('No such native application com.floatplay.host');
+      const missingHostController = createBackgroundController({ chromeApi });
+      const resMissing = await missingHostController.handlePopOut(
+        {
+          type: 'floatplay:popOut',
+          pageUrl: 'https://www.youtube.com/watch?v=nmMissing1',
+        },
+        { id: 42, url: 'https://www.youtube.com/watch?v=nmMissing1', title: 'Missing Host' } as chrome.tabs.Tab,
+      );
+      assert.equal(resMissing.ok, false);
+      assert.match(resMissing.error ?? '', /Open FloatPlay once/i);
+      assert.equal(missingHostController.getActiveSession(), null);
+      assert.equal(createdTabs.length, 0);
+      assert.ok(
+        sentToTab.some(
+          (m) =>
+            (m.message as { type?: string }).type === 'floatplay:pipOverlay' &&
+            (m.message as { active?: boolean }).active === false,
+        ),
+        'missing native host must dismiss the optimistic PiP overlay',
+      );
     } finally {
-      chromeApi.tabs.create = origTabsCreate;
+      chromeApi.runtime.sendNativeMessage = origSendNative;
+      chromeApi.tabs.sendMessage = origSendMessage;
       globalThis.fetch = origFetch;
       globalThis.WebSocket = origWs;
     }
+  });
+
+  it('sendNativeMessageSafe supports Firefox Promise-native and Chrome callback/lastError invocations', async () => {
+    const ffRes = await sendNativeMessageSafe<{ ok: boolean }>(
+      {
+        runtime: {
+          sendNativeMessage: (host, msg) => {
+            assert.equal(host, FLOATPLAY_NATIVE_HOST_NAME);
+            assert.deepEqual(msg, { type: 'ping' });
+            return Promise.resolve({ ok: true });
+          },
+        },
+      },
+      FLOATPLAY_NATIVE_HOST_NAME,
+      { type: 'ping' },
+    );
+    assert.deepEqual(ffRes, { ok: true, response: { ok: true } });
+
+    const ffErr = await sendNativeMessageSafe(
+      {
+        runtime: {
+          sendNativeMessage: () => Promise.reject(new Error('No such native application')),
+        },
+      },
+      FLOATPLAY_NATIVE_HOST_NAME,
+      { type: 'wake' },
+    );
+    assert.deepEqual(ffErr, { ok: false, error: 'No such native application' });
+
+    const chromeRuntime = {
+      lastError: undefined as { message?: string } | undefined,
+      sendNativeMessage: (
+        _host: string,
+        _msg: unknown,
+        cb?: (response: unknown) => void,
+      ) => {
+        if (!cb) {
+          throw new TypeError('Invocation requires at least 3 arguments including callback');
+        }
+        cb({ ok: true, launched: true });
+      },
+    };
+    const crRes = await sendNativeMessageSafe<{ ok: boolean; launched: boolean }>(
+      { runtime: chromeRuntime },
+      FLOATPLAY_NATIVE_HOST_NAME,
+      { type: 'wake' },
+    );
+    assert.deepEqual(crRes, { ok: true, response: { ok: true, launched: true } });
+
+    chromeRuntime.lastError = { message: 'Native host has exited.' };
+    const crErr = await sendNativeMessageSafe(
+      { runtime: chromeRuntime },
+      FLOATPLAY_NATIVE_HOST_NAME,
+      { type: 'wake' },
+    );
+    assert.deepEqual(crErr, { ok: false, error: 'Native host has exited.' });
+
+    const unavailable = await sendNativeMessageSafe({ runtime: {} }, FLOATPLAY_NATIVE_HOST_NAME, {
+      type: 'ping',
+    });
+    assert.equal(unavailable.ok, false);
   });
 });
 
@@ -2717,6 +2905,7 @@ describe('@floatplay/browser-extension youtubeSync helpers & page-world script',
       paused?: boolean;
       adClass?: 'ad-showing' | 'ad-interrupting' | null;
       muted?: boolean;
+      seeking?: boolean;
       useShortsPlayer?: boolean;
       throwOnPlay?: boolean;
       throwOnPause?: boolean;
@@ -2724,9 +2913,10 @@ describe('@floatplay/browser-extension youtubeSync helpers & page-world script',
       let currentTime = opts.currentTime ?? 0;
       let muted = opts.muted ?? false;
       let paused = opts.paused ?? true;
+      let seeking = Boolean(opts.seeking);
       const calls: string[] = [];
       const historyUpdates: Array<{ state: unknown; url: string }> = [];
-      const videoListeners = new Map<string, Set<() => void>>();
+      const videoListeners = new Map<string, Set<(ev?: Event) => void>>();
       const winListeners = new Map<string, Set<() => void>>();
       const classes = new Set<string>(opts.adClass ? [opts.adClass] : []);
       const historyState = { prev: 'yt-nav' };
@@ -2737,6 +2927,9 @@ describe('@floatplay/browser-extension youtubeSync helpers & page-world script',
         },
         set paused(v: boolean) {
           paused = v;
+        },
+        get seeking() {
+          return seeking;
         },
         ended: false,
         duration: opts.duration ?? 600,
@@ -2859,9 +3052,13 @@ describe('@floatplay/browser-extension youtubeSync helpers & page-world script',
         historyUpdates,
         historyState,
         triggerVideoEvent: (name: string) => {
+          const ev = { type: name } as Event;
           for (const fn of [...(videoListeners.get(name) ?? [])]) {
-            fn();
+            fn(ev);
           }
+        },
+        setSeeking: (v: boolean) => {
+          seeking = v;
         },
         triggerWindowEvent: (name: string) => {
           for (const fn of [...(winListeners.get(name) ?? [])]) {
@@ -2929,7 +3126,7 @@ describe('@floatplay/browser-extension youtubeSync helpers & page-world script',
       });
       assert.equal(domPlaying.calls.length, 0);
 
-      // 3. Flush triggers muted playVideo -> 'playing' -> pauseVideo + unMute
+      // 3. Flush triggers muted playVideo -> 'playing' -> holds muted briefly -> pauseVideo + unMute
       const domFlush = createMockYtDom({
         href: 'https://www.youtube.com/watch?v=vidFlush',
         videoId: 'vidFlush',
@@ -2937,13 +3134,21 @@ describe('@floatplay/browser-extension youtubeSync helpers & page-world script',
         currentTime: 0,
         muted: false,
       });
-      const rFlush = syncYouTubePlayerInPage('vidFlush', 62.4, true);
+      const rFlush = syncYouTubePlayerInPage('vidFlush', 62.4, true, {
+        holdMs: 25,
+        maxWaitMs: 300,
+      });
       assert.deepEqual(rFlush, { ok: true, targetTime: 62.4, flushed: true });
       assert.equal(domFlush.isMuted(), true);
       assert.equal(domFlush.isPaused(), false);
       domFlush.triggerVideoEvent('playing');
+      assert.equal(domFlush.isPaused(), false, 'must keep playing muted during holdMs window');
+      assert.equal(domFlush.isMuted(), true);
+      assert.equal(domFlush.isFlushing(), true);
+      await new Promise((r) => setTimeout(r, 55));
       assert.equal(domFlush.isPaused(), true);
       assert.equal(domFlush.isMuted(), false);
+      assert.equal(domFlush.isFlushing(), false);
       assert.deepEqual(domFlush.calls, ['seekTo:62.4', 'mute', 'playVideo', 'pauseVideo', 'unMute']);
 
       // 4. User interaction mid-flush unmutes immediately WITHOUT calling pauseVideo
@@ -2954,7 +3159,10 @@ describe('@floatplay/browser-extension youtubeSync helpers & page-world script',
         currentTime: 0,
         muted: false,
       });
-      const rInteract = syncYouTubePlayerInPage('vidUser', 45, true);
+      const rInteract = syncYouTubePlayerInPage('vidUser', 45, true, {
+        holdMs: 200,
+        maxWaitMs: 500,
+      });
       assert.deepEqual(rInteract, { ok: true, targetTime: 45, flushed: true });
       domInteract.triggerWindowEvent('pointerdown');
       assert.equal(domInteract.isMuted(), false);
@@ -2970,10 +3178,15 @@ describe('@floatplay/browser-extension youtubeSync helpers & page-world script',
         muted: false,
         throwOnPause: true,
       });
-      const rPauseThrow = syncYouTubePlayerInPage('vidPauseErr', 55, true);
+      const rPauseThrow = syncYouTubePlayerInPage('vidPauseErr', 55, true, {
+        holdMs: 25,
+        maxWaitMs: 300,
+      });
       assert.deepEqual(rPauseThrow, { ok: true, targetTime: 55, flushed: true });
       assert.equal(domPauseThrow.isMuted(), true);
       domPauseThrow.triggerVideoEvent('playing');
+      assert.equal(domPauseThrow.isPaused(), false);
+      await new Promise((r) => setTimeout(r, 55));
       assert.equal(domPauseThrow.isMuted(), false);
       assert.equal(domPauseThrow.isPaused(), true);
       assert.equal(domPauseThrow.isFlushing(), false);
@@ -2995,7 +3208,10 @@ describe('@floatplay/browser-extension youtubeSync helpers & page-world script',
         muted: false,
         throwOnPlay: true,
       });
-      const rPlayThrow = syncYouTubePlayerInPage('vidPlayErr', 50, true);
+      const rPlayThrow = syncYouTubePlayerInPage('vidPlayErr', 50, true, {
+        holdMs: 25,
+        maxWaitMs: 300,
+      });
       assert.deepEqual(rPlayThrow, { ok: true, targetTime: 50, flushed: false });
       assert.equal(domPlayThrow.isMuted(), false);
       assert.equal(domPlayThrow.isFlushing(), false);
@@ -3006,6 +3222,89 @@ describe('@floatplay/browser-extension youtubeSync helpers & page-world script',
         'pauseVideo',
         'unMute',
       ]);
+
+      // 7. While video.seeking === true, playing does not start holdTimer until seek completes
+      const domSeek = createMockYtDom({
+        href: 'https://www.youtube.com/watch?v=vidSeek',
+        videoId: 'vidSeek',
+        duration: 600,
+        currentTime: 0,
+        muted: false,
+        seeking: true,
+      });
+      const rSeek = syncYouTubePlayerInPage('vidSeek', 120, true, {
+        holdMs: 25,
+        maxWaitMs: 300,
+      });
+      assert.deepEqual(rSeek, { ok: true, targetTime: 120, flushed: true });
+      domSeek.triggerVideoEvent('playing');
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(domSeek.isPaused(), false, 'must wait for seeking to finish');
+      assert.equal(domSeek.isMuted(), true);
+      assert.equal(domSeek.isFlushing(), true);
+      domSeek.setSeeking(false);
+      domSeek.triggerVideoEvent('seeked');
+      assert.equal(domSeek.isPaused(), false);
+      assert.equal(domSeek.isMuted(), true);
+      await new Promise((r) => setTimeout(r, 55));
+      assert.equal(domSeek.isPaused(), true);
+      assert.equal(domSeek.isMuted(), false);
+      assert.equal(domSeek.isFlushing(), false);
+
+      // 8. Re-entrant flush cancels prior flush cleanly instead of returning already-playing
+      const domRe = createMockYtDom({
+        href: 'https://www.youtube.com/watch?v=vidRe',
+        videoId: 'vidRe',
+        duration: 600,
+        currentTime: 0,
+        muted: false,
+      });
+      const rRe1 = syncYouTubePlayerInPage('vidRe', 40, true, {
+        holdMs: 200,
+        maxWaitMs: 500,
+      });
+      assert.deepEqual(rRe1, { ok: true, targetTime: 40, flushed: true });
+      const rRe2 = syncYouTubePlayerInPage('vidRe', 90, true, {
+        holdMs: 25,
+        maxWaitMs: 300,
+      });
+      assert.deepEqual(rRe2, { ok: true, targetTime: 90, flushed: true });
+      domRe.triggerVideoEvent('playing');
+      await new Promise((r) => setTimeout(r, 55));
+      assert.equal(domRe.isPaused(), true);
+      assert.equal(domRe.isMuted(), false);
+      assert.equal(domRe.isFlushing(), false);
+      assert.deepEqual(domRe.calls, [
+        'seekTo:40',
+        'mute',
+        'playVideo',
+        'pauseVideo',
+        'unMute',
+        'seekTo:90',
+        'mute',
+        'playVideo',
+        'pauseVideo',
+        'unMute',
+      ]);
+
+      // 9. Buffering safety ceiling (maxWaitMs) pauses and unmutes even if playing never fires
+      const domTimeout = createMockYtDom({
+        href: 'https://www.youtube.com/watch?v=vidTimeout',
+        videoId: 'vidTimeout',
+        duration: 600,
+        currentTime: 0,
+        muted: false,
+      });
+      const rTimeout = syncYouTubePlayerInPage('vidTimeout', 75, true, {
+        holdMs: 25,
+        maxWaitMs: 40,
+      });
+      assert.deepEqual(rTimeout, { ok: true, targetTime: 75, flushed: true });
+      assert.equal(domTimeout.isMuted(), true);
+      await new Promise((r) => setTimeout(r, 75));
+      assert.equal(domTimeout.isPaused(), true);
+      assert.equal(domTimeout.isMuted(), false);
+      assert.equal(domTimeout.isFlushing(), false);
     } finally {
       (globalThis as Record<string, unknown>).window = prevWindow;
       (globalThis as Record<string, unknown>).document = prevDocument;
@@ -3325,7 +3624,7 @@ describe('@floatplay/browser-extension YouTube PiP progress sync', () => {
     assert.equal(savedLocal.youtubeVideoId, 'localVid1');
   });
 
-  it('throttles periodic timePos syncs, flushes paused & disconnected with dedup, and keeps session alive across disconnect', async () => {
+  it('tracks timePos without mid-playback or pause syncs, flushes on close/disconnect with dedup, and keeps session alive across disconnect', async () => {
     const h = createYouTubeSyncHarness({
       tabs: [
         {
@@ -3343,51 +3642,50 @@ describe('@floatplay/browser-extension YouTube PiP progress sync', () => {
       { id: 10, url: 'https://www.youtube.com/watch?v=ytThrottle1' } as chrome.tabs.Tab,
     );
 
-    // 1. First periodic timePos >= 5s syncs with flushWatchtime: false
+    // 1. Multiple timePos updates (>10s apart, >5s delta) update lastKnownTimePosSec with zero mid-playback syncs
     h.emitRpc('timePos', { type: 'timePos', timePosSec: 12 });
     await flushAsync();
-    assert.equal(h.executeScriptCalls.length, 1);
-    assert.deepEqual(h.executeScriptCalls[0]?.args, ['ytThrottle1', 12, false]);
+    assert.equal(h.controller.getActiveSession()?.lastKnownTimePosSec, 12);
+    assert.equal(h.executeScriptCalls.length, 0);
 
-    // 2. Within 10s interval -> throttled even with big delta
     h.advanceClock(3_000);
     h.emitRpc('timePos', { type: 'timePos', timePosSec: 25 });
     await flushAsync();
-    assert.equal(h.executeScriptCalls.length, 1);
+    assert.equal(h.controller.getActiveSession()?.lastKnownTimePosSec, 25);
+    assert.equal(h.executeScriptCalls.length, 0);
 
-    // 3. After 10s interval, small delta (< 5s from synced 12s) -> throttled
-    h.advanceClock(10_500);
-    h.emitRpc('timePos', { type: 'timePos', timePosSec: 15 });
-    await flushAsync();
-    assert.equal(h.executeScriptCalls.length, 1);
-
-    // 4. Larger delta (>= 5s from 12s) -> periodic sync runs
-    h.advanceClock(10_500);
+    h.advanceClock(15_000);
     h.emitRpc('timePos', { type: 'timePos', timePosSec: 36 });
     await flushAsync();
-    assert.equal(h.executeScriptCalls.length, 2);
-    assert.deepEqual(h.executeScriptCalls[1]?.args, ['ytThrottle1', 36, false]);
+    assert.equal(h.controller.getActiveSession()?.lastKnownTimePosSec, 36);
+    assert.equal(h.executeScriptCalls.length, 0);
 
-    // 5. paused: true flushes with flushWatchtime: true
+    // 2. paused: true does NOT trigger a mid-playback sync/flush
     h.advanceClock(2_000);
     h.emitRpc('paused', { type: 'paused', paused: true });
     await flushAsync();
-    assert.equal(h.executeScriptCalls.length, 3);
-    assert.deepEqual(h.executeScriptCalls[2]?.args, ['ytThrottle1', 36, true]);
+    assert.equal(h.executeScriptCalls.length, 0);
 
-    // 6. disconnected within < 2s delta of lastFlushedTimePosSec dedups redundant flush & retains session
+    // 3. disconnected flushes the exact latest lastKnownTimePosSec (36) and retains activeSession
     h.setConnected(false);
+    h.emitRpc('disconnected', { type: 'disconnected', code: 1006 });
+    await flushAsync();
+    assert.equal(h.executeScriptCalls.length, 1);
+    assert.deepEqual(h.executeScriptCalls[0]?.args, ['ytThrottle1', 36, true]);
+    assert.equal(h.controller.getActiveSession()?.youtubeVideoId, 'ytThrottle1');
+
+    // 4. Second disconnect within < 2s delta of lastFlushedTimePosSec dedups redundant flush
     h.emitRpc('timePos', { type: 'timePos', timePosSec: 36.8 });
     h.emitRpc('disconnected', { type: 'disconnected', code: 1006 });
     await flushAsync();
-    assert.equal(h.executeScriptCalls.length, 3);
-    assert.equal(h.controller.getActiveSession()?.youtubeVideoId, 'ytThrottle1');
+    assert.equal(h.executeScriptCalls.length, 1);
 
-    // 7. Reconnects, receives new timePos >= 2s away, then disconnects -> flushes again
+    // 5. Reconnects, receives new timePos >= 2s away, then disconnects -> flushes again
     await flushAsync(40);
     assert.ok(h.getConnectCalls() >= 1);
     h.emitRpc('timePos', { type: 'timePos', timePosSec: 52 });
     await flushAsync();
+    assert.equal(h.executeScriptCalls.length, 1);
     h.setConnected(false);
     h.emitRpc('disconnected', { type: 'disconnected', code: 1006 });
     await flushAsync();
@@ -3893,5 +4191,1840 @@ describe('@floatplay/browser-extension YouTube PiP progress sync', () => {
     );
     assert.equal(failedPop.ok, false);
     assert.equal(h.controller.getActiveSession(), null);
+  });
+
+  it('browserApi readStorageKeySafe supports Firefox Promise-only and Chrome callback-only storage and formatPipTimestamp formats times', async () => {
+    const firefoxOnlyArea = {
+      get: (keys: string | string[], cb?: (items: Record<string, unknown>) => void) => {
+        if (cb !== undefined) {
+          throw new Error('Firefox browser.storage.get rejects callback argument');
+        }
+        assert.equal(keys, 'extensionEnabled');
+        return Promise.resolve({ extensionEnabled: false });
+      },
+    };
+    assert.deepEqual(await readStorageKeySafe(firefoxOnlyArea, 'extensionEnabled'), {
+      extensionEnabled: false,
+    });
+
+    const chromeCallbackArea = {
+      get: (keys: string | string[], cb?: (items: Record<string, unknown>) => void) => {
+        assert.equal(keys, 'extensionEnabled');
+        cb?.({ extensionEnabled: true });
+      },
+    };
+    assert.deepEqual(await readStorageKeySafe(chromeCallbackArea, 'extensionEnabled'), {
+      extensionEnabled: true,
+    });
+
+    assert.equal(formatPipTimestamp(undefined), null);
+    assert.equal(formatPipTimestamp(0), null);
+    assert.equal(formatPipTimestamp(-5), null);
+    assert.equal(formatPipTimestamp(65.9), '1:05');
+    assert.equal(formatPipTimestamp(1099.4), '18:19');
+    assert.equal(formatPipTimestamp(3723), '1:02:03');
+  });
+
+  it('background drives floatplay:pipOverlay across pop-out, timePos, close, idle, switch, disconnect, and returnToTab', async () => {
+    let closeCalls = 0;
+    const closeOptions: Array<{ exitApp?: boolean } | undefined> = [];
+    const h = createYouTubeSyncHarness({
+      tabs: [
+        { id: 10, url: 'https://www.youtube.com/watch?v=pipVidA', active: true },
+        { id: 20, url: 'https://www.youtube.com/watch?v=pipVidB', active: false },
+      ],
+    });
+    const origClose = (h.controller as unknown as Record<string, unknown>);
+    void origClose;
+    // Spy on rpcClient.close using a custom harness with close counter.
+    const sent: Array<{ tabId: number; message: Record<string, unknown> }> = [];
+    const callOrder: string[] = [];
+    const rpcListeners = new Map<string, Array<(ev: unknown) => void>>();
+    const emit = (type: string, ev: unknown) => {
+      for (const fn of rpcListeners.get(type) ?? []) fn(ev);
+    };
+    const memTabs = new Map<number, chrome.tabs.Tab>([
+      [10, { id: 10, url: 'https://www.youtube.com/watch?v=pipVidA', active: true } as chrome.tabs.Tab],
+      [20, { id: 20, url: 'https://www.youtube.com/watch?v=pipVidB', active: false } as chrome.tabs.Tab],
+    ]);
+    const base = createMockChromeApi({
+      tabUrl: 'https://www.youtube.com/watch?v=pipVidA',
+      tabTitle: 'PiP Video A',
+    });
+    let currentState: PlaybackState = {
+      ...createInitialPlaybackState(),
+      idle: false,
+      media: { url: 'https://www.youtube.com/watch?v=pipVidA', sourceOrigin: 'youtube.com' },
+      timePosSec: 145,
+    };
+    const sendMessageArgs: Array<unknown[]> = [];
+    let failFrameIdOverlayOffOnce = false;
+    const api: ChromeApiSubset = {
+      ...base.chromeApi,
+      tabs: {
+        ...base.chromeApi.tabs,
+        get: (async (id: number) => {
+          const t = memTabs.get(id);
+          if (!t) throw new Error('missing tab');
+          return t;
+        }) as unknown as ChromeApiSubset['tabs']['get'],
+        query: (async () => [...memTabs.values()]) as unknown as ChromeApiSubset['tabs']['query'],
+        sendMessage: (async (...args: unknown[]) => {
+          sendMessageArgs.push(args);
+          const [tabId, message, opts] = args as [number, unknown, { frameId?: number } | undefined];
+          if (args.length >= 3 && opts === undefined) {
+            throw new TypeError('Firefox rejects explicit undefined 3rd argument');
+          }
+          const rec = message as Record<string, unknown>;
+          if (
+            failFrameIdOverlayOffOnce &&
+            rec.type === 'floatplay:pipOverlay' &&
+            rec.active === false &&
+            opts?.frameId !== undefined
+          ) {
+            failFrameIdOverlayOffOnce = false;
+            throw new Error('Could not establish connection for frameId');
+          }
+          sent.push({ tabId, message: rec });
+          if (rec.type === 'floatplay:pipOverlay') {
+            callOrder.push(`overlay:${String(rec.active)}`);
+          }
+          return { ok: true };
+        }) as unknown as ChromeApiSubset['tabs']['sendMessage'],
+      },
+      scripting: {
+        executeScript: async () => {
+          callOrder.push('syncScript');
+          return [{ result: { ok: true, targetTime: 145, flushed: false } }];
+        },
+      },
+    };
+    let openGate: Promise<void> | null = null;
+    let openError: Error | null = null;
+    let rpcConnected = true;
+    let rpcAvailable = true;
+    const rpc: BackgroundRpcClient = {
+      isConnected: () => rpcConnected,
+      isAvailable: async () => rpcAvailable,
+      connect: async () => {
+        if (!rpcAvailable) {
+          throw new Error('ECONNREFUSED');
+        }
+        rpcConnected = true;
+      },
+      getCachedState: () => currentState,
+      getState: async () => currentState,
+      open: async () => {
+        if (openGate) {
+          await openGate;
+        }
+        if (openError) {
+          throw openError;
+        }
+      },
+      close: async (opts) => {
+        closeCalls += 1;
+        closeOptions.push(opts);
+        emit('closed', {
+          type: 'closed',
+          lastTimePosSec: currentState.timePosSec,
+          url: currentState.media?.url,
+        });
+      },
+      setModifiers: async () => {},
+      resetModifiers: async () => {},
+      setWindowMode: async () => {},
+      setOpacity: async () => {},
+      togglePause: async () => {},
+      seek: async () => {},
+      on: ((event: string, fn: (ev: unknown) => void) => {
+        const list = rpcListeners.get(event) ?? [];
+        list.push(fn);
+        rpcListeners.set(event, list);
+      }) as BackgroundRpcClient['on'],
+    };
+    const ctrl = createBackgroundController({
+      chromeApi: api,
+      rpcClient: rpc,
+      now: (() => {
+        let t = 1_000_000;
+        return () => (t += 15_000);
+      })(),
+    });
+    await ctrl.ready;
+
+    // 1. Pop-out activates overlay immediately with opening: true before open() settles,
+    //    then transitions to non-opening active: true once open() resolves.
+    let releaseOpen!: () => void;
+    openGate = new Promise<void>((resolve) => {
+      releaseOpen = resolve;
+    });
+    const pendingPop = ctrl.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=pipVidA', startTimeSec: 10 },
+      memTabs.get(10),
+    );
+    await flushAsync();
+    assert.ok(
+      sent.some(
+        (m) =>
+          m.tabId === 10 &&
+          m.message.type === 'floatplay:pipOverlay' &&
+          m.message.active === true &&
+          m.message.opening === true,
+      ),
+      'popOut must immediately show opening overlay before open() settles',
+    );
+    sent.length = 0;
+    releaseOpen();
+    openGate = null;
+    await pendingPop;
+    await flushAsync();
+    assert.ok(
+      sent.some(
+        (m) =>
+          m.tabId === 10 &&
+          m.message.type === 'floatplay:pipOverlay' &&
+          m.message.active === true &&
+          !m.message.opening,
+      ),
+      'popOut must update overlay to non-opening once open() resolves',
+    );
+
+    // 1b. Non-wake open() rejection clears the optimistic overlay immediately.
+    sent.length = 0;
+    openError = new Error('Stream unavailable');
+    const rejectedPop = await ctrl.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=pipVidA', startTimeSec: 10 },
+      memTabs.get(10),
+    );
+    openError = null;
+    assert.equal(rejectedPop.ok, false);
+    assert.ok(
+      sent.some(
+        (m) => m.tabId === 10 && m.message.type === 'floatplay:pipOverlay' && m.message.active === false,
+      ),
+      'failed popOut must clear optimistic overlay',
+    );
+
+    // 2. Re-pop and verify timePos updates lastKnownTimePosSec without mid-playback syncScript
+    await ctrl.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=pipVidA', startTimeSec: 10 },
+      memTabs.get(10),
+    );
+    await flushAsync();
+    sent.length = 0;
+    callOrder.length = 0;
+    emit('timePos', { type: 'timePos', timePosSec: 42 });
+    await flushAsync();
+    assert.equal(ctrl.getActiveSession()?.lastKnownTimePosSec, 42);
+    assert.equal(callOrder.includes('syncScript'), false, 'timePos must not trigger mid-playback syncScript');
+
+    // 3. closed clears overlay BEFORE running syncYouTubePlayerInPage
+    sent.length = 0;
+    callOrder.length = 0;
+    emit('closed', { type: 'closed', lastTimePosSec: 45, url: 'https://www.youtube.com/watch?v=pipVidA' });
+    await flushAsync();
+    assert.ok(
+      sent.some((m) => m.tabId === 10 && m.message.type === 'floatplay:pipOverlay' && m.message.active === false),
+      'closed must clear overlay',
+    );
+    const overlayOffIdx = callOrder.indexOf('overlay:false');
+    const syncIdx = callOrder.indexOf('syncScript');
+    assert.ok(overlayOffIdx >= 0 && syncIdx >= 0 && overlayOffIdx < syncIdx, 'overlay must clear before syncScript runs');
+
+    // 3b. WAKE_TIMEOUT clears session & overlay cleanly (no floatplay:// dialog swallow),
+    //     while ephemeral googlevideo.com state and first timePos tick confirm overlay during open().
+    openError = Object.assign(new Error('Wake timeout'), { code: 'WAKE_TIMEOUT' });
+    const wakeTimeoutRes = await ctrl.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=pipVidA', startTimeSec: 12 },
+      memTabs.get(10),
+    );
+    openError = null;
+    await flushAsync();
+    assert.equal(wakeTimeoutRes.ok, false, 'WAKE_TIMEOUT must report failure without floatplay:// dialog workaround');
+    assert.equal(ctrl.getActiveSession(), null, 'WAKE_TIMEOUT must clear activeSession');
+
+    let releaseOpen3b!: () => void;
+    openGate = new Promise<void>((resolve) => {
+      releaseOpen3b = resolve;
+    });
+    const inFlight3b = ctrl.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=pipVidA', startTimeSec: 12 },
+      memTabs.get(10),
+    );
+    await flushAsync();
+    sent.length = 0;
+    emit('state', {
+      type: 'state',
+      state: {
+        ...createInitialPlaybackState(),
+        idle: false,
+        loading: false,
+        media: { url: 'https://rr2---sn-abc.googlevideo.com/videoplayback?expire=9999' },
+        timePosSec: 14,
+      },
+    });
+    await flushAsync();
+    assert.ok(
+      sent.some(
+        (m) =>
+          m.tabId === 10 &&
+          m.message.type === 'floatplay:pipOverlay' &&
+          m.message.active === true &&
+          !m.message.opening,
+      ),
+      'ephemeral googlevideo.com non-loading state must clear opening subtitle',
+    );
+    openGate = null;
+    releaseOpen3b();
+    await inFlight3b;
+
+    let releaseOpen3bTime!: () => void;
+    openGate = new Promise<void>((resolve) => {
+      releaseOpen3bTime = resolve;
+    });
+    const inFlight3bTime = ctrl.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=pipVidA', startTimeSec: 15 },
+      memTabs.get(10),
+    );
+    await flushAsync();
+    sent.length = 0;
+    emit('timePos', { type: 'timePos', timePosSec: 16 });
+    await flushAsync();
+    assert.ok(
+      sent.some(
+        (m) =>
+          m.tabId === 10 &&
+          m.message.type === 'floatplay:pipOverlay' &&
+          m.message.active === true &&
+          !m.message.opening &&
+          m.message.timePosSec === undefined,
+      ),
+      'first timePos tick must confirm overlay out of opening state without a stale timestamp',
+    );
+    openGate = null;
+    releaseOpen3bTime();
+    await inFlight3bTime;
+
+    // 3c. handlePipHeartbeat clears confirmed overlay immediately (staleGraceMs = 0) when FloatPlay is gone
+    sent.length = 0;
+    callOrder.length = 0;
+    rpcConnected = false;
+    rpcAvailable = false;
+    const hbRes = await ctrl.handlePipHeartbeat(10);
+    await flushAsync();
+    assert.deepEqual(hbRes, { ok: true, active: false });
+    assert.equal(ctrl.getActiveSession(), null);
+    assert.ok(
+      sent.some((m) => m.tabId === 10 && m.message.type === 'floatplay:pipOverlay' && m.message.active === false),
+      'heartbeat must clear stale overlay when FloatPlay is gone',
+    );
+    assert.ok(callOrder.includes('syncScript'), 'heartbeat must flush lastKnownTimePosSec');
+    rpcConnected = true;
+    rpcAvailable = true;
+
+    // 3d. handlePipHeartbeat clears overlay when connected with idle: true cached state
+    await ctrl.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=pipVidA', startTimeSec: 30 },
+      memTabs.get(10),
+    );
+    await flushAsync();
+    sent.length = 0;
+    currentState = createInitialPlaybackState();
+    const hbIdleRes = await ctrl.handlePipHeartbeat(10);
+    await flushAsync();
+    assert.deepEqual(hbIdleRes, { ok: true, active: false });
+    assert.equal(ctrl.getActiveSession(), null);
+    assert.ok(
+      sent.some((m) => m.tabId === 10 && m.message.type === 'floatplay:pipOverlay' && m.message.active === false),
+      'heartbeat must clear overlay when cached RPC state is idle',
+    );
+
+    // 3e. sendPipOverlayToSession uses 2-arg sendMessage when frameId is undefined and falls back
+    //     to tab-wide 2-arg send when frameId-targeted active: false throws.
+    sendMessageArgs.length = 0;
+    await ctrl.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=pipVidA', startTimeSec: 35 },
+      memTabs.get(10),
+      5,
+    );
+    await flushAsync();
+    sent.length = 0;
+    failFrameIdOverlayOffOnce = true;
+    emit('closed', { type: 'closed', lastTimePosSec: 38, url: 'https://www.youtube.com/watch?v=pipVidA' });
+    await flushAsync();
+    assert.ok(
+      sent.some((m) => m.tabId === 10 && m.message.type === 'floatplay:pipOverlay' && m.message.active === false),
+      'overlay close must fall back to tab-wide 2-arg sendMessage when frameId send fails',
+    );
+    assert.ok(
+      sendMessageArgs.every((a) => a.length === 2 || a[2] !== undefined),
+      'tabs.sendMessage must never pass explicit undefined as 3rd argument',
+    );
+
+    // 4. idle clears overlay
+    await ctrl.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=pipVidA', startTimeSec: 50 },
+      memTabs.get(10),
+    );
+    sent.length = 0;
+    emit('state', { type: 'state', state: createInitialPlaybackState() });
+    await flushAsync();
+    assert.ok(
+      sent.some((m) => m.tabId === 10 && m.message.type === 'floatplay:pipOverlay' && m.message.active === false),
+      'idle state must clear overlay',
+    );
+
+    // 5. switching video (state mismatch) clears overlay
+    await ctrl.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=pipVidA', startTimeSec: 60 },
+      memTabs.get(10),
+    );
+    sent.length = 0;
+    emit('state', {
+      type: 'state',
+      state: {
+        ...createInitialPlaybackState(),
+        idle: false,
+        media: { url: 'https://www.youtube.com/watch?v=pipVidB', sourceOrigin: 'youtube.com' },
+        timePosSec: 3,
+      },
+    });
+    await flushAsync();
+    assert.ok(
+      sent.some((m) => m.tabId === 10 && m.message.type === 'floatplay:pipOverlay' && m.message.active === false),
+      'mismatched media state must clear overlay',
+    );
+
+    // 6. disconnected clears overlay
+    await ctrl.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=pipVidA', startTimeSec: 70 },
+      memTabs.get(10),
+    );
+    sent.length = 0;
+    emit('disconnected', { type: 'disconnected' });
+    await flushAsync();
+    assert.ok(
+      sent.some((m) => m.tabId === 10 && m.message.type === 'floatplay:pipOverlay' && m.message.active === false),
+      'disconnected must clear overlay',
+    );
+
+    // 7. handleReturnToTab reconnects if disconnected, unloads media without exitApp, avoids
+    //    racing muted watchtime flush from closed event, clears overlay with resumeInTab: true & freshest time
+    await ctrl.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=pipVidA', startTimeSec: 80 },
+      memTabs.get(10),
+    );
+    sent.length = 0;
+    callOrder.length = 0;
+    closeCalls = 0;
+    closeOptions.length = 0;
+    rpcConnected = false;
+    rpcAvailable = true;
+    currentState = {
+      ...createInitialPlaybackState(),
+      idle: false,
+      media: { url: 'https://www.youtube.com/watch?v=pipVidA', sourceOrigin: 'youtube.com' },
+      timePosSec: 145,
+    };
+    const ret = await ctrl.handleReturnToTab(memTabs.get(10));
+    await flushAsync();
+    assert.equal(ret.ok, true);
+    assert.equal(rpcConnected, true, 'returnToTab must reconnect when disconnected');
+    assert.equal(closeCalls, 1);
+    assert.equal(closeOptions[0], undefined);
+    assert.equal(
+      callOrder.filter((e) => e === 'syncScript').length,
+      1,
+      'returnToTab must not trigger a duplicate syncScript from closed event during media close',
+    );
+    assert.equal(ctrl.getActiveSession(), null);
+    assert.ok(
+      sent.some(
+        (m) =>
+          m.tabId === 10 &&
+          m.message.type === 'floatplay:pipOverlay' &&
+          m.message.active === false &&
+          m.message.resumeInTab === true &&
+          m.message.timePosSec === 145,
+      ),
+      'returnToTab must clear overlay with resumeInTab and freshest timestamp',
+    );
+
+    // 8. Popping out Video B restores Video A's tab even if A had no flush needed
+    sent.length = 0;
+    await ctrl.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=pipVidA', startTimeSec: 20 },
+      memTabs.get(10),
+    );
+    await ctrl.handlePopOut(
+      { type: 'floatplay:popOut', pageUrl: 'https://www.youtube.com/watch?v=pipVidB', startTimeSec: 0 },
+      memTabs.get(20),
+    );
+    await flushAsync();
+    assert.ok(
+      sent.some((m) => m.tabId === 10 && m.message.type === 'floatplay:pipOverlay' && m.message.active === false),
+      'switching pop-out A -> B must restore tab A overlay',
+    );
+    void h;
+  });
+
+  it('videoDetector shows Playing in FloatPlay overlay, updates time, ignores mismatch, restores on inactive/resumeInTab, and handles Return to tab click', async () => {
+    const prevGlobals = {
+      window: globalThis.window,
+      document: globalThis.document,
+      chrome: (globalThis as { chrome?: unknown }).chrome,
+      browser: (globalThis as { browser?: unknown }).browser,
+      HTMLVideoElement: (globalThis as { HTMLVideoElement?: unknown }).HTMLVideoElement,
+      Element: (globalThis as { Element?: unknown }).Element,
+      MutationObserver: (globalThis as { MutationObserver?: unknown }).MutationObserver,
+    };
+    const origNavDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const docListeners = new Map<string, Array<(ev: unknown) => void>>();
+
+    class MockElement {}
+    class MockHTMLVideoElement extends MockElement {}
+    class MockMutationObserver {
+      observe() {}
+      disconnect() {}
+    }
+
+    const listeners: Array<
+      (msg: unknown, sender: unknown, sendResponse: (res?: unknown) => void) => boolean
+    > = [];
+    const sentRuntime: unknown[] = [];
+    let playCalls = 0;
+    const popOutReply: Record<string, unknown> = { ok: true };
+    let popOutGate: Promise<Record<string, unknown>> | null = null;
+
+    interface MockNode {
+      tagName: string;
+      href?: string;
+      src?: string;
+      style: Record<string, unknown>;
+      dataset: Record<string, string>;
+      attrs: Record<string, string>;
+      children: MockNode[];
+      parentElement: MockNode | null;
+      textContent: string;
+      className: string;
+      classList: { contains: (c: string) => boolean };
+      listeners: Map<string, Array<(ev?: unknown) => void>>;
+      shadowRoot?: { children: MockNode[]; append: (...items: MockNode[]) => void };
+      setAttribute: (k: string, v: string) => void;
+      getAttribute: (k: string) => string | null;
+      addEventListener: (name: string, fn: (ev?: unknown) => void) => void;
+      dispatch: (name: string) => void;
+      click: () => void;
+      appendChild: (child: MockNode) => MockNode;
+      append: (...items: MockNode[]) => void;
+      removeChild: (child: MockNode) => void;
+      remove: () => void;
+      contains: (node: unknown) => boolean;
+      attachShadow: () => { children: MockNode[]; append: (...items: MockNode[]) => void };
+    }
+
+    const createdNodes: MockNode[] = [];
+    const makeNode = (tagName = 'div'): MockNode => {
+      const node: MockNode = {
+        tagName,
+        style: { cssText: '', display: '', visibility: '' },
+        dataset: {},
+        attrs: {},
+        children: [],
+        parentElement: null,
+        textContent: '',
+        className: '',
+        classList: { contains: () => false },
+        listeners: new Map(),
+        setAttribute(k, v) {
+          this.attrs[k] = v;
+        },
+        getAttribute(k) {
+          return this.attrs[k] ?? null;
+        },
+        addEventListener(name, fn) {
+          const list = this.listeners.get(name) ?? [];
+          list.push(fn);
+          this.listeners.set(name, list);
+        },
+        dispatch(name) {
+          for (const fn of this.listeners.get(name) ?? []) {
+            fn({ preventDefault() {}, stopPropagation() {} });
+          }
+        },
+        click() {
+          this.dispatch('click');
+        },
+        appendChild(child) {
+          child.parentElement = this;
+          this.children.push(child);
+          return child;
+        },
+        append(...items) {
+          for (const item of items) {
+            item.parentElement = this;
+            this.children.push(item);
+          }
+        },
+        removeChild(child) {
+          this.children = this.children.filter((c) => c !== child);
+          child.parentElement = null;
+        },
+        remove() {
+          this.parentElement?.removeChild(this);
+        },
+        contains(target) {
+          if (target === this) return true;
+          return this.children.some((c) => c.contains(target));
+        },
+        attachShadow() {
+          const shadow = {
+            children: [] as MockNode[],
+            append: (...items: MockNode[]) => {
+              shadow.children.push(...items);
+            },
+          };
+          this.shadowRoot = shadow;
+          return shadow;
+        },
+      };
+      createdNodes.push(node);
+      return node;
+    };
+
+    const docHead = makeNode('head');
+    const docRoot = makeNode('body');
+    const moviePlayer = makeNode('div');
+    docRoot.appendChild(moviePlayer);
+    const videoEl = Object.assign(new MockHTMLVideoElement(), {
+      isConnected: true,
+      parentElement: moviePlayer,
+      style: { visibility: 'visible' } as Record<string, string>,
+      currentSrc: 'https://www.youtube.com/watch?v=ovVid1',
+      src: 'https://www.youtube.com/watch?v=ovVid1',
+      currentTime: 5,
+      duration: 240,
+      readyState: 4,
+      paused: false,
+      ended: false,
+      videoWidth: 1280,
+      videoHeight: 720,
+      ownerDocument: { URL: 'https://www.youtube.com/watch?v=ovVid1' },
+      getAttribute: () => null,
+      querySelectorAll: () => [],
+      setAttribute() {},
+      removeAttribute() {},
+      pause() {
+        this.paused = true;
+      },
+      play() {
+        this.paused = false;
+        playCalls += 1;
+        return Promise.resolve();
+      },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 450, right: 800, bottom: 450 }),
+    });
+    moviePlayer.children.push(videoEl as unknown as MockNode);
+
+    const findByAttr = (root: MockNode, attr: string, val: string): MockNode | null => {
+      if (root.attrs[attr] === val) return root;
+      for (const child of root.children) {
+        if (child && typeof child === 'object' && 'attrs' in child) {
+          const hit = findByAttr(child, attr, val);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+    const findByClass = (root: MockNode, cls: string): MockNode | null => {
+      if (root.className === cls) return root;
+      for (const child of root.children) {
+        if (child && typeof child === 'object' && 'className' in child) {
+          const hit = findByClass(child, cls);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+
+    try {
+      (globalThis as Record<string, unknown>).Element = MockElement;
+      (globalThis as Record<string, unknown>).HTMLVideoElement = MockHTMLVideoElement;
+      (globalThis as Record<string, unknown>).MutationObserver = MockMutationObserver;
+      (globalThis as Record<string, unknown>).window = {
+        location: {
+          hostname: 'www.youtube.com',
+          href: 'https://www.youtube.com/watch?v=ovVid1',
+        },
+        innerWidth: 1280,
+        innerHeight: 720,
+        addEventListener: () => {},
+        getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', position: 'relative' }),
+      };
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: { userActivation: { isActive: true } },
+      });
+      (globalThis as Record<string, unknown>).document = {
+        hidden: false,
+        title: 'Overlay Test',
+        URL: 'https://www.youtube.com/watch?v=ovVid1',
+        head: docHead,
+        body: docRoot,
+        documentElement: docRoot,
+        createElement: (tag: string) => makeNode(tag),
+        createElementNS: (_ns: string, tag: string) => makeNode(tag),
+        getElementById: (id: string) => (id === 'movie_player' ? moviePlayer : null),
+        querySelector: (sel: string) => (sel === 'video' ? videoEl : null),
+        querySelectorAll: (sel: string) => (sel === 'video' ? [videoEl] : []),
+        addEventListener: (name: string, fn: (ev: unknown) => void) => {
+          const list = docListeners.get(name) ?? [];
+          list.push(fn);
+          docListeners.set(name, list);
+        },
+        removeEventListener: (name: string, fn: (ev: unknown) => void) => {
+          const list = docListeners.get(name);
+          if (!list) return;
+          docListeners.set(
+            name,
+            list.filter((item) => item !== fn),
+          );
+        },
+      };
+      const portEvents: string[] = [];
+      const portMessageListeners: Array<(raw: unknown) => void> = [];
+      (globalThis as Record<string, unknown>).browser = {
+        runtime: {
+          getURL: (p: string) => `moz-extension://test-firefox-id/${p}`,
+          onMessage: { addListener: (fn: (typeof listeners)[number]) => listeners.push(fn) },
+          connect: (info?: { name?: string }) => {
+            portEvents.push(`connect:${info?.name ?? ''}`);
+            return {
+              name: info?.name ?? '',
+              onMessage: {
+                addListener: (fn: (raw: unknown) => void) => {
+                  portMessageListeners.push(fn);
+                },
+              },
+              onDisconnect: { addListener: () => {} },
+              postMessage: (msg: unknown) => {
+                portEvents.push(`post:${(msg as { type?: string }).type ?? ''}`);
+              },
+              disconnect: () => {
+                portEvents.push('disconnect');
+              },
+            };
+          },
+          sendMessage: async (msg: unknown) => {
+            sentRuntime.push(msg);
+            const typed = msg as { type?: string };
+            if (typed.type === 'floatplay:popOut' && popOutGate) {
+              return popOutGate;
+            }
+            return popOutReply;
+          },
+        },
+        storage: {
+          local: {
+            get: (_k: string, cb?: unknown) => {
+              if (cb !== undefined) throw new Error('Firefox rejects callback');
+              return Promise.resolve({ extensionEnabled: true });
+            },
+          },
+          onChanged: { addListener: () => {} },
+        },
+      };
+      (globalThis as Record<string, unknown>).chrome = undefined;
+
+      const suffix = `?detectorPipOverlay=${Date.now()}`;
+      await import(`../src/content/videoDetector.ts${suffix}`);
+      const onMessage = listeners[listeners.length - 1]!;
+      const send = (msg: Record<string, unknown>) => {
+        let out: unknown;
+        onMessage(msg, {}, (res) => {
+          out = res;
+        });
+        return out;
+      };
+
+      // Toggleable .ytp-pip-button CSS rule is mounted while enabled and removed when disabled.
+      const pipStyle = findByAttr(docHead, 'data-floatplay-pip-block', 'true');
+      assert.ok(pipStyle, 'PiP block <style> must be mounted when enabled');
+      assert.ok(pipStyle!.textContent.includes('.ytp-pip-button'));
+      send({ type: 'floatplay:setExtensionEnabled', enabled: false });
+      assert.equal(findByAttr(docHead, 'data-floatplay-pip-block', 'true'), null);
+      send({ type: 'floatplay:setExtensionEnabled', enabled: true });
+      assert.ok(findByAttr(docHead, 'data-floatplay-pip-block', 'true'));
+
+      // Mismatched URL is rejected
+      assert.deepEqual(
+        send({
+          type: 'floatplay:pipOverlay',
+          active: true,
+          url: 'https://www.youtube.com/watch?v=other',
+          timePosSec: 20,
+        }),
+        { ok: true, shown: false },
+      );
+      assert.equal(findByAttr(docRoot, 'data-floatplay-pip-overlay', 'true'), null);
+
+      // Matching URL mounts overlay, pauses video, hides video visibility, and displays formatted timestamp
+      assert.deepEqual(
+        send({
+          type: 'floatplay:pipOverlay',
+          active: true,
+          url: 'https://www.youtube.com/watch?v=ovVid1',
+          timePosSec: 125,
+        }),
+        { ok: true, shown: true },
+      );
+      assert.equal(videoEl.paused, true);
+      assert.equal(videoEl.style.visibility, 'hidden');
+      // Auto-resume 'play' events on pipVideo while overlay is active must immediately re-pause.
+      videoEl.paused = false;
+      for (const fn of docListeners.get('play') ?? []) {
+        fn({ target: videoEl });
+      }
+      assert.equal(videoEl.paused, true, 'background pipVideo must stay paused while overlay is active');
+      assert.ok(
+        portEvents.includes('connect:floatplay:pipSession'),
+        'showing overlay must open floatplay:pipSession keepalive port',
+      );
+      const overlayHost = findByAttr(docRoot, 'data-floatplay-pip-overlay', 'true');
+      assert.ok(overlayHost, 'overlay host must be mounted inside #movie_player');
+      const backdrop = overlayHost.shadowRoot?.children.find((c) => c.className === 'fp-pip-backdrop');
+      assert.ok(backdrop);
+      assert.equal(findByClass(backdrop, 'fp-pip-title')?.textContent, 'Playing in FloatPlay');
+      assert.equal(findByClass(backdrop, 'fp-pip-subtitle')?.textContent, 'Synced at 2:05');
+
+      // active: true without timePosSec displays clean open message (no stale timestamp)
+      assert.deepEqual(
+        send({
+          type: 'floatplay:pipOverlay',
+          active: true,
+          url: 'https://www.youtube.com/watch?v=ovVid1',
+        }),
+        { ok: true, shown: true },
+      );
+      assert.equal(
+        findByClass(backdrop, 'fp-pip-subtitle')?.textContent,
+        'This video is open in FloatPlay',
+      );
+
+      // active: false with resumeInTab seeks & plays, restores visibility, and removes overlay
+      assert.deepEqual(
+        send({
+          type: 'floatplay:pipOverlay',
+          active: false,
+          url: 'https://www.youtube.com/watch?v=ovVid1',
+          timePosSec: 210,
+          resumeInTab: true,
+        }),
+        { ok: true, shown: false },
+      );
+      assert.equal(findByAttr(docRoot, 'data-floatplay-pip-overlay', 'true'), null);
+      assert.equal(videoEl.style.visibility, 'visible');
+      assert.ok(
+        portEvents.includes('disconnect'),
+        'clearing overlay must disconnect floatplay:pipSession keepalive port',
+      );
+      assert.equal(videoEl.currentTime, 210);
+      assert.equal(videoEl.paused, false);
+      assert.equal(playCalls, 1);
+
+      // Re-open overlay and click "Return to tab" button -> hides overlay & sends floatplay:returnToTab
+      send({
+        type: 'floatplay:pipOverlay',
+        active: true,
+        url: 'https://www.youtube.com/watch?v=ovVid1',
+        timePosSec: 30,
+      });
+      const overlay2 = findByAttr(docRoot, 'data-floatplay-pip-overlay', 'true');
+      const backdrop2 = overlay2?.shadowRoot?.children.find((c) => c.className === 'fp-pip-backdrop');
+      const btn = backdrop2 ? findByClass(backdrop2, 'fp-pip-btn') : null;
+      assert.ok(btn);
+      btn.dispatch('click');
+      await flushAsync();
+      assert.equal(findByAttr(docRoot, 'data-floatplay-pip-overlay', 'true'), null);
+      assert.equal(videoEl.style.visibility, 'visible');
+      assert.deepEqual(sentRuntime, [{ type: 'floatplay:returnToTab' }]);
+
+      // Clicking pill immediately shows "Opening in FloatPlay...", hides video, and clears overlay if popOut fails.
+      sentRuntime.length = 0;
+      const pillHost = createdNodes.find((n) => n.attrs['data-floatplay-pill-host'] === 'true');
+      const pillBtn = pillHost?.shadowRoot?.children.find((c) => c.className === 'fp-pill');
+      assert.ok(pillBtn);
+
+      let resolvePop!: (val: Record<string, unknown>) => void;
+      popOutGate = new Promise((resolve) => {
+        resolvePop = resolve;
+      });
+      pillBtn!.dispatch('click');
+      const openingOverlay = findByAttr(docRoot, 'data-floatplay-pip-overlay', 'true');
+      assert.ok(openingOverlay, 'overlay must appear synchronously on pill click');
+      const openingBackdrop = openingOverlay!.shadowRoot?.children.find(
+        (c) => c.className === 'fp-pip-backdrop',
+      );
+      assert.equal(
+        findByClass(openingBackdrop!, 'fp-pip-subtitle')?.textContent,
+        'Opening in FloatPlay...',
+      );
+      assert.equal(videoEl.style.visibility, 'hidden');
+      const popMsg = sentRuntime.find(
+        (m) => (m as { type?: string }).type === 'floatplay:popOut',
+      );
+      assert.ok(popMsg, 'pill click must dispatch floatplay:popOut');
+
+      resolvePop({ ok: false, error: 'Failed' });
+      popOutGate = null;
+      await flushAsync();
+      assert.equal(
+        findByAttr(docRoot, 'data-floatplay-pip-overlay', 'true'),
+        null,
+        'failed popOut must clear optimistic overlay',
+      );
+      assert.equal(videoEl.style.visibility, 'visible');
+
+      // Clicking pill and getting ok: true transitions "Opening in FloatPlay..." -> "This video is open in FloatPlay".
+      sentRuntime.length = 0;
+      popOutGate = new Promise((resolve) => {
+        resolvePop = resolve;
+      });
+      pillBtn!.dispatch('click');
+      assert.equal(
+        findByClass(
+          findByAttr(docRoot, 'data-floatplay-pip-overlay', 'true')!.shadowRoot!.children.find(
+            (c) => c.className === 'fp-pip-backdrop',
+          )!,
+          'fp-pip-subtitle',
+        )?.textContent,
+        'Opening in FloatPlay...',
+      );
+      resolvePop({ ok: true });
+      popOutGate = null;
+      await flushAsync();
+      assert.equal(
+        findByClass(
+          findByAttr(docRoot, 'data-floatplay-pip-overlay', 'true')!.shadowRoot!.children.find(
+            (c) => c.className === 'fp-pip-backdrop',
+          )!,
+          'fp-pip-subtitle',
+        )?.textContent,
+        'This video is open in FloatPlay',
+      );
+
+      // Heartbeat { active: false } clears the overlay automatically.
+      const portListener = portMessageListeners.at(-1);
+      assert.ok(portListener);
+      portListener({ ok: true, active: false });
+      assert.equal(findByAttr(docRoot, 'data-floatplay-pip-overlay', 'true'), null);
+      assert.equal(videoEl.style.visibility, 'visible');
+
+      // Re-open in opening state and confirm heartbeat { active: true, opening: false } clears "Opening...".
+      send({
+        type: 'floatplay:pipOverlay',
+        active: true,
+        url: 'https://www.youtube.com/watch?v=ovVid1',
+        opening: true,
+      });
+      assert.equal(
+        findByClass(
+          findByAttr(docRoot, 'data-floatplay-pip-overlay', 'true')!.shadowRoot!.children.find(
+            (c) => c.className === 'fp-pip-backdrop',
+          )!,
+          'fp-pip-subtitle',
+        )?.textContent,
+        'Opening in FloatPlay...',
+      );
+      const openingPortListener = portMessageListeners.at(-1);
+      assert.ok(openingPortListener);
+      openingPortListener({ ok: true, active: true, opening: false });
+      assert.equal(
+        findByClass(
+          findByAttr(docRoot, 'data-floatplay-pip-overlay', 'true')!.shadowRoot!.children.find(
+            (c) => c.className === 'fp-pip-backdrop',
+          )!,
+          'fp-pip-subtitle',
+        )?.textContent,
+        'This video is open in FloatPlay',
+      );
+      openingPortListener({ ok: true, active: false });
+      assert.equal(findByAttr(docRoot, 'data-floatplay-pip-overlay', 'true'), null);
+    } finally {
+      if (origNavDescriptor) {
+        Object.defineProperty(globalThis, 'navigator', origNavDescriptor);
+      } else {
+        delete (globalThis as { navigator?: unknown }).navigator;
+      }
+      (globalThis as Record<string, unknown>).window = prevGlobals.window;
+      (globalThis as Record<string, unknown>).document = prevGlobals.document;
+      (globalThis as Record<string, unknown>).chrome = prevGlobals.chrome;
+      (globalThis as Record<string, unknown>).browser = prevGlobals.browser;
+      (globalThis as Record<string, unknown>).HTMLVideoElement = prevGlobals.HTMLVideoElement;
+      (globalThis as Record<string, unknown>).Element = prevGlobals.Element;
+      (globalThis as Record<string, unknown>).MutationObserver = prevGlobals.MutationObserver;
+    }
+  });
+
+  it('gates WS on /v1/health, falls back to HTTP /v1/open on WS backoff, bounds getState(), warms on focus, and deduplicates native wakes', async () => {
+    const origFetch = globalThis.fetch;
+    const origWs = globalThis.WebSocket;
+    const base = createMockChromeApi({
+      tabUrl: 'https://www.youtube.com/watch?v=fastDetect1',
+      tabTitle: 'Fast Detect',
+    });
+    let focusListener: ((windowId: number) => void) | undefined;
+    const createdTabs: Array<{ url?: string; active?: boolean }> = [];
+    const nativeCalls: Array<{ host: string; message: unknown }> = [];
+    let openMediaCalls = 0;
+    let healthUp = true;
+    let wsShouldAccept = true;
+    const chromeApi: ChromeApiSubset = {
+      ...base.chromeApi,
+      runtime: {
+        ...base.chromeApi.runtime,
+        getURL: (p: string) => `moz-extension://test-fast-detect/${p}`,
+        sendNativeMessage: (async (host: string, message: unknown) => {
+          nativeCalls.push({ host, message });
+          setTimeout(() => {
+            healthUp = true;
+            wsShouldAccept = true;
+          }, 50);
+          return { ok: true, launched: true };
+        }) as unknown as ChromeApiSubset['runtime']['sendNativeMessage'],
+      },
+      windows: {
+        WINDOW_ID_NONE: -1,
+        onFocusChanged: {
+          addListener: (cb) => {
+            focusListener = cb;
+          },
+        },
+      },
+      tabs: {
+        ...base.chromeApi.tabs,
+        sendMessage: (async () => ({ ok: true })) as unknown as ChromeApiSubset['tabs']['sendMessage'],
+        create: (async (props: chrome.tabs.CreateProperties) => {
+          createdTabs.push({ url: props.url, active: props.active });
+          return { id: 999 } as chrome.tabs.Tab;
+        }) as unknown as ChromeApiSubset['tabs']['create'],
+      },
+    };
+
+    let fetchCalls = 0;
+    let httpOpenCalls = 0;
+    let wsConstructs = 0;
+    let wsBeforeHealthy = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      fetchCalls += 1;
+      if (url.endsWith('/v1/health')) {
+        if (!healthUp) {
+          throw new Error('ECONNREFUSED');
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.endsWith('/v1/open')) {
+        httpOpenCalls += 1;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+    (globalThis as Record<string, unknown>).WebSocket = class {
+      readyState = 0;
+      onopen: ((ev?: unknown) => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onerror: ((ev?: unknown) => void) | null = null;
+      onclose: ((ev?: unknown) => void) | null = null;
+      constructor() {
+        wsConstructs += 1;
+        if (!healthUp) {
+          wsBeforeHealthy += 1;
+        }
+        queueMicrotask(() => {
+          if (!wsShouldAccept) {
+            this.readyState = 3;
+            this.onerror?.();
+            this.onclose?.({ reason: 'ECONNREFUSED' });
+            return;
+          }
+          this.readyState = 1;
+          this.onopen?.();
+          queueMicrotask(() => {
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'ready',
+                version: '0.7.1',
+                rpcPort: 21470,
+                authenticated: true,
+              }),
+            });
+          });
+        });
+      }
+      send(raw: string) {
+        const msg = JSON.parse(raw) as { type?: string; requestId?: string };
+        if (msg.type === 'openMedia' && msg.requestId) {
+          openMediaCalls += 1;
+          queueMicrotask(() => {
+            this.onmessage?.({
+              data: JSON.stringify({ type: 'ack', requestId: msg.requestId, ok: true }),
+            });
+          });
+        }
+      }
+      close() {
+        this.readyState = 3;
+      }
+    };
+
+    try {
+      // 1. warmRpcConnection() avoids WS attempts when /v1/health is closed, then connects cleanly once up.
+      healthUp = false;
+      wsShouldAccept = false;
+      fetchCalls = 0;
+      wsConstructs = 0;
+      const controller = createBackgroundController({
+        chromeApi,
+        warmProbeTimeoutMs: 250,
+        warmCooldownMs: 0,
+      });
+      controller.registerListeners();
+      assert.equal(await controller.warmRpcConnection(), false);
+      assert.ok(fetchCalls >= 1, 'warmRpcConnection must probe /v1/health first');
+      assert.equal(wsConstructs, 0, 'warmRpcConnection must not open WS when /v1/health is down');
+
+      healthUp = true;
+      wsShouldAccept = true;
+      assert.equal(await controller.warmRpcConnection(), true);
+      assert.equal(wsConstructs, 1);
+
+      // 2. windows.onFocusChanged warms immediately when /v1/health is 200 OK.
+      const focusController = createBackgroundController({
+        chromeApi,
+        warmProbeTimeoutMs: 250,
+      });
+      focusController.registerListeners();
+      assert.ok(focusListener, 'expected windows.onFocusChanged listener to be registered');
+      wsConstructs = 0;
+      focusListener!(1);
+      await flushAsync(30);
+      assert.equal(wsConstructs, 1, 'regaining browser focus must trigger warm WS connect when healthy');
+
+      // 3. Concurrent duplicate handlePopOut calls send 1 native wake, 0 WS before healthy, 1 openMedia, and 0 tabs.
+      healthUp = false;
+      wsShouldAccept = false;
+      wsBeforeHealthy = 0;
+      nativeCalls.length = 0;
+      openMediaCalls = 0;
+      httpOpenCalls = 0;
+      createdTabs.length = 0;
+      const dedupeController = createBackgroundController({
+        chromeApi,
+        warmProbeTimeoutMs: 200,
+      });
+      const tab = {
+        id: 1,
+        url: 'https://www.youtube.com/watch?v=fastDetect1',
+        title: 'Fast Detect',
+      } as chrome.tabs.Tab;
+      const [dupA, dupB] = await Promise.all([
+        dedupeController.handlePopOut(
+          {
+            type: 'floatplay:popOut',
+            pageUrl: 'https://www.youtube.com/watch?v=fastDetect1',
+            payload: {
+              url: 'https://www.youtube.com/watch?v=fastDetect1',
+              sourceOrigin: 'youtube.com',
+            },
+          },
+          tab,
+        ),
+        dedupeController.handlePopOut(
+          {
+            type: 'floatplay:popOut',
+            pageUrl: 'https://www.youtube.com/watch?v=fastDetect1',
+            payload: {
+              url: 'https://www.youtube.com/watch?v=fastDetect1',
+              sourceOrigin: 'youtube.com',
+            },
+          },
+          tab,
+        ),
+      ]);
+      assert.equal(dupA.ok, true);
+      assert.equal(dupB.ok, true);
+      assert.equal(nativeCalls.length, 1, 'concurrent duplicate pop-outs must only wake once');
+      assert.equal(wsBeforeHealthy, 0, 'must not open WS before /v1/health responds 200 OK');
+      assert.equal(openMediaCalls, 1, 'concurrent duplicate pop-outs must only send one openMedia');
+      assert.equal(createdTabs.length, 0);
+
+      // 4. When /v1/health becomes 200 OK after native wake while WS fails (Firefox backoff),
+      //    handlePopOut delivers the video via HTTP POST /v1/open and returns { ok: true }.
+      healthUp = false;
+      wsShouldAccept = false;
+      wsBeforeHealthy = 0;
+      nativeCalls.length = 0;
+      openMediaCalls = 0;
+      httpOpenCalls = 0;
+      const backoffApi: ChromeApiSubset = {
+        ...chromeApi,
+        runtime: {
+          ...chromeApi.runtime,
+          sendNativeMessage: (async (host: string, message: unknown) => {
+            nativeCalls.push({ host, message });
+            setTimeout(() => {
+              healthUp = true;
+              // Keep wsShouldAccept = false to simulate Firefox WS backoff.
+            }, 30);
+            return { ok: true, launched: true };
+          }) as unknown as ChromeApiSubset['runtime']['sendNativeMessage'],
+        },
+      };
+      const backoffController = createBackgroundController({
+        chromeApi: backoffApi,
+        warmProbeTimeoutMs: 200,
+        maxReconnectWindowMs: 0,
+      });
+      const backoffRes = await backoffController.handlePopOut(
+        {
+          type: 'floatplay:popOut',
+          pageUrl: 'https://www.youtube.com/watch?v=backoffHttp1',
+          payload: {
+            url: 'https://www.youtube.com/watch?v=backoffHttp1',
+            sourceOrigin: 'youtube.com',
+          },
+        },
+        tab,
+      );
+      assert.equal(backoffRes.ok, true);
+      assert.equal(nativeCalls.length, 1);
+      assert.equal(wsBeforeHealthy, 0);
+      assert.equal(openMediaCalls, 0);
+      assert.equal(httpOpenCalls, 1, 'must fall back to POST /v1/open when WS fails while healthy');
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as Record<string, unknown>).WebSocket = origWs;
+    }
+
+    // 4. handleGetTabInfo() and handleReturnToTab() stay responsive when getState() hangs.
+    let closeCalls = 0;
+    let closeOptions: { exitApp?: boolean } | undefined;
+    const hangingRpc: BackgroundRpcClient = {
+      isConnected: () => true,
+      isAvailable: async () => true,
+      connect: async () => {},
+      open: async () => {},
+      getState: () => new Promise<PlaybackState>(() => {}),
+      getCachedState: () => null,
+      setModifiers: async () => {},
+      resetModifiers: async () => {},
+      setWindowMode: async () => {},
+      setOpacity: async () => {},
+      togglePause: async () => {},
+      seek: async () => {},
+      close: async (opts) => {
+        closeCalls += 1;
+        closeOptions = opts;
+      },
+      on: () => () => {},
+    };
+    const boundedController = createBackgroundController({
+      chromeApi,
+      rpcClient: hangingRpc,
+    });
+    const tInfo = performance.now();
+    const tabInfo = await boundedController.handleGetTabInfo(1);
+    const infoMs = performance.now() - tInfo;
+    assert.equal(tabInfo.connected, true);
+    assert.ok(infoMs < 1_500, `handleGetTabInfo() stalled too long: ${infoMs.toFixed(1)}ms`);
+
+    const tRet = performance.now();
+    const retRes = await boundedController.handleReturnToTab({
+      id: 1,
+      url: 'https://www.youtube.com/watch?v=fastDetect1',
+    } as chrome.tabs.Tab);
+    const retMs = performance.now() - tRet;
+    assert.equal(retRes.ok, true);
+    assert.equal(closeCalls, 1);
+    assert.equal(closeOptions, undefined);
+    assert.ok(retMs < 1_500, `handleReturnToTab() stalled too long: ${retMs.toFixed(1)}ms`);
+  });
+
+  it('keeps overlay alive via HTTP /v1/health during WS backoff and transient disconnects, then clears when idle or closed', async () => {
+    const base = createMockChromeApi({
+      tabUrl: 'https://www.youtube.com/watch?v=httpAlive1',
+      tabTitle: 'HTTP Alive',
+    });
+    const sentTabMessages: Array<{ tabId: number; msg: unknown }> = [];
+    const executeScriptCalls: unknown[] = [];
+    const chromeApi: ChromeApiSubset = {
+      ...base.chromeApi,
+      tabs: {
+        ...base.chromeApi.tabs,
+        sendMessage: (async (tabId: number, msg: unknown) => {
+          sentTabMessages.push({ tabId, msg });
+          return { ok: true };
+        }) as unknown as ChromeApiSubset['tabs']['sendMessage'],
+      },
+      scripting: {
+        executeScript: async (injection) => {
+          executeScriptCalls.push(injection);
+          return [{ result: { ok: true, flushed: true } }];
+        },
+      },
+    };
+
+    let fakeNow = 10_000;
+    let healthResp: { status: 'up' | 'error'; idle?: boolean } = { status: 'up', idle: false };
+    const rpcListeners = new Map<string, Array<(ev: unknown) => void>>();
+    const emitRpc = (event: string, payload: unknown) => {
+      for (const fn of rpcListeners.get(event) ?? []) {
+        fn(payload);
+      }
+    };
+
+    const mockRpc: BackgroundRpcClient = {
+      isConnected: () => false,
+      isAvailable: async () => healthResp.status === 'up',
+      connect: async () => {
+        throw new Error('simulated Firefox WS backoff');
+      },
+      probeHealth: async () => healthResp.status,
+      probeHealthInfo: async () => healthResp,
+      open: async () => {
+        // Simulate POST /v1/open HTTP fallback completing while WS remains disconnected.
+      },
+      getState: async () => {
+        throw new Error('HTTP /v1/state unavailable in this test');
+      },
+      getCachedState: () => null,
+      setModifiers: async () => {},
+      resetModifiers: async () => {},
+      setWindowMode: async () => {},
+      setOpacity: async () => {},
+      togglePause: async () => {},
+      seek: async () => {},
+      close: async () => {},
+      on: (event, cb) => {
+        const list = rpcListeners.get(event) ?? [];
+        list.push(cb as (ev: unknown) => void);
+        rpcListeners.set(event, list);
+        return () => {};
+      },
+    };
+
+    const controller = createBackgroundController({
+      chromeApi,
+      rpcClient: mockRpc,
+      now: () => fakeNow,
+      maxReconnectWindowMs: 0,
+    });
+    const tab = {
+      id: 1,
+      url: 'https://www.youtube.com/watch?v=httpAlive1',
+      title: 'HTTP Alive',
+    } as chrome.tabs.Tab;
+
+    const popRes = await controller.handlePopOut(
+      {
+        type: 'floatplay:popOut',
+        pageUrl: 'https://www.youtube.com/watch?v=httpAlive1',
+        startTimeSec: 120,
+        payload: {
+          url: 'https://www.youtube.com/watch?v=httpAlive1',
+          sourceOrigin: 'youtube.com',
+          startTimeSec: 120,
+        },
+      },
+      tab,
+    );
+    assert.equal(popRes.ok, true);
+    sentTabMessages.length = 0;
+    executeScriptCalls.length = 0;
+
+    // 1. Heartbeat past 4s staleGraceMs while /v1/health reports { status: 'up', idle: false }
+    //    must keep the overlay active, skip sync/flush, and refresh updatedAtMs.
+    fakeNow = 20_000;
+    const aliveHb = await controller.handlePipHeartbeat(1);
+    assert.equal(aliveHb.active, true);
+    assert.equal(controller.getActiveSession()?.updatedAtMs, 20_000);
+    assert.equal(
+      sentTabMessages.some(
+        (m) => (m.msg as { type?: string; active?: boolean }).type === 'floatplay:pipOverlay' &&
+          (m.msg as { active?: boolean }).active === false,
+      ),
+      false,
+      'must not dismiss overlay while /v1/health reports idle: false',
+    );
+    assert.equal(executeScriptCalls.length, 0, 'must not flush YouTube watchtime while still playing');
+
+    // 2. Transient WS disconnect while /v1/health reports { status: 'up', idle: false }
+    //    must keep the overlay active and avoid sync/flush.
+    emitRpc('disconnected', { code: 1006 });
+    await flushAsync(20);
+    assert.ok(controller.getActiveSession(), 'activeSession must remain alive during transient WS drop');
+    assert.equal(
+      sentTabMessages.some(
+        (m) => (m.msg as { type?: string; active?: boolean }).type === 'floatplay:pipOverlay' &&
+          (m.msg as { active?: boolean }).active === false,
+      ),
+      false,
+    );
+    assert.equal(executeScriptCalls.length, 0);
+
+    // 3. Once /v1/health reports { status: 'up', idle: true }, heartbeat clears overlay, flushes sync, and clears session.
+    healthResp = { status: 'up', idle: true };
+    const idleHb = await controller.handlePipHeartbeat(1);
+    assert.equal(idleHb.active, false);
+    assert.equal(controller.getActiveSession(), null);
+    assert.equal(
+      sentTabMessages.some(
+        (m) => (m.msg as { type?: string; active?: boolean }).type === 'floatplay:pipOverlay' &&
+          (m.msg as { active?: boolean }).active === false,
+      ),
+      true,
+      'must dismiss overlay when /v1/health reports idle: true',
+    );
+    assert.equal(executeScriptCalls.length, 1, 'must flush YouTube watchtime once FloatPlay becomes idle');
+  });
+
+  it('closes via HTTP fallback on Return to tab, dismisses immediately on dead/stale WS, backs off WS retries, and cleans up orphaned videoDetector overlays', async () => {
+    const base = createMockChromeApi({
+      tabUrl: 'https://www.youtube.com/watch?v=closeFix1',
+      tabTitle: 'Close Fix',
+    });
+    const sentTabMessages: Array<{ tabId: number; msg: unknown }> = [];
+    const executeScriptCalls: Array<{ args?: unknown[] }> = [];
+    const chromeApi: ChromeApiSubset = {
+      ...base.chromeApi,
+      tabs: {
+        ...base.chromeApi.tabs,
+        sendMessage: (async (tabId: number, msg: unknown) => {
+          sentTabMessages.push({ tabId, msg });
+          return { ok: true };
+        }) as unknown as ChromeApiSubset['tabs']['sendMessage'],
+      },
+      scripting: {
+        executeScript: async (injection) => {
+          executeScriptCalls.push({ args: injection.args });
+          return [{ result: { ok: true, flushed: true } }];
+        },
+      },
+    };
+    const tab = {
+      id: 1,
+      url: 'https://www.youtube.com/watch?v=closeFix1',
+      title: 'Close Fix',
+    } as chrome.tabs.Tab;
+
+    // 1. handleReturnToTab() when WS is disconnected and /v1/health is 'up' calls close() without exitApp,
+    //    syncs freshest HTTP /v1/state time, clears activeSession, and sends resumeInTab: true without stalling.
+    let fakeNow = 1_000;
+    let connectCalls = 0;
+    let disconnectCalls = 0;
+    const closeCalls: Array<{ exitApp?: boolean } | undefined> = [];
+    let rpcConnected = false;
+    let healthResp: { status: 'up' | 'error'; idle?: boolean } = { status: 'up', idle: false };
+    let httpStateResp: PlaybackState | null = {
+      idle: false,
+      media: { url: 'https://www.youtube.com/watch?v=closeFix1' },
+      timePosSec: 215,
+      durationSec: 600,
+      paused: false,
+      buffering: false,
+      loading: false,
+      isLive: false,
+      bufferedSec: 300,
+      eofReached: false,
+      windowMode: 'overlay',
+      opacity: 1,
+      modifiers: createInitialPlaybackState().modifiers,
+      effectiveSpeed: 1,
+      silenceActive: false,
+      holdBoostActive: false,
+      tracks: [],
+      chapters: [],
+      skipSegments: [],
+      abLoop: { aSec: null, bSec: null, enabled: false },
+      attachedGame: null,
+      playbackBackend: 'mpv',
+      excludeFromCapture: false,
+      screenShareMode: false,
+      error: null,
+    };
+
+    const mockRpc: BackgroundRpcClient = {
+      isConnected: () => rpcConnected,
+      isAvailable: async () => healthResp.status === 'up',
+      connect: async () => {
+        connectCalls += 1;
+        throw new Error('simulated Firefox WS backoff');
+      },
+      disconnect: () => {
+        disconnectCalls += 1;
+        rpcConnected = false;
+      },
+      probeHealth: async () => healthResp.status,
+      probeHealthInfo: async () => healthResp,
+      open: async () => {},
+      getState: async () => {
+        if (!httpStateResp) {
+          throw new Error('no state');
+        }
+        return httpStateResp;
+      },
+      getCachedState: () => null,
+      setModifiers: async () => {},
+      resetModifiers: async () => {},
+      setWindowMode: async () => {},
+      setOpacity: async () => {},
+      togglePause: async () => {},
+      seek: async () => {},
+      close: async (opts) => {
+        closeCalls.push(opts);
+      },
+      on: () => () => {},
+    };
+
+    const ctrl = createBackgroundController({
+      chromeApi,
+      rpcClient: mockRpc,
+      now: () => fakeNow,
+      maxReconnectWindowMs: 0,
+    });
+    await ctrl.handlePopOut(
+      {
+        type: 'floatplay:popOut',
+        pageUrl: 'https://www.youtube.com/watch?v=closeFix1',
+        startTimeSec: 50,
+        payload: {
+          url: 'https://www.youtube.com/watch?v=closeFix1',
+          sourceOrigin: 'youtube.com',
+          startTimeSec: 50,
+        },
+      },
+      tab,
+    );
+    connectCalls = 0;
+    sentTabMessages.length = 0;
+    executeScriptCalls.length = 0;
+
+    // 2. Heartbeat while /v1/health is { status: 'up', idle: false } and WS fails updates timePos
+    //    via HTTP /v1/state and respects escalating WS backoff cooldown (5s -> 10s).
+    const hb1 = await ctrl.handlePipHeartbeat(1);
+    await flushAsync(10);
+    assert.equal(hb1.active, true);
+    assert.equal(ctrl.getActiveSession()?.lastKnownTimePosSec, 215);
+    assert.equal(connectCalls, 0, 'heartbeat must respect WS backoff cooldown set during pop-out');
+
+    fakeNow = 6_000;
+    httpStateResp = { ...httpStateResp!, timePosSec: 218 };
+    const hb2 = await ctrl.handlePipHeartbeat(1);
+    await flushAsync(10);
+    assert.equal(hb2.active, true);
+    assert.equal(ctrl.getActiveSession()?.lastKnownTimePosSec, 218);
+    assert.equal(connectCalls, 1, 'heartbeat may retry WS once after 5s cooldown expires');
+
+    fakeNow = 8_500;
+    httpStateResp = { ...httpStateResp!, timePosSec: 220 };
+    const hb3 = await ctrl.handlePipHeartbeat(1);
+    await flushAsync(10);
+    assert.equal(hb3.active, true);
+    assert.equal(ctrl.getActiveSession()?.lastKnownTimePosSec, 220);
+    assert.equal(connectCalls, 1, 'heartbeat must respect escalating 10s WS backoff cooldown');
+
+    // 3. handleReturnToTab() calls close() without exitApp, syncs freshest HTTP /v1/state time,
+    //    clears session, and sends resumeInTab: true.
+    httpStateResp = { ...httpStateResp!, timePosSec: 222 };
+    const retRes = await ctrl.handleReturnToTab(tab);
+    assert.equal(retRes.ok, true);
+    assert.deepEqual(closeCalls, [undefined]);
+    assert.equal(ctrl.getActiveSession(), null);
+    assert.equal(executeScriptCalls[0]?.args?.[1], 222);
+    assert.ok(
+      sentTabMessages.some((m) => {
+        const msg = m.msg as { type?: string; active?: boolean; resumeInTab?: boolean };
+        return msg.type === 'floatplay:pipOverlay' && msg.active === false && msg.resumeInTab === true;
+      }),
+    );
+
+    // 4. Heartbeat dismisses overlay immediately (0 ms grace) when /v1/health fails, even if
+    //    rpcClient.isConnected() is stale true (calls disconnect()).
+    await ctrl.handlePopOut(
+      {
+        type: 'floatplay:popOut',
+        pageUrl: 'https://www.youtube.com/watch?v=closeFix1',
+        startTimeSec: 100,
+        payload: {
+          url: 'https://www.youtube.com/watch?v=closeFix1',
+          sourceOrigin: 'youtube.com',
+          startTimeSec: 100,
+        },
+      },
+      tab,
+    );
+    sentTabMessages.length = 0;
+    rpcConnected = true;
+    healthResp = { status: 'error' };
+    const staleHb = await ctrl.handlePipHeartbeat(1);
+    assert.equal(staleHb.active, false);
+    assert.equal(disconnectCalls, 1, 'stale connected WS must be disconnected when /v1/health fails');
+    assert.equal(ctrl.getActiveSession(), null);
+    assert.ok(
+      sentTabMessages.some((m) => {
+        const msg = m.msg as { type?: string; active?: boolean };
+        return msg.type === 'floatplay:pipOverlay' && msg.active === false;
+      }),
+    );
+
+    // 5. Heartbeat dismisses overlay with 0 ms grace after MV3 restart when confirmedOverlaySession is null.
+    const restartedCtrl = createBackgroundController({
+      chromeApi: {
+        ...chromeApi,
+        storage: {
+          session: {
+            get: async () => ({
+              'floatplay:activeSession': {
+                tabId: 1,
+                mediaUrl: 'https://www.youtube.com/watch?v=closeFix1',
+                pageUrl: 'https://www.youtube.com/watch?v=closeFix1',
+                youtubeVideoId: 'closeFix1',
+                isLive: false,
+                lastKnownTimePosSec: 90,
+                updatedAtMs: 5_000,
+              },
+            }),
+            set: async () => {},
+            remove: async () => {},
+          },
+        },
+      },
+      rpcClient: { ...mockRpc, isConnected: () => false },
+      now: () => 5_000, // 0 ms elapsed since updatedAtMs
+      maxReconnectWindowMs: 0,
+    });
+    sentTabMessages.length = 0;
+    healthResp = { status: 'error' };
+    const restartHb = await restartedCtrl.handlePipHeartbeat(1);
+    assert.equal(restartHb.active, false, 'must dismiss immediately on dead desktop even with 0 ms elapsed');
+    assert.equal(restartedCtrl.getActiveSession(), null);
+
+    // 6. videoDetector never saves 'hidden' as restore visibility, removes orphan overlays on hide(),
+    //    and clears overlay after 2 consecutive undefined heartbeat replies.
+    const prevGlobals = {
+      window: (globalThis as Record<string, unknown>).window,
+      document: (globalThis as Record<string, unknown>).document,
+      chrome: (globalThis as Record<string, unknown>).chrome,
+      browser: (globalThis as Record<string, unknown>).browser,
+      HTMLVideoElement: (globalThis as Record<string, unknown>).HTMLVideoElement,
+      Element: (globalThis as Record<string, unknown>).Element,
+      MutationObserver: (globalThis as Record<string, unknown>).MutationObserver,
+      setInterval: globalThis.setInterval,
+      clearInterval: globalThis.clearInterval,
+    };
+    type MiniNode = {
+      tagName: string;
+      className: string;
+      textContent: string;
+      style: Record<string, string>;
+      attrs: Record<string, string>;
+      children: MiniNode[];
+      parentElement: MiniNode | null;
+      shadowRoot: MiniNode | null;
+      isConnected: boolean;
+      paused: boolean;
+      currentTime: number;
+      duration: number;
+      readyState: number;
+      appendChild: (c: MiniNode) => MiniNode;
+      append: (...cs: MiniNode[]) => void;
+      removeChild: (c: MiniNode) => MiniNode;
+      remove: () => void;
+      setAttribute: (k: string, v: string) => void;
+      getAttribute: (k: string) => string | null;
+      removeAttribute: (k: string) => void;
+      addEventListener: () => void;
+      removeEventListener: () => void;
+      attachShadow: () => MiniNode;
+      contains: (c: MiniNode) => boolean;
+      querySelectorAll: () => MiniNode[];
+      pause: () => void;
+      play: () => Promise<void>;
+      getBoundingClientRect: () => { top: number; left: number; right: number; bottom: number; width: number; height: number };
+    };
+    const makeMiniNode = (tagName: string): MiniNode => {
+      const node: MiniNode = {
+        tagName: tagName.toUpperCase(),
+        className: '',
+        textContent: '',
+        style: {},
+        attrs: {},
+        children: [],
+        parentElement: null,
+        shadowRoot: null,
+        isConnected: true,
+        paused: true,
+        currentTime: 0,
+        duration: 120,
+        readyState: 4,
+        appendChild(c) {
+          c.parentElement = node;
+          node.children.push(c);
+          return c;
+        },
+        append(...cs) {
+          for (const c of cs) node.appendChild(c);
+        },
+        removeChild(c) {
+          node.children = node.children.filter((x) => x !== c);
+          if (c.parentElement === node) c.parentElement = null;
+          return c;
+        },
+        remove() {
+          node.parentElement?.removeChild(node);
+        },
+        setAttribute(k, v) {
+          node.attrs[k] = v;
+        },
+        getAttribute(k) {
+          return node.attrs[k] ?? null;
+        },
+        removeAttribute(k) {
+          delete node.attrs[k];
+        },
+        addEventListener() {},
+        removeEventListener() {},
+        attachShadow() {
+          const sr = makeMiniNode('#shadow');
+          node.shadowRoot = sr;
+          return sr;
+        },
+        contains(target) {
+          return node === target || node.children.some((c) => c.contains(target));
+        },
+        querySelectorAll() {
+          return [];
+        },
+        pause() {
+          node.paused = true;
+        },
+        async play() {
+          node.paused = false;
+        },
+        getBoundingClientRect: () => ({ top: 0, left: 0, right: 640, bottom: 360, width: 640, height: 360 }),
+      };
+      return node;
+    };
+    class MiniElement {}
+    class MiniVideo extends MiniElement {}
+    class MiniObserver {
+      observe() {}
+      disconnect() {}
+    }
+    const root = makeMiniNode('body');
+    const head = makeMiniNode('head');
+    const player = makeMiniNode('div');
+    const vid = makeMiniNode('video');
+    vid.style.visibility = 'hidden'; // Pre-hidden before overlay.show()!
+    const orphanOverlay = makeMiniNode('div');
+    orphanOverlay.setAttribute('data-floatplay-pip-overlay', 'true');
+    player.appendChild(vid);
+    player.appendChild(orphanOverlay);
+    root.appendChild(player);
+
+    const detListeners: Array<(msg: unknown, sender: unknown, sendResponse: (r?: unknown) => void) => boolean> = [];
+    const intervalRef: { cb: (() => void) | null } = { cb: null };
+    try {
+      globalThis.setInterval = ((cb: () => void) => {
+        intervalRef.cb = cb;
+        return 42 as unknown as ReturnType<typeof setInterval>;
+      }) as typeof setInterval;
+      globalThis.clearInterval = (() => {
+        intervalRef.cb = null;
+      }) as typeof clearInterval;
+      (globalThis as Record<string, unknown>).Element = MiniElement;
+      (globalThis as Record<string, unknown>).HTMLVideoElement = MiniVideo;
+      (globalThis as Record<string, unknown>).MutationObserver = MiniObserver;
+      (globalThis as Record<string, unknown>).window = {
+        location: { hostname: 'www.youtube.com', href: 'https://www.youtube.com/watch?v=orphanVid1' },
+        innerWidth: 1280,
+        innerHeight: 720,
+        addEventListener: () => {},
+        getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', position: 'relative' }),
+      };
+      (globalThis as Record<string, unknown>).document = {
+        hidden: false,
+        title: 'Orphan Test',
+        URL: 'https://www.youtube.com/watch?v=orphanVid1',
+        head,
+        body: root,
+        documentElement: root,
+        createElement: (tag: string) => makeMiniNode(tag),
+        createElementNS: (_ns: string, tag: string) => makeMiniNode(tag),
+        getElementById: (id: string) => (id === 'movie_player' ? player : null),
+        querySelector: (sel: string) => (sel === 'video' ? vid : null),
+        querySelectorAll: (sel: string) => {
+          if (sel === 'video') return [vid];
+          if (sel === '[data-floatplay-pip-overlay="true"]') {
+            const out: MiniNode[] = [];
+            const walk = (n: MiniNode) => {
+              if (n.attrs['data-floatplay-pip-overlay'] === 'true') out.push(n);
+              for (const c of n.children) walk(c);
+            };
+            walk(root);
+            return out;
+          }
+          return [];
+        },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      };
+      (globalThis as Record<string, unknown>).browser = {
+        runtime: {
+          getURL: (p: string) => `moz-extension://test-orphan/${p}`,
+          onMessage: { addListener: (fn: (typeof detListeners)[number]) => detListeners.push(fn) },
+          sendMessage: async () => undefined, // Simulate dead/reloaded background script.
+        },
+        storage: {
+          local: { get: () => Promise.resolve({ extensionEnabled: true }) },
+          onChanged: { addListener: () => {} },
+        },
+      };
+      (globalThis as Record<string, unknown>).chrome = undefined;
+
+      await import(`../src/content/videoDetector.ts?orphanTest=${Date.now()}`);
+      const onMsg = detListeners.at(-1)!;
+      onMsg(
+        { type: 'floatplay:pipOverlay', active: true, url: 'https://www.youtube.com/watch?v=orphanVid1' },
+        {},
+        () => {},
+      );
+      assert.ok(intervalRef.cb, 'expected keepalive interval to start');
+      // 1st undefined heartbeat keeps overlay alive
+      intervalRef.cb!();
+      await flushAsync(10);
+      assert.ok(player.children.some((c) => c.attrs['data-floatplay-pip-overlay'] === 'true'));
+      // 2nd consecutive undefined heartbeat clears overlay, removes orphan overlay, and restores visibility to '' (not 'hidden')!
+      intervalRef.cb!();
+      await flushAsync(10);
+      assert.equal(
+        player.children.some((c) => c.attrs['data-floatplay-pip-overlay'] === 'true'),
+        false,
+        '2 consecutive undefined heartbeats must remove active and orphaned overlays',
+      );
+      assert.equal(vid.style.visibility, '', 'video visibility must restore to "" rather than "hidden"');
+    } finally {
+      globalThis.setInterval = prevGlobals.setInterval;
+      globalThis.clearInterval = prevGlobals.clearInterval;
+      (globalThis as Record<string, unknown>).window = prevGlobals.window;
+      (globalThis as Record<string, unknown>).document = prevGlobals.document;
+      (globalThis as Record<string, unknown>).chrome = prevGlobals.chrome;
+      (globalThis as Record<string, unknown>).browser = prevGlobals.browser;
+      (globalThis as Record<string, unknown>).HTMLVideoElement = prevGlobals.HTMLVideoElement;
+      (globalThis as Record<string, unknown>).Element = prevGlobals.Element;
+      (globalThis as Record<string, unknown>).MutationObserver = prevGlobals.MutationObserver;
+    }
   });
 });

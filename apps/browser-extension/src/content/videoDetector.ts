@@ -1,3 +1,9 @@
+import {
+  formatPipTimestamp,
+  getBrowserApi,
+  readStorageKeySafe,
+  sendRuntimeMessageSafe,
+} from '../lib/browserApi.ts';
 import type {
   ActiveTabVideoState,
   ContextVideoCaptureResponse,
@@ -168,6 +174,322 @@ function createShadowPill(): {
   };
 }
 
+function createPipOverlay(onReturnToTab: () => void): {
+  host: HTMLDivElement;
+  show: (video: HTMLVideoElement, timePosSec?: number, opts?: { opening?: boolean }) => void;
+  updateTime: (timePosSec?: number) => void;
+  hide: () => void;
+  reposition: () => void;
+} {
+  const host = document.createElement('div');
+  host.setAttribute('data-floatplay-pip-overlay', 'true');
+  host.style.cssText = 'display: none;';
+
+  const shadow = host.attachShadow({ mode: 'open' });
+
+  const style = document.createElement('style');
+  style.textContent = `
+    :host {
+      all: initial;
+    }
+    .fp-pip-backdrop {
+      box-sizing: border-box;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      padding: 20px;
+      background: radial-gradient(circle at 50% 42%, rgba(14, 165, 233, 0.16), rgba(8, 12, 22, 0.94) 68%);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      color: #f8fafc;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      text-align: center;
+      user-select: none;
+    }
+    .fp-pip-badge {
+      width: 54px;
+      height: 54px;
+      border-radius: 16px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(14, 165, 233, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      box-shadow: 0 0 28px rgba(14, 165, 233, 0.28);
+      color: #38bdf8;
+    }
+    .fp-pip-badge svg {
+      width: 28px;
+      height: 28px;
+    }
+    .fp-pip-title {
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: #f8fafc;
+    }
+    .fp-pip-subtitle {
+      font-size: 13px;
+      font-weight: 500;
+      color: rgba(203, 213, 225, 0.88);
+    }
+    .fp-pip-btn {
+      margin-top: 4px;
+      padding: 8px 18px;
+      border-radius: 9999px;
+      border: 1px solid rgba(56, 189, 248, 0.55);
+      background: rgba(15, 23, 42, 0.88);
+      color: #e0f2fe;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 140ms ease, border-color 140ms ease, transform 140ms ease;
+    }
+    .fp-pip-btn:hover {
+      background: rgba(14, 165, 233, 0.24);
+      border-color: rgba(125, 211, 252, 0.9);
+      transform: translateY(-1px);
+    }
+    .fp-pip-btn:active {
+      transform: translateY(0);
+    }
+  `;
+
+  const backdrop = document.createElement('div');
+  backdrop.className = 'fp-pip-backdrop';
+
+  const badge = document.createElement('div');
+  badge.className = 'fp-pip-badge';
+
+  const svgNs = 'http://www.w3.org/2000/svg';
+  const icon = document.createElementNS(svgNs, 'svg');
+  icon.setAttribute('viewBox', '0 0 24 24');
+  icon.setAttribute('fill', 'none');
+  icon.setAttribute('stroke', 'currentColor');
+  icon.setAttribute('stroke-width', '2');
+  icon.setAttribute('stroke-linecap', 'round');
+  icon.setAttribute('stroke-linejoin', 'round');
+  const outer = document.createElementNS(svgNs, 'rect');
+  outer.setAttribute('x', '3');
+  outer.setAttribute('y', '4');
+  outer.setAttribute('width', '18');
+  outer.setAttribute('height', '14');
+  outer.setAttribute('rx', '2.5');
+  const inner = document.createElementNS(svgNs, 'rect');
+  inner.setAttribute('x', '12');
+  inner.setAttribute('y', '10');
+  inner.setAttribute('width', '7');
+  inner.setAttribute('height', '5');
+  inner.setAttribute('rx', '1');
+  inner.setAttribute('fill', 'currentColor');
+  icon.append(outer, inner);
+  badge.append(icon);
+
+  const titleEl = document.createElement('div');
+  titleEl.className = 'fp-pip-title';
+  titleEl.textContent = 'Playing in FloatPlay';
+
+  const subtitleEl = document.createElement('div');
+  subtitleEl.className = 'fp-pip-subtitle';
+  subtitleEl.textContent = 'This video is open in FloatPlay';
+
+  const returnBtn = document.createElement('button');
+  returnBtn.type = 'button';
+  returnBtn.className = 'fp-pip-btn';
+  returnBtn.setAttribute('aria-label', 'Return to tab');
+  returnBtn.textContent = 'Return to tab';
+
+  for (const evt of ['mousedown', 'pointerdown', 'mouseup'] as const) {
+    returnBtn.addEventListener(evt, (e) => {
+      e.stopPropagation?.();
+    });
+  }
+  returnBtn.addEventListener('click', (e) => {
+    e.preventDefault?.();
+    e.stopPropagation?.();
+    onReturnToTab();
+  });
+
+  backdrop.append(badge, titleEl, subtitleEl, returnBtn);
+  shadow.append(style, backdrop);
+
+  let currentVideo: HTMLVideoElement | null = null;
+  let savedVideoVisibility: string | null = null;
+  let anchored = false;
+  let resizeObserver: ResizeObserver | null = null;
+
+  const restoreVideoVisibility = (): void => {
+    if (
+      currentVideo &&
+      currentVideo.style &&
+      typeof currentVideo.style === 'object' &&
+      savedVideoVisibility !== null
+    ) {
+      currentVideo.style.visibility =
+        savedVideoVisibility === 'hidden' ? '' : savedVideoVisibility;
+    }
+    savedVideoVisibility = null;
+  };
+
+  const formatSubtitle = (timePosSec?: number, opening?: boolean): string => {
+    if (opening) {
+      return 'Opening in FloatPlay...';
+    }
+    const formatted = formatPipTimestamp(timePosSec);
+    return formatted ? `Synced at ${formatted}` : 'This video is open in FloatPlay';
+  };
+
+  const resolveAnchorParent = (video: HTMLVideoElement): HTMLElement | null => {
+    const isContaining = (el: HTMLElement | null): el is HTMLElement => {
+      if (!el) return false;
+      if (typeof el.contains === 'function') {
+        try {
+          return el.contains(video);
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    };
+    const movieEl =
+      typeof document.getElementById === 'function'
+        ? document.getElementById('movie_player')
+        : null;
+    if (isContaining(movieEl)) {
+      return movieEl;
+    }
+    const shortsEl =
+      typeof document.getElementById === 'function'
+        ? document.getElementById('shorts-player')
+        : null;
+    if (isContaining(shortsEl)) {
+      return shortsEl;
+    }
+    const parent = video.parentElement;
+    if (parent && typeof window.getComputedStyle === 'function') {
+      try {
+        if (window.getComputedStyle(parent).position !== 'static') {
+          return parent;
+        }
+      } catch {
+        // Fall through to fixed positioning.
+      }
+    }
+    return null;
+  };
+
+  const applyFixedRect = (video: HTMLVideoElement): void => {
+    if (typeof video.getBoundingClientRect !== 'function') {
+      return;
+    }
+    const rect = video.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      host.style.display = 'none';
+      return;
+    }
+    host.style.display = 'block';
+    host.style.position = 'fixed';
+    host.style.inset = 'auto';
+    host.style.top = `${Math.round(rect.top)}px`;
+    host.style.left = `${Math.round(rect.left)}px`;
+    host.style.width = `${Math.round(rect.width)}px`;
+    host.style.height = `${Math.round(rect.height)}px`;
+    host.style.zIndex = '2147483645';
+    host.style.pointerEvents = 'auto';
+  };
+
+  const disconnectObserver = (): void => {
+    if (resizeObserver) {
+      resizeObserver.disconnect();
+      resizeObserver = null;
+    }
+  };
+
+  const reposition = (): void => {
+    if (!currentVideo || anchored) {
+      return;
+    }
+    applyFixedRect(currentVideo);
+  };
+
+  return {
+    host,
+    show: (video: HTMLVideoElement, timePosSec?: number, opts?: { opening?: boolean }) => {
+      if (currentVideo !== video) {
+        restoreVideoVisibility();
+      }
+      currentVideo = video;
+      if (savedVideoVisibility === null && video.style && typeof video.style === 'object') {
+        const prevVis = video.style.visibility ?? '';
+        savedVideoVisibility = prevVis === 'hidden' ? '' : prevVis;
+        video.style.visibility = 'hidden';
+      }
+      subtitleEl.textContent = formatSubtitle(timePosSec, opts?.opening);
+      const anchor = resolveAnchorParent(video);
+      if (anchor) {
+        anchored = true;
+        disconnectObserver();
+        if (host.parentElement !== anchor) {
+          anchor.appendChild(host);
+        }
+        host.style.cssText =
+          'position: absolute; inset: 0; width: 100%; height: 100%; z-index: 2147483645; pointer-events: auto; display: block;';
+      } else {
+        anchored = false;
+        const mountTarget = document.documentElement ?? document.body;
+        if (mountTarget && host.parentElement !== mountTarget) {
+          mountTarget.appendChild(host);
+        }
+        applyFixedRect(video);
+        disconnectObserver();
+        if (typeof ResizeObserver === 'function') {
+          try {
+            resizeObserver = new ResizeObserver(() => reposition());
+            resizeObserver.observe(video);
+          } catch {
+            resizeObserver = null;
+          }
+        }
+      }
+    },
+    updateTime: (timePosSec?: number) => {
+      subtitleEl.textContent = formatSubtitle(timePosSec);
+    },
+    hide: () => {
+      restoreVideoVisibility();
+      currentVideo = null;
+      anchored = false;
+      disconnectObserver();
+      host.style.display = 'none';
+      if (typeof host.remove === 'function') {
+        host.remove();
+      } else if (host.parentElement && typeof host.parentElement.removeChild === 'function') {
+        host.parentElement.removeChild(host);
+      }
+      if (typeof document.querySelectorAll === 'function') {
+        for (const orphan of document.querySelectorAll('[data-floatplay-pip-overlay="true"]')) {
+          if (orphan !== host) {
+            if (typeof orphan.remove === 'function') {
+              orphan.remove();
+            } else if (
+              orphan.parentElement &&
+              typeof orphan.parentElement.removeChild === 'function'
+            ) {
+              orphan.parentElement.removeChild(orphan);
+            }
+          }
+        }
+      }
+    },
+    reposition,
+  };
+}
+
 function initVideoDetector(): void {
   if (window.__floatplayVideoDetectorInstalled) {
     return;
@@ -183,14 +505,156 @@ function initVideoDetector(): void {
   let pointerInsidePill = false;
   let lastPrewarmUrl = '';
   let lastPrewarmAt = 0;
+  let lastPrewarmAvailable = false;
+  let popOutAttemptSeq = 0;
+  let pipHideStyleEl: HTMLStyleElement | null = null;
+  let pipActive = false;
+  let pipUrl: string | undefined;
+  let pipVideo: HTMLVideoElement | null = null;
+  let pipPort: chrome.runtime.Port | null = null;
+  let pipHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let consecutiveFailedHeartbeats = 0;
+  let lastObservedHref = window.location.href;
+  let resumedByOverlayMsg = false;
 
-  const prewarmCurrentVideo = (): void => {
+  const stopPipKeepalive = (): void => {
+    consecutiveFailedHeartbeats = 0;
+    if (pipHeartbeatTimer !== null) {
+      clearInterval(pipHeartbeatTimer);
+      pipHeartbeatTimer = null;
+    }
+    if (pipPort) {
+      const port = pipPort;
+      pipPort = null;
+      try {
+        port.disconnect();
+      } catch {
+        // Ignore disconnect errors on already-closed ports.
+      }
+    }
+  };
+
+  const connectPipPort = (): void => {
+    if (pipPort || !pipActive) {
+      return;
+    }
+    const api = getBrowserApi();
+    if (typeof api?.runtime?.connect !== 'function') {
+      return;
+    }
+    try {
+      const port = api.runtime.connect({ name: 'floatplay:pipSession' });
+      pipPort = port;
+      port.onMessage?.addListener((raw: unknown) => {
+        const reply = raw as { active?: boolean; opening?: boolean } | null | undefined;
+        if (typeof reply?.active === 'boolean') {
+          consecutiveFailedHeartbeats = 0;
+        }
+        if (reply?.active === false && pipActive) {
+          clearPipOverlay();
+        } else if (reply?.active === true && reply.opening === false && pipActive) {
+          pipOverlay.updateTime(undefined);
+        }
+      });
+      port.onDisconnect?.addListener(() => {
+        if (pipPort === port) {
+          pipPort = null;
+        }
+      });
+    } catch {
+      pipPort = null;
+    }
+  };
+
+  const startPipKeepalive = (): void => {
+    consecutiveFailedHeartbeats = 0;
+    connectPipPort();
+    if (pipHeartbeatTimer !== null) {
+      return;
+    }
+    pipHeartbeatTimer = setInterval(() => {
+      if (!pipActive) {
+        stopPipKeepalive();
+        return;
+      }
+      if (!pipPort) {
+        connectPipPort();
+      }
+      if (pipPort) {
+        try {
+          pipPort.postMessage({
+            type: 'floatplay:pipHeartbeat',
+            pageUrl: window.location.href,
+          });
+          return;
+        } catch {
+          pipPort = null;
+        }
+      }
+      void sendRuntimeMessageSafe<{ active?: boolean; opening?: boolean }>({
+        type: 'floatplay:pipHeartbeat',
+        pageUrl: window.location.href,
+      }).then((res) => {
+        if (typeof res?.active === 'boolean') {
+          consecutiveFailedHeartbeats = 0;
+        } else if (res === undefined) {
+          consecutiveFailedHeartbeats += 1;
+          if (consecutiveFailedHeartbeats >= 2 && pipActive) {
+            clearPipOverlay();
+          }
+          return;
+        }
+        if (res?.active === false && pipActive) {
+          clearPipOverlay();
+        } else if (res?.active === true && res.opening === false && pipActive) {
+          pipOverlay.updateTime(undefined);
+        }
+      });
+    }, 2_500);
+    (pipHeartbeatTimer as unknown as { unref?: () => void })?.unref?.();
+  };
+
+  const syncPipHideStyle = (enabled: boolean): void => {
+    if (!enabled) {
+      if (pipHideStyleEl) {
+        if (typeof pipHideStyleEl.remove === 'function') {
+          pipHideStyleEl.remove();
+        } else if (
+          pipHideStyleEl.parentElement &&
+          typeof pipHideStyleEl.parentElement.removeChild === 'function'
+        ) {
+          pipHideStyleEl.parentElement.removeChild(pipHideStyleEl);
+        }
+        pipHideStyleEl = null;
+      }
+      return;
+    }
+    if (pipHideStyleEl) {
+      return;
+    }
+    const mountTarget = document.head ?? document.documentElement;
+    if (!mountTarget || typeof document.createElement !== 'function') {
+      return;
+    }
+    const styleEl = document.createElement('style');
+    styleEl.setAttribute?.('data-floatplay-pip-block', 'true');
+    styleEl.textContent = '.ytp-pip-button { display: none !important; }';
+    try {
+      mountTarget.appendChild(styleEl);
+      pipHideStyleEl = styleEl;
+    } catch {
+      // Ignore DOM append errors in restricted/detached frames.
+    }
+  };
+
+  const prewarmCurrentVideo = (force = false): void => {
     if (!extensionEnabled) {
       return;
     }
     const href = window.location.href;
     const nowMs = Date.now();
-    if (href === lastPrewarmUrl && nowMs - lastPrewarmAt < 10_000) {
+    const minIntervalMs = lastPrewarmAvailable ? 10_000 : force ? 500 : 1_500;
+    if (href === lastPrewarmUrl && nowMs - lastPrewarmAt < minIntervalMs) {
       return;
     }
     lastPrewarmUrl = href;
@@ -200,13 +664,51 @@ function initVideoDetector(): void {
         type: 'floatplay:prewarm',
         pageUrl: href,
       };
-      void chrome.runtime?.sendMessage(msg)?.catch?.(() => undefined);
+      void sendRuntimeMessageSafe<{ ok?: boolean; available?: boolean }>(msg).then((res) => {
+        if (res && typeof res.available === 'boolean') {
+          lastPrewarmAvailable = res.available;
+        }
+      });
     } catch {
       // Ignore runtime messaging errors in detached frames.
     }
   };
 
   const pill = createShadowPill();
+
+  const clearPipOverlay = (): void => {
+    popOutAttemptSeq += 1;
+    stopPipKeepalive();
+    pipActive = false;
+    pipUrl = undefined;
+    pipVideo = null;
+    pipOverlay.hide();
+  };
+
+  const checkPipNavigationMismatch = (): void => {
+    if (!pipActive || !pipUrl) {
+      return;
+    }
+    const activeSrc = pipVideo ? extractDirectVideoSrc(pipVideo) : undefined;
+    if (!urlsMatchForSync(pipUrl, window.location.href, activeSrc)) {
+      clearPipOverlay();
+    }
+  };
+
+  const pipOverlay = createPipOverlay(() => {
+    const target = pipVideo ?? findPrimaryVideo();
+    resumedByOverlayMsg = false;
+    clearPipOverlay();
+    void sendRuntimeMessageSafe({ type: 'floatplay:returnToTab' }).then(() => {
+      if (!resumedByOverlayMsg && target && target.paused) {
+        try {
+          void target.play?.()?.catch?.(() => undefined);
+        } catch {
+          // Ignore autoplay/play errors.
+        }
+      }
+    });
+  });
 
   const ensureHostMounted = (): void => {
     const mountTarget = document.fullscreenElement ?? document.body ?? document.documentElement;
@@ -216,6 +718,10 @@ function initVideoDetector(): void {
   };
 
   const positionPillOverVideo = (video: HTMLVideoElement): void => {
+    if (pipActive) {
+      pill.host.style.display = 'none';
+      return;
+    }
     const { visible, rect } = isVideoVisible(video);
     if (!visible) {
       pill.host.style.display = 'none';
@@ -305,11 +811,13 @@ function initVideoDetector(): void {
 
   const applyExtensionEnabled = (enabled: boolean): void => {
     extensionEnabled = enabled;
+    syncPipHideStyle(extensionEnabled);
     if (!extensionEnabled) {
       clearHideTimer();
       hoveredVideo = null;
       pointerInsidePill = false;
       pill.host.style.display = 'none';
+      clearPipOverlay();
     }
     for (const video of document.querySelectorAll('video')) {
       trackedVideos.add(video);
@@ -325,12 +833,13 @@ function initVideoDetector(): void {
   };
 
   try {
-    chrome.storage?.local?.get('extensionEnabled', (result) => {
+    const extApi = getBrowserApi();
+    void readStorageKeySafe(extApi?.storage?.local, 'extensionEnabled').then((result) => {
       if (typeof result?.extensionEnabled === 'boolean') {
         applyExtensionEnabled(result.extensionEnabled);
       }
     });
-    chrome.storage?.onChanged?.addListener((changes, area) => {
+    extApi?.storage?.onChanged?.addListener((changes, area) => {
       if (area === 'local' && changes.extensionEnabled) {
         const nextVal = changes.extensionEnabled.newValue;
         applyExtensionEnabled(typeof nextVal === 'boolean' ? nextVal : true);
@@ -385,11 +894,22 @@ function initVideoDetector(): void {
     if (!extensionEnabled) {
       return;
     }
+    const attemptSeq = ++popOutAttemptSeq;
     lastPoppedVideo = video;
     window.__floatplayLastPoppedVideo = video;
     const isLive = detectIsLiveVideo(video);
     const currentTime = !isLive && Number.isFinite(video.currentTime) ? video.currentTime : undefined;
     video.pause();
+
+    clearHideTimer();
+    hoveredVideo = null;
+    pointerInsidePill = false;
+    pill.host.style.display = 'none';
+    pipActive = true;
+    pipUrl = window.location.href;
+    pipVideo = video;
+    pipOverlay.show(video, currentTime, { opening: true });
+    startPipKeepalive();
 
     pill.setStatus('Opening FloatPlay...', true);
     const directSrc = extractDirectVideoSrc(video);
@@ -406,11 +926,17 @@ function initVideoDetector(): void {
     };
 
     try {
-      const result = (await chrome.runtime.sendMessage(msg)) as PopOutResult | undefined;
+      const result = await sendRuntimeMessageSafe<PopOutResult>(msg);
       if (result?.ok) {
+        if (attemptSeq === popOutAttemptSeq && pipActive) {
+          pipOverlay.updateTime(undefined);
+        }
         pill.button.title = 'Pop out to FloatPlay';
         pill.setStatus('Opened in FloatPlay', false);
       } else {
+        if (attemptSeq === popOutAttemptSeq) {
+          clearPipOverlay();
+        }
         if (result?.error) {
           pill.button.title = result.error;
           console.warn('[FloatPlay] pop-out failed:', result.error);
@@ -418,6 +944,9 @@ function initVideoDetector(): void {
         pill.setStatus(result?.error ? 'Launch Failed' : 'Pop out to FloatPlay', false);
       }
     } catch {
+      if (attemptSeq === popOutAttemptSeq) {
+        clearPipOverlay();
+      }
       pill.setStatus('Pop out to FloatPlay', false);
     }
 
@@ -429,7 +958,7 @@ function initVideoDetector(): void {
   pill.button.addEventListener('mouseenter', () => {
     pointerInsidePill = true;
     clearHideTimer();
-    prewarmCurrentVideo();
+    prewarmCurrentVideo(true);
   });
 
   pill.button.addEventListener('mouseleave', () => {
@@ -476,7 +1005,8 @@ function initVideoDetector(): void {
       rafScheduled = true;
       requestAnimationFrame(() => {
         rafScheduled = false;
-        if (!extensionEnabled) {
+        if (!extensionEnabled || pipActive) {
+          pill.host.style.display = 'none';
           return;
         }
         scanVideos();
@@ -500,13 +1030,23 @@ function initVideoDetector(): void {
     if (hoveredVideo && pill.host.style.display !== 'none') {
       positionPillOverVideo(hoveredVideo);
     }
+    if (pipActive) {
+      pipOverlay.reposition();
+    }
   };
 
   window.addEventListener('scroll', repositionIfVisible, { passive: true, capture: true });
   window.addEventListener('resize', repositionIfVisible, { passive: true });
+  window.addEventListener('popstate', checkPipNavigationMismatch);
+  window.addEventListener('hashchange', checkPipNavigationMismatch);
   document.addEventListener('fullscreenchange', () => {
     ensureHostMounted();
     repositionIfVisible();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (extensionEnabled && !document.hidden && !pipActive) {
+      prewarmCurrentVideo();
+    }
   });
   document.addEventListener(
     'loadedmetadata',
@@ -522,13 +1062,40 @@ function initVideoDetector(): void {
     true,
   );
 
+  for (const mediaEvt of ['play', 'playing', 'canplay'] as const) {
+    document.addEventListener(
+      mediaEvt,
+      (e) => {
+        if (e.target instanceof HTMLVideoElement) {
+          trackedVideos.add(e.target);
+          syncPipOnVideo(e.target);
+          if (pipActive && e.target === pipVideo && !e.target.paused) {
+            try {
+              e.target.pause();
+            } catch {
+              // Ignore pause errors on detached/restricted media elements.
+            }
+          }
+        }
+      },
+      true,
+    );
+  }
+
   document.addEventListener('yt-navigate-finish', () => {
+    lastObservedHref = window.location.href;
+    checkPipNavigationMismatch();
+    scanVideos();
     if (extensionEnabled && !document.hidden) {
       prewarmCurrentVideo();
     }
   });
 
   const observer = new MutationObserver((mutations) => {
+    if (window.location.href !== lastObservedHref) {
+      lastObservedHref = window.location.href;
+      checkPipNavigationMismatch();
+    }
     for (const mutation of mutations) {
       if (mutation.type === 'childList') {
         for (const node of mutation.addedNodes) {
@@ -560,6 +1127,7 @@ function initVideoDetector(): void {
     });
   }
 
+  syncPipHideStyle(extensionEnabled);
   scanVideos();
 
   document.addEventListener(
@@ -624,7 +1192,7 @@ function initVideoDetector(): void {
     true,
   );
 
-  chrome.runtime.onMessage.addListener(
+  getBrowserApi()?.runtime?.onMessage?.addListener(
     (
       message: TabInboundMessage,
       _sender: chrome.runtime.MessageSender,
@@ -635,6 +1203,70 @@ function initVideoDetector(): void {
       }
 
       switch (message.type) {
+        case 'floatplay:pipOverlay': {
+          const target =
+            pipVideo && pipVideo.isConnected ? pipVideo : findPrimaryVideo();
+          const activeSrc = target ? extractDirectVideoSrc(target) : undefined;
+          if (message.active) {
+            if (!urlsMatchForSync(message.url, window.location.href, activeSrc)) {
+              clearPipOverlay();
+              sendResponse({ ok: true, shown: false });
+              return false;
+            }
+            if (!target) {
+              sendResponse({ ok: true, shown: false });
+              return false;
+            }
+            if (!target.paused) {
+              try {
+                target.pause?.();
+              } catch {
+                // Ignore pause errors.
+              }
+            }
+            clearHideTimer();
+            hoveredVideo = null;
+            pointerInsidePill = false;
+            pill.host.style.display = 'none';
+            pipActive = true;
+            pipUrl = message.url ?? window.location.href;
+            pipVideo = target;
+            pipOverlay.show(target, message.timePosSec, { opening: Boolean(message.opening) });
+            startPipKeepalive();
+            sendResponse({ ok: true, shown: true });
+            return false;
+          }
+
+          clearPipOverlay();
+          if (message.resumeInTab && target) {
+            resumedByOverlayMsg = true;
+            const isLive = detectIsLiveVideo(target);
+            const isYouTube =
+              window.location.hostname.toLowerCase().includes('youtube.com') ||
+              window.location.hostname.toLowerCase() === 'youtu.be';
+            if (
+              !isLive &&
+              typeof message.timePosSec === 'number' &&
+              Number.isFinite(message.timePosSec) &&
+              message.timePosSec >= 0 &&
+              (!isYouTube || Math.abs(target.currentTime - message.timePosSec) >= 1.5)
+            ) {
+              try {
+                target.currentTime = message.timePosSec;
+              } catch {
+                // Ignore seek errors on unready media elements.
+              }
+            }
+            try {
+              void target.play?.()?.catch?.(() => undefined);
+            } catch {
+              // Ignore autoplay/play errors.
+            }
+          }
+          sendResponse({ ok: true, shown: false });
+          return false;
+        }
+
         case 'floatplay:syncTime': {
           const target = findPrimaryVideo();
           const activeSrc = target ? extractDirectVideoSrc(target) : undefined;
@@ -758,39 +1390,6 @@ function initVideoDetector(): void {
             target.pause();
           }
           sendResponse({ ok: true });
-          return false;
-        }
-
-        case 'floatplay:launchUri': {
-          // Only the top frame should handle deep-link launches so sandboxed subframes cannot
-          // intercept `sendMessage` and silently drop `floatplay://`.
-          if (window.top !== undefined && window !== window.top) {
-            return false;
-          }
-          if (typeof message.uri === 'string' && message.uri.startsWith('floatplay://')) {
-            let cspBlocked = false;
-            const onCspViolation = (ev: Event) => {
-              const blockedUri = (ev as { blockedURI?: unknown }).blockedURI;
-              if (typeof blockedUri === 'string' && blockedUri.startsWith('floatplay:')) {
-                cspBlocked = true;
-              }
-            };
-            document.addEventListener?.('securitypolicyviolation', onCspViolation, true);
-            const iframe = document.createElement('iframe');
-            iframe.style.display = 'none';
-            iframe.setAttribute('aria-hidden', 'true');
-            iframe.src = message.uri;
-            (document.body ?? document.documentElement).appendChild(iframe);
-            // Keep iframe mounted for 15s (matching wakeTimeoutMs) so browser protocol
-            // confirmation dialogs are not torn down before the user clicks Open.
-            setTimeout(() => {
-              document.removeEventListener?.('securitypolicyviolation', onCspViolation, true);
-              iframe.remove();
-            }, 15_000);
-            sendResponse({ ok: !cspBlocked });
-            return false;
-          }
-          sendResponse({ ok: false });
           return false;
         }
 

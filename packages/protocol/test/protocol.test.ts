@@ -306,6 +306,11 @@ describe('@floatplay/protocol runtime validators', () => {
       ).ok,
       false,
     );
+    assert.equal(isRpcRequest({ type: 'closeMedia', exitApp: true }), true);
+    assert.equal(
+      validateRpcRequest({ type: 'closeMedia', exitApp: 'yes' }).ok,
+      false,
+    );
     assert.equal(
       isRpcRequest({ type: 'seek', timeSec: -5, relative: false }),
       false,

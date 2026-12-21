@@ -1,4 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  getBrowserApi,
+  readStorageKeySafe,
+  sendRuntimeMessageSafe,
+} from '../lib/browserApi.ts';
 import type {
   ControlAction,
   ExtensionRuntimeMessage,
@@ -21,7 +26,11 @@ function formatTime(sec: number): string {
 }
 
 async function sendRuntime<T>(msg: ExtensionRuntimeMessage): Promise<T> {
-  return (await chrome.runtime.sendMessage(msg)) as T;
+  const res = await sendRuntimeMessageSafe<T>(msg);
+  if (res === undefined) {
+    throw new Error('Unable to reach extension background');
+  }
+  return res;
 }
 
 export function Popup() {
@@ -33,9 +42,11 @@ export function Popup() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [extensionEnabled, setExtensionEnabled] = useState(true);
   const [powerBusy, setPowerBusy] = useState(false);
+  const refreshInFlightRef = useRef(false);
 
   useEffect(() => {
-    chrome.storage?.local?.get('extensionEnabled', (result) => {
+    const api = getBrowserApi();
+    void readStorageKeySafe(api?.storage?.local, 'extensionEnabled').then((result) => {
       if (typeof result?.extensionEnabled === 'boolean') {
         setExtensionEnabled(result.extensionEnabled);
       }
@@ -43,6 +54,7 @@ export function Popup() {
   }, []);
 
   const refresh = useCallback(async () => {
+    refreshInFlightRef.current = true;
     try {
       const response = await sendRuntime<TabInspectionResponse>({
         type: 'floatplay:getTabInfo',
@@ -55,6 +67,7 @@ export function Popup() {
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to query extension background');
     } finally {
+      refreshInFlightRef.current = false;
       setLoading(false);
     }
   }, []);
@@ -89,7 +102,9 @@ export function Popup() {
   useEffect(() => {
     void refresh();
     const timer = setInterval(() => {
-      void refresh();
+      if (!refreshInFlightRef.current) {
+        void refresh();
+      }
     }, 1500);
     return () => clearInterval(timer);
   }, [refresh]);

@@ -80,6 +80,13 @@ export type ExtensionRuntimeMessage =
   | {
       type: 'floatplay:setExtensionEnabled';
       enabled: boolean;
+    }
+  | {
+      type: 'floatplay:returnToTab';
+    }
+  | {
+      type: 'floatplay:pipHeartbeat';
+      pageUrl?: string;
     };
 
 export interface ContextVideoCaptureResponse {
@@ -104,10 +111,6 @@ export type TabInboundMessage =
       type: 'floatplay:pauseVideo';
     }
   | {
-      type: 'floatplay:launchUri';
-      uri: string;
-    }
-  | {
       type: 'floatplay:collectStremioMedia';
       startTimeSec?: number;
     }
@@ -117,6 +120,15 @@ export type TabInboundMessage =
   | {
       type: 'floatplay:setExtensionEnabled';
       enabled: boolean;
+    }
+  | {
+      type: 'floatplay:pipOverlay';
+      active: boolean;
+      url?: string;
+      timePosSec?: number;
+      title?: string;
+      resumeInTab?: boolean;
+      opening?: boolean;
     };
 
 export interface PopOutResult {

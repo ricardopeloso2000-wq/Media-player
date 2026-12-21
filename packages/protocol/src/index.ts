@@ -431,6 +431,7 @@ export type RpcRequest =
   | {
       type: 'closeMedia';
       requestId?: string;
+      exitApp?: boolean;
     };
 
 /** Player-to-client RPC event and acknowledgement messages emitted from `127.0.0.1:21470`. */
@@ -1527,7 +1528,12 @@ export function validateRpcRequest(
     case 'getState':
     case 'togglePause':
     case 'resetModifiers':
+      return { ok: true, value: value as unknown as RpcRequest };
+
     case 'closeMedia':
+      if (value.exitApp !== undefined && typeof value.exitApp !== 'boolean') {
+        return fail(['closeMedia.exitApp must be a boolean']);
+      }
       return { ok: true, value: value as unknown as RpcRequest };
 
     case 'openMedia': {

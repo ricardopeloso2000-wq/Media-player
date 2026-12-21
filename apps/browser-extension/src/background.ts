@@ -6,9 +6,15 @@ import {
 } from '@floatplay/protocol';
 import {
   FloatPlayClient,
+  FloatPlayError,
   type FloatPlayEventListener,
   type OpenMediaOptions,
 } from '@floatplay/web-sdk';
+import {
+  readStorageKeySafe,
+  sendNativeMessageSafe,
+  type StorageReadableArea,
+} from './lib/browserApi.ts';
 import type {
   ActiveTabVideoState,
   ContextVideoCaptureResponse,
@@ -68,7 +74,10 @@ export interface ActivePopOutSession {
 export interface BackgroundRpcClient {
   isConnected(): boolean;
   isAvailable(timeoutMs?: number): Promise<boolean>;
-  connect(): Promise<void>;
+  connect(options?: { timeoutMs?: number }): Promise<void>;
+  disconnect?: () => void;
+  probeHealth?: FloatPlayClient['probeHealth'];
+  probeHealthInfo?: FloatPlayClient['probeHealthInfo'];
   prefetch?: FloatPlayClient['prefetch'];
   open(payload: OpenMediaPayload, options?: OpenMediaOptions): Promise<void>;
   getState(): Promise<PlaybackState>;
@@ -88,6 +97,7 @@ export interface BackgroundRpcClient {
       | 'timePos'
       | 'paused'
       | 'state'
+      | 'ready'
       | 'disconnected',
   >(
     event: K,
@@ -116,7 +126,14 @@ export interface ChromeApiSubset {
   runtime: Pick<typeof chrome.runtime, 'onMessage'> & {
     onStartup?: typeof chrome.runtime.onStartup;
     onInstalled?: typeof chrome.runtime.onInstalled;
+    onConnect?: typeof chrome.runtime.onConnect;
     getURL?: typeof chrome.runtime.getURL;
+    sendNativeMessage?: (
+      application: string,
+      message: unknown,
+      callback?: (response: unknown) => void,
+    ) => unknown;
+    lastError?: { message?: string };
   };
   tabs: {
     query: typeof chrome.tabs.query;
@@ -127,6 +144,7 @@ export interface ChromeApiSubset {
       options?: { frameId?: number },
     ) => Promise<unknown>;
     create: typeof chrome.tabs.create;
+    update?: typeof chrome.tabs.update;
     remove: typeof chrome.tabs.remove;
     onRemoved: typeof chrome.tabs.onRemoved;
     onUpdated: typeof chrome.tabs.onUpdated;
@@ -140,6 +158,12 @@ export interface ChromeApiSubset {
     executeScript: (
       injection: ScriptingExecuteInjectionLike,
     ) => Promise<Array<{ result?: unknown }>>;
+  };
+  windows?: {
+    WINDOW_ID_NONE?: number;
+    onFocusChanged?: {
+      addListener: (callback: (windowId: number) => void) => void;
+    };
   };
   commands?: Pick<typeof chrome.commands, 'onCommand'>;
   contextMenus?: Pick<typeof chrome.contextMenus, 'create' | 'removeAll' | 'onClicked'>;
@@ -175,19 +199,20 @@ export interface BackgroundControllerOptions {
   now?: () => number;
 }
 
+export const FLOATPLAY_NATIVE_HOST_NAME = 'com.floatplay.host';
+
 const MAX_PENDING_HEADERS = 500;
 const STALE_PENDING_MS = 60_000;
-const DEFAULT_WARM_COOLDOWN_MS = 4000;
-const DEFAULT_WARM_PROBE_TIMEOUT_MS = 150;
+const DEFAULT_WARM_COOLDOWN_MS = 1_500;
+const DEFAULT_WARM_PROBE_TIMEOUT_MS = 500;
 const DEFAULT_PREFETCH_COOLDOWN_MS = 90_000;
 const MAX_PREFETCHED_VIDEOS = 50;
 const ACTIVE_SESSION_STORAGE_KEY = 'floatplay:activeSession';
 const ACTIVE_SESSION_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const SESSION_PERSIST_THROTTLE_MS = 5_000;
-const PERIODIC_SYNC_MIN_INTERVAL_MS = 10_000;
-const PERIODIC_SYNC_MIN_DELTA_SEC = 5;
+const SESSION_PERSIST_MIN_DELTA_SEC = 5;
 const FLUSH_MIN_DELTA_SEC = 2;
-const DEFAULT_RECONNECT_DELAYS_MS = [2_000, 4_000, 8_000, 15_000];
+const DEFAULT_RECONNECT_DELAYS_MS = [500, 1_000, 2_000, 3_000, 5_000];
 const DEFAULT_MAX_RECONNECT_WINDOW_MS = 120_000;
 
 export const STREMIO_CONTEXT_MENU_ID = 'floatplay-stremio-popout';
@@ -202,7 +227,13 @@ export const STREMIO_CONTEXT_MENU_DOCUMENT_URL_PATTERNS = [
 function resolveExtensionOrigin(chromeApi?: ChromeApiSubset): string {
   try {
     if (chromeApi?.runtime?.getURL) {
-      return new URL(chromeApi.runtime.getURL('')).origin;
+      const parsed = new URL(chromeApi.runtime.getURL(''));
+      if (parsed.origin && parsed.origin !== 'null') {
+        return parsed.origin;
+      }
+      if (parsed.protocol && parsed.host) {
+        return `${parsed.protocol}//${parsed.host}`;
+      }
     }
   } catch {
     // Fall back to static extension origin outside browser runtime.
@@ -226,12 +257,14 @@ export function createBackgroundController(options: BackgroundControllerOptions)
   const prefetchedVideos = new Map<string, number>();
 
   let activeSession: ActivePopOutSession | null = null;
+  let confirmedOverlaySession: ActivePopOutSession | null = null;
   let pendingPopOutSeq = 0;
   let pendingPopOut: {
     id: number;
     session: ActivePopOutSession;
     prevSession: ActivePopOutSession | null;
     openSettled: boolean;
+    resultPromise?: Promise<PopOutResult>;
   } | null = null;
   let recentReplacedSession: {
     session: ActivePopOutSession;
@@ -239,9 +272,11 @@ export function createBackgroundController(options: BackgroundControllerOptions)
   } | null = null;
   let currentRpcMediaUrl: string | undefined;
   let authRequiredOrigin: string | undefined;
-  let lastWakeTargetTabId: number | undefined;
   let warmPromise: Promise<boolean> | null = null;
+  let warmRpcConnectionRef: ((opts?: { force?: boolean }) => Promise<boolean>) | null = null;
   let lastWarmFailureAt = -Infinity;
+  let wsConnectFailureCount = 0;
+  let nextWsConnectAllowedAt = -Infinity;
   let extensionEnabled = true;
   let hasExplicitEnabledUpdate = false;
   let hasExplicitSessionUpdate = false;
@@ -267,17 +302,19 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       }
       created = true;
       try {
-        menus.create(
-          {
-            id: STREMIO_CONTEXT_MENU_ID,
-            title: STREMIO_CONTEXT_MENU_TITLE,
-            contexts: ['video', 'page', 'link'],
-            documentUrlPatterns: [...STREMIO_CONTEXT_MENU_DOCUMENT_URL_PATTERNS],
-          },
-          () => {
+        const menuProps: chrome.contextMenus.CreateProperties = {
+          id: STREMIO_CONTEXT_MENU_ID,
+          title: STREMIO_CONTEXT_MENU_TITLE,
+          contexts: ['video', 'page', 'link'],
+          documentUrlPatterns: [...STREMIO_CONTEXT_MENU_DOCUMENT_URL_PATTERNS],
+        };
+        if (isFirefoxRuntime()) {
+          menus.create(menuProps);
+        } else {
+          menus.create(menuProps, () => {
             void (chromeApi.runtime as { lastError?: unknown }).lastError;
-          },
-        );
+          });
+        }
       } catch {
         // Ignore context menu registration errors in restricted contexts.
       }
@@ -285,14 +322,26 @@ export function createBackgroundController(options: BackgroundControllerOptions)
 
     try {
       if (typeof menus.removeAll === 'function') {
-        const maybePromise = menus.removeAll(() => {
-          createMenuItem();
-        }) as unknown;
-        if (
-          maybePromise &&
-          typeof (maybePromise as Promise<unknown>).then === 'function'
-        ) {
-          void (maybePromise as Promise<unknown>).then(createMenuItem, createMenuItem);
+        if (isFirefoxRuntime()) {
+          const maybePromise = (menus.removeAll as () => unknown)();
+          if (
+            maybePromise &&
+            typeof (maybePromise as Promise<unknown>).then === 'function'
+          ) {
+            void (maybePromise as Promise<unknown>).then(createMenuItem, createMenuItem);
+          } else {
+            createMenuItem();
+          }
+        } else {
+          const maybePromise = menus.removeAll(() => {
+            createMenuItem();
+          }) as unknown;
+          if (
+            maybePromise &&
+            typeof (maybePromise as Promise<unknown>).then === 'function'
+          ) {
+            void (maybePromise as Promise<unknown>).then(createMenuItem, createMenuItem);
+          }
         }
       } else {
         createMenuItem();
@@ -325,44 +374,14 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     updateActionBadge(extensionEnabled);
   };
 
-  const hydrateExtensionEnabled = (): Promise<void> => {
-    const storageLocal = chromeApi.storage?.local;
-    if (!storageLocal?.get) {
-      return Promise.resolve();
+  const hydrateExtensionEnabled = async (): Promise<void> => {
+    const items = await readStorageKeySafe(
+      chromeApi.storage?.local as StorageReadableArea | undefined,
+      'extensionEnabled',
+    );
+    if (items && typeof items.extensionEnabled === 'boolean') {
+      applyHydratedExtensionEnabled(items.extensionEnabled);
     }
-
-    return new Promise((resolve) => {
-      let settled = false;
-      const finish = (items?: Record<string, unknown>): void => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        if (items && typeof items.extensionEnabled === 'boolean') {
-          applyHydratedExtensionEnabled(items.extensionEnabled);
-        }
-        resolve();
-      };
-
-      try {
-        const maybePromise = storageLocal.get('extensionEnabled', (items) => {
-          finish(items);
-        });
-        if (
-          maybePromise &&
-          typeof (maybePromise as Promise<Record<string, unknown>>).then === 'function'
-        ) {
-          void (maybePromise as Promise<Record<string, unknown>>)
-            .then((items) => finish(items))
-            .catch(() => finish());
-        } else if (maybePromise === undefined) {
-          // Callback-only implementations call finish() synchronously or shortly after.
-          setTimeout(() => finish(), 0);
-        }
-      } catch {
-        finish();
-      }
-    });
   };
 
   const getSessionStorageArea = (): StorageAreaSubset | null =>
@@ -372,27 +391,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     area: StorageAreaSubset,
     key: string,
   ): Promise<Record<string, unknown> | undefined> =>
-    new Promise((resolve) => {
-      let settled = false;
-      const finish = (items?: Record<string, unknown>) => {
-        if (settled) return;
-        settled = true;
-        resolve(items);
-      };
-      try {
-        const maybePromise = area.get(key, (items) => finish(items));
-        if (
-          maybePromise &&
-          typeof (maybePromise as Promise<Record<string, unknown>>).then === 'function'
-        ) {
-          void (maybePromise as Promise<Record<string, unknown>>).then(finish, () => finish());
-        } else if (maybePromise === undefined) {
-          setTimeout(() => finish(), 0);
-        }
-      } catch {
-        finish();
-      }
-    });
+    readStorageKeySafe(area as StorageReadableArea, key);
 
   const writeStorageKey = async (
     area: StorageAreaSubset,
@@ -447,7 +446,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         session.lastKnownTimePosSec !== undefined
           ? Math.abs(session.lastKnownTimePosSec - (lastPersistedTimePosSec ?? -1))
           : 0;
-      if (elapsed < SESSION_PERSIST_THROTTLE_MS && posDelta < PERIODIC_SYNC_MIN_DELTA_SEC) {
+      if (elapsed < SESSION_PERSIST_THROTTLE_MS && posDelta < SESSION_PERSIST_MIN_DELTA_SEC) {
         return;
       }
     }
@@ -471,6 +470,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
   const clearActiveSession = async (): Promise<void> => {
     hasExplicitSessionUpdate = true;
     activeSession = null;
+    confirmedOverlaySession = null;
     currentRpcMediaUrl = undefined;
     pendingPopOut = null;
     recentReplacedSession = null;
@@ -533,7 +533,21 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     ensureSessionHydrated(),
   ]).then(() => {
     if (activeSession && !activeSession.isLive && !rpcClient.isConnected()) {
-      scheduleSessionReconnect();
+      const warmFn = warmRpcConnectionRef;
+      if (warmFn) {
+        void warmFn({ force: true }).then(async (ok) => {
+          if (ok && rpcClient.isConnected()) {
+            const st = rpcClient.getCachedState() ?? (await getStateBounded(500));
+            if (st) {
+              await enqueueSessionWork(() => handleRpcStateEvent(st));
+            }
+          } else if (activeSession && !activeSession.isLive && !rpcClient.isConnected()) {
+            scheduleSessionReconnect();
+          }
+        });
+      } else {
+        scheduleSessionReconnect();
+      }
     }
   });
 
@@ -545,46 +559,24 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     }
   };
 
-  let activeLaunchCleanup: (() => void) | null = null;
-
-  const launchFloatPlayUri = async (uri: string, preferredTabId?: number): Promise<void> => {
-    // On Firefox MV3, hidden <iframe> protocol navigations from async background messages are
-    // frequently blocked and short tab removal timers kill the "Open Link" prompt before click.
-    if (!isFirefoxRuntime() && preferredTabId !== undefined && preferredTabId >= 0) {
-      try {
-        const res = (await chromeApi.tabs.sendMessage(preferredTabId, {
-          type: 'floatplay:launchUri',
-          uri,
-        } satisfies TabInboundMessage)) as { ok?: boolean } | undefined;
-        if (res === undefined || res.ok !== false) {
-          return;
-        }
-      } catch {
-        // Fall back to opening a transient protocol tab if content script is unavailable.
-      }
+  const wakeDesktopViaNativeHost = async (): Promise<void> => {
+    const res = await sendNativeMessageSafe<{
+      ok?: boolean;
+      error?: string;
+      alreadyRunning?: boolean;
+      launched?: boolean;
+    }>(chromeApi, FLOATPLAY_NATIVE_HOST_NAME, { type: 'wake' });
+    if (!res.ok) {
+      throw new FloatPlayError(
+        'NATIVE_HOST_UNAVAILABLE',
+        `FloatPlay is not running and its browser launcher is not registered yet (${res.error}). Open FloatPlay once to enable instant launching.`,
+      );
     }
-
-    const firefox = isFirefoxRuntime();
-    const created = await chromeApi.tabs.create({ url: uri, active: firefox });
-    if (created?.id !== undefined) {
-      const tabId = created.id;
-      let cleaned = false;
-      const cleanup = () => {
-        if (cleaned) {
-          return;
-        }
-        cleaned = true;
-        clearTimeout(timer);
-        if (activeLaunchCleanup === cleanup) {
-          activeLaunchCleanup = null;
-        }
-        void chromeApi.tabs.remove(tabId).catch(() => {
-          // Tab may already have been closed by the user or protocol handler.
-        });
-      };
-      // Wait up to 20s (exceeding wakeTimeoutMs) before closing, or close early once RPC connects.
-      const timer = setTimeout(cleanup, 20_000);
-      activeLaunchCleanup = cleanup;
+    if (res.response && res.response.ok === false) {
+      throw new FloatPlayError(
+        'NATIVE_HOST_ERROR',
+        res.response.error || 'FloatPlay native launcher failed to start FloatPlay.',
+      );
     }
   };
 
@@ -598,9 +590,9 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       origin: resolveExtensionOrigin(chromeApi),
       persistToken: false,
       requestTimeoutMs: 20_000,
-      wakeTimeoutMs: 15_000,
-      launchUri: async (uri: string) => {
-        await launchFloatPlayUri(uri, lastWakeTargetTabId);
+      wakeTimeoutMs: 20_000,
+      launchUri: async () => {
+        await wakeDesktopViaNativeHost();
       },
     });
 
@@ -748,6 +740,57 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     return true;
   };
 
+  const sendPipOverlayToSession = async (
+    session: ActivePopOutSession,
+    active: boolean,
+    opts?: { timePosSec?: number; resumeInTab?: boolean; opening?: boolean },
+  ): Promise<void> => {
+    let target: { tabId: number; frameId?: number } | null = null;
+    if (session.youtubeVideoId) {
+      target = await resolveYouTubeTarget(session);
+      if (!target && !active && session.tabId !== undefined) {
+        target = {
+          tabId: session.tabId,
+          ...(session.frameId !== undefined ? { frameId: session.frameId } : {}),
+        };
+      }
+    } else if (session.tabId !== undefined) {
+      target = {
+        tabId: session.tabId,
+        ...(session.frameId !== undefined ? { frameId: session.frameId } : {}),
+      };
+    }
+    if (!target) {
+      return;
+    }
+
+    const msg: TabInboundMessage = {
+      type: 'floatplay:pipOverlay',
+      active,
+      url: session.pageUrl ?? session.mediaUrl,
+      ...(opts?.timePosSec !== undefined && Number.isFinite(opts.timePosSec)
+        ? { timePosSec: opts.timePosSec }
+        : {}),
+      ...(opts?.resumeInTab ? { resumeInTab: true } : {}),
+      ...(opts?.opening ? { opening: true } : {}),
+    };
+    try {
+      await Promise.resolve(
+        target.frameId !== undefined
+          ? chromeApi.tabs.sendMessage(target.tabId, msg, { frameId: target.frameId })
+          : chromeApi.tabs.sendMessage(target.tabId, msg),
+      );
+    } catch {
+      if (!active && target.frameId !== undefined) {
+        try {
+          await Promise.resolve(chromeApi.tabs.sendMessage(target.tabId, msg));
+        } catch {
+          // Tab may already be closed or have no content script receiver.
+        }
+      }
+    }
+  };
+
   const syncReplacedSessionIfNeeded = async (
     replaced: ActivePopOutSession,
     candidateTimeSec?: number,
@@ -756,19 +799,18 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       candidateTimeSec !== undefined && Number.isFinite(candidateTimeSec) && candidateTimeSec > 0
         ? candidateTimeSec
         : replaced.lastKnownTimePosSec;
-    if (replaced.isLive || timeToFlush === undefined || timeToFlush <= 0) {
-      return;
-    }
-    const needsFlush =
-      replaced.lastFlushedTimePosSec === undefined ||
-      Math.abs(timeToFlush - replaced.lastFlushedTimePosSec) >= FLUSH_MIN_DELTA_SEC;
-    if (!needsFlush) {
-      return;
-    }
-    const synced = await syncSessionToTab(replaced, timeToFlush, true);
-    if (synced) {
-      replaced.lastSyncedTimePosSec = timeToFlush;
-      replaced.lastFlushedTimePosSec = timeToFlush;
+    await sendPipOverlayToSession(replaced, false, { timePosSec: timeToFlush });
+    if (!replaced.isLive && timeToFlush !== undefined && timeToFlush > 0) {
+      const needsFlush =
+        replaced.lastFlushedTimePosSec === undefined ||
+        Math.abs(timeToFlush - replaced.lastFlushedTimePosSec) >= FLUSH_MIN_DELTA_SEC;
+      if (needsFlush) {
+        const synced = await syncSessionToTab(replaced, timeToFlush, true);
+        if (synced) {
+          replaced.lastSyncedTimePosSec = timeToFlush;
+          replaced.lastFlushedTimePosSec = timeToFlush;
+        }
+      }
     }
   };
 
@@ -805,9 +847,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         const ok = await warmRpcConnection({ force: true });
         if (ok && rpcClient.isConnected()) {
           clearReconnectTimer();
-          const st =
-            rpcClient.getCachedState() ??
-            (await rpcClient.getState().catch(() => null));
+          const st = rpcClient.getCachedState() ?? (await getStateBounded(500));
           if (st) {
             await handleRpcStateEvent(st);
           }
@@ -816,6 +856,9 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         scheduleSessionReconnect();
       });
     }, delayMs);
+    if (typeof reconnectTimer === 'object' && reconnectTimer !== null && 'unref' in reconnectTimer) {
+      (reconnectTimer as { unref?: () => void }).unref?.();
+    }
   }
 
   const handleRpcStateEvent = async (
@@ -836,6 +879,9 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         return;
       }
       currentRpcMediaUrl = undefined;
+      await sendPipOverlayToSession(session, false, {
+        timePosSec: session.lastKnownTimePosSec,
+      });
       if (
         !session.isLive &&
         session.lastKnownTimePosSec !== undefined &&
@@ -852,9 +898,13 @@ export function createBackgroundController(options: BackgroundControllerOptions)
 
     if (st.media) {
       const match = evaluateRpcMediaAgainstSession(session, st.media.url);
+      const isSwitchingInFlight = Boolean(isPopOutInFlight && pendingPopOut?.prevSession);
       // While switching or opening a session, stale prior-media or proxy states must not clear or
       // mutate the target session until openMedia settles or state confirms the new media.
-      if (isPopOutInFlight && match !== 'match') {
+      if (
+        isPopOutInFlight &&
+        (match === 'mismatch' || (match === 'unknown' && (isSwitchingInFlight || st.loading)))
+      ) {
         return;
       }
       currentRpcMediaUrl = st.media.url;
@@ -867,10 +917,17 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         session.updatedAtMs = now();
         clearReconnectTimer();
         await saveActiveSession(session, true);
+        if (!st.loading && confirmedOverlaySession !== session) {
+          confirmedOverlaySession = session;
+          void sendPipOverlayToSession(session, true);
+        }
         return;
       }
 
       if (match === 'mismatch') {
+        await sendPipOverlayToSession(session, false, {
+          timePosSec: session.lastKnownTimePosSec,
+        });
         if (
           !session.isLive &&
           session.lastKnownTimePosSec !== undefined &&
@@ -891,10 +948,22 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         session.updatedAtMs = now();
         await saveActiveSession(session);
       }
+      if (
+        !st.loading &&
+        (match === 'match' || !isPopOutInFlight || (match === 'unknown' && !isSwitchingInFlight)) &&
+        (confirmedOverlaySession !== session || (match === 'match' && !session.isLive))
+      ) {
+        confirmedOverlaySession = session;
+        void sendPipOverlayToSession(session, true);
+      }
     } else if (!isPopOutInFlight) {
       currentRpcMediaUrl = undefined;
     }
   };
+
+  rpcClient.on('ready', () => {
+    clearReconnectTimer();
+  });
 
   rpcClient.on('authRequired', (ev) => {
     authRequiredOrigin = ev.origin;
@@ -906,6 +975,22 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     }
   });
 
+  const applyTimePosUpdate = (session: ActivePopOutSession, timePosSec: number): void => {
+    if (session.isLive || !Number.isFinite(timePosSec) || timePosSec < 0) {
+      return;
+    }
+    if (evaluateRpcMediaAgainstSession(session, currentRpcMediaUrl) === 'mismatch') {
+      return;
+    }
+    session.lastKnownTimePosSec = timePosSec;
+    session.updatedAtMs = now();
+    if (confirmedOverlaySession !== session) {
+      confirmedOverlaySession = session;
+      void sendPipOverlayToSession(session, true);
+    }
+    void saveActiveSession(session, false);
+  };
+
   rpcClient.on('timePos', (ev) => {
     const arrivedDuringSwitch = Boolean(
       pendingPopOut &&
@@ -914,87 +999,20 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         !pendingPopOut.openSettled &&
         pendingPopOut.prevSession,
     );
-    void enqueueSessionWork(async () => {
-      await ensureSessionHydrated();
-      const session = activeSession;
-      if (
-        arrivedDuringSwitch ||
-        !session ||
-        session.isLive ||
-        !Number.isFinite(ev.timePosSec) ||
-        ev.timePosSec < 0
-      ) {
-        return;
-      }
-      if (evaluateRpcMediaAgainstSession(session, currentRpcMediaUrl) === 'mismatch') {
-        return;
-      }
-
-      const ts = now();
-      session.lastKnownTimePosSec = ev.timePosSec;
-      session.updatedAtMs = ts;
-
-      const shouldPeriodicSync =
-        ts - (session.lastSyncedAtMs ?? 0) >= PERIODIC_SYNC_MIN_INTERVAL_MS &&
-        Math.abs(ev.timePosSec - (session.lastSyncedTimePosSec ?? -1)) >=
-          PERIODIC_SYNC_MIN_DELTA_SEC;
-
-      if (shouldPeriodicSync) {
-        const synced = await syncSessionToTab(session, ev.timePosSec, false);
-        session.lastSyncedAtMs = ts;
-        if (synced) {
-          session.lastSyncedTimePosSec = ev.timePosSec;
-        }
-        await saveActiveSession(session, true);
-      } else {
-        await saveActiveSession(session, false);
-      }
-    });
-  });
-
-  rpcClient.on('paused', (ev) => {
-    if (ev.paused !== true) {
+    if (arrivedDuringSwitch) {
       return;
     }
-    const arrivedDuringSwitch = Boolean(
-      pendingPopOut &&
-        activeSession &&
-        pendingPopOut.session === activeSession &&
-        !pendingPopOut.openSettled &&
-        pendingPopOut.prevSession,
-    );
+    if (sessionHydrationDone) {
+      if (activeSession) {
+        applyTimePosUpdate(activeSession, ev.timePosSec);
+      }
+      return;
+    }
     void enqueueSessionWork(async () => {
       await ensureSessionHydrated();
-      const session = activeSession;
-      if (
-        arrivedDuringSwitch ||
-        !session ||
-        session.isLive ||
-        session.lastKnownTimePosSec === undefined ||
-        session.lastKnownTimePosSec <= 0
-      ) {
-        return;
+      if (activeSession) {
+        applyTimePosUpdate(activeSession, ev.timePosSec);
       }
-      if (evaluateRpcMediaAgainstSession(session, currentRpcMediaUrl) === 'mismatch') {
-        return;
-      }
-      if (
-        session.lastFlushedTimePosSec !== undefined &&
-        Math.abs(session.lastKnownTimePosSec - session.lastFlushedTimePosSec) <
-          FLUSH_MIN_DELTA_SEC
-      ) {
-        return;
-      }
-
-      const synced = await syncSessionToTab(session, session.lastKnownTimePosSec, true);
-      const ts = now();
-      session.lastSyncedAtMs = ts;
-      session.updatedAtMs = ts;
-      if (synced) {
-        session.lastSyncedTimePosSec = session.lastKnownTimePosSec;
-        session.lastFlushedTimePosSec = session.lastKnownTimePosSec;
-      }
-      await saveActiveSession(session, true);
     });
   });
 
@@ -1020,6 +1038,16 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       if (!session) {
         return;
       }
+      if (typeof rpcClient.probeHealthInfo === 'function') {
+        const health = await rpcClient.probeHealthInfo(350);
+        if (health.status === 'up' && health.idle === false) {
+          scheduleSessionReconnect();
+          return;
+        }
+      }
+      await sendPipOverlayToSession(session, false, {
+        timePosSec: session.lastKnownTimePosSec,
+      });
       if (
         !session.isLive &&
         session.lastKnownTimePosSec !== undefined &&
@@ -1043,6 +1071,8 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       }
       if (!session.isLive) {
         scheduleSessionReconnect();
+      } else {
+        await clearActiveSession();
       }
     });
   });
@@ -1086,6 +1116,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         !session.isLive &&
         evTime !== undefined &&
         evTime > 0;
+      void sendPipOverlayToSession(session, false, { timePosSec: evTime });
       if (canSync) {
         void sendFallbackSyncMessage(
           session.tabId!,
@@ -1131,6 +1162,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         Number.isFinite(ev.lastTimePosSec) && ev.lastTimePosSec > 0
           ? ev.lastTimePosSec
           : session.lastKnownTimePosSec;
+      await sendPipOverlayToSession(session, false, { timePosSec: evTime });
       if (
         !session.isLive &&
         evTime !== undefined &&
@@ -1144,6 +1176,22 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       await clearActiveSession();
     });
   });
+
+  const getStateBounded = async (timeoutMs: number): Promise<PlaybackState | null> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        rpcClient.getState().catch(() => null),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), Math.max(1, timeoutMs));
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  };
 
   /**
    * Lazily and safely pre-connects `rpcClient` to `127.0.0.1:21470` when FloatPlay is already
@@ -1166,15 +1214,40 @@ export function createBackgroundController(options: BackgroundControllerOptions)
 
     warmPromise = (async () => {
       try {
-        const available = await rpcClient.isAvailable(warmProbeTimeoutMs);
+        let available: boolean;
+        if (typeof rpcClient.probeHealth === 'function') {
+          const probe = await rpcClient.probeHealth(warmProbeTimeoutMs);
+          available = probe === 'up' || probe === 'unsupported';
+        } else {
+          available = await rpcClient.isAvailable(warmProbeTimeoutMs);
+        }
         if (!available) {
           lastWarmFailureAt = now();
           return false;
         }
-        if (!rpcClient.isConnected()) {
-          await rpcClient.connect();
+        if (!opts?.force && now() < nextWsConnectAllowedAt) {
+          return false;
         }
-        return rpcClient.isConnected();
+        if (!rpcClient.isConnected()) {
+          try {
+            await rpcClient.connect();
+          } catch {
+            wsConnectFailureCount += 1;
+            nextWsConnectAllowedAt = now() + Math.min(30_000, 5_000 * wsConnectFailureCount);
+            lastWarmFailureAt = now();
+            return false;
+          }
+        }
+        if (rpcClient.isConnected()) {
+          wsConnectFailureCount = 0;
+          nextWsConnectAllowedAt = -Infinity;
+          lastWarmFailureAt = -Infinity;
+          return true;
+        }
+        wsConnectFailureCount += 1;
+        nextWsConnectAllowedAt = now() + Math.min(30_000, 5_000 * wsConnectFailureCount);
+        lastWarmFailureAt = now();
+        return false;
       } catch {
         lastWarmFailureAt = now();
         return false;
@@ -1185,6 +1258,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
 
     return warmPromise;
   };
+  warmRpcConnectionRef = warmRpcConnection;
 
   /**
    * Proactively asks a running FloatPlay `local-rpc` instance to resolve and cache a YouTube
@@ -1342,7 +1416,10 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         : await warmRpcConnection({ force: true });
       let playbackState = rpcClient.getCachedState();
       if (available) {
-        playbackState = await rpcClient.getState().catch(() => playbackState);
+        const fresh = await getStateBounded(600);
+        if (fresh) {
+          playbackState = fresh;
+        }
       }
       return { available, playbackState };
     })();
@@ -1482,6 +1559,15 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       Boolean(prevSession?.youtubeVideoId) &&
       prevSession?.youtubeVideoId === youtubeVideoId;
     const sameUrl = prevSession?.mediaUrl === resolved.payload.url;
+    if (
+      pendingPopOut &&
+      !pendingPopOut.openSettled &&
+      pendingPopOut.resultPromise &&
+      (sameYoutube || sameUrl)
+    ) {
+      await pausePromise;
+      return pendingPopOut.resultPromise;
+    }
     const isReplacingDifferentSession = Boolean(prevSession && !sameYoutube && !sameUrl);
     const prevSnapshot: ActivePopOutSession | null =
       isReplacingDifferentSession && prevSession ? { ...prevSession } : null;
@@ -1493,7 +1579,6 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       recentReplacedSession = null;
     }
 
-    lastWakeTargetTabId = tabId;
     clearReconnectTimer();
     const nextSession: ActivePopOutSession = {
       tabId,
@@ -1510,7 +1595,13 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       updatedAtMs: now(),
     };
     const popOutId = ++pendingPopOutSeq;
-    const inFlightPopOut = {
+    const inFlightPopOut: {
+      id: number;
+      session: ActivePopOutSession;
+      prevSession: ActivePopOutSession | null;
+      openSettled: boolean;
+      resultPromise?: Promise<PopOutResult>;
+    } = {
       id: popOutId,
       session: nextSession,
       prevSession: prevSnapshot,
@@ -1518,31 +1609,26 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     };
     pendingPopOut = inFlightPopOut;
     setActiveSession(nextSession, true);
+    void sendPipOverlayToSession(nextSession, true, {
+      timePosSec: nextSession.lastKnownTimePosSec,
+      opening: true,
+    });
 
-    try {
-      await warmTask;
-      const openPromise = rpcClient.open(resolved.payload, {
-        resolveWithYtdlp: resolved.resolveWithYtdlp,
-        wakeFallback: 'play',
-      });
-      if (pausePromise) {
-        await Promise.all([openPromise, pausePromise]);
-      } else {
-        await openPromise;
-      }
-      activeLaunchCleanup?.();
-      return {
-        ok: true,
-        launchedUrl: resolved.payload.url,
-        resolveWithYtdlp: resolved.resolveWithYtdlp,
-      };
-    } catch (err) {
-      await pausePromise;
-      const code = (err as { code?: string } | null)?.code;
-      // If floatplay://play already launched the desktop app, don't fail just because
-      // the background WebSocket timed out waiting on the browser protocol dialog.
-      if (code === 'CONNECT_TIMEOUT' || code === 'WAKE_TIMEOUT') {
-        if (!nextSession.isLive) {
+    const resultPromise = (async (): Promise<PopOutResult> => {
+      try {
+        await warmTask;
+        const openPromise = rpcClient.open(resolved.payload, {
+          resolveWithYtdlp: resolved.resolveWithYtdlp,
+          wakeFallback: 'wake',
+        });
+        if (pausePromise) {
+          await Promise.all([openPromise, pausePromise]);
+        } else {
+          await openPromise;
+        }
+        confirmedOverlaySession = nextSession;
+        void sendPipOverlayToSession(nextSession, true);
+        if (!rpcClient.isConnected() && !nextSession.isLive) {
           scheduleSessionReconnect();
         }
         return {
@@ -1550,19 +1636,24 @@ export function createBackgroundController(options: BackgroundControllerOptions)
           launchedUrl: resolved.payload.url,
           resolveWithYtdlp: resolved.resolveWithYtdlp,
         };
+      } catch (err) {
+        await pausePromise;
+        if (activeSession === nextSession) {
+          await sendPipOverlayToSession(nextSession, false);
+          await clearActiveSession();
+        }
+        const message = err instanceof Error ? err.message : 'Failed to open media in FloatPlay';
+        return { ok: false, error: message };
+      } finally {
+        inFlightPopOut.openSettled = true;
+        inFlightPopOut.prevSession = null;
+        if (pendingPopOut?.id === popOutId) {
+          pendingPopOut = null;
+        }
       }
-      if (activeSession === nextSession) {
-        await clearActiveSession();
-      }
-      const message = err instanceof Error ? err.message : 'Failed to open media in FloatPlay';
-      return { ok: false, error: message };
-    } finally {
-      inFlightPopOut.openSettled = true;
-      inFlightPopOut.prevSession = null;
-      if (pendingPopOut?.id === popOutId) {
-        pendingPopOut = null;
-      }
-    }
+    })();
+    inFlightPopOut.resultPromise = resultPromise;
+    return resultPromise;
   };
 
   const handleControl = async (
@@ -1604,6 +1695,281 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         error: err instanceof Error ? err.message : 'FloatPlay control command failed',
       };
     }
+  };
+
+  const handleReturnToTab = async (
+    senderTab?: chrome.tabs.Tab,
+  ): Promise<{ ok: boolean }> => {
+    await ensureSessionHydrated();
+    const session = activeSession;
+    const sessionSnapshot: ActivePopOutSession | null = session ? { ...session } : null;
+    let freshestTime: number | undefined;
+    let shouldCloseMedia = false;
+
+    if (typeof rpcClient.probeHealthInfo !== 'function') {
+      if (!rpcClient.isConnected()) {
+        await warmRpcConnection({ force: true }).catch(() => false);
+      }
+      const connected = rpcClient.isConnected();
+      if (connected) {
+        shouldCloseMedia = true;
+        const st = rpcClient.getCachedState() ?? (await getStateBounded(350));
+        if (
+          st &&
+          !st.idle &&
+          Number.isFinite(st.timePosSec) &&
+          st.timePosSec > 0 &&
+          (!sessionSnapshot || evaluateRpcMediaAgainstSession(sessionSnapshot, st.media?.url) !== 'mismatch')
+        ) {
+          freshestTime = st.timePosSec;
+        }
+      }
+    } else if (rpcClient.isConnected()) {
+      shouldCloseMedia = true;
+      const st = rpcClient.getCachedState() ?? (await getStateBounded(350));
+      if (
+        st &&
+        !st.idle &&
+        Number.isFinite(st.timePosSec) &&
+        st.timePosSec > 0 &&
+        (!sessionSnapshot || evaluateRpcMediaAgainstSession(sessionSnapshot, st.media?.url) !== 'mismatch')
+      ) {
+        freshestTime = st.timePosSec;
+      }
+    } else {
+      const health = await rpcClient.probeHealthInfo(300);
+      if (health.status === 'up') {
+        shouldCloseMedia = true;
+        if (now() >= nextWsConnectAllowedAt) {
+          await rpcClient.connect({ timeoutMs: 400 }).catch(() => undefined);
+          if (rpcClient.isConnected()) {
+            wsConnectFailureCount = 0;
+            nextWsConnectAllowedAt = -Infinity;
+          }
+        }
+        const st = rpcClient.getCachedState() ?? (await getStateBounded(350));
+        if (
+          st &&
+          !st.idle &&
+          Number.isFinite(st.timePosSec) &&
+          st.timePosSec > 0 &&
+          (!sessionSnapshot || evaluateRpcMediaAgainstSession(sessionSnapshot, st.media?.url) !== 'mismatch')
+        ) {
+          freshestTime = st.timePosSec;
+        }
+      }
+    }
+
+    if (session) {
+      await clearActiveSession();
+    }
+    if (shouldCloseMedia) {
+      await rpcClient.close().catch(() => undefined);
+    }
+
+    if (sessionSnapshot) {
+      const targetTime = freshestTime ?? sessionSnapshot.lastKnownTimePosSec;
+      if (!sessionSnapshot.isLive && targetTime !== undefined && targetTime > 0) {
+        await syncSessionToTab(sessionSnapshot, targetTime, false);
+      }
+      await sendPipOverlayToSession(sessionSnapshot, false, {
+        timePosSec: targetTime,
+        resumeInTab: true,
+      });
+    } else if (senderTab?.id !== undefined) {
+      try {
+        await Promise.resolve(
+          chromeApi.tabs.sendMessage(senderTab.id, {
+            type: 'floatplay:pipOverlay',
+            active: false,
+            resumeInTab: true,
+          } satisfies TabInboundMessage),
+        );
+      } catch {
+        // Tab may already be closed or have no content script receiver.
+      }
+    }
+    return { ok: true };
+  };
+
+  const clearOverlayAndSyncSession = async (): Promise<boolean> => {
+    let cleared = false;
+    await enqueueSessionWork(async () => {
+      const session = activeSession;
+      if (!session || pendingPopOut) {
+        return;
+      }
+      await sendPipOverlayToSession(session, false, {
+        timePosSec: session.lastKnownTimePosSec,
+      });
+      if (
+        !session.isLive &&
+        session.lastKnownTimePosSec !== undefined &&
+        session.lastKnownTimePosSec > 0
+      ) {
+        const needsFlush =
+          session.lastFlushedTimePosSec === undefined ||
+          Math.abs(session.lastKnownTimePosSec - session.lastFlushedTimePosSec) >=
+            FLUSH_MIN_DELTA_SEC;
+        await syncSessionToTab(session, session.lastKnownTimePosSec, needsFlush);
+      }
+      await clearActiveSession();
+      cleared = true;
+    });
+    return cleared;
+  };
+
+  const handlePipHeartbeat = async (
+    tabId?: number,
+  ): Promise<{ ok: true; active: boolean; opening?: boolean; timePosSec?: number }> => {
+    await ensureSessionHydrated();
+    const isOpening = (s: ActivePopOutSession | null): boolean =>
+      Boolean(s && pendingPopOut && pendingPopOut.session === s && !pendingPopOut.openSettled);
+
+    if (typeof rpcClient.probeHealthInfo === 'function') {
+      if (!activeSession) {
+        if (tabId !== undefined) {
+          try {
+            await Promise.resolve(
+              chromeApi.tabs.sendMessage(tabId, {
+                type: 'floatplay:pipOverlay',
+                active: false,
+              } satisfies TabInboundMessage),
+            );
+          } catch {
+            // Tab may already be closed or have no content script receiver.
+          }
+        }
+        return { ok: true, active: false };
+      }
+
+      const health = await rpcClient.probeHealthInfo(400);
+      if (health.status !== 'up') {
+        if (rpcClient.isConnected()) {
+          rpcClient.disconnect?.();
+        }
+        if (!pendingPopOut && activeSession) {
+          await clearOverlayAndSyncSession();
+          return { ok: true, active: false };
+        }
+        if (!activeSession) {
+          return { ok: true, active: false };
+        }
+        return {
+          ok: true,
+          active: true,
+          opening: isOpening(activeSession),
+          timePosSec: activeSession.lastKnownTimePosSec,
+        };
+      }
+
+      // health.status === 'up'
+      if (health.idle === true && !pendingPopOut && activeSession) {
+        await clearOverlayAndSyncSession();
+        return { ok: true, active: false };
+      }
+
+      if (!rpcClient.isConnected()) {
+        const httpState = await getStateBounded(500);
+        if (httpState) {
+          await enqueueSessionWork(() => handleRpcStateEvent(httpState));
+        }
+        if (!activeSession) {
+          return { ok: true, active: false };
+        }
+        activeSession.updatedAtMs = now();
+        if (!pendingPopOut) {
+          confirmedOverlaySession = activeSession;
+        }
+        void warmRpcConnection();
+        return {
+          ok: true,
+          active: true,
+          opening: isOpening(activeSession),
+          timePosSec: activeSession.lastKnownTimePosSec,
+        };
+      }
+
+      const cached = rpcClient.getCachedState();
+      if (!pendingPopOut && cached?.idle === true) {
+        await enqueueSessionWork(() => handleRpcStateEvent(cached));
+      }
+      if (!activeSession) {
+        return { ok: true, active: false };
+      }
+      return {
+        ok: true,
+        active: true,
+        opening: isOpening(activeSession),
+        timePosSec: activeSession.lastKnownTimePosSec,
+      };
+    }
+
+    if (!activeSession) {
+      if (tabId !== undefined) {
+        try {
+          await Promise.resolve(
+            chromeApi.tabs.sendMessage(tabId, {
+              type: 'floatplay:pipOverlay',
+              active: false,
+            } satisfies TabInboundMessage),
+          );
+        } catch {
+          // Tab may already be closed or have no content script receiver.
+        }
+      }
+      return { ok: true, active: false };
+    }
+    if (rpcClient.isConnected()) {
+      const cached = rpcClient.getCachedState();
+      if (!pendingPopOut && cached?.idle === true) {
+        await enqueueSessionWork(() => handleRpcStateEvent(cached));
+      }
+      if (!activeSession) {
+        return { ok: true, active: false };
+      }
+      return {
+        ok: true,
+        active: true,
+        opening: isOpening(activeSession),
+        timePosSec: activeSession.lastKnownTimePosSec,
+      };
+    }
+    const reconnected = await warmRpcConnection({ force: true });
+    if (reconnected && rpcClient.isConnected()) {
+      const st = rpcClient.getCachedState() ?? (await getStateBounded(500));
+      if (st) {
+        await enqueueSessionWork(() => handleRpcStateEvent(st));
+      }
+      if (!activeSession) {
+        return { ok: true, active: false };
+      }
+      return {
+        ok: true,
+        active: true,
+        opening: isOpening(activeSession),
+        timePosSec: activeSession.lastKnownTimePosSec,
+      };
+    }
+    if (!pendingPopOut && activeSession) {
+      const wasConfirmed = confirmedOverlaySession === activeSession;
+      const staleGraceMs = wasConfirmed ? 0 : 4_000;
+      if (now() - activeSession.updatedAtMs >= staleGraceMs) {
+        const cleared = await clearOverlayAndSyncSession();
+        if (cleared) {
+          return { ok: true, active: false };
+        }
+      }
+    }
+    if (!activeSession) {
+      return { ok: true, active: false };
+    }
+    return {
+      ok: true,
+      active: true,
+      opening: isOpening(activeSession),
+      timePosSec: activeSession.lastKnownTimePosSec,
+    };
   };
 
   const registerListeners = (): void => {
@@ -1704,6 +2070,9 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       if (!changeInfo.url) {
         return;
       }
+      if (changeInfo.url.startsWith('floatplay:')) {
+        return;
+      }
       try {
         const nextUrl = new URL(changeInfo.url);
         const nextOrigin = `${nextUrl.origin}${nextUrl.pathname}`;
@@ -1737,13 +2106,20 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         if (!url || !extensionEnabled) {
           return;
         }
-        if (isYtdlpPreferredSite(url) || isDrmStreamingSite(url)) {
+        if (/^https?:\/\//i.test(url)) {
           void warmRpcConnection();
         }
         if (isPrefetchableYouTubeUrl(url)) {
           void prefetchYouTubeUrl(url);
         }
       })();
+    });
+
+    chromeApi.windows?.onFocusChanged?.addListener((windowId) => {
+      const noneId = chromeApi.windows?.WINDOW_ID_NONE ?? -1;
+      if (extensionEnabled && windowId !== noneId && !rpcClient.isConnected()) {
+        void warmRpcConnection({ force: true });
+      }
     });
 
     chromeApi.storage?.onChanged?.addListener((changes, areaName) => {
@@ -1800,18 +2176,27 @@ export function createBackgroundController(options: BackgroundControllerOptions)
             void handleControl(message.action).then(sendResponse);
             return true;
 
+          case 'floatplay:returnToTab':
+            void handleReturnToTab(sender.tab).then(sendResponse);
+            return true;
+
+          case 'floatplay:pipHeartbeat':
+            void handlePipHeartbeat(sender.tab?.id).then(sendResponse);
+            return true;
+
           case 'floatplay:prewarm': {
             if (!extensionEnabled) {
               sendResponse({ ok: false, disabled: true });
               return false;
             }
             const pageUrl = message.pageUrl ?? sender.tab?.url;
-            void warmRpcConnection();
-            if (pageUrl && isPrefetchableYouTubeUrl(pageUrl)) {
-              void prefetchYouTubeUrl(pageUrl);
-            }
-            sendResponse({ ok: true });
-            return false;
+            void warmRpcConnection().then((available) => {
+              if (available && pageUrl && isPrefetchableYouTubeUrl(pageUrl)) {
+                void prefetchYouTubeUrl(pageUrl);
+              }
+              sendResponse({ ok: true, available });
+            });
+            return true;
           }
 
           default:
@@ -1819,6 +2204,27 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         }
       },
     );
+
+    chromeApi.runtime.onConnect?.addListener((port) => {
+      if (port.name !== 'floatplay:pipSession') {
+        return;
+      }
+      port.onMessage.addListener((raw: unknown) => {
+        if (
+          raw &&
+          typeof raw === 'object' &&
+          (raw as { type?: string }).type === 'floatplay:pipHeartbeat'
+        ) {
+          void handlePipHeartbeat(port.sender?.tab?.id).then((res) => {
+            try {
+              port.postMessage(res);
+            } catch {
+              // Port may already be disconnected.
+            }
+          });
+        }
+      });
+    });
 
     chromeApi.commands?.onCommand.addListener((command) => {
       if (command !== 'popout-floatplay' || !extensionEnabled) return;
@@ -1975,17 +2381,23 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     handleGetTabInfo,
     handlePopOut,
     handleControl,
+    handleReturnToTab,
+    handlePipHeartbeat,
     registerListeners,
   };
 }
 
+const extApi =
+  (globalThis as { browser?: ChromeApiSubset }).browser ??
+  (typeof chrome !== 'undefined' ? (chrome as unknown as ChromeApiSubset) : undefined);
+
 if (
-  typeof chrome !== 'undefined' &&
-  chrome.runtime?.onMessage &&
-  chrome.webRequest?.onBeforeSendHeaders &&
-  chrome.tabs?.onRemoved
+  extApi &&
+  extApi.runtime?.onMessage &&
+  extApi.webRequest?.onBeforeSendHeaders &&
+  extApi.tabs?.onRemoved
 ) {
-  const controller = createBackgroundController({ chromeApi: chrome });
+  const controller = createBackgroundController({ chromeApi: extApi });
   controller.registerListeners();
   void controller.ready.then(() => {
     if (controller.isExtensionEnabled()) {

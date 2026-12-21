@@ -4865,6 +4865,16 @@ impl PlayerControlBridge for HostRpcBridge {
             .map_err(LocalRpcError::PlayerControl)
     }
 
+    async fn exit_app(&self) -> Result<(), LocalRpcError> {
+        close_media_internal(self.app.as_ref(), &self.state)
+            .await
+            .map_err(LocalRpcError::PlayerControl)?;
+        if let Some(app) = self.app.as_ref() {
+            crate::begin_graceful_shutdown(app);
+        }
+        Ok(())
+    }
+
     fn subscribe_events(&self) -> broadcast::Receiver<RpcEvent> {
         self.state.rpc_events_tx.subscribe()
     }
@@ -5795,8 +5805,17 @@ pub(crate) fn apply_external_cli_options(
 
 /// Returns `true` when `args` contains a playable deep link, playlist, video file, or URL.
 pub fn cli_args_contain_playable_target(args: &[String], skip_executable_name: bool) -> bool {
-    let cli_opts = parse_external_player_cli_options(args, skip_executable_name);
-    let filtered = strip_external_player_option_args(args, skip_executable_name);
+    let filtered_wake: Vec<String> = args
+        .iter()
+        .enumerate()
+        .filter(|(i, arg)| {
+            (skip_executable_name && *i == 0)
+                || arg.as_str() != crate::native_messaging::WAKE_CLI_FLAG
+        })
+        .map(|(_, arg)| arg.clone())
+        .collect();
+    let cli_opts = parse_external_player_cli_options(&filtered_wake, skip_executable_name);
+    let filtered = strip_external_player_option_args(&filtered_wake, skip_executable_name);
     let _ = cli_opts;
     classify_cli_args(filtered, false, false)
         .into_iter()
@@ -5822,6 +5841,14 @@ pub async fn handle_cli_args(
     args: Vec<String>,
     skip_executable_name: bool,
 ) {
+    let args: Vec<String> = args
+        .into_iter()
+        .enumerate()
+        .filter(|(i, arg)| {
+            (skip_executable_name && *i == 0) || arg != crate::native_messaging::WAKE_CLI_FLAG
+        })
+        .map(|(_, arg)| arg)
+        .collect();
     let args = cache_cli_local_subtitles_sync(&args, skip_executable_name, &state.app_data_dir);
     let cli_opts = parse_external_player_cli_options(&args, skip_executable_name);
     let (cli_subs, has_local_cli_sub) = cli_subtitle_urls_to_inputs(&cli_opts.subtitle_urls);

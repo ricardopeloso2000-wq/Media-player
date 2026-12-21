@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod native_messaging;
 pub mod player;
 pub mod state;
 pub mod stremio_desktop;
@@ -282,13 +283,25 @@ fn flush_on_shutdown(state: &Arc<AppState>) {
         .ok()
         .and_then(|g| g.as_ref().map(|r| !r.closed_emitted))
         .unwrap_or(false);
+    let mut closed_emitted = false;
     if should_flush {
         player::flush_active_resume_sync(state, None);
-        player::emit_closed_for_active_resume_if_needed(state, None);
+        closed_emitted = player::emit_closed_for_active_resume_if_needed(state, None);
+    }
+    if !closed_emitted {
+        let url = state.overlay.read().ok().and_then(|ov| {
+            ov.origin_media_url
+                .clone()
+                .or_else(|| ov.canonical_media_url.clone())
+        });
+        state.broadcast_rpc(local_rpc::RpcEvent::Closed {
+            last_time_pos_sec: 0.0,
+            url,
+        });
     }
 }
 
-fn begin_graceful_shutdown(app_handle: &tauri::AppHandle) {
+pub(crate) fn begin_graceful_shutdown(app_handle: &tauri::AppHandle) {
     if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
         if state.shutting_down.swap(true, Ordering::SeqCst) {
             return;
@@ -408,16 +421,27 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
                 let _ = win.set_focus();
             }
             if let Some(state) = app.try_state::<Arc<AppState>>() {
-                if player::cli_args_contain_playable_target(&argv, true) {
-                    state.explicit_media_open.store(true, Ordering::SeqCst);
+                let filtered_argv: Vec<String> = argv
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, arg)| *i == 0 || arg != native_messaging::WAKE_CLI_FLAG)
+                    .map(|(_, arg)| arg)
+                    .collect();
+                if filtered_argv.len() > 1 {
+                    if player::cli_args_contain_playable_target(&filtered_argv, true) {
+                        state.explicit_media_open.store(true, Ordering::SeqCst);
+                    }
+                    let cached_argv = crate::player::cache_cli_local_subtitles_sync(
+                        &filtered_argv,
+                        true,
+                        &state.app_data_dir,
+                    );
+                    let app_handle = app.clone();
+                    let state_arc = Arc::clone(state.inner());
+                    tauri::async_runtime::spawn(async move {
+                        handle_cli_args(&app_handle, &state_arc, cached_argv, true).await;
+                    });
                 }
-                let cached_argv =
-                    crate::player::cache_cli_local_subtitles_sync(&argv, true, &state.app_data_dir);
-                let app_handle = app.clone();
-                let state_arc = Arc::clone(state.inner());
-                tauri::async_runtime::spawn(async move {
-                    handle_cli_args(&app_handle, &state_arc, cached_argv, true).await;
-                });
             }
         }))
         .plugin(tauri_plugin_deep_link::init())
@@ -484,10 +508,20 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             let saved_keybinds = profile_store.keybinds().clone();
             let has_stremio_session = profile_store.stremio_session().is_some();
             let startup_args: Vec<String> = std::env::args().collect();
-            let has_cli_playable =
-                startup_args.len() > 1 && player::cli_args_contain_playable_target(&startup_args, true);
-            let auto_restore_candidate = if saved_prefs.auto_restore_last_media && !has_cli_playable
-            {
+            let is_wake_launch = startup_args
+                .iter()
+                .skip(1)
+                .any(|a| a == native_messaging::WAKE_CLI_FLAG);
+            let startup_media_args: Vec<String> = startup_args
+                .into_iter()
+                .enumerate()
+                .filter(|(i, arg)| *i == 0 || arg != native_messaging::WAKE_CLI_FLAG)
+                .map(|(_, arg)| arg)
+                .collect();
+            let has_cli_playable = startup_media_args.len() > 1
+                && player::cli_args_contain_playable_target(&startup_media_args, true);
+            let auto_restore_candidate =
+                if saved_prefs.auto_restore_last_media && !has_cli_playable && !is_wake_launch {
                 profile_store
                     .recent_resumes(1)
                     .into_iter()
@@ -544,10 +578,37 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             );
             startup_timer.mark("t_app_state_ms");
 
-            if has_cli_playable {
+            if has_cli_playable || is_wake_launch {
                 app_state.explicit_media_open.store(true, Ordering::SeqCst);
             }
             app.manage(Arc::clone(&app_state));
+
+            // Spawn localhost RPC server on 127.0.0.1:21470 as early as possible during startup.
+            let rpc_state = Arc::clone(&app_state);
+            let rpc_app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let bridge = Arc::new(HostRpcBridge::new(
+                    Arc::clone(&rpc_state),
+                    Some(rpc_app_handle),
+                ));
+                match spawn_rpc_server(
+                    RpcServerConfig::default(),
+                    bridge,
+                    rpc_state.auth_store.clone(),
+                    Arc::clone(&rpc_state.ytdlp),
+                )
+                .await
+                {
+                    Ok(handle) => {
+                        info!(url = %handle.http_url(), "FloatPlay local RPC server listening");
+                        let mut guard = rpc_state.rpc_server.lock().await;
+                        *guard = Some(handle);
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed to bind local RPC server on 127.0.0.1:21470");
+                    }
+                }
+            });
 
             // Restore persisted window geometry, mode, always-on-top, and opacity onto main + overlay_host.
             if let Some(main_win) = app.get_webview_window("main") {
@@ -634,37 +695,16 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
                 web_player::apply_capture_affinity_to_tauri_windows(app.handle(), true);
             }
 
-            // Spawn localhost RPC server on 127.0.0.1:21470.
-            let rpc_state = Arc::clone(&app_state);
-            let rpc_app_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let bridge = Arc::new(HostRpcBridge::new(
-                    Arc::clone(&rpc_state),
-                    Some(rpc_app_handle),
-                ));
-                match spawn_rpc_server(
-                    RpcServerConfig::default(),
-                    bridge,
-                    rpc_state.auth_store.clone(),
-                    Arc::clone(&rpc_state.ytdlp),
-                )
-                .await
-                {
-                    Ok(handle) => {
-                        info!(url = %handle.http_url(), "FloatPlay local RPC server listening");
-                        let mut guard = rpc_state.rpc_server.lock().await;
-                        *guard = Some(handle);
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "failed to bind local RPC server on 127.0.0.1:21470");
-                    }
-                }
-            });
-
             // Forward MediaEngine events & AuthPrompts to Tauri windows + RPC clients.
             spawn_engine_event_loop(app.handle().clone(), Arc::clone(&app_state));
             spawn_auth_prompt_forwarder(app.handle().clone(), Arc::clone(&app_state));
 
+            {
+                let nm_app_data = app_state.app_data_dir.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    native_messaging::ensure_startup_native_host_registered(&nm_app_data);
+                });
+            }
             // Register deep links & runtime URL callback (skip redundant Windows registry writes).
             #[cfg(target_os = "windows")]
             {
@@ -731,9 +771,9 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             startup_timer.mark("t_shortcuts_tray_ms");
 
             // Process startup CLI args (.m3u / file path / floatplay:// URI).
-            if startup_args.len() > 1 {
+            if startup_media_args.len() > 1 {
                 let startup_args = crate::player::cache_cli_local_subtitles_sync(
-                    &startup_args,
+                    &startup_media_args,
                     true,
                     &app_state.app_data_dir,
                 );

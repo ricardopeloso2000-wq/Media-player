@@ -134,6 +134,8 @@ pub enum RpcRequest {
     CloseMedia {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        #[serde(default)]
+        exit_app: bool,
     },
 }
 
@@ -262,6 +264,9 @@ pub trait PlayerControlBridge: Send + Sync {
     ) -> Result<(), LocalRpcError>;
     async fn add_subtitle(&self, subtitle: SubtitleInput) -> Result<(), LocalRpcError>;
     async fn close_media(&self) -> Result<(), LocalRpcError>;
+    async fn exit_app(&self) -> Result<(), LocalRpcError> {
+        self.close_media().await
+    }
     fn subscribe_events(&self) -> broadcast::Receiver<RpcEvent>;
 }
 
@@ -628,6 +633,7 @@ pub fn build_rpc_router(state: RpcAppState) -> Router {
         .route("/v1/health", get(health_handler))
         .route("/v1/state", get(state_handler))
         .route("/v1/open", post(open_handler))
+        .route("/v1/close", post(close_handler))
         .route("/v1/prefetch", post(prefetch_handler))
         .route("/v1/auth/decision", post(auth_decision_handler))
         .route("/v1/proxy/stream/{token}", get(proxy_stream_handler))
@@ -808,6 +814,13 @@ enum HttpOpenBody {
     },
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HttpCloseBody {
+    #[serde(default)]
+    exit_app: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PrefetchPayload {
@@ -861,15 +874,18 @@ fn extract_token(headers: &HeaderMap, query_token: Option<&str>) -> Option<Strin
         .map(ToOwned::to_owned)
 }
 
-async fn health_handler(State(state): State<RpcAppState>) -> Json<HealthResponse> {
+async fn health_handler(State(state): State<RpcAppState>) -> impl IntoResponse {
     let idle = state.bridge.state().await.map(|s| s.idle).unwrap_or(true);
-    Json(HealthResponse {
-        ok: true,
-        service: "floatplay-local-rpc".to_string(),
-        version: state.config.app_version.clone(),
-        port: state.bound_port,
-        idle,
-    })
+    (
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(HealthResponse {
+            ok: true,
+            service: "floatplay-local-rpc".to_string(),
+            version: state.config.app_version.clone(),
+            port: state.bound_port,
+            idle,
+        }),
+    )
 }
 
 async fn state_handler(
@@ -977,6 +993,54 @@ async fn open_handler(
     Ok(Json(HttpOkResponse {
         ok: true,
         token: issued_token,
+    }))
+}
+
+async fn close_handler(
+    State(state): State<RpcAppState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    body: Option<Json<HttpCloseBody>>,
+) -> Result<Json<HttpOkResponse>, ApiError> {
+    let http_origin = extract_origin_header(&headers).map_err(ApiError::from_rpc)?;
+    let token = extract_token(&headers, query.token.as_deref());
+
+    if !(http_origin.is_some() && is_trusted_hud_origin(http_origin)) {
+        match state
+            .auth_store
+            .evaluate_access(http_origin, None, token.as_deref(), None, false)
+            .map_err(ApiError::from_rpc)?
+        {
+            AccessDecision::Allowed { .. } => {}
+            AccessDecision::Denied { origin, reason } => {
+                return Err(ApiError::from_rpc(LocalRpcError::OriginRejected {
+                    origin,
+                    reason,
+                }));
+            }
+            AccessDecision::NeedsApproval { prompt } => {
+                return Err(ApiError::from_rpc(LocalRpcError::OriginPendingApproval {
+                    origin: prompt.origin,
+                    prompt_id: prompt.prompt_id,
+                }));
+            }
+        }
+    }
+
+    let exit_app = body.map(|Json(b)| b.exit_app).unwrap_or(false);
+    if exit_app {
+        state.bridge.exit_app().await.map_err(ApiError::from_rpc)?;
+    } else {
+        state
+            .bridge
+            .close_media()
+            .await
+            .map_err(ApiError::from_rpc)?;
+    }
+
+    Ok(Json(HttpOkResponse {
+        ok: true,
+        token: None,
     }))
 }
 
@@ -1134,6 +1198,7 @@ async fn handle_ws_connection(mut socket: WebSocket, state: RpcAppState, ctx: Ws
     let mut prompt_waiter: Option<watch::Receiver<Option<AuthDecisionResult>>> = None;
 
     let mut event_rx = state.bridge.subscribe_events();
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<RpcEvent>();
 
     let ready = RpcEvent::Ready {
         version: state.config.app_version.clone(),
@@ -1297,6 +1362,54 @@ async fn handle_ws_connection(mut socket: WebSocket, state: RpcAppState, ctx: Ws
                                     continue;
                                 }
 
+                                if let RpcRequest::OpenMedia {
+                                    request_id,
+                                    payload,
+                                    resolve_with_ytdlp,
+                                } = other
+                                {
+                                    if let Err(err) = validate_open_media_payload(&payload, false) {
+                                        let _ = send_ws_event(
+                                            &mut socket,
+                                            &RpcEvent::Error {
+                                                request_id,
+                                                code: err.error_code().to_string(),
+                                                message: err.to_string(),
+                                            },
+                                        )
+                                        .await;
+                                        continue;
+                                    }
+                                    let state_clone = state.clone();
+                                    let reply_tx = reply_tx.clone();
+                                    tokio::spawn(async move {
+                                        match dispatch_open_media(
+                                            &state_clone,
+                                            payload,
+                                            resolve_with_ytdlp.unwrap_or(false),
+                                        )
+                                        .await
+                                        {
+                                            Ok(()) => {
+                                                if let Some(req_id) = request_id {
+                                                    let _ = reply_tx.send(RpcEvent::Ack {
+                                                        request_id: req_id,
+                                                        ok: true,
+                                                    });
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let _ = reply_tx.send(RpcEvent::Error {
+                                                    request_id,
+                                                    code: err.error_code().to_string(),
+                                                    message: err.to_string(),
+                                                });
+                                            }
+                                        }
+                                    });
+                                    continue;
+                                }
+
                                 if let Err(err) = handle_authenticated_ws_request(&mut socket, &state, other).await {
                                     if matches!(err, LocalRpcError::Io(_)) {
                                         debug!(error = %err, "WebSocket write closed");
@@ -1355,6 +1468,11 @@ async fn handle_ws_connection(mut socket: WebSocket, state: RpcAppState, ctx: Ws
                         code: "AUTH_DENIED".to_string(),
                         message: "user denied origin authorization".to_string(),
                     }).await;
+                }
+            }
+            Some(reply_ev) = reply_rx.recv() => {
+                if send_ws_event(&mut socket, &reply_ev).await.is_err() {
+                    break;
                 }
             }
             ev = event_rx.recv() => {
@@ -1431,7 +1549,7 @@ fn request_id_of(req: &RpcRequest) -> Option<&str> {
         | RpcRequest::SetOpacity { request_id, .. }
         | RpcRequest::SelectTrack { request_id, .. }
         | RpcRequest::AddSubtitle { request_id, .. }
-        | RpcRequest::CloseMedia { request_id } => request_id.as_deref(),
+        | RpcRequest::CloseMedia { request_id, .. } => request_id.as_deref(),
     }
 }
 
@@ -1527,8 +1645,15 @@ async fn handle_authenticated_ws_request(
             state.bridge.add_subtitle(subtitle).await?;
             send_optional_ack(socket, request_id).await
         }
-        RpcRequest::CloseMedia { request_id } => {
-            state.bridge.close_media().await?;
+        RpcRequest::CloseMedia {
+            request_id,
+            exit_app,
+        } => {
+            if exit_app {
+                state.bridge.exit_app().await?;
+            } else {
+                state.bridge.close_media().await?;
+            }
             send_optional_ack(socket, request_id).await
         }
     }
@@ -2133,6 +2258,7 @@ mod tests {
         engine.simulate_time_pos(42.5, Some(300.0));
         ws.send_request(&RpcRequest::CloseMedia {
             request_id: Some("close-1".to_string()),
+            exit_app: false,
         })
         .await;
 
@@ -2774,5 +2900,444 @@ mod tests {
         assert!(media.is_live);
         assert!(state.is_live);
         assert_eq!(media.start_time_sec, None);
+    }
+
+    #[tokio::test]
+    async fn close_media_with_exit_app_invokes_bridge_exit_app() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ExitAppSpyBridge {
+            inner: EngineBridgeAdapter,
+            exit_called: Arc<AtomicBool>,
+            close_called: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl PlayerControlBridge for ExitAppSpyBridge {
+            async fn state(&self) -> Result<PlaybackState, LocalRpcError> {
+                self.inner.state().await
+            }
+            async fn open_media(&self, payload: OpenMediaPayload) -> Result<(), LocalRpcError> {
+                self.inner.open_media(payload).await
+            }
+            async fn set_paused(&self, paused: bool) -> Result<(), LocalRpcError> {
+                self.inner.set_paused(paused).await
+            }
+            async fn toggle_pause(&self) -> Result<bool, LocalRpcError> {
+                self.inner.toggle_pause().await
+            }
+            async fn seek(&self, time_sec: f64, relative: bool) -> Result<(), LocalRpcError> {
+                self.inner.seek(time_sec, relative).await
+            }
+            async fn frame_step(&self, direction: FrameStepDirection) -> Result<(), LocalRpcError> {
+                self.inner.frame_step(direction).await
+            }
+            async fn apply_modifiers(
+                &self,
+                patch: PartialVideoModifiers,
+            ) -> Result<VideoModifiers, LocalRpcError> {
+                self.inner.apply_modifiers(patch).await
+            }
+            async fn reset_modifiers(&self) -> Result<VideoModifiers, LocalRpcError> {
+                self.inner.reset_modifiers().await
+            }
+            async fn set_window_mode(&self, mode: WindowMode) -> Result<(), LocalRpcError> {
+                self.inner.set_window_mode(mode).await
+            }
+            async fn set_opacity(&self, opacity: f64) -> Result<(), LocalRpcError> {
+                self.inner.set_opacity(opacity).await
+            }
+            async fn select_track(
+                &self,
+                track_type: TrackType,
+                track_id: Option<u64>,
+            ) -> Result<(), LocalRpcError> {
+                self.inner.select_track(track_type, track_id).await
+            }
+            async fn add_subtitle(&self, subtitle: SubtitleInput) -> Result<(), LocalRpcError> {
+                self.inner.add_subtitle(subtitle).await
+            }
+            async fn close_media(&self) -> Result<(), LocalRpcError> {
+                self.close_called.store(true, Ordering::SeqCst);
+                self.inner.close_media().await
+            }
+            async fn exit_app(&self) -> Result<(), LocalRpcError> {
+                self.exit_called.store(true, Ordering::SeqCst);
+                self.inner.close_media().await
+            }
+            fn subscribe_events(&self) -> broadcast::Receiver<RpcEvent> {
+                self.inner.subscribe_events()
+            }
+        }
+
+        let engine = Arc::new(MockMpvEngine::new());
+        let exit_called = Arc::new(AtomicBool::new(false));
+        let close_called = Arc::new(AtomicBool::new(false));
+        let bridge = Arc::new(ExitAppSpyBridge {
+            inner: EngineBridgeAdapter::new(engine),
+            exit_called: Arc::clone(&exit_called),
+            close_called: Arc::clone(&close_called),
+        });
+        let auth_store =
+            OriginAuthStore::in_memory(AuthConfig::default().with_trust_any_extension_scheme(true));
+        let handle = spawn_rpc_server(
+            RpcServerConfig {
+                port: 0,
+                ..RpcServerConfig::default()
+            },
+            bridge,
+            auth_store,
+            Arc::new(YtDlpManager::system_only()),
+        )
+        .await
+        .unwrap();
+
+        let mut ws =
+            WsTestClient::connect(handle.addr(), Some("moz-extension://test-exit-app"), None)
+                .await
+                .unwrap();
+        let ready = ws.recv_event().await;
+        assert!(matches!(
+            ready,
+            RpcEvent::Ready {
+                authenticated: true,
+                ..
+            }
+        ));
+
+        let req: RpcRequest =
+            serde_json::from_str(r#"{"type":"closeMedia","requestId":"exit-1","exitApp":true}"#)
+                .unwrap();
+        ws.send_request(&req).await;
+
+        let mut saw_ack = false;
+        for _ in 0..8 {
+            if matches!(
+                ws.recv_event().await,
+                RpcEvent::Ack { ref request_id, ok: true } if request_id == "exit-1"
+            ) {
+                saw_ack = true;
+                break;
+            }
+        }
+        assert!(saw_ack, "expected Ack for closeMedia exitApp: true");
+        assert!(exit_called.load(Ordering::SeqCst));
+        assert!(!close_called.load(Ordering::SeqCst));
+
+        handle.stop().await;
+    }
+
+    #[tokio::test]
+    async fn open_media_does_not_block_ws_ping_or_get_state_and_health_is_no_store() {
+        use tokio::sync::Notify;
+
+        struct BlockingOpenBridge {
+            inner: EngineBridgeAdapter,
+            gate: Arc<Notify>,
+            started: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl PlayerControlBridge for BlockingOpenBridge {
+            async fn state(&self) -> Result<PlaybackState, LocalRpcError> {
+                self.inner.state().await
+            }
+            async fn open_media(&self, payload: OpenMediaPayload) -> Result<(), LocalRpcError> {
+                self.started.notify_one();
+                self.gate.notified().await;
+                self.inner.open_media(payload).await
+            }
+            async fn set_paused(&self, paused: bool) -> Result<(), LocalRpcError> {
+                self.inner.set_paused(paused).await
+            }
+            async fn toggle_pause(&self) -> Result<bool, LocalRpcError> {
+                self.inner.toggle_pause().await
+            }
+            async fn seek(&self, time_sec: f64, relative: bool) -> Result<(), LocalRpcError> {
+                self.inner.seek(time_sec, relative).await
+            }
+            async fn frame_step(&self, direction: FrameStepDirection) -> Result<(), LocalRpcError> {
+                self.inner.frame_step(direction).await
+            }
+            async fn apply_modifiers(
+                &self,
+                patch: PartialVideoModifiers,
+            ) -> Result<VideoModifiers, LocalRpcError> {
+                self.inner.apply_modifiers(patch).await
+            }
+            async fn reset_modifiers(&self) -> Result<VideoModifiers, LocalRpcError> {
+                self.inner.reset_modifiers().await
+            }
+            async fn set_window_mode(&self, mode: WindowMode) -> Result<(), LocalRpcError> {
+                self.inner.set_window_mode(mode).await
+            }
+            async fn set_opacity(&self, opacity: f64) -> Result<(), LocalRpcError> {
+                self.inner.set_opacity(opacity).await
+            }
+            async fn select_track(
+                &self,
+                track_type: TrackType,
+                track_id: Option<u64>,
+            ) -> Result<(), LocalRpcError> {
+                self.inner.select_track(track_type, track_id).await
+            }
+            async fn add_subtitle(&self, subtitle: SubtitleInput) -> Result<(), LocalRpcError> {
+                self.inner.add_subtitle(subtitle).await
+            }
+            async fn close_media(&self) -> Result<(), LocalRpcError> {
+                self.inner.close_media().await
+            }
+            fn subscribe_events(&self) -> broadcast::Receiver<RpcEvent> {
+                self.inner.subscribe_events()
+            }
+        }
+
+        let engine = Arc::new(MockMpvEngine::new());
+        let gate = Arc::new(Notify::new());
+        let started = Arc::new(Notify::new());
+        let bridge = Arc::new(BlockingOpenBridge {
+            inner: EngineBridgeAdapter::new(engine),
+            gate: Arc::clone(&gate),
+            started: Arc::clone(&started),
+        });
+        let auth_store =
+            OriginAuthStore::in_memory(AuthConfig::default().with_trust_any_extension_scheme(true));
+        let handle = spawn_rpc_server(
+            RpcServerConfig {
+                port: 0,
+                ..RpcServerConfig::default()
+            },
+            bridge,
+            auth_store,
+            Arc::new(YtDlpManager::system_only()),
+        )
+        .await
+        .unwrap();
+
+        let health_resp = reqwest::Client::new()
+            .get(format!("{}/v1/health", handle.http_url()))
+            .send()
+            .await
+            .unwrap();
+        assert!(health_resp.status().is_success());
+        assert_eq!(
+            health_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let mut ws = WsTestClient::connect(
+            handle.addr(),
+            Some("moz-extension://test-nonblocking-open"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            ws.recv_event().await,
+            RpcEvent::Ready {
+                authenticated: true,
+                ..
+            }
+        ));
+
+        ws.send_request(&RpcRequest::OpenMedia {
+            request_id: Some("open-slow".to_string()),
+            payload: OpenMediaPayload {
+                url: "https://cdn.example.com/slow.mp4".to_string(),
+                ..Default::default()
+            },
+            resolve_with_ytdlp: Some(false),
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("open_media must start");
+
+        ws.send_request(&RpcRequest::Ping {
+            request_id: Some("ping-while-open".to_string()),
+        })
+        .await;
+        ws.send_request(&RpcRequest::GetState {
+            request_id: Some("state-while-open".to_string()),
+        })
+        .await;
+
+        let mut saw_pong = false;
+        let mut saw_state = false;
+        for _ in 0..4 {
+            match tokio::time::timeout(Duration::from_secs(1), ws.recv_event())
+                .await
+                .expect("ping/getState must not block on in-flight openMedia")
+            {
+                RpcEvent::Pong {
+                    request_id: Some(ref id),
+                    ..
+                } if id == "ping-while-open" => saw_pong = true,
+                RpcEvent::State { .. } => saw_state = true,
+                other => panic!("unexpected event while openMedia blocked: {other:?}"),
+            }
+            if saw_pong && saw_state {
+                break;
+            }
+        }
+        assert!(saw_pong && saw_state);
+
+        gate.notify_one();
+        let mut saw_open_ack = false;
+        for _ in 0..6 {
+            if matches!(
+                tokio::time::timeout(Duration::from_secs(2), ws.recv_event())
+                    .await
+                    .expect("openMedia Ack must arrive once unblocked"),
+                RpcEvent::Ack { ref request_id, ok: true } if request_id == "open-slow"
+            ) {
+                saw_open_ack = true;
+                break;
+            }
+        }
+        assert!(saw_open_ack);
+
+        handle.stop().await;
+    }
+
+    #[tokio::test]
+    async fn http_close_endpoint_invokes_close_media_and_exit_app_and_rejects_unapproved_origins() {
+        struct RecordingCloseBridge {
+            inner: EngineBridgeAdapter,
+            close_calls: Arc<std::sync::atomic::AtomicUsize>,
+            exit_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl PlayerControlBridge for RecordingCloseBridge {
+            async fn state(&self) -> Result<PlaybackState, LocalRpcError> {
+                self.inner.state().await
+            }
+            async fn open_media(&self, payload: OpenMediaPayload) -> Result<(), LocalRpcError> {
+                self.inner.open_media(payload).await
+            }
+            async fn open_ytdlp_media(
+                &self,
+                original: OpenMediaPayload,
+                resolved: YtDlpMediaInfo,
+            ) -> Result<(), LocalRpcError> {
+                self.inner.open_ytdlp_media(original, resolved).await
+            }
+            async fn set_paused(&self, paused: bool) -> Result<(), LocalRpcError> {
+                self.inner.set_paused(paused).await
+            }
+            async fn toggle_pause(&self) -> Result<bool, LocalRpcError> {
+                self.inner.toggle_pause().await
+            }
+            async fn seek(&self, time_sec: f64, relative: bool) -> Result<(), LocalRpcError> {
+                self.inner.seek(time_sec, relative).await
+            }
+            async fn frame_step(&self, direction: FrameStepDirection) -> Result<(), LocalRpcError> {
+                self.inner.frame_step(direction).await
+            }
+            async fn apply_modifiers(
+                &self,
+                patch: PartialVideoModifiers,
+            ) -> Result<VideoModifiers, LocalRpcError> {
+                self.inner.apply_modifiers(patch).await
+            }
+            async fn reset_modifiers(&self) -> Result<VideoModifiers, LocalRpcError> {
+                self.inner.reset_modifiers().await
+            }
+            async fn set_window_mode(&self, mode: WindowMode) -> Result<(), LocalRpcError> {
+                self.inner.set_window_mode(mode).await
+            }
+            async fn set_opacity(&self, opacity: f64) -> Result<(), LocalRpcError> {
+                self.inner.set_opacity(opacity).await
+            }
+            async fn select_track(
+                &self,
+                track_type: TrackType,
+                track_id: Option<u64>,
+            ) -> Result<(), LocalRpcError> {
+                self.inner.select_track(track_type, track_id).await
+            }
+            async fn add_subtitle(&self, subtitle: SubtitleInput) -> Result<(), LocalRpcError> {
+                self.inner.add_subtitle(subtitle).await
+            }
+            async fn close_media(&self) -> Result<(), LocalRpcError> {
+                self.close_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.close_media().await
+            }
+            async fn exit_app(&self) -> Result<(), LocalRpcError> {
+                self.exit_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.close_media().await
+            }
+            fn subscribe_events(&self) -> broadcast::Receiver<RpcEvent> {
+                self.inner.subscribe_events()
+            }
+        }
+
+        let engine = Arc::new(MockMpvEngine::new());
+        let close_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let exit_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bridge = Arc::new(RecordingCloseBridge {
+            inner: EngineBridgeAdapter::new(engine),
+            close_calls: Arc::clone(&close_calls),
+            exit_calls: Arc::clone(&exit_calls),
+        });
+        let auth_store =
+            OriginAuthStore::in_memory(AuthConfig::default().with_trust_any_extension_scheme(true));
+        let handle = spawn_rpc_server(
+            RpcServerConfig {
+                port: 0,
+                ..RpcServerConfig::default()
+            },
+            bridge,
+            auth_store,
+            Arc::new(YtDlpManager::system_only()),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let url = format!("{}/v1/close", handle.http_url());
+
+        // Paired extension origin with empty JSON invokes close_media.
+        let res_close = client
+            .post(&url)
+            .header(header::ORIGIN, "moz-extension://test-ext")
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res_close.status(), StatusCode::OK);
+        assert_eq!(close_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(exit_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Paired extension origin with { exitApp: true } invokes exit_app.
+        let res_exit = client
+            .post(&url)
+            .header(header::ORIGIN, "moz-extension://test-ext")
+            .json(&serde_json::json!({ "exitApp": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res_exit.status(), StatusCode::OK);
+        assert_eq!(close_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(exit_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Unapproved web origin is rejected with 403 Forbidden.
+        let res_unapproved = client
+            .post(&url)
+            .header(header::ORIGIN, "https://untrusted.example.com")
+            .json(&serde_json::json!({ "exitApp": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res_unapproved.status(), StatusCode::FORBIDDEN);
+        assert_eq!(exit_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        handle.stop().await;
     }
 }

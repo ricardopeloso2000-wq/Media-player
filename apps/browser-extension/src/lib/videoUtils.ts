@@ -86,7 +86,11 @@ export interface PipConfigurableVideo {
 /** Disables the browser's built-in Picture-in-Picture option on a `<video>` element. */
 export function disableNativePictureInPicture(video: PipConfigurableVideo): void {
   if (!video.disablePictureInPicture) {
-    video.disablePictureInPicture = true;
+    try {
+      video.disablePictureInPicture = true;
+    } catch {
+      // Fall back to attribute mutation when a browser wrapper rejects the property setter.
+    }
   }
   if (typeof video.setAttribute === 'function' && !video.hasAttribute?.('disablepictureinpicture')) {
     video.setAttribute('disablepictureinpicture', '');
@@ -96,7 +100,11 @@ export function disableNativePictureInPicture(video: PipConfigurableVideo): void
 /** Re-enables the browser's built-in Picture-in-Picture option on a `<video>` element. */
 export function restoreNativePictureInPicture(video: PipConfigurableVideo): void {
   if (video.disablePictureInPicture) {
-    video.disablePictureInPicture = false;
+    try {
+      video.disablePictureInPicture = false;
+    } catch {
+      // Fall back to attribute removal when a browser wrapper rejects the property setter.
+    }
   }
   if (typeof video.removeAttribute === 'function' && video.hasAttribute?.('disablepictureinpicture')) {
     video.removeAttribute('disablepictureinpicture');
