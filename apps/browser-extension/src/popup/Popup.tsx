@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   getBrowserApi,
   readStorageKeySafe,
+  requestHostPermissionSafe,
   sendRuntimeMessageSafe,
 } from '../lib/browserApi.ts';
 import type {
@@ -42,6 +43,7 @@ export function Popup() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [extensionEnabled, setExtensionEnabled] = useState(true);
   const [powerBusy, setPowerBusy] = useState(false);
+  const [permBusy, setPermBusy] = useState(false);
   const refreshInFlightRef = useRef(false);
 
   useEffect(() => {
@@ -96,6 +98,25 @@ export function Popup() {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to toggle extension power');
     } finally {
       setPowerBusy(false);
+    }
+  };
+
+  const handleRequestHostPermission = async () => {
+    setPermBusy(true);
+    setErrorMsg(null);
+    setStatusNote(null);
+    try {
+      const granted = await requestHostPermissionSafe(getBrowserApi(), ['<all_urls>']);
+      if (granted) {
+        setStatusNote('Site access granted — FloatPlay button enabled on open tabs');
+        await refresh();
+      } else {
+        setErrorMsg('Site access was not granted. Allow access in your browser add-on settings.');
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to request site access');
+    } finally {
+      setPermBusy(false);
     }
   };
 
@@ -260,6 +281,27 @@ export function Popup() {
         </section>
       ) : (
         <>
+          {info?.hostPermissionMissing && (
+            <section className="card" style={{ borderColor: 'rgba(251, 191, 36, 0.45)' }}>
+              <div className="section-title">
+                <span>Site Access Needed</span>
+                <span className="chip live">Action Required</span>
+              </div>
+              <div className="muted-note">
+                Allow FloatPlay to access websites so the &ldquo;Pop out to FloatPlay&rdquo; button
+                appears automatically on video tabs without reloading.
+              </div>
+              <button
+                type="button"
+                className="primary-btn"
+                disabled={permBusy}
+                onClick={() => void handleRequestHostPermission()}
+              >
+                {permBusy ? 'Requesting Access...' : 'Grant Site Access'}
+              </button>
+            </section>
+          )}
+
           <section className="card">
             <div className="section-title">
               <span>Active Tab</span>

@@ -47,8 +47,10 @@ import type {
   StorageAreaSubset,
 } from '../src/background.ts';
 import {
+  checkHostPermissionSafe,
   formatPipTimestamp,
   readStorageKeySafe,
+  requestHostPermissionSafe,
   sendNativeMessageSafe,
 } from '../src/lib/browserApi.ts';
 import {
@@ -6025,6 +6027,414 @@ describe('@floatplay/browser-extension YouTube PiP progress sync', () => {
       (globalThis as Record<string, unknown>).HTMLVideoElement = prevGlobals.HTMLVideoElement;
       (globalThis as Record<string, unknown>).Element = prevGlobals.Element;
       (globalThis as Record<string, unknown>).MutationObserver = prevGlobals.MutationObserver;
+    }
+  });
+
+  it('auto-injects content scripts on lifecycle/tab events, surfaces missing host permissions, and checks permission helpers', async () => {
+    // 1. checkHostPermissionSafe / requestHostPermissionSafe for Firefox Promise-only and Chrome callback-only APIs.
+    const ffApi = {
+      permissions: {
+        contains: (...args: unknown[]) => {
+          assert.equal(args.length, 1);
+          const perms = args[0] as { origins?: string[] };
+          return Promise.resolve(perms.origins?.includes('https://www.youtube.com/*') ?? false);
+        },
+        request: () => Promise.resolve(true),
+      },
+    };
+    assert.equal(await checkHostPermissionSafe(ffApi, ['https://www.youtube.com/*']), true);
+    assert.equal(await checkHostPermissionSafe(ffApi, ['https://other.example/*']), false);
+    assert.equal(await requestHostPermissionSafe(ffApi, ['<all_urls>']), true);
+
+    const crApi = {
+      permissions: {
+        contains: (_perms: { origins?: string[] }, cb?: (ok: boolean) => void) => {
+          if (cb) {
+            cb(false);
+          }
+          return undefined;
+        },
+        request: (_perms: { origins?: string[] }, cb?: (ok: boolean) => void) => {
+          if (cb) {
+            cb(true);
+          }
+          return undefined;
+        },
+      },
+    };
+    assert.equal(await checkHostPermissionSafe(crApi, ['<all_urls>']), false);
+    assert.equal(await requestHostPermissionSafe(crApi, ['<all_urls>']), true);
+    assert.equal(await checkHostPermissionSafe({}, ['<all_urls>']), null);
+    assert.equal(await requestHostPermissionSafe({}, ['<all_urls>']), false);
+
+    // 2. onInstalled, onStartup, and permissions.onAdded inject into open http(s) tabs (Stremio gets adapter too),
+    //    skipping about:, chrome:, and discarded tabs.
+    const openTabs: chrome.tabs.Tab[] = [
+      { id: 1, url: 'https://www.youtube.com/watch?v=inj1', title: 'YT' } as chrome.tabs.Tab,
+      { id: 2, url: 'https://web.stremio.com/#/detail/series/tt123', title: 'Stremio' } as chrome.tabs.Tab,
+      { id: 3, url: 'about:debugging#/runtime/this-firefox', title: 'Debug' } as chrome.tabs.Tab,
+      { id: 4, url: 'chrome://extensions', title: 'Exts' } as chrome.tabs.Tab,
+      { id: 5, url: 'https://www.youtube.com/watch?v=disc', discarded: true } as chrome.tabs.Tab,
+    ];
+    let onInstalledCb: (() => void) | undefined;
+    let onStartupCb: (() => void) | undefined;
+    let onPermAddedCb: ((perms: { origins?: string[] }) => void) | undefined;
+    let onActivatedCb: ((info: { tabId: number }) => void) | undefined;
+    let onUpdatedCb:
+      | ((tabId: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void)
+      | undefined;
+
+    const injections: ScriptingExecuteInjectionLike[] = [];
+    const pingAliveTabs = new Set<number>([1]);
+    let hasSitePerm = true;
+    const injectedTabs = new Set<number>();
+    const contextMenuLog: string[] = [];
+
+    const base = createMockChromeApi({
+      tabUrl: 'https://www.youtube.com/watch?v=inj1',
+      tabTitle: 'YT',
+    });
+    const chromeApi: ChromeApiSubset = {
+      ...base.chromeApi,
+      runtime: {
+        ...base.chromeApi.runtime,
+        onInstalled: { addListener: (fn: () => void) => { onInstalledCb = fn; } } as unknown as ChromeApiSubset['runtime']['onInstalled'],
+        onStartup: { addListener: (fn: () => void) => { onStartupCb = fn; } } as unknown as ChromeApiSubset['runtime']['onStartup'],
+      },
+      contextMenus: {
+        removeAll: (cb?: () => void) => {
+          contextMenuLog.push('removeAll');
+          return new Promise<void>((resolve) => {
+            setTimeout(() => {
+              cb?.();
+              resolve();
+            }, 5);
+          });
+        },
+        create: () => {
+          contextMenuLog.push('create');
+        },
+        onClicked: { addListener: () => {} },
+      } as unknown as ChromeApiSubset['contextMenus'],
+      permissions: {
+        contains: async () => hasSitePerm,
+        request: async () => true,
+        onAdded: { addListener: (fn) => { onPermAddedCb = fn; } },
+      },
+      tabs: {
+        ...base.chromeApi.tabs,
+        query: (async () => openTabs) as unknown as ChromeApiSubset['tabs']['query'],
+        get: (async (id: number) => openTabs.find((t) => t.id === id) ?? openTabs[0]!) as unknown as ChromeApiSubset['tabs']['get'],
+        sendMessage: (async (tabId: number, msg: unknown) => {
+          const typed = msg as { type?: string };
+          if (typed.type === 'floatplay:ping') {
+            return pingAliveTabs.has(tabId) ? { ok: true, detector: true } : undefined;
+          }
+          if (typed.type === 'floatplay:stremioPing') {
+            return pingAliveTabs.has(tabId) ? { ok: true, stremio: true } : undefined;
+          }
+          if (typed.type === 'floatplay:getVideoState') {
+            if (!injectedTabs.has(tabId)) {
+              throw new Error('Could not establish connection');
+            }
+            return {
+              hasVideo: true,
+              currentTime: 12,
+              duration: 120,
+              paused: false,
+              title: 'Injected YT',
+              subtitles: [],
+            };
+          }
+          return { ok: true };
+        }) as unknown as ChromeApiSubset['tabs']['sendMessage'],
+        onActivated: { addListener: (fn: (info: { tabId: number }) => void) => { onActivatedCb = fn; } } as unknown as ChromeApiSubset['tabs']['onActivated'],
+        onUpdated: { addListener: (fn: NonNullable<typeof onUpdatedCb>) => { onUpdatedCb = fn; } } as unknown as ChromeApiSubset['tabs']['onUpdated'],
+      },
+      scripting: {
+        executeScript: async (inj) => {
+          injections.push(inj);
+          if (inj.files?.includes('content/videoDetector.js')) {
+            injectedTabs.add(inj.target.tabId);
+          }
+          return [];
+        },
+      },
+    };
+
+    const rpc = createMockBackgroundRpc({ available: false });
+    const ctrl = createBackgroundController({ chromeApi, rpcClient: rpc.rpcClient });
+    ctrl.registerListeners();
+    await ctrl.ready;
+
+    // Trigger onInstalled while registerListeners() removeAll is still running to confirm serialized menu order.
+    onInstalledCb?.();
+    await flushAsync(40);
+    assert.deepEqual(
+      contextMenuLog,
+      ['removeAll', 'create', 'removeAll', 'create'],
+      'syncContextMenus must serialize removeAll/create without overlapping',
+    );
+    assert.equal(injections.filter((i) => i.target.tabId === 1 && i.files?.includes('content/videoDetector.js') && i.target.allFrames).length, 1);
+    assert.equal(injections.filter((i) => i.target.tabId === 2 && i.files?.includes('content/videoDetector.js') && i.target.allFrames).length, 1);
+    assert.equal(injections.filter((i) => i.target.tabId === 2 && i.files?.includes('content/stremioWebAdapter.js')).length, 1);
+    assert.equal(injections.filter((i) => i.target.tabId === 1 && i.files?.includes('content/stremioWebAdapter.js')).length, 0);
+    assert.equal(injections.filter((i) => i.target.tabId === 3 || i.target.tabId === 4 || i.target.tabId === 5).length, 0);
+
+    injections.length = 0;
+    onStartupCb?.();
+    await flushAsync(20);
+    assert.equal(injections.filter((i) => i.files?.includes('content/videoDetector.js')).length, 2);
+
+    injections.length = 0;
+    onPermAddedCb?.({ origins: ['<all_urls>'] });
+    await flushAsync(20);
+    assert.equal(injections.filter((i) => i.files?.includes('content/videoDetector.js')).length, 2);
+
+    // 3. tabs.onActivated and tabs.onUpdated(status: 'complete') ping first and skip already-injected tabs.
+    injections.length = 0;
+    onActivatedCb?.({ tabId: 1 }); // alive -> skipped
+    onUpdatedCb?.(1, { status: 'complete' }, openTabs[0]!); // alive -> skipped
+    await flushAsync(20);
+    assert.equal(injections.length, 0, 'tabs that answer floatplay:ping must not be re-injected');
+
+    pingAliveTabs.clear();
+    onActivatedCb?.({ tabId: 1 }); // missing -> injected
+    await flushAsync(20);
+    assert.equal(injections.filter((i) => i.target.tabId === 1 && i.files?.includes('content/videoDetector.js')).length, 1);
+
+    injections.length = 0;
+    onUpdatedCb?.(2, { status: 'complete' }, openTabs[1]!); // Stremio missing -> both injected
+    await flushAsync(20);
+    assert.equal(injections.filter((i) => i.target.tabId === 2 && i.files?.includes('content/videoDetector.js')).length, 1);
+    assert.equal(injections.filter((i) => i.target.tabId === 2 && i.files?.includes('content/stremioWebAdapter.js')).length, 1);
+
+    // 4. handleGetTabInfo reports hostPermissionMissing: true when permission is denied,
+    //    and auto-injects + re-queries videoState when permission is granted and videoState was null.
+    injectedTabs.clear();
+    injections.length = 0;
+    hasSitePerm = false;
+    const deniedInfo = await ctrl.handleGetTabInfo(1);
+    assert.equal(deniedInfo.hostPermissionMissing, true);
+    assert.equal(deniedInfo.videoState, null);
+    assert.equal(injections.length, 0);
+
+    hasSitePerm = true;
+    const recoveredInfo = await ctrl.handleGetTabInfo(1);
+    assert.equal(recoveredInfo.hostPermissionMissing, undefined);
+    assert.equal(recoveredInfo.videoState?.hasVideo, true);
+    assert.equal(recoveredInfo.videoState?.title, 'Injected YT');
+    assert.equal(injections.filter((i) => i.target.tabId === 1 && i.files?.includes('content/videoDetector.js')).length, 1);
+  });
+
+  it('videoDetector answers floatplay:ping, removes stale pill hosts, listens in capture phase, and shows pill on loadedmetadata under stationary cursor', async () => {
+    const prevGlobals = {
+      window: (globalThis as Record<string, unknown>).window,
+      document: (globalThis as Record<string, unknown>).document,
+      chrome: (globalThis as Record<string, unknown>).chrome,
+      browser: (globalThis as Record<string, unknown>).browser,
+      HTMLVideoElement: (globalThis as Record<string, unknown>).HTMLVideoElement,
+      Element: (globalThis as Record<string, unknown>).Element,
+      MutationObserver: (globalThis as Record<string, unknown>).MutationObserver,
+      requestAnimationFrame: (globalThis as Record<string, unknown>).requestAnimationFrame,
+    };
+
+    type DetNode = {
+      tagName: string;
+      className: string;
+      textContent: string;
+      style: Record<string, string>;
+      dataset: Record<string, string>;
+      attrs: Record<string, string>;
+      children: DetNode[];
+      parentElement: DetNode | null;
+      shadowRoot: DetNode | null;
+      isConnected: boolean;
+      paused: boolean;
+      currentTime: number;
+      duration: number;
+      offsetWidth: number;
+      appendChild: (c: DetNode) => DetNode;
+      append: (...cs: DetNode[]) => void;
+      removeChild: (c: DetNode) => DetNode;
+      remove: () => void;
+      setAttribute: (k: string, v: string) => void;
+      getAttribute: (k: string) => string | null;
+      hasAttribute: (k: string) => boolean;
+      removeAttribute: (k: string) => void;
+      addEventListener: () => void;
+      removeEventListener: () => void;
+      attachShadow: () => DetNode;
+      querySelectorAll: () => DetNode[];
+      getBoundingClientRect: () => { top: number; left: number; right: number; bottom: number; width: number; height: number };
+    };
+    const makeDetNode = (tagName: string): DetNode => {
+      const node: DetNode = {
+        tagName: tagName.toUpperCase(),
+        className: '',
+        textContent: '',
+        style: { display: '' },
+        dataset: {},
+        attrs: {},
+        children: [],
+        parentElement: null,
+        shadowRoot: null,
+        isConnected: true,
+        paused: true,
+        currentTime: 0,
+        duration: 120,
+        offsetWidth: 168,
+        appendChild(c) {
+          c.parentElement = node;
+          node.children.push(c);
+          return c;
+        },
+        append(...cs) {
+          for (const c of cs) node.appendChild(c);
+        },
+        removeChild(c) {
+          node.children = node.children.filter((x) => x !== c);
+          if (c.parentElement === node) c.parentElement = null;
+          return c;
+        },
+        remove() {
+          node.parentElement?.removeChild(node);
+        },
+        setAttribute(k, v) {
+          node.attrs[k] = v;
+        },
+        getAttribute(k) {
+          return node.attrs[k] ?? null;
+        },
+        hasAttribute(k) {
+          return k in node.attrs;
+        },
+        removeAttribute(k) {
+          delete node.attrs[k];
+        },
+        addEventListener() {},
+        removeEventListener() {},
+        attachShadow() {
+          const sr = makeDetNode('#shadow');
+          node.shadowRoot = sr;
+          return sr;
+        },
+        querySelectorAll() {
+          return [];
+        },
+        getBoundingClientRect: () => ({ top: 0, left: 0, right: 640, bottom: 360, width: 640, height: 360 }),
+      };
+      return node;
+    };
+
+    class MiniElement {}
+    class MiniVideo extends MiniElement {}
+    class MiniObserver {
+      observe() {}
+      disconnect() {}
+    }
+
+    const body = makeDetNode('body');
+    const head = makeDetNode('head');
+    const stalePill = makeDetNode('div');
+    stalePill.setAttribute('data-floatplay-pill-host', 'true');
+    body.appendChild(stalePill);
+
+    const video = makeDetNode('video');
+    let videoAdded = false;
+    const docListeners = new Map<string, Array<{ fn: (e: unknown) => void; capture: boolean }>>();
+    const msgListeners: Array<(msg: unknown, sender: unknown, sendResponse: (r?: unknown) => void) => boolean> = [];
+
+    try {
+      (globalThis as Record<string, unknown>).Element = MiniElement;
+      (globalThis as Record<string, unknown>).HTMLVideoElement = MiniVideo;
+      (globalThis as Record<string, unknown>).MutationObserver = MiniObserver;
+      (globalThis as Record<string, unknown>).requestAnimationFrame = (cb: () => void) => {
+        cb();
+        return 1;
+      };
+      (globalThis as Record<string, unknown>).window = {
+        location: { hostname: 'www.youtube.com', href: 'https://www.youtube.com/watch?v=hoverFix1' },
+        innerWidth: 1280,
+        innerHeight: 720,
+        addEventListener: () => {},
+        getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      };
+      (globalThis as Record<string, unknown>).document = {
+        hidden: false,
+        title: 'Hover Fix',
+        URL: 'https://www.youtube.com/watch?v=hoverFix1',
+        head,
+        body,
+        documentElement: body,
+        createElement: (tag: string) => makeDetNode(tag),
+        createElementNS: (_ns: string, tag: string) => makeDetNode(tag),
+        querySelector: (sel: string) => (sel === 'video' && videoAdded ? video : null),
+        querySelectorAll: (sel: string) => {
+          if (sel === 'video') return videoAdded ? [video] : [];
+          if (sel === '[data-floatplay-pill-host="true"]') {
+            return body.children.filter((c) => c.attrs['data-floatplay-pill-host'] === 'true');
+          }
+          return [];
+        },
+        addEventListener: (name: string, fn: (e: unknown) => void, opts?: boolean | { capture?: boolean }) => {
+          const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture);
+          const arr = docListeners.get(name) ?? [];
+          arr.push({ fn, capture });
+          docListeners.set(name, arr);
+        },
+        removeEventListener: () => {},
+      };
+      (globalThis as Record<string, unknown>).browser = {
+        runtime: {
+          getURL: (p: string) => `moz-extension://test-hover/${p}`,
+          onMessage: { addListener: (fn: (typeof msgListeners)[number]) => msgListeners.push(fn) },
+          sendMessage: async () => ({ ok: true, available: false }),
+        },
+        storage: {
+          local: { get: () => Promise.resolve({ extensionEnabled: true }) },
+          onChanged: { addListener: () => {} },
+        },
+      };
+      (globalThis as Record<string, unknown>).chrome = undefined;
+
+      await import(`../src/content/videoDetector.ts?hoverFix=${Date.now()}`);
+
+      assert.equal(stalePill.parentElement, null, 'stale pill host from previous instance must be removed on init');
+      assert.ok(docListeners.get('mousemove')?.some((l) => l.capture), 'mousemove listener must use capture phase');
+      assert.ok(docListeners.get('pointermove')?.some((l) => l.capture), 'pointermove listener must use capture phase');
+
+      // floatplay:ping reply
+      const onMsg = msgListeners.at(-1)!;
+      let pingResp: unknown;
+      onMsg({ type: 'floatplay:ping' }, {}, (r) => {
+        pingResp = r;
+      });
+      assert.deepEqual(pingResp, { ok: true, detector: true });
+
+      // Cursor hovers while no <video> is present yet, then loadedmetadata fires -> pill appears!
+      for (const l of docListeners.get('pointermove') ?? []) {
+        l.fn({ clientX: 200, clientY: 180 });
+      }
+      assert.equal(body.children.find((c) => c.attrs['data-floatplay-pill-host'] === 'true'), undefined);
+
+      Object.setPrototypeOf(video, MiniVideo.prototype);
+      videoAdded = true;
+      for (const l of docListeners.get('loadedmetadata') ?? []) {
+        l.fn({ target: video });
+      }
+      const mountedPill = body.children.find((c) => c.attrs['data-floatplay-pill-host'] === 'true');
+      assert.ok(mountedPill, 'pill host must mount when loadedmetadata fires under a stationary cursor');
+      assert.equal(mountedPill!.style.display, 'block');
+    } finally {
+      (globalThis as Record<string, unknown>).window = prevGlobals.window;
+      (globalThis as Record<string, unknown>).document = prevGlobals.document;
+      (globalThis as Record<string, unknown>).chrome = prevGlobals.chrome;
+      (globalThis as Record<string, unknown>).browser = prevGlobals.browser;
+      (globalThis as Record<string, unknown>).HTMLVideoElement = prevGlobals.HTMLVideoElement;
+      (globalThis as Record<string, unknown>).Element = prevGlobals.Element;
+      (globalThis as Record<string, unknown>).MutationObserver = prevGlobals.MutationObserver;
+      (globalThis as Record<string, unknown>).requestAnimationFrame = prevGlobals.requestAnimationFrame;
     }
   });
 });

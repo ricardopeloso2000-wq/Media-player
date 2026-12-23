@@ -11,8 +11,10 @@ import {
   type OpenMediaOptions,
 } from '@floatplay/web-sdk';
 import {
+  checkHostPermissionSafe,
   readStorageKeySafe,
   sendNativeMessageSafe,
+  type PermissionsApiLike,
   type StorageReadableArea,
 } from './lib/browserApi.ts';
 import type {
@@ -115,11 +117,12 @@ export interface StorageAreaSubset {
 }
 
 export interface ScriptingExecuteInjectionLike {
-  target: { tabId: number; frameIds?: number[] };
+  target: { tabId: number; frameIds?: number[]; allFrames?: boolean };
   world?: 'MAIN' | 'ISOLATED';
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  func: (...args: any[]) => unknown;
+  func?: (...args: any[]) => unknown;
   args?: unknown[];
+  files?: string[];
 }
 
 export interface ChromeApiSubset {
@@ -167,6 +170,7 @@ export interface ChromeApiSubset {
   };
   commands?: Pick<typeof chrome.commands, 'onCommand'>;
   contextMenus?: Pick<typeof chrome.contextMenus, 'create' | 'removeAll' | 'onClicked'>;
+  permissions?: PermissionsApiLike;
   storage?: {
     session?: StorageAreaSubset;
     local?: StorageAreaSubset;
@@ -288,16 +292,26 @@ export function createBackgroundController(options: BackgroundControllerOptions)
   let reconnectAttempt = 0;
   let sessionWorkQueue: Promise<void> = Promise.resolve();
   let contextMenuSyncSeq = 0;
+  let contextMenuSyncInFlight = false;
+  let contextMenuSyncChain: Promise<void> = Promise.resolve();
+  const inflightTabInjections = new Map<number, Promise<boolean>>();
 
-  const syncContextMenus = (): void => {
+  const runSingleContextMenuSync = (): Promise<void> => {
     const menus = chromeApi.contextMenus;
     if (!menus) {
-      return;
+      return Promise.resolve();
     }
     const seq = ++contextMenuSyncSeq;
+    contextMenuSyncInFlight = true;
+    let resolveDone!: () => void;
+    const donePromise = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
     let created = false;
     const createMenuItem = (): void => {
       if (created || seq !== contextMenuSyncSeq) {
+        contextMenuSyncInFlight = false;
+        resolveDone();
         return;
       }
       created = true;
@@ -317,6 +331,9 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         }
       } catch {
         // Ignore context menu registration errors in restricted contexts.
+      } finally {
+        contextMenuSyncInFlight = false;
+        resolveDone();
       }
     };
 
@@ -348,6 +365,21 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       }
     } catch {
       createMenuItem();
+    }
+    return donePromise;
+  };
+
+  const syncContextMenus = (): void => {
+    if (!chromeApi.contextMenus) {
+      return;
+    }
+    if (!contextMenuSyncInFlight) {
+      contextMenuSyncChain = runSingleContextMenuSync();
+    } else {
+      contextMenuSyncChain = contextMenuSyncChain.then(
+        () => runSingleContextMenuSync(),
+        () => runSingleContextMenuSync(),
+      );
     }
   };
 
@@ -1319,6 +1351,115 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     }
   };
 
+  const isInjectableHttpUrl = (url?: string | null): url is string =>
+    typeof url === 'string' && /^https?:\/\//i.test(url);
+
+  const pingTabScript = async (
+    tabId: number,
+    type: 'floatplay:ping' | 'floatplay:stremioPing',
+  ): Promise<boolean> => {
+    try {
+      const res = await chromeApi.tabs.sendMessage(tabId, {
+        type,
+      } satisfies TabInboundMessage);
+      return Boolean(res && typeof res === 'object' && (res as { ok?: unknown }).ok === true);
+    } catch {
+      return false;
+    }
+  };
+
+  const ensureContentScriptsOnTab = (
+    tabId: number,
+    url?: string | null,
+    opts?: { force?: boolean },
+  ): Promise<boolean> => {
+    const executeScript = chromeApi.scripting?.executeScript;
+    if (
+      !extensionEnabled ||
+      tabId < 0 ||
+      !isInjectableHttpUrl(url) ||
+      typeof executeScript !== 'function'
+    ) {
+      return Promise.resolve(false);
+    }
+    const existing = inflightTabInjections.get(tabId);
+    if (existing) {
+      return existing;
+    }
+
+    const task = (async (): Promise<boolean> => {
+      let injectedAny = false;
+      try {
+        const shouldInjectDetector =
+          Boolean(opts?.force) || !(await pingTabScript(tabId, 'floatplay:ping'));
+        if (shouldInjectDetector) {
+          try {
+            await executeScript({
+              target: { tabId, allFrames: true },
+              files: ['content/videoDetector.js'],
+            });
+            injectedAny = true;
+          } catch {
+            // Restricted pages (e.g. AMO, Chrome Web Store) deny script injection.
+          }
+        }
+
+        if (isStremioWebUrl(url)) {
+          const shouldInjectStremio =
+            Boolean(opts?.force) || !(await pingTabScript(tabId, 'floatplay:stremioPing'));
+          if (shouldInjectStremio) {
+            try {
+              await executeScript({
+                target: { tabId },
+                files: ['content/stremioWebAdapter.js'],
+              });
+              injectedAny = true;
+            } catch {
+              // Ignore injection failures on restricted pages or closed tabs.
+            }
+          }
+        }
+      } finally {
+        inflightTabInjections.delete(tabId);
+      }
+      return injectedAny;
+    })();
+
+    inflightTabInjections.set(tabId, task);
+    return task;
+  };
+
+  const injectContentScriptsIntoOpenTabs = async (opts?: { force?: boolean }): Promise<number> => {
+    if (!extensionEnabled || typeof chromeApi.scripting?.executeScript !== 'function') {
+      return 0;
+    }
+    try {
+      const tabs = await chromeApi.tabs.query({});
+      const eligible = tabs.filter(
+        (t): t is chrome.tabs.Tab & { id: number; url: string } =>
+          typeof t.id === 'number' && !t.discarded && isInjectableHttpUrl(t.url),
+      );
+      const results = await Promise.allSettled(
+        eligible.map((t) => ensureContentScriptsOnTab(t.id, t.url, opts)),
+      );
+      return results.filter((r) => r.status === 'fulfilled' && r.value).length;
+    } catch {
+      return 0;
+    }
+  };
+
+  const ensureActiveTabScripts = async (): Promise<boolean> => {
+    try {
+      const tab = await getActiveTab();
+      if (tab?.id === undefined || tab.discarded || !isInjectableHttpUrl(tab.url)) {
+        return false;
+      }
+      return await ensureContentScriptsOnTab(tab.id, tab.url);
+    } catch {
+      return false;
+    }
+  };
+
   const getActiveTab = async (): Promise<chrome.tabs.Tab | null> => {
     const tabs = await chromeApi.tabs.query({ active: true, lastFocusedWindow: true });
     return tabs[0] ?? null;
@@ -1401,6 +1542,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
 
     if (extensionEnabled) {
       void warmRpcConnection();
+      void injectContentScriptsIntoOpenTabs();
     }
 
     return { ok: true, extensionEnabled };
@@ -1430,12 +1572,38 @@ export function createBackgroundController(options: BackgroundControllerOptions)
           ? await chromeApi.tabs.get(explicitTabId).catch(() => null)
           : await getActiveTab();
       const tabId = tab?.id ?? null;
-      const videoState = tabId !== null ? await queryTabVideoState(tabId) : null;
-      return { tab, tabId, videoState };
+      const tabUrl = tab?.url ?? null;
+      let hostPermissionMissing = false;
+      if (tabUrl && isInjectableHttpUrl(tabUrl)) {
+        try {
+          const originPattern = `${new URL(tabUrl).origin}/*`;
+          const hasPerm = await checkHostPermissionSafe(chromeApi, [originPattern]);
+          if (hasPerm === false) {
+            hostPermissionMissing = true;
+          }
+        } catch {
+          // Ignore malformed URLs.
+        }
+      }
+      let videoState = tabId !== null ? await queryTabVideoState(tabId) : null;
+      if (
+        extensionEnabled &&
+        videoState === null &&
+        tabId !== null &&
+        isInjectableHttpUrl(tabUrl) &&
+        !hostPermissionMissing &&
+        typeof chromeApi.scripting?.executeScript === 'function'
+      ) {
+        const injected = await ensureContentScriptsOnTab(tabId, tabUrl);
+        if (injected) {
+          videoState = await queryTabVideoState(tabId);
+        }
+      }
+      return { tab, tabId, videoState, hostPermissionMissing };
     })();
 
     const [rpcInfo, tabInfo] = await Promise.all([rpcInfoPromise, tabInfoPromise]);
-    const { tab, tabId, videoState } = tabInfo;
+    const { tab, tabId, videoState, hostPermissionMissing } = tabInfo;
     const tabUrl = tab?.url ?? null;
     const tabTitle = tab?.title ?? null;
 
@@ -1450,6 +1618,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     return {
       ok: true,
       extensionEnabled,
+      ...(hostPermissionMissing ? { hostPermissionMissing: true } : {}),
       available: rpcInfo.available,
       connected: rpcClient.isConnected(),
       ...(authRequiredOrigin ? { authRequiredOrigin } : {}),
@@ -2067,6 +2236,14 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     });
 
     chromeApi.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+      if (
+        changeInfo.status === 'complete' &&
+        extensionEnabled &&
+        !tab?.discarded &&
+        isInjectableHttpUrl(tab?.url)
+      ) {
+        void ensureContentScriptsOnTab(tabId, tab.url);
+      }
       if (!changeInfo.url) {
         return;
       }
@@ -2105,6 +2282,9 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         const url = tab?.url;
         if (!url || !extensionEnabled) {
           return;
+        }
+        if (!tab?.discarded && isInjectableHttpUrl(url)) {
+          void ensureContentScriptsOnTab(activeInfo.tabId, url);
         }
         if (/^https?:\/\//i.test(url)) {
           void warmRpcConnection();
@@ -2349,12 +2529,19 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       })();
     });
 
+    chromeApi.permissions?.onAdded?.addListener(() => {
+      if (extensionEnabled) {
+        void injectContentScriptsIntoOpenTabs({ force: true });
+      }
+    });
+
     chromeApi.runtime.onStartup?.addListener(() => {
       syncContextMenus();
       void initialHydrationPromise.then(() => {
         updateActionBadge(extensionEnabled);
         if (extensionEnabled) {
           void warmRpcConnection();
+          void injectContentScriptsIntoOpenTabs({ force: true });
         }
       });
     });
@@ -2364,6 +2551,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         updateActionBadge(extensionEnabled);
         if (extensionEnabled) {
           void warmRpcConnection();
+          void injectContentScriptsIntoOpenTabs({ force: true });
         }
       });
     });
@@ -2378,6 +2566,9 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     ready: initialHydrationPromise,
     warmRpcConnection,
     prefetchYouTubeUrl,
+    ensureContentScriptsOnTab,
+    injectContentScriptsIntoOpenTabs,
+    ensureActiveTabScripts,
     handleGetTabInfo,
     handlePopOut,
     handleControl,
@@ -2402,6 +2593,7 @@ if (
   void controller.ready.then(() => {
     if (controller.isExtensionEnabled()) {
       void controller.warmRpcConnection();
+      void controller.ensureActiveTabScripts();
     }
   });
 }

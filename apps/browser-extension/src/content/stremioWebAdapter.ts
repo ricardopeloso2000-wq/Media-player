@@ -732,6 +732,20 @@ function initStremioWebAdapter(): void {
     return;
   }
   window.__floatplayStremioAdapterInstalled = true;
+  if (typeof document.querySelectorAll === 'function') {
+    for (const staleMenu of document.querySelectorAll(
+      '[data-floatplay-context-menu-host="true"]',
+    )) {
+      if (typeof staleMenu.remove === 'function') {
+        staleMenu.remove();
+      } else if (
+        staleMenu.parentElement &&
+        typeof staleMenu.parentElement.removeChild === 'function'
+      ) {
+        staleMenu.parentElement.removeChild(staleMenu);
+      }
+    }
+  }
 
   let lastSignature = '';
   let reportTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1074,6 +1088,10 @@ function initStremioWebAdapter(): void {
       sendResponse: (response?: unknown) => void,
     ) => {
       if (!message || typeof message !== 'object' || !('type' in message)) {
+        return false;
+      }
+      if (message.type === 'floatplay:stremioPing') {
+        sendResponse({ ok: true, stremio: true });
         return false;
       }
       if (message.type === 'floatplay:setExtensionEnabled') {

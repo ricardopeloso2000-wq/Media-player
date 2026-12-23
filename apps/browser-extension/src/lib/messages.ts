@@ -22,6 +22,7 @@ export interface ActiveTabVideoState {
 export interface TabInspectionResponse {
   ok: true;
   extensionEnabled: boolean;
+  hostPermissionMissing?: boolean;
   available: boolean;
   connected: boolean;
   authRequiredOrigin?: string;
@@ -99,6 +100,12 @@ export interface ContextVideoCaptureResponse {
 }
 
 export type TabInboundMessage =
+  | {
+      type: 'floatplay:ping';
+    }
+  | {
+      type: 'floatplay:stremioPing';
+    }
   | {
       type: 'floatplay:syncTime';
       timePosSec: number;

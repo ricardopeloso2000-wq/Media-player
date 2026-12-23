@@ -241,3 +241,102 @@ export function formatPipTimestamp(sec?: number): string | null {
   }
   return `${minutes}:${ss}`;
 }
+
+export interface PermissionsApiLike {
+  contains?: (
+    permissions: { origins?: string[] },
+    callback?: (result: boolean) => void,
+  ) => Promise<boolean> | void;
+  request?: (
+    permissions: { origins?: string[] },
+    callback?: (granted: boolean) => void,
+  ) => Promise<boolean> | void;
+  onAdded?: {
+    addListener: (
+      callback: (permissions: { origins?: string[]; permissions?: string[] }) => void,
+    ) => void;
+  };
+}
+
+function invokePermissionBoolSafe(
+  api: { permissions?: PermissionsApiLike } | undefined | null,
+  methodName: 'contains' | 'request',
+  origins: string[],
+): Promise<boolean | null> {
+  const permissions = api?.permissions;
+  const fn = permissions?.[methodName];
+  if (!permissions || typeof fn !== 'function') {
+    return Promise.resolve(null);
+  }
+  const query = { origins };
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value: boolean | null): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve(value);
+    };
+
+    try {
+      const maybePromise = (fn as (perms: { origins: string[] }) => unknown).call(
+        permissions,
+        query,
+      );
+      if (maybePromise && typeof (maybePromise as Promise<boolean>).then === 'function') {
+        void (maybePromise as Promise<boolean>).then(
+          (res) => finish(Boolean(res)),
+          () => finish(null),
+        );
+        return;
+      }
+      if (typeof maybePromise === 'boolean') {
+        finish(maybePromise);
+        return;
+      }
+    } catch {
+      // Fall back to callback-style invocation below when Promise-style call throws synchronously.
+    }
+
+    try {
+      const cbResult = fn.call(permissions, query, (res) => {
+        finish(Boolean(res));
+      });
+      if (cbResult && typeof (cbResult as Promise<boolean>).then === 'function') {
+        void (cbResult as Promise<boolean>).then(
+          (res) => finish(Boolean(res)),
+          () => finish(null),
+        );
+      } else if (cbResult === undefined) {
+        setTimeout(() => finish(null), 0);
+      }
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+/**
+ * Checks whether the extension holds host permission for `origins`.
+ * Returns `null` when `permissions.contains` is unavailable or fails.
+ */
+export function checkHostPermissionSafe(
+  api: { permissions?: PermissionsApiLike } | undefined | null,
+  origins: string[],
+): Promise<boolean | null> {
+  return invokePermissionBoolSafe(api, 'contains', origins);
+}
+
+/**
+ * Requests host permission for `origins` (Promise-first for Firefox MV3, callback fallback for Chromium).
+ * Returns `false` when unavailable or rejected.
+ */
+export async function requestHostPermissionSafe(
+  api: { permissions?: PermissionsApiLike } | undefined | null,
+  origins: string[],
+): Promise<boolean> {
+  const result = await invokePermissionBoolSafe(api, 'request', origins);
+  return result === true;
+}

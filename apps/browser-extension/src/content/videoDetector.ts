@@ -495,6 +495,15 @@ function initVideoDetector(): void {
     return;
   }
   window.__floatplayVideoDetectorInstalled = true;
+  if (typeof document.querySelectorAll === 'function') {
+    for (const stalePill of document.querySelectorAll('[data-floatplay-pill-host="true"]')) {
+      if (typeof stalePill.remove === 'function') {
+        stalePill.remove();
+      } else if (stalePill.parentElement && typeof stalePill.parentElement.removeChild === 'function') {
+        stalePill.parentElement.removeChild(stalePill);
+      }
+    }
+  }
 
   const trackedVideos = new Set<HTMLVideoElement>();
   let hoveredVideo: HTMLVideoElement | null = null;
@@ -987,44 +996,64 @@ function initVideoDetector(): void {
   let lastPointerX = -1;
   let lastPointerY = -1;
 
-  document.addEventListener(
-    'mousemove',
-    (e) => {
-      if (!extensionEnabled) {
-        return;
-      }
-      if (window.__floatplayContextMenuOpen) {
+  const scheduleRaf = (cb: () => void): void => {
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(cb);
+    } else {
+      setTimeout(cb, 0);
+    }
+  };
+
+  const scheduleHoverCheck = (): void => {
+    if (rafScheduled) {
+      return;
+    }
+    rafScheduled = true;
+    scheduleRaf(() => {
+      rafScheduled = false;
+      if (!extensionEnabled || pipActive) {
         pill.host.style.display = 'none';
         return;
       }
-      lastPointerX = e.clientX;
-      lastPointerY = e.clientY;
-      if (rafScheduled) {
+      if (lastPointerX < 0 || lastPointerY < 0) {
         return;
       }
-      rafScheduled = true;
-      requestAnimationFrame(() => {
-        rafScheduled = false;
-        if (!extensionEnabled || pipActive) {
-          pill.host.style.display = 'none';
-          return;
+      scanVideos();
+      const hit = hitTestVideoAtPoint(lastPointerX, lastPointerY);
+      if (hit) {
+        clearHideTimer();
+        if (hit !== hoveredVideo) {
+          prewarmCurrentVideo();
         }
-        scanVideos();
-        const hit = hitTestVideoAtPoint(lastPointerX, lastPointerY);
-        if (hit) {
-          clearHideTimer();
-          if (hit !== hoveredVideo) {
-            prewarmCurrentVideo();
-          }
-          hoveredVideo = hit;
-          positionPillOverVideo(hit);
-        } else if (hoveredVideo && !pointerInsidePill) {
-          scheduleHide();
-        }
-      });
-    },
-    { passive: true },
-  );
+        hoveredVideo = hit;
+        positionPillOverVideo(hit);
+      } else if (hoveredVideo && !pointerInsidePill) {
+        scheduleHide();
+      }
+    });
+  };
+
+  const maybeRecheckStationaryHover = (): void => {
+    if (extensionEnabled && !pipActive && !hoveredVideo && lastPointerX >= 0 && lastPointerY >= 0) {
+      scheduleHoverCheck();
+    }
+  };
+
+  const onPointerMove = (e: MouseEvent | PointerEvent): void => {
+    if (!extensionEnabled) {
+      return;
+    }
+    if (window.__floatplayContextMenuOpen) {
+      pill.host.style.display = 'none';
+      return;
+    }
+    lastPointerX = e.clientX;
+    lastPointerY = e.clientY;
+    scheduleHoverCheck();
+  };
+
+  document.addEventListener('mousemove', onPointerMove, { passive: true, capture: true });
+  document.addEventListener('pointermove', onPointerMove, { passive: true, capture: true });
 
   const repositionIfVisible = (): void => {
     if (hoveredVideo && pill.host.style.display !== 'none') {
@@ -1054,6 +1083,7 @@ function initVideoDetector(): void {
       if (e.target instanceof HTMLVideoElement) {
         trackedVideos.add(e.target);
         syncPipOnVideo(e.target);
+        maybeRecheckStationaryHover();
         if (extensionEnabled && !document.hidden) {
           prewarmCurrentVideo();
         }
@@ -1075,6 +1105,8 @@ function initVideoDetector(): void {
             } catch {
               // Ignore pause errors on detached/restricted media elements.
             }
+          } else if (mediaEvt === 'playing' || mediaEvt === 'canplay') {
+            maybeRecheckStationaryHover();
           }
         }
       },
@@ -1086,6 +1118,7 @@ function initVideoDetector(): void {
     lastObservedHref = window.location.href;
     checkPipNavigationMismatch();
     scanVideos();
+    maybeRecheckStationaryHover();
     if (extensionEnabled && !document.hidden) {
       prewarmCurrentVideo();
     }
@@ -1096,16 +1129,19 @@ function initVideoDetector(): void {
       lastObservedHref = window.location.href;
       checkPipNavigationMismatch();
     }
+    let sawVideo = false;
     for (const mutation of mutations) {
       if (mutation.type === 'childList') {
         for (const node of mutation.addedNodes) {
           if (node instanceof HTMLVideoElement) {
             trackedVideos.add(node);
             syncPipOnVideo(node);
+            sawVideo = true;
           } else if (node instanceof Element) {
             for (const nested of node.querySelectorAll('video')) {
               trackedVideos.add(nested);
               syncPipOnVideo(nested);
+              sawVideo = true;
             }
           }
         }
@@ -1114,7 +1150,11 @@ function initVideoDetector(): void {
         if (extensionEnabled) {
           disableNativePictureInPicture(mutation.target);
         }
+        sawVideo = true;
       }
+    }
+    if (sawVideo) {
+      maybeRecheckStationaryHover();
     }
   });
 
@@ -1203,6 +1243,10 @@ function initVideoDetector(): void {
       }
 
       switch (message.type) {
+        case 'floatplay:ping':
+          sendResponse({ ok: true, detector: true });
+          return false;
+
         case 'floatplay:pipOverlay': {
           const target =
             pipVideo && pipVideo.isConnected ? pipVideo : findPrimaryVideo();
