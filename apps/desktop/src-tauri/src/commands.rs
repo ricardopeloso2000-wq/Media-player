@@ -22,17 +22,17 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 use crate::player::{
     add_subtitle_prepared, apply_always_on_top, apply_buffer_preset, apply_game_click_through,
-    apply_hold_boost_multiplier, apply_opacity, apply_skip_preferences, apply_window_mode,
-    close_media_internal, collect_enabled_subtitle_addon_bases, detach_game_overlay_internal,
-    emit_bookmarks_changed, emit_prefs_changed, emit_resumes_changed, emit_state_and_rpc,
-    emit_stremio_addons, emit_stremio_auth, emit_stremio_context, emit_stremio_player_fallback,
-    fetch_episode_streams_with_media_type, flush_active_resume_async,
+    apply_hold_boost_multiplier, apply_modifiers_internal, apply_opacity, apply_skip_preferences,
+    apply_window_mode, close_media_internal, collect_enabled_subtitle_addon_bases,
+    detach_game_overlay_internal, emit_bookmarks_changed, emit_prefs_changed, emit_resumes_changed,
+    emit_state_and_rpc, emit_stremio_addons, emit_stremio_auth, emit_stremio_context,
+    emit_stremio_player_fallback, fetch_episode_streams_with_media_type, flush_active_resume_async,
     load_available_audio_track_internal, load_available_subtitle_internal,
     normalize_stremio_addon_id, open_media_unified, open_media_unified_with_options,
     play_next_stremio_episode_internal, play_stremio_addon_stream_with_media_type,
     play_stremio_local_episode_internal, refresh_stremio_context_for_active_media,
-    resolve_user_addons, session_to_auth_dto, set_preferred_sub_lang_internal,
-    spawn_game_overlay_watcher, sync_inspector_window,
+    reset_modifiers_internal, resolve_user_addons, select_track_internal, session_to_auth_dto,
+    set_preferred_sub_lang_internal, spawn_game_overlay_watcher, sync_inspector_window,
 };
 use crate::state::{
     candidate_to_game_info, is_ephemeral_stream_url, AppState, AvailableAudioTrackDto,
@@ -173,55 +173,7 @@ pub async fn set_modifiers(
     state: State<'_, Arc<AppState>>,
     modifiers: PartialVideoModifiers,
 ) -> Result<VideoModifiers, String> {
-    let web_vol = modifiers.audio.as_ref().and_then(|a| a.volume);
-    let web_speed = modifiers.speed;
-    let updated = state
-        .engine
-        .apply_modifiers(modifiers)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if is_webview_backend(&state) {
-        if let Some(vol) = web_vol {
-            dispatch_web_player_command(&app, WebPlayerCommand::SetVolume(vol));
-        }
-        if let Some(spd) = web_speed {
-            dispatch_web_player_command(&app, WebPlayerCommand::SetSpeed(spd));
-        }
-    }
-
-    let speed_transition = {
-        let Ok(mut skipper) = state.silence_skipper.lock() else {
-            return Err("silence skipper lock poisoned".to_string());
-        };
-        let tr1 = skipper.set_base_speed(updated.speed);
-        let tr2 = skipper.set_config(updated.silence_skip);
-        if tr1.speed_changed || tr2.speed_changed {
-            Some(tr2)
-        } else {
-            None
-        }
-    };
-
-    if let Some(tr) = speed_transition {
-        let _ = state
-            .engine
-            .set_effective_speed(
-                tr.new_effective_speed,
-                tr.state.silence_active,
-                tr.state.hold_boost_active,
-            )
-            .await;
-    }
-
-    if let Ok(mut ov) = state.overlay.write() {
-        ov.modifiers = updated.clone();
-    }
-
-    emit_state_and_rpc(Some(&app), &state).await;
-    state.mark_preferences_dirty();
-    emit_prefs_changed(Some(&app), &state);
-    Ok(updated)
+    apply_modifiers_internal(Some(&app), &state, modifiers).await
 }
 
 #[tauri::command]
@@ -229,25 +181,7 @@ pub async fn reset_modifiers(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<VideoModifiers, String> {
-    let updated = state
-        .engine
-        .reset_modifiers()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if let Ok(mut skipper) = state.silence_skipper.lock() {
-        skipper.set_base_speed(updated.speed);
-        skipper.set_config(updated.silence_skip);
-        skipper.set_hold_boost(false);
-    }
-    if let Ok(mut ov) = state.overlay.write() {
-        ov.modifiers = updated.clone();
-    }
-
-    emit_state_and_rpc(Some(&app), &state).await;
-    state.mark_preferences_dirty();
-    emit_prefs_changed(Some(&app), &state);
-    Ok(updated)
+    reset_modifiers_internal(Some(&app), &state).await
 }
 
 #[tauri::command]
@@ -380,13 +314,7 @@ pub async fn select_track(
     track_type: TrackType,
     track_id: Option<u64>,
 ) -> Result<(), String> {
-    state
-        .engine
-        .select_track(track_type, track_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    emit_state_and_rpc(Some(&app), &state).await;
-    Ok(())
+    select_track_internal(Some(&app), &state, track_type, track_id).await
 }
 
 #[tauri::command]

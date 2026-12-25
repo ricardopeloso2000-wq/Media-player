@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::silence_skipper::DEFAULT_HOLD_BOOST_MULTIPLIER;
 use crate::stremio_api::{StremioAddonDescriptor, StremioSession};
+use crate::track_prefs::{
+    merge_effective_track_prefs, normalize_track_scope_key, EffectiveMediaTrackPreferences,
+    MediaTrackPreferenceEntry, MAX_MEDIA_TRACK_PREF_ENTRIES,
+};
 use crate::{MediaIntelError, Result};
 
 /// Store filename written inside the application data directory.
@@ -346,6 +350,8 @@ pub struct StoreSnapshot {
     pub disabled_stremio_addons: Vec<String>,
     #[serde(default)]
     pub preferences: UserPreferences,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_track_prefs: Vec<MediaTrackPreferenceEntry>,
 }
 
 impl Default for StoreSnapshot {
@@ -362,6 +368,7 @@ impl Default for StoreSnapshot {
             custom_stremio_addons: Vec::new(),
             disabled_stremio_addons: Vec::new(),
             preferences: UserPreferences::default(),
+            media_track_prefs: Vec::new(),
         }
     }
 }
@@ -400,6 +407,7 @@ impl ProfileStore {
         let data: StoreSnapshot = serde_json::from_slice(&bytes)?;
         let mut store = Self { path, data };
         store.prune_ephemeral_resumes();
+        store.sanitize_media_track_prefs();
         Ok(store)
     }
 
@@ -414,6 +422,7 @@ impl ProfileStore {
                 let data: StoreSnapshot = serde_json::from_slice(&bytes)?;
                 let mut store = Self { path, data };
                 store.prune_ephemeral_resumes();
+                store.sanitize_media_track_prefs();
                 Ok(store)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::new(path)),
@@ -783,6 +792,142 @@ impl ProfileStore {
 
     pub fn set_preferred_sub_lang(&mut self, lang: Option<&str>) {
         self.data.preferences.preferred_sub_lang = lang.and_then(normalize_preferred_sub_lang);
+    }
+
+    // -----------------------------------------------------------------------
+    // Per-Title / Per-Item Media Track & Subtitle Preferences
+    // -----------------------------------------------------------------------
+
+    /// Returns all persisted media track preference entries (newest first).
+    pub fn media_track_prefs(&self) -> &[MediaTrackPreferenceEntry] {
+        &self.data.media_track_prefs
+    }
+
+    /// Looks up a persisted media track preference entry by normalized `scope_key`.
+    pub fn get_media_track_pref(&self, scope_key: &str) -> Option<&MediaTrackPreferenceEntry> {
+        let norm = normalize_track_scope_key(scope_key)?;
+        self.data.media_track_prefs.iter().find(|entry| {
+            normalize_track_scope_key(&entry.scope_key).as_deref() == Some(norm.as_str())
+        })
+    }
+
+    /// Resolves merged effective track preferences from title/series scope and item/episode scope,
+    /// falling back to optional local-hash keys when canonical ID entries are absent.
+    #[must_use]
+    pub fn resolve_media_track_prefs(
+        &self,
+        title_scope_key: Option<&str>,
+        fallback_title_scope_key: Option<&str>,
+        item_scope_key: Option<&str>,
+        fallback_item_scope_key: Option<&str>,
+    ) -> EffectiveMediaTrackPreferences {
+        let title_entry = title_scope_key
+            .and_then(|k| self.get_media_track_pref(k))
+            .or_else(|| fallback_title_scope_key.and_then(|k| self.get_media_track_pref(k)));
+        let item_entry = item_scope_key
+            .and_then(|k| self.get_media_track_pref(k))
+            .or_else(|| fallback_item_scope_key.and_then(|k| self.get_media_track_pref(k)));
+        merge_effective_track_prefs(title_entry, item_entry)
+    }
+
+    /// Inserts or replaces a [`MediaTrackPreferenceEntry`], sanitizing values, deduplicating by
+    /// normalized `scope_key`, sorting newest-first, and capping at [`MAX_MEDIA_TRACK_PREF_ENTRIES`].
+    /// If the sanitized entry is empty, removes any existing entry for that `scope_key`.
+    pub fn upsert_media_track_pref(&mut self, entry: MediaTrackPreferenceEntry) -> bool {
+        let Some(norm_key) = normalize_track_scope_key(&entry.scope_key) else {
+            return false;
+        };
+        let Some(mut clean) = entry.sanitized() else {
+            return self.remove_media_track_pref(&norm_key);
+        };
+        if clean.updated_at.is_empty() {
+            clean.updated_at = now_rfc3339();
+        }
+        if let Some(existing) =
+            self.data.media_track_prefs.iter_mut().find(|e| {
+                normalize_track_scope_key(&e.scope_key).as_deref() == Some(norm_key.as_str())
+            })
+        {
+            *existing = clean;
+        } else {
+            self.data.media_track_prefs.push(clean);
+        }
+        self.data
+            .media_track_prefs
+            .sort_by(|a, b| compare_resume_updated_desc(&a.updated_at, &b.updated_at));
+        self.data
+            .media_track_prefs
+            .truncate(MAX_MEDIA_TRACK_PREF_ENTRIES);
+        true
+    }
+
+    /// Mutates (or creates) the [`MediaTrackPreferenceEntry`] for `scope_key`, updates its
+    /// timestamp, and removes it automatically if all fields become empty.
+    pub fn update_media_track_pref<F>(&mut self, scope_key: &str, mutator: F) -> bool
+    where
+        F: FnOnce(&mut MediaTrackPreferenceEntry),
+    {
+        let Some(norm_key) = normalize_track_scope_key(scope_key) else {
+            return false;
+        };
+        let prev = self.get_media_track_pref(&norm_key).cloned();
+        let mut entry = prev.clone().unwrap_or_else(|| MediaTrackPreferenceEntry {
+            scope_key: norm_key.clone(),
+            ..Default::default()
+        });
+        entry.scope_key = norm_key.clone();
+        mutator(&mut entry);
+
+        let sanitized = entry.sanitized();
+        match (prev, sanitized) {
+            (None, None) => false,
+            (Some(_), None) => self.remove_media_track_pref(&norm_key),
+            (prev_opt, Some(mut next)) => {
+                let changed = prev_opt.as_ref().is_none_or(|p| {
+                    p.audio != next.audio
+                        || p.subtitle != next.subtitle
+                        || p.external_sub != next.external_sub
+                        || p.sub_delay_ms != next.sub_delay_ms
+                        || p.audio_delay_ms != next.audio_delay_ms
+                });
+                if !changed {
+                    return false;
+                }
+                next.updated_at = now_rfc3339();
+                self.upsert_media_track_pref(next)
+            }
+        }
+    }
+
+    /// Removes a persisted media track preference entry by `scope_key`.
+    pub fn remove_media_track_pref(&mut self, scope_key: &str) -> bool {
+        let Some(norm) = normalize_track_scope_key(scope_key) else {
+            return false;
+        };
+        let before = self.data.media_track_prefs.len();
+        self.data.media_track_prefs.retain(|entry| {
+            normalize_track_scope_key(&entry.scope_key).as_deref() != Some(norm.as_str())
+        });
+        self.data.media_track_prefs.len() != before
+    }
+
+    /// Sanitizes, deduplicates, sorts newest-first, and caps `media_track_prefs` after loading.
+    pub fn sanitize_media_track_prefs(&mut self) {
+        let mut raw = std::mem::take(&mut self.data.media_track_prefs);
+        raw.sort_by(|a, b| compare_resume_updated_desc(&a.updated_at, &b.updated_at));
+        let mut seen = std::collections::HashSet::new();
+        let mut cleaned = Vec::with_capacity(raw.len().min(MAX_MEDIA_TRACK_PREF_ENTRIES));
+        for entry in raw {
+            if let Some(clean) = entry.sanitized() {
+                if seen.insert(clean.scope_key.clone()) {
+                    cleaned.push(clean);
+                    if cleaned.len() >= MAX_MEDIA_TRACK_PREF_ENTRIES {
+                        break;
+                    }
+                }
+            }
+        }
+        self.data.media_track_prefs = cleaned;
     }
 }
 
@@ -2095,6 +2240,117 @@ mod tests {
         assert_eq!(
             async_loaded.recent_resumes(5)[0].media_key,
             "youtube:dQw4w9WgXcQ"
+        );
+    }
+
+    #[test]
+    fn media_track_prefs_persist_backward_compat_clamp_and_lru_cap() {
+        use crate::track_prefs::{
+            AudioTrackPreference, ExternalSubtitleRef, SubtitlePreferenceMode,
+            SubtitleTrackPreference, AUDIO_DELAY_MAX_MS, SUB_DELAY_MAX_MS,
+        };
+        use mpv_bridge::SubtitleSource;
+
+        let temp = TempDirGuard::new("media_track_prefs");
+        let store_path = store_path_in_app_data(&temp.path);
+
+        // Legacy v1 JSON without `mediaTrackPrefs` must load cleanly with empty list.
+        std::fs::write(
+            &store_path,
+            r#"{"version":1,"profiles":[],"bookmarks":[],"queue":[],"resumes":[]}"#,
+        )
+        .unwrap();
+        let mut store = ProfileStore::load_or_init(&store_path).unwrap();
+        assert!(store.media_track_prefs().is_empty());
+
+        // Upsert series-level audio + subtitle and episode-level external sub + delays.
+        assert!(store.update_media_track_pref("IMDB:TT0903747", |entry| {
+            entry.audio = AudioTrackPreference::from_lang("jpn");
+            entry.subtitle = Some(SubtitleTrackPreference::from_external_metadata(
+                Some("pob"),
+                Some("OpenSubtitles PT-BR"),
+                SubtitleSource::Stremio,
+                Some("OpenSubtitles v3"),
+            ));
+        }));
+        assert!(
+            store.update_media_track_pref("imdb:tt0903747:s01e01", |entry| {
+                entry.external_sub = Some(ExternalSubtitleRef {
+                    url: "https://subs.example/e01.srt".to_string(),
+                    lang: Some("pt-br".to_string()),
+                    label: Some("OpenSubtitles PT-BR".to_string()),
+                    source: Some(SubtitleSource::Stremio),
+                    addon_name: Some("OpenSubtitles v3".to_string()),
+                });
+                entry.sub_delay_ms = Some(999_999.0); // exceeds max -> clamped
+                entry.audio_delay_ms = Some(50_000.0); // exceeds max -> clamped
+            })
+        );
+        store.save().unwrap();
+
+        let mut reloaded = ProfileStore::load_or_init(&store_path).unwrap();
+        let eff_ep1 = reloaded.resolve_media_track_prefs(
+            Some("imdb:tt0903747"),
+            None,
+            Some("imdb:tt0903747:s01e01"),
+            None,
+        );
+        assert_eq!(eff_ep1.audio.as_ref().unwrap().lang.as_deref(), Some("ja"));
+        assert_eq!(
+            eff_ep1.subtitle.as_ref().unwrap().mode,
+            SubtitlePreferenceMode::Track
+        );
+        assert_eq!(
+            eff_ep1.subtitle.as_ref().unwrap().lang.as_deref(),
+            Some("pt-br")
+        );
+        assert_eq!(
+            eff_ep1.external_sub.as_ref().unwrap().url,
+            "https://subs.example/e01.srt"
+        );
+        assert_eq!(eff_ep1.sub_delay_ms, Some(SUB_DELAY_MAX_MS));
+        assert_eq!(eff_ep1.audio_delay_ms, Some(AUDIO_DELAY_MAX_MS));
+
+        // Advancing to S01E02 inherits series audio/subtitle without E01's external_sub or delays.
+        let eff_ep2 = reloaded.resolve_media_track_prefs(
+            Some("imdb:tt0903747"),
+            None,
+            Some("imdb:tt0903747:s01e02"),
+            None,
+        );
+        assert_eq!(eff_ep2.audio.as_ref().unwrap().lang.as_deref(), Some("ja"));
+        assert_eq!(
+            eff_ep2.subtitle.as_ref().unwrap().lang.as_deref(),
+            Some("pt-br")
+        );
+        assert!(eff_ep2.external_sub.is_none());
+        assert!(eff_ep2.sub_delay_ms.is_none());
+        assert!(eff_ep2.audio_delay_ms.is_none());
+
+        // Clearing all fields on an entry removes it automatically.
+        assert!(
+            reloaded.update_media_track_pref("imdb:tt0903747:s01e01", |entry| {
+                entry.external_sub = None;
+                entry.sub_delay_ms = Some(0.0);
+                entry.audio_delay_ms = Some(f64::NAN);
+            })
+        );
+        assert!(reloaded
+            .get_media_track_pref("imdb:tt0903747:s01e01")
+            .is_none());
+
+        // Bounded LRU cap at MAX_MEDIA_TRACK_PREF_ENTRIES.
+        for i in 0..(MAX_MEDIA_TRACK_PREF_ENTRIES + 25) {
+            reloaded.upsert_media_track_pref(MediaTrackPreferenceEntry {
+                scope_key: format!("imdb:tt{:07}", 1000000 + i),
+                audio: AudioTrackPreference::from_lang("en"),
+                updated_at: format!("2026-12-24T12:{:02}:{:02}Z", i / 60, i % 60),
+                ..Default::default()
+            });
+        }
+        assert_eq!(
+            reloaded.media_track_prefs().len(),
+            MAX_MEDIA_TRACK_PREF_ENTRIES
         );
     }
 }

@@ -1022,10 +1022,13 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use local_rpc::{AuthConfig, OriginAuthStore, PlayerControlBridge, YtDlpManager};
     use media_intel::ProfileStore;
-    use mpv_bridge::{MediaEngine, MockMpvEngine, OpenMediaPayload, WindowMode};
+    use mpv_bridge::{
+        EngineEvent, MediaEngine, MockMpvEngine, OpenMediaPayload, TrackType, WindowMode,
+    };
     use overlay_win32::{
         AntiCheatFinding, FindingKind, MockGameHookBackend, MockProcessEntry, NoopOverlayHost,
         OverlayError, ProcessSnapshot, ServiceStatus,
@@ -6417,5 +6420,1768 @@ mod tests {
             .is_empty());
 
         let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    fn test_audio_track(
+        id: u64,
+        lang: Option<&str>,
+        title: Option<&str>,
+        codec: Option<&str>,
+        channels: Option<u32>,
+        selected: bool,
+        default: bool,
+    ) -> mpv_bridge::TrackInfo {
+        mpv_bridge::TrackInfo {
+            id,
+            track_type: TrackType::Audio,
+            title: title.map(ToString::to_string),
+            lang: lang.map(ToString::to_string),
+            codec: codec.map(ToString::to_string),
+            selected,
+            default: Some(default),
+            forced: None,
+            external: Some(false),
+            channels,
+            sample_rate_hz: Some(48000),
+            width: None,
+            height: None,
+        }
+    }
+
+    fn test_sub_track(
+        id: u64,
+        lang: Option<&str>,
+        title: Option<&str>,
+        forced: bool,
+        selected: bool,
+        default: bool,
+    ) -> mpv_bridge::TrackInfo {
+        mpv_bridge::TrackInfo {
+            id,
+            track_type: TrackType::Sub,
+            title: title.map(ToString::to_string),
+            lang: lang.map(ToString::to_string),
+            codec: Some("subrip".to_string()),
+            selected,
+            default: Some(default),
+            forced: Some(forced),
+            external: Some(false),
+            channels: None,
+            sample_rate_hz: None,
+            width: None,
+            height: None,
+        }
+    }
+
+    fn test_video_track() -> mpv_bridge::TrackInfo {
+        mpv_bridge::TrackInfo {
+            id: 1,
+            track_type: TrackType::Video,
+            title: Some("Primary Video".to_string()),
+            lang: None,
+            codec: Some("hevc".to_string()),
+            selected: true,
+            default: Some(true),
+            forced: None,
+            external: Some(false),
+            channels: None,
+            sample_rate_hz: None,
+            width: Some(1920),
+            height: Some(1080),
+        }
+    }
+
+    fn selected_track_id(tracks: &[mpv_bridge::TrackInfo], track_type: TrackType) -> Option<u64> {
+        tracks
+            .iter()
+            .find(|t| t.track_type == track_type && t.selected)
+            .map(|t| t.id)
+    }
+
+    async fn wait_for_enrich_idle(state: &Arc<AppState>, timeout_ms: u64) {
+        let steps = (timeout_ms / 10).max(1);
+        for _ in 0..steps {
+            let ready = state
+                .overlay
+                .read()
+                .map(|ov| ov.track_session.external_subs_ready || ov.track_session.sub_restored)
+                .unwrap_or(false);
+            if ready {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn sign_in_test_stremio(state: &Arc<AppState>) {
+        let mut store = state.profile_store.lock().await;
+        store.set_stremio_session(media_intel::StremioSession {
+            auth_key: "test-auth-key".to_string(),
+            user_id: Some("u1".to_string()),
+            email: "user@example.com".to_string(),
+            sync_progress_enabled: true,
+        });
+    }
+
+    #[tokio::test]
+    async fn stremio_series_persists_audio_sub_across_episodes_and_isolates_item_delays() {
+        let mock = Arc::new(MockMpvEngine::new());
+        let state = unique_test_app_state_with_engine(
+            Arc::clone(&mock) as Arc<dyn MediaEngine>,
+            None,
+            None,
+        );
+        sign_in_test_stremio(&state).await;
+
+        // Open Series S01E01 with English selected by default.
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://debrid.example/series/ep1.mkv".to_string(),
+                title: Some("Show S01E01".to_string()),
+                imdb_id: Some("tt0903747".to_string()),
+                season: Some(1),
+                episode: Some(1),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("open S01E01");
+
+        mock.set_mock_tracks(vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("eng"),
+                Some("English 5.1"),
+                Some("eac3"),
+                Some(6),
+                true,
+                true,
+            ),
+            test_audio_track(
+                2,
+                Some("jpn"),
+                Some("Japanese 5.1"),
+                Some("eac3"),
+                Some(6),
+                false,
+                false,
+            ),
+            test_sub_track(1, Some("eng"), Some("English"), false, true, true),
+            test_sub_track(
+                2,
+                Some("por"),
+                Some("Portuguese (Portugal)"),
+                false,
+                false,
+                false,
+            ),
+            test_sub_track(
+                3,
+                Some("pob"),
+                Some("Portuguese (Brazil)"),
+                false,
+                false,
+                false,
+            ),
+        ]);
+
+        // User selects Japanese 5.1 audio (id=2), PT-BR full embedded sub (id=3), and sync delays.
+        crate::player::select_track_internal(None, &state, TrackType::Audio, Some(2))
+            .await
+            .expect("select jp audio");
+        crate::player::select_track_internal(None, &state, TrackType::Sub, Some(3))
+            .await
+            .expect("select pt-br sub");
+        crate::player::apply_modifiers_internal(
+            None,
+            &state,
+            mpv_bridge::PartialVideoModifiers {
+                sub_delay_ms: Some(250.0),
+                audio: Some(mpv_bridge::PartialAudioSettings {
+                    delay_ms: Some(-100.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("apply item delays");
+
+        // Verify global UserPreferences never captured Stremio per-item delays.
+        let global_prefs = state.snapshot_user_preferences();
+        assert!((global_prefs.modifiers.sub_delay_ms).abs() < f64::EPSILON);
+        assert!((global_prefs.modifiers.audio.delay_ms).abs() < f64::EPSILON);
+
+        // Advance to S01E02 (different URL, reordered track IDs, distractor PT-PT & forced PT-BR).
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://other-addon.example/series/ep2.mkv".to_string(),
+                title: Some("Show S01E02".to_string()),
+                imdb_id: Some("TT0903747".to_string()),
+                season: Some(1),
+                episode: Some(2),
+                source_origin: Some("stremio-addon".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("open S01E02");
+
+        // Delays must reset to 0.0 when moving to a different episode.
+        let ep2_mods = mock.state().await.modifiers;
+        assert!((ep2_mods.sub_delay_ms).abs() < f64::EPSILON);
+        assert!((ep2_mods.audio.delay_ms).abs() < f64::EPSILON);
+
+        let ep2_tracks = vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("eng"),
+                Some("English 5.1"),
+                Some("eac3"),
+                Some(6),
+                true,
+                true,
+            ),
+            test_audio_track(
+                2,
+                Some("jpn"),
+                Some("Japanese Stereo"),
+                Some("aac"),
+                Some(2),
+                false,
+                false,
+            ),
+            test_audio_track(
+                3,
+                Some("ja"),
+                Some("Japanese 5.1"),
+                Some("eac3"),
+                Some(6),
+                false,
+                false,
+            ),
+            test_sub_track(
+                1,
+                Some("por"),
+                Some("Portuguese (Portugal)"),
+                false,
+                true,
+                true,
+            ),
+            test_sub_track(
+                2,
+                Some("pob"),
+                Some("Portuguese (Brazil) [Forced]"),
+                true,
+                false,
+                false,
+            ),
+            test_sub_track(
+                3,
+                Some("pob"),
+                Some("Portuguese (Brazil) [SDH]"),
+                false,
+                false,
+                false,
+            ),
+            test_sub_track(
+                4,
+                Some("por"),
+                Some("Português (Brasil)"),
+                false,
+                false,
+                false,
+            ),
+        ];
+        mock.set_mock_tracks(ep2_tracks.clone());
+        crate::player::process_engine_event(
+            None,
+            &state,
+            EngineEvent::TracksChanged { tracks: ep2_tracks },
+        )
+        .await;
+
+        let after_ep2 = mock.state().await;
+        assert_eq!(
+            selected_track_id(&after_ep2.tracks, TrackType::Audio),
+            Some(3)
+        );
+        assert_eq!(
+            selected_track_id(&after_ep2.tracks, TrackType::Sub),
+            Some(4)
+        );
+
+        // Replay S01E01 -> item-scoped delays (+250ms, -100ms) must be restored.
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://debrid.example/series/ep1-alt.mkv".to_string(),
+                title: Some("Show S01E01".to_string()),
+                imdb_id: Some("tt0903747".to_string()),
+                season: Some(1),
+                episode: Some(1),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("replay S01E01");
+
+        let replay_mods = mock.state().await.modifiers;
+        assert!((replay_mods.sub_delay_ms - 250.0).abs() < f64::EPSILON);
+        assert!((replay_mods.audio.delay_ms - (-100.0)).abs() < f64::EPSILON);
+
+        // Non-IMDb canonical IDs (`kitsu:` and `tmdb:`) also persist across episodes.
+        for cid in ["kitsu:7442", "tmdb:1396"] {
+            open_media_unified(
+                None,
+                &state,
+                OpenMediaPayload {
+                    url: format!("https://debrid.example/{cid}/ep1.mkv"),
+                    imdb_id: Some(cid.to_string()),
+                    season: Some(1),
+                    episode: Some(1),
+                    source_origin: Some("stremio-web".to_string()),
+                    ..Default::default()
+                },
+                false,
+                false,
+                None,
+                Vec::new(),
+            )
+            .await
+            .expect("open ep1 for non-imdb id");
+            mock.set_mock_tracks(vec![
+                test_video_track(),
+                test_audio_track(
+                    1,
+                    Some("eng"),
+                    Some("English"),
+                    Some("aac"),
+                    Some(2),
+                    true,
+                    true,
+                ),
+                test_audio_track(
+                    2,
+                    Some("jpn"),
+                    Some("Japanese"),
+                    Some("flac"),
+                    Some(2),
+                    false,
+                    false,
+                ),
+            ]);
+            crate::player::select_track_internal(None, &state, TrackType::Audio, Some(2))
+                .await
+                .unwrap();
+
+            open_media_unified(
+                None,
+                &state,
+                OpenMediaPayload {
+                    url: format!("https://debrid.example/{cid}/ep2.mkv"),
+                    imdb_id: Some(cid.to_string()),
+                    season: Some(1),
+                    episode: Some(2),
+                    source_origin: Some("stremio-web".to_string()),
+                    ..Default::default()
+                },
+                false,
+                false,
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            let tracks = vec![
+                test_video_track(),
+                test_audio_track(
+                    1,
+                    Some("eng"),
+                    Some("English"),
+                    Some("aac"),
+                    Some(2),
+                    true,
+                    true,
+                ),
+                test_audio_track(
+                    2,
+                    Some("fra"),
+                    Some("French"),
+                    Some("aac"),
+                    Some(2),
+                    false,
+                    false,
+                ),
+                test_audio_track(
+                    3,
+                    Some("ja"),
+                    Some("Japanese"),
+                    Some("flac"),
+                    Some(2),
+                    false,
+                    false,
+                ),
+            ];
+            mock.set_mock_tracks(tracks.clone());
+            crate::player::process_engine_event(
+                None,
+                &state,
+                EngineEvent::TracksChanged { tracks },
+            )
+            .await;
+            assert_eq!(
+                selected_track_id(&mock.state().await.tracks, TrackType::Audio),
+                Some(3),
+                "expected {cid} audio preference to restore on ep2"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&state.app_data_dir);
+    }
+
+    #[tokio::test]
+    async fn stremio_movie_replay_restores_audio_exact_external_sub_and_delay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let sub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sub_addr = sub_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = sub_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let body = "1\n00:00:01,000 --> 00:00:03,000\nOla Mundo\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let exact_sub_url = format!("http://{sub_addr}/movie-ptbr-exact.srt");
+        let mock = Arc::new(MockMpvEngine::new());
+        let state = unique_test_app_state_with_engine(
+            Arc::clone(&mock) as Arc<dyn MediaEngine>,
+            None,
+            None,
+        );
+        sign_in_test_stremio(&state).await;
+
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://debrid.example/movie/dune-part-2.mkv".to_string(),
+                title: Some("Dune: Part Two".to_string()),
+                imdb_id: Some("tt15239678".to_string()),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        mock.set_mock_tracks(vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("eng"),
+                Some("English 5.1"),
+                Some("eac3"),
+                Some(6),
+                true,
+                true,
+            ),
+            test_audio_track(
+                2,
+                Some("por"),
+                Some("Portuguese (Brazil)"),
+                Some("aac"),
+                Some(2),
+                false,
+                false,
+            ),
+        ]);
+
+        crate::player::select_track_internal(None, &state, TrackType::Audio, Some(2))
+            .await
+            .unwrap();
+        crate::player::add_subtitle_prepared(
+            None,
+            &state,
+            mpv_bridge::SubtitleInput {
+                url: exact_sub_url.clone(),
+                lang: "pt-br".to_string(),
+                label: "Exact Movie PT-BR".to_string(),
+                is_default: Some(true),
+                source: Some(mpv_bridge::SubtitleSource::Stremio),
+            },
+        )
+        .await
+        .unwrap();
+        crate::player::apply_modifiers_internal(
+            None,
+            &state,
+            mpv_bridge::PartialVideoModifiers {
+                sub_delay_ms: Some(150.0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        crate::player::close_media_internal(None, &state)
+            .await
+            .unwrap();
+        mock.clear_history();
+
+        // Replay the same movie from a different torrent stream with reordered track IDs.
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://other-debrid.example/dune2-remux.mkv".to_string(),
+                title: Some("Dune: Part Two".to_string()),
+                imdb_id: Some("tt15239678".to_string()),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        let replay_tracks = vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("eng"),
+                Some("English 5.1"),
+                Some("truehd"),
+                Some(8),
+                true,
+                true,
+            ),
+            test_audio_track(
+                2,
+                Some("fra"),
+                Some("French"),
+                Some("eac3"),
+                Some(6),
+                false,
+                false,
+            ),
+            test_audio_track(
+                3,
+                Some("por"),
+                Some("Português [BR]"),
+                Some("aac"),
+                Some(2),
+                false,
+                false,
+            ),
+        ];
+        mock.set_mock_tracks(replay_tracks.clone());
+        crate::player::process_engine_event(
+            None,
+            &state,
+            EngineEvent::TracksChanged {
+                tracks: replay_tracks,
+            },
+        )
+        .await;
+        wait_for_enrich_idle(&state, 1500).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let replayed = mock.state().await;
+        assert_eq!(
+            selected_track_id(&replayed.tracks, TrackType::Audio),
+            Some(3)
+        );
+        assert!((replayed.modifiers.sub_delay_ms - 150.0).abs() < f64::EPSILON);
+        assert!(
+            mock.command_history().iter().any(|c| matches!(
+                c,
+                mpv_bridge::MockCommand::AddSubtitle(s) if s.label == "Exact Movie PT-BR"
+            )),
+            "expected exact saved external subtitle to be restored on movie replay"
+        );
+
+        let _ = std::fs::remove_dir_all(&state.app_data_dir);
+    }
+
+    #[tokio::test]
+    async fn stremio_sub_off_and_source_affinity_and_global_pref_interaction() {
+        use tokio::net::TcpListener;
+
+        let sub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sub_addr = sub_listener.local_addr().unwrap();
+        let sub_base = format!("http://{sub_addr}");
+        let sub_base_srv = sub_base.clone();
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0=EN+PTBR, 1=EN only
+        let mode_srv = Arc::clone(&mode);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = sub_listener.accept().await else {
+                    break;
+                };
+                let base = sub_base_srv.clone();
+                let m = Arc::clone(&mode_srv);
+                tokio::spawn(async move {
+                    let req = read_mock_http_request(&mut stream).await;
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    if path.ends_with(".srt") {
+                        let body = "1\n00:00:01,000 --> 00:00:03,000\nSub line\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        use tokio::io::AsyncWriteExt;
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+                    let body = if m.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                        format!(
+                            r#"{{"subtitles":[{{"id":"en1","lang":"eng","url":"{base}/en.srt","title":"English"}},{{"id":"pt1","lang":"pob","url":"{base}/ptbr.srt","title":"PT-BR External"}}]}}"#
+                        )
+                    } else {
+                        format!(
+                            r#"{{"subtitles":[{{"id":"en1","lang":"eng","url":"{base}/en.srt","title":"English"}}]}}"#
+                        )
+                    };
+                    write_mock_http_json(&mut stream, &body).await;
+                });
+            }
+        });
+
+        let mock = Arc::new(MockMpvEngine::new());
+        // Build AppState with custom stremio_subs pointing at our mock server.
+        let dir = std::env::temp_dir().join(format!(
+            "floatplay_sub_affinity_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mut raw_state = AppState::new(
+            Arc::clone(&mock) as Arc<dyn MediaEngine>,
+            dir.clone(),
+            dir.join("shaders"),
+            Box::new(NoopOverlayHost::default()),
+            Box::new(MockGameHookBackend::new(Vec::new(), Vec::new())),
+            ProfileStore::in_app_data(&dir),
+            OriginAuthStore::in_memory(AuthConfig::default()),
+            Arc::new(YtDlpManager::system_only()),
+            None,
+        )
+        .unwrap();
+        stub_external_clients_for_test(&mut raw_state, None, None);
+        raw_state.stremio_subs = media_intel::StremioOpenSubtitlesClient::with_base_url_and_client(
+            &sub_base,
+            raw_state.http_client.clone(),
+        );
+        let state = Arc::new(raw_state);
+        sign_in_test_stremio(&state).await;
+
+        // Global preferred_sub_lang is "en".
+        crate::player::set_preferred_sub_lang_internal(None, &state, "en")
+            .await
+            .unwrap();
+
+        // 1. Series A S01E01: user turns Sub Off -> must NOT overwrite global "en".
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://debrid.example/a/ep1.mkv".to_string(),
+                imdb_id: Some("tt1111111".to_string()),
+                season: Some(1),
+                episode: Some(1),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        crate::player::select_track_internal(None, &state, TrackType::Sub, None)
+            .await
+            .unwrap();
+        assert_eq!(state.user_preferences_dto().preferred_sub_lang, "en");
+
+        // S01E02 arrives with supplied `is_default: true` English sub + addon English sub.
+        mock.clear_history();
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://debrid.example/a/ep2.mkv".to_string(),
+                imdb_id: Some("tt1111111".to_string()),
+                season: Some(1),
+                episode: Some(2),
+                source_origin: Some("stremio-web".to_string()),
+                subtitles: Some(vec![mpv_bridge::SubtitleInput {
+                    url: format!("{sub_base}/en.srt"),
+                    lang: "en".to_string(),
+                    label: "Supplied English".to_string(),
+                    is_default: Some(true),
+                    source: Some(mpv_bridge::SubtitleSource::Stremio),
+                }]),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let ep2_tracks = vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("eng"),
+                Some("English"),
+                Some("aac"),
+                Some(2),
+                true,
+                true,
+            ),
+            test_sub_track(1, Some("eng"), Some("Embedded English"), false, true, true),
+        ];
+        mock.set_mock_tracks(ep2_tracks.clone());
+        crate::player::process_engine_event(
+            None,
+            &state,
+            EngineEvent::TracksChanged { tracks: ep2_tracks },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            selected_track_id(&mock.state().await.tracks, TrackType::Sub),
+            None,
+            "explicit Sub Off must stay OFF despite default supplied & addon subtitles"
+        );
+        assert!(
+            !mock
+                .command_history()
+                .iter()
+                .any(|c| matches!(c, mpv_bridge::MockCommand::AddSubtitle(_))),
+            "explicit Sub Off must suppress auto AddSubtitle"
+        );
+        assert!(
+            !state.overlay.read().unwrap().available_subtitles.is_empty(),
+            "available_subtitles must still be populated for manual selection"
+        );
+
+        // Global set_preferred_sub_lang("pt-br") updates active Stremio title; "system" clears it.
+        crate::player::set_preferred_sub_lang_internal(None, &state, "pt-br")
+            .await
+            .unwrap();
+        {
+            let store = state.profile_store.lock().await;
+            assert_eq!(
+                store
+                    .get_media_track_pref("imdb:tt1111111")
+                    .and_then(|e| e.subtitle.as_ref())
+                    .and_then(|s| s.lang.as_deref()),
+                Some("pt-br")
+            );
+        }
+        crate::player::set_preferred_sub_lang_internal(None, &state, "system")
+            .await
+            .unwrap();
+        {
+            let store = state.profile_store.lock().await;
+            assert!(store
+                .get_media_track_pref("imdb:tt1111111")
+                .and_then(|e| e.subtitle.as_ref())
+                .is_none());
+        }
+
+        // 2. External source affinity + embedded fallback when external missing.
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://debrid.example/b/ep1.mkv".to_string(),
+                imdb_id: Some("tt2222222".to_string()),
+                season: Some(1),
+                episode: Some(1),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        crate::player::add_subtitle_prepared(
+            None,
+            &state,
+            mpv_bridge::SubtitleInput {
+                url: format!("{sub_base}/ptbr.srt"),
+                lang: "pt-br".to_string(),
+                label: "PT-BR External".to_string(),
+                is_default: Some(true),
+                source: Some(mpv_bridge::SubtitleSource::Stremio),
+            },
+        )
+        .await
+        .unwrap();
+
+        // E02 has BOTH embedded PT-BR and external PT-BR -> prefers external addon.
+        mock.clear_history();
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://debrid.example/b/ep2.mkv".to_string(),
+                imdb_id: Some("tt2222222".to_string()),
+                season: Some(1),
+                episode: Some(2),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let b_ep2_tracks = vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("eng"),
+                Some("English"),
+                Some("aac"),
+                Some(2),
+                true,
+                true,
+            ),
+            test_sub_track(1, Some("pob"), Some("Embedded PT-BR"), false, false, false),
+        ];
+        mock.set_mock_tracks(b_ep2_tracks.clone());
+        crate::player::process_engine_event(
+            None,
+            &state,
+            EngineEvent::TracksChanged {
+                tracks: b_ep2_tracks,
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            mock.command_history().iter().any(|c| matches!(
+                c,
+                mpv_bridge::MockCommand::AddSubtitle(s) if s.lang == "pob" || s.lang == "pt-br"
+            )),
+            "expected external PT-BR subtitle to be preferred over embedded when user saved external"
+        );
+
+        // E03: external server only returns English -> falls back to embedded PT-BR.
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        mock.clear_history();
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://debrid.example/b/ep3.mkv".to_string(),
+                imdb_id: Some("tt2222222".to_string()),
+                season: Some(1),
+                episode: Some(3),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let b_ep3_tracks = vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("eng"),
+                Some("English"),
+                Some("aac"),
+                Some(2),
+                true,
+                true,
+            ),
+            test_sub_track(1, Some("eng"), Some("Embedded EN"), false, true, true),
+            test_sub_track(2, Some("pob"), Some("Embedded PT-BR"), false, false, false),
+        ];
+        mock.set_mock_tracks(b_ep3_tracks.clone());
+        crate::player::process_engine_event(
+            None,
+            &state,
+            EngineEvent::TracksChanged {
+                tracks: b_ep3_tracks,
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            selected_track_id(&mock.state().await.tracks, TrackType::Sub),
+            Some(2),
+            "expected clean fallback to embedded PT-BR when external PT-BR is unavailable"
+        );
+
+        // 3. Embedded source affinity + external fallback when embedded missing.
+        mode.store(0, std::sync::atomic::Ordering::SeqCst);
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://debrid.example/c/ep1.mkv".to_string(),
+                imdb_id: Some("tt2222223".to_string()),
+                season: Some(1),
+                episode: Some(1),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        mock.set_mock_tracks(vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("eng"),
+                Some("English"),
+                Some("aac"),
+                Some(2),
+                true,
+                true,
+            ),
+            test_sub_track(1, Some("pob"), Some("PT-BR Full"), false, false, false),
+        ]);
+        crate::player::select_track_internal(None, &state, TrackType::Sub, Some(1))
+            .await
+            .unwrap();
+
+        // E02 has BOTH embedded PT-BR and external PT-BR -> keeps embedded without AddSubtitle.
+        mock.clear_history();
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://debrid.example/c/ep2.mkv".to_string(),
+                imdb_id: Some("tt2222223".to_string()),
+                season: Some(1),
+                episode: Some(2),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let c_ep2_tracks = vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("eng"),
+                Some("English"),
+                Some("aac"),
+                Some(2),
+                true,
+                true,
+            ),
+            test_sub_track(1, Some("eng"), Some("Embedded EN"), false, true, true),
+            test_sub_track(2, Some("pob"), Some("PT-BR Full"), false, false, false),
+        ];
+        mock.set_mock_tracks(c_ep2_tracks.clone());
+        crate::player::process_engine_event(
+            None,
+            &state,
+            EngineEvent::TracksChanged {
+                tracks: c_ep2_tracks,
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            selected_track_id(&mock.state().await.tracks, TrackType::Sub),
+            Some(2),
+            "expected embedded PT-BR to win over external addon when user preferred embedded"
+        );
+        assert!(
+            !mock
+                .command_history()
+                .iter()
+                .any(|c| matches!(c, mpv_bridge::MockCommand::AddSubtitle(_))),
+            "auto_attach_best_subtitle must not clobber restored embedded subtitle"
+        );
+
+        // E03 has NO embedded PT-BR -> falls back cleanly to external addon PT-BR.
+        mock.clear_history();
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://debrid.example/c/ep3.mkv".to_string(),
+                imdb_id: Some("tt2222223".to_string()),
+                season: Some(1),
+                episode: Some(3),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let c_ep3_tracks = vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("eng"),
+                Some("English"),
+                Some("aac"),
+                Some(2),
+                true,
+                true,
+            ),
+            test_sub_track(1, Some("eng"), Some("Embedded EN"), false, true, true),
+        ];
+        mock.set_mock_tracks(c_ep3_tracks.clone());
+        crate::player::process_engine_event(
+            None,
+            &state,
+            EngineEvent::TracksChanged {
+                tracks: c_ep3_tracks,
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            mock.command_history().iter().any(|c| matches!(
+                c,
+                mpv_bridge::MockCommand::AddSubtitle(s) if s.lang == "pob" || s.lang == "pt-br"
+            )),
+            "expected fallback to external PT-BR when embedded PT-BR is absent"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stremio_desktop_late_enrichment_races_and_signed_out_hash_and_restart() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let local_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = local_srv.local_addr().unwrap();
+        let local_base = format!("http://{local_addr}");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = local_srv.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let req = read_mock_http_request(&mut stream).await;
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    if path.ends_with(".srt") {
+                        let body = "1\n00:00:01,000 --> 00:00:03,000\nCLI Sub\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+                    let body = r#"{"name":"Show Pack","files":[{"name":"Show.S01E01.mkv","length":1000},{"name":"Show.S01E02.mkv","length":1000}]}"#;
+                    write_mock_http_json(&mut stream, body).await;
+                });
+            }
+        });
+
+        let cinemeta_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cinemeta_addr = cinemeta_srv.local_addr().unwrap();
+        let cinemeta_base = format!("http://{cinemeta_addr}");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = cinemeta_srv.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let req = read_mock_http_request(&mut stream).await;
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    let body = if path.contains("/catalog/series/") {
+                        r#"{"metas":[{"id":"tt3333333","type":"series","name":"Show"}]}"#
+                    } else if path.contains("/meta/series/tt3333333.json") {
+                        r#"{"meta":{"id":"tt3333333","name":"Show","videos":[{"id":"tt3333333:1:1","season":1,"episode":1,"title":"Ep1"},{"id":"tt3333333:1:2","season":1,"episode":2,"title":"Ep2"}]}}"#
+                    } else {
+                        r#"{"metas":[]}"#
+                    };
+                    write_mock_http_json(&mut stream, body).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "floatplay_stremio_desktop_race_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let build_state = |mock: Arc<MockMpvEngine>| {
+            let store = ProfileStore::load_or_init(media_intel::store_path_in_app_data(&dir))
+                .expect("load store");
+            let mut raw = AppState::new(
+                mock as Arc<dyn MediaEngine>,
+                dir.clone(),
+                dir.join("shaders"),
+                Box::new(NoopOverlayHost::default()),
+                Box::new(MockGameHookBackend::new(Vec::new(), Vec::new())),
+                store,
+                OriginAuthStore::in_memory(AuthConfig::default()),
+                Arc::new(YtDlpManager::system_only()),
+                None,
+            )
+            .unwrap();
+            stub_external_clients_for_test(&mut raw, None, Some(&cinemeta_base));
+            raw.stremio_local = media_intel::StremioLocalServerClient::with_base_url_and_client(
+                &local_base,
+                raw.http_client.clone(),
+            );
+            Arc::new(raw)
+        };
+
+        // 1. Seed signed-in session + saved prefs for tt3333333 (ja audio, Sub Off) and persist to disk.
+        let mock1 = Arc::new(MockMpvEngine::new());
+        let state1 = build_state(Arc::clone(&mock1));
+        sign_in_test_stremio(&state1).await;
+        {
+            let mut store = state1.profile_store.lock().await;
+            store.update_media_track_pref("imdb:tt3333333", |e| {
+                e.audio = media_intel::AudioTrackPreference::from_lang("ja");
+                e.subtitle = Some(media_intel::SubtitleTrackPreference::disabled());
+            });
+            store.update_media_track_pref("imdb:tt3333333:s01e02", |e| {
+                e.sub_delay_ms = Some(300.0);
+            });
+            store.save().unwrap();
+        }
+        drop(state1);
+
+        // 2. Simulate full app restart by reloading ProfileStore from disk into a fresh AppState.
+        let mock2 = Arc::new(MockMpvEngine::new());
+        let state2 = build_state(Arc::clone(&mock2));
+        let opaque_payload = OpenMediaPayload {
+            url: "http://127.0.0.1:11470/deadbeef00112233445566778899aabbccddeeff/1".to_string(),
+            imdb_id: None,
+            source_origin: Some("stremio-desktop".to_string()),
+            subtitles: Some(vec![mpv_bridge::SubtitleInput {
+                url: format!("{local_base}/cli.srt"),
+                lang: "en".to_string(),
+                label: "CLI Sub".to_string(),
+                is_default: Some(true),
+                source: Some(mpv_bridge::SubtitleSource::External),
+            }]),
+            ..Default::default()
+        };
+
+        // Reset session cleanly and deliver TracksChanged BEFORE enrichment resolves tt3333333.
+        let seq = state2.bump_stremio_enrich_seq();
+        let cli_sub_id = "sub:cli:0".to_string();
+        if let Ok(mut ov) = state2.overlay.write() {
+            ov.available_subtitles = vec![crate::state::AvailableSubtitleDto {
+                id: cli_sub_id.clone(),
+                url: format!("{local_base}/cli.srt"),
+                lang: "en".to_string(),
+                label: "CLI Sub".to_string(),
+                source: mpv_bridge::SubtitleSource::External,
+                is_auto: false,
+                addon_name: None,
+                encoding: None,
+                loaded_track_id: None,
+            }];
+            ov.track_session = crate::state::ActiveTrackSession {
+                enrich_seq: seq,
+                is_stremio_tracked: true,
+                fallback_title_scope_key: Some(
+                    "stremio-hash:deadbeef00112233445566778899aabbccddeeff".to_string(),
+                ),
+                fallback_item_scope_key: Some(
+                    "stremio-local:deadbeef00112233445566778899aabbccddeeff:1".to_string(),
+                ),
+                ..Default::default()
+            };
+        }
+        let mut engine_payload = opaque_payload.clone();
+        engine_payload.subtitles = None;
+        mock2.load_media(engine_payload).await.unwrap();
+        let early_tracks = vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("eng"),
+                Some("English"),
+                Some("aac"),
+                Some(2),
+                true,
+                true,
+            ),
+            test_audio_track(
+                2,
+                Some("jpn"),
+                Some("Japanese"),
+                Some("aac"),
+                Some(2),
+                false,
+                false,
+            ),
+            test_sub_track(1, Some("eng"), Some("English"), false, true, true),
+        ];
+        mock2.set_mock_tracks(early_tracks.clone());
+        crate::player::process_engine_event(
+            None,
+            &state2,
+            EngineEvent::TracksChanged {
+                tracks: early_tracks,
+            },
+        )
+        .await;
+        // Now enrichment resolves tt3333333 S01E02: must restore ja audio, Sub Off, +300ms delay,
+        // and suppress the CLI --sub-file.
+        crate::player::enrich_loaded_media_with_seq_inner(
+            None,
+            &state2,
+            &opaque_payload,
+            None,
+            false,
+            seq,
+            Some(cli_sub_id),
+        )
+        .await;
+        let after_late = mock2.state().await;
+        assert_eq!(
+            selected_track_id(&after_late.tracks, TrackType::Audio),
+            Some(2)
+        );
+        assert_eq!(selected_track_id(&after_late.tracks, TrackType::Sub), None);
+        assert!((after_late.modifiers.sub_delay_ms - 300.0).abs() < f64::EPSILON);
+        assert!(
+            !mock2
+                .command_history()
+                .iter()
+                .any(|c| matches!(c, mpv_bridge::MockCommand::AddSubtitle(_))),
+            "deferred CLI --sub-file must NOT override saved Sub Off after Stremio Desktop enrichment"
+        );
+
+        // 3. User-wins-in-flight: user picks English audio + English sub BEFORE enrichment resolves.
+        let seq_u = state2.bump_stremio_enrich_seq();
+        if let Ok(mut ov) = state2.overlay.write() {
+            ov.track_session = crate::state::ActiveTrackSession {
+                enrich_seq: seq_u,
+                is_stremio_tracked: true,
+                fallback_title_scope_key: Some(
+                    "stremio-hash:deadbeef00112233445566778899aabbccddeeff".to_string(),
+                ),
+                fallback_item_scope_key: Some(
+                    "stremio-local:deadbeef00112233445566778899aabbccddeeff:1".to_string(),
+                ),
+                ..Default::default()
+            };
+        }
+        mock2.set_mock_tracks(vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("eng"),
+                Some("English"),
+                Some("aac"),
+                Some(2),
+                false,
+                true,
+            ),
+            test_audio_track(
+                2,
+                Some("jpn"),
+                Some("Japanese"),
+                Some("aac"),
+                Some(2),
+                true,
+                false,
+            ),
+            test_sub_track(1, Some("eng"), Some("English"), false, false, true),
+        ]);
+        crate::player::select_track_internal(None, &state2, TrackType::Audio, Some(1))
+            .await
+            .unwrap();
+        crate::player::select_track_internal(None, &state2, TrackType::Sub, Some(1))
+            .await
+            .unwrap();
+
+        crate::player::enrich_loaded_media_with_seq_inner(
+            None,
+            &state2,
+            &opaque_payload,
+            None,
+            false,
+            seq_u,
+            None,
+        )
+        .await;
+        let after_user_win = mock2.state().await;
+        assert_eq!(
+            selected_track_id(&after_user_win.tracks, TrackType::Audio),
+            Some(1)
+        );
+        assert_eq!(
+            selected_track_id(&after_user_win.tracks, TrackType::Sub),
+            Some(1)
+        );
+        {
+            let store = state2.profile_store.lock().await;
+            let saved = store.get_media_track_pref("imdb:tt3333333").unwrap();
+            assert_eq!(saved.audio.as_ref().unwrap().lang.as_deref(), Some("en"));
+            assert_eq!(
+                saved.subtitle.as_ref().unwrap().mode,
+                media_intel::SubtitlePreferenceMode::Track
+            );
+            assert_eq!(saved.subtitle.as_ref().unwrap().lang.as_deref(), Some("en"));
+        }
+
+        // 4. Signed-out Stremio Desktop local torrent uses `stremio-hash:<hash>` + `stremio-local:<hash>:<idx>`.
+        let mock3 = Arc::new(MockMpvEngine::new());
+        let state3 = build_state(Arc::clone(&mock3));
+        {
+            let mut store = state3.profile_store.lock().await;
+            store.clear_stremio_session();
+        }
+        open_media_unified(
+            None,
+            &state3,
+            OpenMediaPayload {
+                url: "http://127.0.0.1:11470/abcdef1234567890abcdef1234567890abcdef12/0"
+                    .to_string(),
+                source_origin: Some("stremio-desktop".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        mock3.set_mock_tracks(vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("eng"),
+                Some("English"),
+                Some("aac"),
+                Some(2),
+                true,
+                true,
+            ),
+            test_audio_track(
+                2,
+                Some("jpn"),
+                Some("Japanese"),
+                Some("aac"),
+                Some(2),
+                false,
+                false,
+            ),
+            test_sub_track(1, Some("eng"), Some("English"), false, true, true),
+        ]);
+        crate::player::select_track_internal(None, &state3, TrackType::Audio, Some(2))
+            .await
+            .unwrap();
+        crate::player::select_track_internal(None, &state3, TrackType::Sub, None)
+            .await
+            .unwrap();
+        crate::player::apply_modifiers_internal(
+            None,
+            &state3,
+            mpv_bridge::PartialVideoModifiers {
+                sub_delay_ms: Some(200.0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Open file index 1 in the same torrent pack while signed out.
+        open_media_unified(
+            None,
+            &state3,
+            OpenMediaPayload {
+                url: "http://127.0.0.1:11470/abcdef1234567890abcdef1234567890abcdef12/1"
+                    .to_string(),
+                source_origin: Some("stremio-desktop".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let pack_ep2_tracks = vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("eng"),
+                Some("English"),
+                Some("aac"),
+                Some(2),
+                true,
+                true,
+            ),
+            test_audio_track(
+                2,
+                Some("jpn"),
+                Some("Japanese"),
+                Some("aac"),
+                Some(2),
+                false,
+                false,
+            ),
+            test_sub_track(1, Some("eng"), Some("English"), false, true, true),
+        ];
+        mock3.set_mock_tracks(pack_ep2_tracks.clone());
+        crate::player::process_engine_event(
+            None,
+            &state3,
+            EngineEvent::TracksChanged {
+                tracks: pack_ep2_tracks,
+            },
+        )
+        .await;
+        let pack_state = mock3.state().await;
+        assert_eq!(
+            selected_track_id(&pack_state.tracks, TrackType::Audio),
+            Some(2)
+        );
+        assert_eq!(selected_track_id(&pack_state.tracks, TrackType::Sub), None);
+        assert!(
+            pack_state.modifiers.sub_delay_ms.abs() < f64::EPSILON,
+            "different file index in same local torrent must reset sub_delay_ms"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stremio_cross_title_isolation_and_rpc_bridge_persistence() {
+        let mock = Arc::new(MockMpvEngine::new());
+        let state = unique_test_app_state_with_engine(
+            Arc::clone(&mock) as Arc<dyn MediaEngine>,
+            None,
+            None,
+        );
+        sign_in_test_stremio(&state).await;
+        let rpc_bridge = crate::player::HostRpcBridge::new(Arc::clone(&state), None);
+
+        // Series A via HostRpcBridge: jp audio, pt-br sub, +300ms sub delay, -150ms audio delay.
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://debrid.example/series-a/ep1.mkv".to_string(),
+                imdb_id: Some("tt5555555".to_string()),
+                season: Some(1),
+                episode: Some(1),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        mock.set_mock_tracks(vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("eng"),
+                Some("English"),
+                Some("aac"),
+                Some(2),
+                true,
+                true,
+            ),
+            test_audio_track(
+                2,
+                Some("jpn"),
+                Some("Japanese"),
+                Some("aac"),
+                Some(2),
+                false,
+                false,
+            ),
+            test_sub_track(1, Some("pob"), Some("PT-BR"), false, false, false),
+        ]);
+        rpc_bridge
+            .select_track(TrackType::Audio, Some(2))
+            .await
+            .unwrap();
+        rpc_bridge
+            .select_track(TrackType::Sub, Some(1))
+            .await
+            .unwrap();
+        rpc_bridge
+            .apply_modifiers(mpv_bridge::PartialVideoModifiers {
+                sub_delay_ms: Some(300.0),
+                audio: Some(mpv_bridge::PartialAudioSettings {
+                    delay_ms: Some(-150.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Series B: eng audio, Sub Off, delays 0.0 (must NOT inherit Series A delays or tracks).
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://debrid.example/series-b/ep1.mkv".to_string(),
+                imdb_id: Some("tt6666666".to_string()),
+                season: Some(1),
+                episode: Some(1),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let b_tracks = vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("eng"),
+                Some("English"),
+                Some("aac"),
+                Some(2),
+                true,
+                true,
+            ),
+            test_audio_track(
+                2,
+                Some("jpn"),
+                Some("Japanese"),
+                Some("aac"),
+                Some(2),
+                false,
+                false,
+            ),
+            test_sub_track(1, Some("pob"), Some("PT-BR"), false, true, true),
+        ];
+        mock.set_mock_tracks(b_tracks.clone());
+        crate::player::process_engine_event(
+            None,
+            &state,
+            EngineEvent::TracksChanged { tracks: b_tracks },
+        )
+        .await;
+        let b_state = mock.state().await;
+        assert_eq!(
+            selected_track_id(&b_state.tracks, TrackType::Audio),
+            Some(1)
+        );
+        assert_eq!(selected_track_id(&b_state.tracks, TrackType::Sub), Some(1));
+        assert!((b_state.modifiers.sub_delay_ms).abs() < f64::EPSILON);
+        assert!((b_state.modifiers.audio.delay_ms).abs() < f64::EPSILON);
+
+        rpc_bridge.select_track(TrackType::Sub, None).await.unwrap();
+
+        // Switch to non-Stremio video: Series B's `sid=no` and Series A's delays must NOT leak.
+        mock.clear_history();
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://cdn.example.com/unrelated-video.mp4".to_string(),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let ops = mock.mpv_ops_history();
+        for prop in ["vid", "aid", "sid"] {
+            assert!(
+                ops.iter().any(|op| matches!(
+                    op,
+                    mpv_bridge::MpvOp::SetPropertyString { name, value }
+                        if name == prop && value == "auto"
+                )),
+                "expected `{prop}=auto` reset when switching from Stremio to unrelated video"
+            );
+        }
+        let non_stremio_state = mock.state().await;
+        assert!((non_stremio_state.modifiers.sub_delay_ms).abs() < f64::EPSILON);
+        assert!((non_stremio_state.modifiers.audio.delay_ms).abs() < f64::EPSILON);
+
+        let store = state.profile_store.lock().await;
+        let a_pref = store.get_media_track_pref("imdb:tt5555555").unwrap();
+        assert_eq!(a_pref.audio.as_ref().unwrap().lang.as_deref(), Some("ja"));
+        let b_pref = store.get_media_track_pref("imdb:tt6666666").unwrap();
+        assert_eq!(
+            b_pref.subtitle.as_ref().unwrap().mode,
+            media_intel::SubtitlePreferenceMode::Disabled
+        );
+        drop(store);
+
+        // Set non-Stremio global delays, then reset modifiers during Stremio playback:
+        // active Stremio item delays reset to 0.0, while global non-Stremio delays stay intact.
+        crate::player::apply_modifiers_internal(
+            None,
+            &state,
+            mpv_bridge::PartialVideoModifiers {
+                sub_delay_ms: Some(125.0),
+                audio: Some(mpv_bridge::PartialAudioSettings {
+                    delay_ms: Some(-75.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://debrid.example/series-c/ep1.mkv".to_string(),
+                imdb_id: Some("tt7777777".to_string()),
+                season: Some(1),
+                episode: Some(1),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        crate::player::apply_modifiers_internal(
+            None,
+            &state,
+            mpv_bridge::PartialVideoModifiers {
+                sub_delay_ms: Some(400.0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let reset_out = crate::player::reset_modifiers_internal(None, &state)
+            .await
+            .unwrap();
+        assert!(reset_out.sub_delay_ms.abs() < f64::EPSILON);
+        assert!(reset_out.audio.delay_ms.abs() < f64::EPSILON);
+        {
+            let ov = state.overlay.read().unwrap();
+            assert!((ov.global_sub_delay_ms - 125.0).abs() < f64::EPSILON);
+            assert!((ov.global_audio_delay_ms - (-75.0)).abs() < f64::EPSILON);
+        }
+        let global_after_reset = state.snapshot_user_preferences();
+        assert!((global_after_reset.modifiers.sub_delay_ms - 125.0).abs() < f64::EPSILON);
+        assert!((global_after_reset.modifiers.audio.delay_ms - (-75.0)).abs() < f64::EPSILON);
+
+        // Returning to a non-Stremio video restores the preserved global delays.
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://cdn.example.com/unrelated-video-2.mp4".to_string(),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let restored_global = mock.state().await;
+        assert!((restored_global.modifiers.sub_delay_ms - 125.0).abs() < f64::EPSILON);
+        assert!((restored_global.modifiers.audio.delay_ms - (-75.0)).abs() < f64::EPSILON);
+
+        let _ = std::fs::remove_dir_all(&state.app_data_dir);
     }
 }

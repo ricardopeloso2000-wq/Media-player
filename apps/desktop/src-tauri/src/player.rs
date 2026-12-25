@@ -15,23 +15,27 @@ use local_rpc::{
 use media_intel::profiles::{HOLD_BOOST_MAX, HOLD_BOOST_MIN};
 use media_intel::{
     canonicalize_resume_url, chapters_to_skip_segments, compute_hash_for_url_fast,
-    compute_media_key, compute_player_signature, compute_stream_key, extract_domain_from_url,
-    extract_stream_url_hints, extract_youtube_video_id, fetch_subtitles_from_addons,
-    load_stremio_addons_cache_async, match_stream_for_player_path, merge_and_sort_segments,
-    normalize_sub_lang_code, parse_release_info, parse_stremio_local_url,
-    parse_stremio_m3u_payloads, parse_stremio_video_id, rank_subtitles,
-    save_stremio_addons_cache_async, stremio_addons_cache_path, write_snapshot_bytes_async,
-    CinemetaMediaType, CinemetaSeriesMeta, ResumeEntry, StremioAddonDescriptor,
-    StremioAddonManifest, StremioAddonResource, StremioAddonStream, StremioAddonsDiskCache,
-    StremioLibraryItem, StremioLibraryItemState, StremioPlayerPreference, StremioSession,
-    StremioSubtitleQuery, StremioTorrentFile, SubtitleCandidate, SubtitleSourceKind,
-    DEFAULT_RECENT_RESUMES_LIMIT, STREMIO_OPENSUBTITLES_V3_BASE_URL,
+    compute_media_key, compute_player_signature, compute_stream_key,
+    compute_stremio_item_scope_key, compute_stremio_title_scope_key, extract_domain_from_url,
+    extract_stream_url_hints, extract_stremio_title_id, extract_youtube_video_id,
+    fetch_subtitles_from_addons, load_stremio_addons_cache_async, match_audio_track,
+    match_embedded_subtitle_track, match_stream_for_player_path, merge_and_sort_segments,
+    normalize_stremio_title_id, normalize_sub_lang_code, parse_release_info,
+    parse_stremio_local_url, parse_stremio_m3u_payloads, parse_stremio_video_id, rank_subtitles,
+    save_stremio_addons_cache_async, score_external_subtitle_for_pref, stremio_addons_cache_path,
+    write_snapshot_bytes_async, AudioTrackPreference, CinemetaMediaType, CinemetaSeriesMeta,
+    ContextProfileKeyType, EffectiveMediaTrackPreferences, ExternalSubtitleDescriptor,
+    ExternalSubtitleRef, ResumeEntry, StremioAddonDescriptor, StremioAddonManifest,
+    StremioAddonResource, StremioAddonStream, StremioAddonsDiskCache, StremioLibraryItem,
+    StremioLibraryItemState, StremioPlayerPreference, StremioSession, StremioSubtitleQuery,
+    StremioTorrentFile, SubtitleCandidate, SubtitlePreferenceMode, SubtitleSourceKind,
+    SubtitleTrackPreference, DEFAULT_RECENT_RESUMES_LIMIT, STREMIO_OPENSUBTITLES_V3_BASE_URL,
 };
 use mpv_bridge::{
     BufferPreset, ChapterInfo, EngineEvent, FrameStepDirection, LazyMpvEngine, LibMpvConfig,
-    OpenMediaPayload, PartialVideoModifiers, PlaybackBackend, PlaybackState, SkipSegment,
-    SubtitleInput, SubtitleSource, TrackInfo, TrackType, VideoModifiers, WindowMode, OPACITY_MAX,
-    OPACITY_MIN,
+    OpenMediaPayload, PartialAudioSettings, PartialVideoModifiers, PlaybackBackend, PlaybackState,
+    SkipSegment, SubtitleInput, SubtitleSource, TrackInfo, TrackType, VideoModifiers, WindowMode,
+    OPACITY_MAX, OPACITY_MIN,
 };
 use overlay_win32::{compute_inspector_bounds, MonitorWorkArea, Rect, SnapConfig};
 use tauri::{
@@ -42,14 +46,14 @@ use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
 use crate::state::{
-    is_ephemeral_stream_url, to_overlay_window_mode, ActiveResumeSnapshot, AppState,
-    AvailableAudioTrackDto, AvailableSubtitleDto, EpisodeStreamsCacheKey, InspectorChangedPayload,
-    NextStremioEpisodeResultDto, PendingAddonPlayback, RpcAuthPromptPayload, SkipPreferences,
-    SkipUndoToastPayload, StremioAddonSource, StremioAddonStreamDto, StremioAuthStateDto,
-    StremioEpisodeItemDto, StremioEpisodeStreamsPartialDto, StremioEpisodeStreamsResponseDto,
-    StremioPlayerFallbackDto, StremioPlayerFallbackReason, StremioSeriesContextDto,
-    StremioUserAddonDto, TimePosEventPayload, STREMIO_ADDONS_DISK_CACHE_STALE_AGE,
-    SUBTITLE_CACHE_MAX_FILES,
+    is_ephemeral_stream_url, to_overlay_window_mode, ActiveResumeSnapshot, ActiveTrackSession,
+    AppState, AvailableAudioTrackDto, AvailableSubtitleDto, EpisodeStreamsCacheKey,
+    InspectorChangedPayload, NextStremioEpisodeResultDto, PendingAddonPlayback,
+    RpcAuthPromptPayload, SkipPreferences, SkipUndoToastPayload, StremioAddonSource,
+    StremioAddonStreamDto, StremioAuthStateDto, StremioEpisodeItemDto,
+    StremioEpisodeStreamsPartialDto, StremioEpisodeStreamsResponseDto, StremioPlayerFallbackDto,
+    StremioPlayerFallbackReason, StremioSeriesContextDto, StremioUserAddonDto, TimePosEventPayload,
+    STREMIO_ADDONS_DISK_CACHE_STALE_AGE, SUBTITLE_CACHE_MAX_FILES,
 };
 
 /// Resolves the GLSL shader directory across installed bundle resources, exe dir, app data, and dev paths.
@@ -429,6 +433,7 @@ pub async fn close_media_internal(
     }
 
     clear_stremio_playback_state(state, false);
+    reset_track_session_and_restore_global_delays(state).await;
     if let Ok(mut tracker) = state.segment_tracker.lock() {
         tracker.reset(Vec::new());
     }
@@ -627,6 +632,7 @@ async fn open_media_unified_impl(
                 ov.available_subtitles.clear();
                 ov.available_audio_tracks.clear();
                 ov.available_audio_headers.clear();
+                ov.track_session = ActiveTrackSession::default();
                 ov.stremio_player_fallback.take().is_some()
             } else {
                 false
@@ -662,6 +668,7 @@ async fn open_media_unified_impl(
         // Switch `ov.playback_backend` and `active_resume` to Webview before stopping mpv so no
         // async EngineEvent::Closed can mistake the prior mpv stop for a webview close.
         let _ = state.close_mpv_engine_suppressing_closed_event().await;
+        reset_track_session_and_restore_global_delays(state).await;
         if let Ok(mut host) = state.overlay_host.lock() {
             let _ = host.set_visible(false);
         }
@@ -904,6 +911,7 @@ async fn open_media_unified_impl(
         return Ok(state.compose_playback_state().await);
     }
 
+    let profile_patch_for_delays = profile_patch.clone();
     if let Some(patch) = profile_patch {
         if prev_engine_state.modifiers.merge(&patch).clamp() != prev_engine_state.modifiers {
             if let Err(err) = state.engine.apply_modifiers(patch).await {
@@ -1087,6 +1095,25 @@ async fn open_media_unified_impl(
         emit_stremio_player_fallback(app, None);
     }
 
+    let initial_track_session = build_initial_track_session(
+        enrich_seq,
+        &payload,
+        preserved_ctx.as_ref(),
+        is_stremio_local,
+        local_hash.as_deref(),
+        local_file_idx,
+        url_hints.as_ref(),
+    );
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.track_session = initial_track_session.clone();
+    }
+    sync_item_delays_for_open(
+        state,
+        &initial_track_session,
+        profile_patch_for_delays.as_ref(),
+    )
+    .await;
+
     let initial_segments = if !payload.is_live && !chapters.is_empty() {
         chapters_to_skip_segments(&chapters, None)
     } else {
@@ -1153,6 +1180,7 @@ async fn open_media_unified_impl(
                 ov.available_subtitles.clear();
                 ov.available_audio_tracks.clear();
                 ov.available_audio_headers.clear();
+                ov.track_session = ActiveTrackSession::default();
                 ov.last_error = Some(msg.clone());
             }
             emit_available_subtitles(app, &[]);
@@ -1172,6 +1200,11 @@ async fn open_media_unified_impl(
         }
     }
     let load_media_ms = load_started.elapsed().as_millis();
+
+    let post_load_tracks = state.engine.state().await.tracks;
+    if !post_load_tracks.is_empty() {
+        restore_tracks_from_current_list(app, state, enrich_seq, &post_load_tracks).await;
+    }
 
     if !payload.is_live && !origin_url.is_empty() && !is_ephemeral_stream_url(&origin_url) {
         let canonical_origin = canonicalize_resume_url(&origin_url);
@@ -1293,7 +1326,7 @@ pub async fn enrich_loaded_media_with_seq(
     .await;
 }
 
-async fn enrich_loaded_media_with_seq_inner(
+pub(crate) async fn enrich_loaded_media_with_seq_inner(
     app: Option<&AppHandle>,
     state: &Arc<AppState>,
     payload: &OpenMediaPayload,
@@ -1306,19 +1339,43 @@ async fn enrich_loaded_media_with_seq_inner(
         return;
     }
 
+    let stremio_session = {
+        let store = state.profile_store.lock().await;
+        store.stremio_session().cloned()
+    };
+    let source_is_stremio = payload
+        .source_origin
+        .as_deref()
+        .is_some_and(|s| s.to_ascii_lowercase().starts_with("stremio"));
+    let (is_stremio_local_early, _, _) = parse_stremio_local_url(&payload.url);
+    let skip_series_lookup = youtube_id.is_some() && !source_is_stremio;
+    let has_known_id_upfront = payload
+        .imdb_id
+        .as_deref()
+        .and_then(normalize_stremio_title_id)
+        .is_some()
+        || extract_stremio_title_id(&payload.url).is_some();
+    let defer_supplied_sub = stremio_session.is_some()
+        && !skip_series_lookup
+        && !has_known_id_upfront
+        && (source_is_stremio || is_stremio_local_early);
+
     // Auto-attach the single best matching supplied subtitle (e.g., YouTube captions or CLI --sub-file)
     // without blocking playback startup or flooding libmpv with 100+ sub-add commands.
-    let supplied_auto_loaded = if state.current_stremio_enrich_seq() == expected_enrich_seq {
-        auto_load_supplied_subtitle(
-            app,
-            state,
-            expected_enrich_seq,
-            explicit_default_sub_id.as_deref(),
-        )
-        .await
-    } else {
-        false
-    };
+    // For signed-in Stremio streams whose ID is not yet known upfront (e.g. Stremio Desktop launch),
+    // defer briefly until series/movie identity resolves so saved preferences win over `--sub-file`.
+    let mut supplied_auto_loaded =
+        if !defer_supplied_sub && state.current_stremio_enrich_seq() == expected_enrich_seq {
+            auto_load_supplied_subtitle(
+                app,
+                state,
+                expected_enrich_seq,
+                explicit_default_sub_id.as_deref(),
+            )
+            .await
+        } else {
+            false
+        };
 
     let (sponsor_enabled, ani_skip_enabled, intro_db_enabled) = state
         .skip_prefs
@@ -1349,16 +1406,6 @@ async fn enrich_loaded_media_with_seq_inner(
     };
 
     let subs_and_stremio_fut = async {
-        let stremio_session = {
-            let store = state.profile_store.lock().await;
-            store.stremio_session().cloned()
-        };
-
-        let source_is_stremio = payload
-            .source_origin
-            .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().starts_with("stremio"));
-        let skip_series_lookup = youtube_id.is_some() && !source_is_stremio;
         let has_supplied_subs = payload
             .subtitles
             .as_ref()
@@ -1413,6 +1460,34 @@ async fn enrich_loaded_media_with_seq_inner(
                 }
             }
 
+            let resolved_title_id = known_imdb
+                .clone()
+                .or_else(|| {
+                    payload
+                        .imdb_id
+                        .as_deref()
+                        .and_then(normalize_stremio_title_id)
+                })
+                .or_else(|| {
+                    url_hints
+                        .series_id
+                        .as_deref()
+                        .and_then(normalize_stremio_title_id)
+                })
+                .or_else(|| extract_stremio_title_id(&payload.url));
+            if resolved_title_id.is_some() || is_stremio_local_early || source_is_stremio {
+                on_stremio_identity_resolved(
+                    app,
+                    state,
+                    expected_enrich_seq,
+                    resolved_title_id.as_deref(),
+                    sub_season,
+                    sub_episode,
+                    sub_season.is_none() && sub_episode.is_none(),
+                )
+                .await;
+            }
+
             if !has_supplied_subs || !supplied_auto_loaded {
                 if let Some(ref imdb_id) = known_imdb {
                     auto_attach_best_subtitle(
@@ -1428,6 +1503,9 @@ async fn enrich_loaded_media_with_seq_inner(
                         supplied_auto_loaded,
                     )
                     .await;
+                } else {
+                    finalize_subtitle_restoration_without_external(app, state, expected_enrich_seq)
+                        .await;
                 }
             }
 
@@ -1856,6 +1934,29 @@ async fn enrich_loaded_media_with_seq_inner(
         // only when `season` needs inference from `series_meta.videos`).
         let is_known_movie = resolved_media_type == Some("movie");
         let should_defer_subs = !is_known_movie && season.is_none() && episode.is_some();
+
+        if resolved_series_id.is_some() || is_stremio_local || source_is_stremio {
+            on_stremio_identity_resolved(
+                app,
+                state,
+                expected_enrich_seq,
+                resolved_series_id.as_deref(),
+                if is_known_movie { None } else { season },
+                if is_known_movie { None } else { episode },
+                is_known_movie,
+            )
+            .await;
+        }
+        if defer_supplied_sub && state.current_stremio_enrich_seq() == expected_enrich_seq {
+            supplied_auto_loaded = auto_load_supplied_subtitle(
+                app,
+                state,
+                expected_enrich_seq,
+                explicit_default_sub_id.as_deref(),
+            )
+            .await;
+        }
+
         let addons_fut = async {
             if let Some(pre) = pre_resolved_addons {
                 pre
@@ -1901,6 +2002,8 @@ async fn enrich_loaded_media_with_seq_inner(
                 return;
             }
             let Some(ref sid) = resolved_series_id else {
+                finalize_subtitle_restoration_without_external(app, state, expected_enrich_seq)
+                    .await;
                 return;
             };
             let imdb_for_subs = if sid.to_ascii_lowercase().starts_with("tt") {
@@ -1909,6 +2012,8 @@ async fn enrich_loaded_media_with_seq_inner(
                 url_hints.imdb_id.clone()
             };
             let Some(imdb_id) = imdb_for_subs else {
+                finalize_subtitle_restoration_without_external(app, state, expected_enrich_seq)
+                    .await;
                 return;
             };
             auto_attach_best_subtitle(
@@ -1987,6 +2092,19 @@ async fn enrich_loaded_media_with_seq_inner(
             }
         }
 
+        if resolved_series_id.is_some() && (should_defer_subs || treat_as_movie != is_known_movie) {
+            on_stremio_identity_resolved(
+                app,
+                state,
+                expected_enrich_seq,
+                resolved_series_id.as_deref(),
+                if treat_as_movie { None } else { season },
+                if treat_as_movie { None } else { episode },
+                treat_as_movie,
+            )
+            .await;
+        }
+
         if should_defer_subs && !treat_as_movie {
             let imdb_for_subs = resolved_series_id
                 .as_deref()
@@ -2014,6 +2132,9 @@ async fn enrich_loaded_media_with_seq_inner(
                     supplied_auto_loaded,
                 )
                 .await;
+            } else {
+                finalize_subtitle_restoration_without_external(app, state, expected_enrich_seq)
+                    .await;
             }
         }
 
@@ -3196,12 +3317,1357 @@ fn sync_available_audio_tracks_with_tracks(
     changed.then(|| ov.available_audio_tracks.clone())
 }
 
+fn build_initial_track_session(
+    enrich_seq: u64,
+    payload: &OpenMediaPayload,
+    preserved_ctx: Option<&StremioSeriesContextDto>,
+    is_stremio_local: bool,
+    local_hash: Option<&str>,
+    local_file_idx: Option<u32>,
+    url_hints: Option<&media_intel::StreamUrlHints>,
+) -> ActiveTrackSession {
+    let source_is_stremio = payload
+        .source_origin
+        .as_deref()
+        .is_some_and(|s| s.to_ascii_lowercase().starts_with("stremio"));
+
+    let title_id = payload
+        .imdb_id
+        .as_deref()
+        .and_then(normalize_stremio_title_id)
+        .or_else(|| {
+            preserved_ctx
+                .map(|c| c.imdb_id.as_str())
+                .and_then(normalize_stremio_title_id)
+        })
+        .or_else(|| {
+            url_hints
+                .and_then(|h| h.series_id.as_deref())
+                .and_then(normalize_stremio_title_id)
+        })
+        .or_else(|| extract_stremio_title_id(&payload.url))
+        .or_else(|| {
+            if source_is_stremio || is_stremio_local {
+                payload.title.as_deref().and_then(extract_stremio_title_id)
+            } else {
+                None
+            }
+        });
+
+    let media_type_hint = preserved_ctx.map(|c| c.media_type.as_str());
+    let mut season = payload
+        .season
+        .or_else(|| preserved_ctx.and_then(|c| c.active_season));
+    let mut episode = payload
+        .episode
+        .or_else(|| preserved_ctx.and_then(|c| c.active_episode));
+    if title_id.is_some()
+        && season.is_none()
+        && episode.is_none()
+        && media_type_hint != Some("movie")
+        && (source_is_stremio || is_stremio_local)
+    {
+        if let Some(ref title) = payload.title {
+            if title.bytes().any(|b| b.is_ascii_digit()) {
+                let rel = parse_release_info(title);
+                season = rel.season;
+                episode = rel.episode;
+            }
+        }
+    }
+    if media_type_hint == Some("movie") {
+        season = None;
+        episode = None;
+    }
+
+    let is_series_hint = media_type_hint == Some("series")
+        || matches!((season, episode), (Some(s), Some(e)) if !(s == 0 && e == 0))
+        || season.is_some()
+        || episode.is_some();
+    let is_stremio_tracked =
+        source_is_stremio || is_stremio_local || title_id.is_some() || preserved_ctx.is_some();
+
+    let title_scope_key = compute_stremio_title_scope_key(title_id.as_deref(), None);
+    let fallback_title_scope_key = compute_stremio_title_scope_key(None, local_hash);
+    let item_scope_key = compute_stremio_item_scope_key(
+        title_id.as_deref(),
+        season,
+        episode,
+        is_series_hint,
+        None,
+        None,
+    );
+    let fallback_item_scope_key =
+        compute_stremio_item_scope_key(None, None, None, false, local_hash, local_file_idx);
+
+    ActiveTrackSession {
+        enrich_seq,
+        is_stremio_tracked,
+        title_scope_key,
+        fallback_title_scope_key,
+        item_scope_key,
+        fallback_item_scope_key,
+        ..ActiveTrackSession::default()
+    }
+}
+
+fn raw_title_id_from_scope_key(scope_key: &str) -> &str {
+    scope_key.strip_prefix("imdb:").unwrap_or(scope_key)
+}
+
+async fn resolve_effective_track_prefs_for_session(
+    state: &Arc<AppState>,
+    session: &ActiveTrackSession,
+) -> EffectiveMediaTrackPreferences {
+    if !session.is_stremio_tracked && !session.has_title_scope() {
+        return EffectiveMediaTrackPreferences::default();
+    }
+    let store = state.profile_store.lock().await;
+    let mut eff = store.resolve_media_track_prefs(
+        session.title_scope_key.as_deref(),
+        session.fallback_title_scope_key.as_deref(),
+        session.item_scope_key.as_deref(),
+        session.fallback_item_scope_key.as_deref(),
+    );
+    // Respect explicit ContextProfile preferred languages as a secondary fallback when no
+    // per-title track preference has been saved yet.
+    if eff.audio.is_none() || eff.subtitle.is_none() {
+        if let Some(ref title_key) = session.title_scope_key {
+            let raw_id = raw_title_id_from_scope_key(title_key);
+            if let Some(prof) = store.get_profile(ContextProfileKeyType::Imdb, raw_id) {
+                if eff.audio.is_none() {
+                    eff.audio = prof
+                        .preferred_audio_lang
+                        .as_deref()
+                        .and_then(AudioTrackPreference::from_lang);
+                }
+                if eff.subtitle.is_none() {
+                    eff.subtitle = prof
+                        .preferred_sub_lang
+                        .as_deref()
+                        .and_then(SubtitleTrackPreference::from_lang);
+                }
+            }
+        }
+    }
+    eff
+}
+
+async fn apply_delays_to_engine(
+    state: &Arc<AppState>,
+    target_sub_delay: f64,
+    target_audio_delay: f64,
+) -> bool {
+    let cur = state.engine.state().await.modifiers;
+    let need_sub = (cur.sub_delay_ms - target_sub_delay).abs() > 1e-6;
+    let need_audio = (cur.audio.delay_ms - target_audio_delay).abs() > 1e-6;
+    if !need_sub && !need_audio {
+        return false;
+    }
+    let patch = PartialVideoModifiers {
+        sub_delay_ms: need_sub.then_some(target_sub_delay),
+        audio: need_audio.then_some(PartialAudioSettings {
+            delay_ms: Some(target_audio_delay),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    match state.engine.apply_modifiers(patch).await {
+        Ok(updated) => {
+            if let Ok(mut ov) = state.overlay.write() {
+                ov.modifiers = updated;
+            }
+            true
+        }
+        Err(err) => {
+            debug!(error = %err, "failed to apply item/global delay sync");
+            false
+        }
+    }
+}
+
+async fn sync_item_delays_for_open(
+    state: &Arc<AppState>,
+    session: &ActiveTrackSession,
+    profile_patch: Option<&PartialVideoModifiers>,
+) {
+    let (global_sub, global_audio) = state
+        .overlay
+        .read()
+        .map(|ov| (ov.global_sub_delay_ms, ov.global_audio_delay_ms))
+        .unwrap_or((0.0, 0.0));
+
+    let (target_sub, target_audio, mark_restored) = if session.is_stremio_tracked {
+        let effective = resolve_effective_track_prefs_for_session(state, session).await;
+        let sub = effective
+            .sub_delay_ms
+            .or_else(|| profile_patch.and_then(|p| p.sub_delay_ms))
+            .unwrap_or(0.0);
+        let audio = effective
+            .audio_delay_ms
+            .or_else(|| profile_patch.and_then(|p| p.audio.as_ref().and_then(|a| a.delay_ms)))
+            .unwrap_or(0.0);
+        (sub, audio, session.item_scope_key.is_some())
+    } else {
+        let sub = profile_patch
+            .and_then(|p| p.sub_delay_ms)
+            .unwrap_or(global_sub);
+        let audio = profile_patch
+            .and_then(|p| p.audio.as_ref().and_then(|a| a.delay_ms))
+            .unwrap_or(global_audio);
+        (sub, audio, true)
+    };
+
+    let _ = apply_delays_to_engine(state, target_sub, target_audio).await;
+    if mark_restored {
+        if let Ok(mut ov) = state.overlay.write() {
+            if ov.track_session.enrich_seq == session.enrich_seq {
+                ov.track_session.delays_restored = true;
+            }
+        }
+    }
+}
+
+async fn reset_track_session_and_restore_global_delays(state: &Arc<AppState>) {
+    let (was_stremio, global_sub, global_audio) = state
+        .overlay
+        .write()
+        .map(|mut ov| {
+            let was = ov.track_session.is_stremio_tracked;
+            ov.track_session = ActiveTrackSession::default();
+            (was, ov.global_sub_delay_ms, ov.global_audio_delay_ms)
+        })
+        .unwrap_or((false, 0.0, 0.0));
+    if was_stremio {
+        let _ = apply_delays_to_engine(state, global_sub, global_audio).await;
+    }
+}
+
+fn select_best_available_subtitle_for_pref<'a>(
+    available: &'a [AvailableSubtitleDto],
+    pref: &SubtitleTrackPreference,
+) -> Option<&'a AvailableSubtitleDto> {
+    available
+        .iter()
+        .filter_map(|item| {
+            let desc = ExternalSubtitleDescriptor {
+                lang: item.lang.as_str(),
+                label: item.label.as_str(),
+                source: item.source,
+                addon_name: item.addon_name.as_deref(),
+                is_auto: item.is_auto,
+                moviehash_match: false,
+                hearing_impaired: media_intel::is_hearing_impaired_subtitle(Some(
+                    item.label.as_str(),
+                )),
+            };
+            let score = score_external_subtitle_for_pref(&desc, pref)?;
+            let vtt_bonus = if item.url.contains("fmt=vtt") || item.url.ends_with(".vtt") {
+                10
+            } else {
+                0
+            };
+            Some((score + vtt_bonus, item))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, item)| item)
+}
+
+fn select_best_candidate_for_pref<'a>(
+    candidates: &'a [SubtitleCandidate],
+    pref: &SubtitleTrackPreference,
+) -> Option<&'a SubtitleCandidate> {
+    candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, cand)| {
+            cand.url.as_deref().filter(|u| !u.trim().is_empty())?;
+            let desc = ExternalSubtitleDescriptor::from_candidate(cand);
+            let score = score_external_subtitle_for_pref(&desc, pref)?;
+            // Preserve `rank_subtitles` order as tie-breaker (`Reverse(idx)`).
+            Some((score, std::cmp::Reverse(idx), cand))
+        })
+        .max_by_key(|(score, rev_idx, _)| (*score, *rev_idx))
+        .map(|(_, _, cand)| cand)
+}
+
+async fn try_restore_exact_external_subtitle(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    expected_enrich_seq: u64,
+    ext_ref: &ExternalSubtitleRef,
+) -> bool {
+    if state.current_stremio_enrich_seq() != expected_enrich_seq {
+        return false;
+    }
+    let existing_avail_id = state.overlay.read().ok().and_then(|ov| {
+        ov.available_subtitles
+            .iter()
+            .find(|s| s.url.trim() == ext_ref.url.trim())
+            .map(|s| s.id.clone())
+    });
+    let res = if let Some(avail_id) = existing_avail_id {
+        load_available_subtitle_for_seq(app, state, &avail_id, Some(expected_enrich_seq), false)
+            .await
+            .map(|_| ())
+    } else {
+        add_subtitle_prepared_for_seq(
+            app,
+            state,
+            ext_ref.to_subtitle_input(),
+            Some(expected_enrich_seq),
+            false,
+        )
+        .await
+    };
+    match res {
+        Ok(()) => {
+            if let Ok(mut ov) = state.overlay.write() {
+                if ov.track_session.enrich_seq == expected_enrich_seq {
+                    ov.track_session.sub_restored = true;
+                }
+            }
+            true
+        }
+        Err(err) => {
+            debug!(url = %ext_ref.url, error = %err, "failed to restore saved item external subtitle; falling back");
+            false
+        }
+    }
+}
+
+async fn restore_tracks_from_current_list(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    expected_enrich_seq: u64,
+    tracks: &[TrackInfo],
+) {
+    if state.current_stremio_enrich_seq() != expected_enrich_seq {
+        return;
+    }
+    let session = match state.overlay.read() {
+        Ok(ov) => ov.track_session.clone(),
+        Err(_) => return,
+    };
+    if session.enrich_seq != expected_enrich_seq
+        || !session.is_stremio_tracked
+        || !session.has_title_scope()
+    {
+        return;
+    }
+    let need_audio = !session.user_overrode_audio && !session.audio_restored;
+    let need_sub = !session.user_overrode_sub;
+    if !need_audio && !need_sub {
+        return;
+    }
+
+    let effective = resolve_effective_track_prefs_for_session(state, &session).await;
+    if state.current_stremio_enrich_seq() != expected_enrich_seq {
+        return;
+    }
+
+    let mut changed = false;
+
+    // 1. Audio track restoration (only marks `audio_restored` once a match succeeds so late
+    //    `TracksChanged` delivering real container tracks after mock/initial tracks still matches).
+    if need_audio {
+        if let Some(ref audio_pref) = effective.audio {
+            if let Some(matched_id) = match_audio_track(tracks, audio_pref) {
+                let can_apply = state
+                    .overlay
+                    .write()
+                    .map(|mut ov| {
+                        if ov.track_session.enrich_seq == expected_enrich_seq
+                            && !ov.track_session.user_overrode_audio
+                            && !ov.track_session.audio_restored
+                        {
+                            ov.track_session.audio_restored = true;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if can_apply {
+                    let already_selected = tracks.iter().any(|t| {
+                        t.track_type == TrackType::Audio && t.id == matched_id && t.selected
+                    });
+                    if !already_selected {
+                        if let Err(err) = state
+                            .engine
+                            .select_track(TrackType::Audio, Some(matched_id))
+                            .await
+                        {
+                            debug!(track_id = matched_id, error = %err, "failed to restore saved audio track");
+                            if let Ok(mut ov) = state.overlay.write() {
+                                if ov.track_session.enrich_seq == expected_enrich_seq
+                                    && !ov.track_session.user_overrode_audio
+                                {
+                                    ov.track_session.audio_restored = false;
+                                }
+                            }
+                        } else {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Subtitle track restoration (Disabled or embedded/fallback).
+    if need_sub {
+        if let Some(ref sub_pref) = effective.subtitle {
+            match sub_pref.mode {
+                SubtitlePreferenceMode::Disabled => {
+                    let has_selected_sub = tracks
+                        .iter()
+                        .any(|t| t.track_type == TrackType::Sub && t.selected);
+                    let need_initial_disable = !session.sub_restored;
+                    if need_initial_disable || has_selected_sub {
+                        let can_apply = state
+                            .overlay
+                            .write()
+                            .map(|mut ov| {
+                                if ov.track_session.enrich_seq == expected_enrich_seq
+                                    && !ov.track_session.user_overrode_sub
+                                {
+                                    ov.track_session.sub_restored = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if can_apply {
+                            if let Err(err) = state.engine.select_track(TrackType::Sub, None).await
+                            {
+                                debug!(error = %err, "failed to restore disabled subtitle preference");
+                                if let Ok(mut ov) = state.overlay.write() {
+                                    if ov.track_session.enrich_seq == expected_enrich_seq
+                                        && !ov.track_session.user_overrode_sub
+                                    {
+                                        ov.track_session.sub_restored = false;
+                                    }
+                                }
+                            } else {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                SubtitlePreferenceMode::Track if !session.sub_restored => {
+                    let allow_embedded_now =
+                        sub_pref.is_external != Some(true) || session.external_subs_exhausted;
+                    let mut matched_embedded = false;
+                    if allow_embedded_now {
+                        if let Some(matched_id) = match_embedded_subtitle_track(tracks, sub_pref) {
+                            let can_apply = state
+                                .overlay
+                                .write()
+                                .map(|mut ov| {
+                                    if ov.track_session.enrich_seq == expected_enrich_seq
+                                        && !ov.track_session.user_overrode_sub
+                                        && !ov.track_session.sub_restored
+                                    {
+                                        ov.track_session.sub_restored = true;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false);
+                            if can_apply {
+                                matched_embedded = true;
+                                let already_selected = tracks.iter().any(|t| {
+                                    t.track_type == TrackType::Sub
+                                        && t.id == matched_id
+                                        && t.selected
+                                });
+                                if !already_selected {
+                                    if let Err(err) = state
+                                        .engine
+                                        .select_track(TrackType::Sub, Some(matched_id))
+                                        .await
+                                    {
+                                        debug!(track_id = matched_id, error = %err, "failed to restore embedded subtitle track");
+                                        if let Ok(mut ov) = state.overlay.write() {
+                                            if ov.track_session.enrich_seq == expected_enrich_seq
+                                                && !ov.track_session.user_overrode_sub
+                                            {
+                                                ov.track_session.sub_restored = false;
+                                            }
+                                        }
+                                    } else {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // If user preferred embedded, no embedded match exists in the loaded tracks,
+                    // and external subtitles finished arriving before `TracksChanged`, fall back
+                    // cleanly to the best matching external subtitle from `ov.available_subtitles`.
+                    if !matched_embedded
+                        && sub_pref.is_external == Some(false)
+                        && session.external_subs_ready
+                        && tracks
+                            .iter()
+                            .any(|t| matches!(t.track_type, TrackType::Video | TrackType::Audio))
+                    {
+                        let fallback_sub_id = state.overlay.read().ok().and_then(|ov| {
+                            if ov.track_session.enrich_seq != expected_enrich_seq
+                                || ov.track_session.user_overrode_sub
+                                || ov.track_session.sub_restored
+                            {
+                                return None;
+                            }
+                            select_best_available_subtitle_for_pref(
+                                &ov.available_subtitles,
+                                sub_pref,
+                            )
+                            .map(|s| s.id.clone())
+                        });
+                        if let Some(sub_id) = fallback_sub_id {
+                            if load_available_subtitle_for_seq(
+                                app,
+                                state,
+                                &sub_id,
+                                Some(expected_enrich_seq),
+                                false,
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                if let Ok(mut ov) = state.overlay.write() {
+                                    if ov.track_session.enrich_seq == expected_enrich_seq {
+                                        ov.track_session.sub_restored = true;
+                                    }
+                                }
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                SubtitlePreferenceMode::Track => {}
+            }
+        }
+    }
+
+    if changed {
+        emit_state_and_rpc(app, state).await;
+    }
+}
+
+async fn finalize_subtitle_restoration_without_external(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    expected_enrich_seq: u64,
+) {
+    if state.current_stremio_enrich_seq() != expected_enrich_seq {
+        return;
+    }
+    if let Ok(mut ov) = state.overlay.write() {
+        if ov.track_session.enrich_seq == expected_enrich_seq {
+            ov.track_session.external_subs_ready = true;
+            ov.track_session.external_subs_exhausted = true;
+        }
+    }
+    let tracks = state.engine.state().await.tracks;
+    if !tracks.is_empty() {
+        restore_tracks_from_current_list(app, state, expected_enrich_seq, &tracks).await;
+    }
+}
+
+async fn on_stremio_identity_resolved(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    expected_enrich_seq: u64,
+    resolved_title_id: Option<&str>,
+    season: Option<u32>,
+    episode: Option<u32>,
+    treat_as_movie: bool,
+) {
+    if state.current_stremio_enrich_seq() != expected_enrich_seq {
+        return;
+    }
+
+    let is_series_hint = !treat_as_movie && (season.is_some() || episode.is_some());
+    let new_title_key = compute_stremio_title_scope_key(resolved_title_id, None);
+    let new_item_key = compute_stremio_item_scope_key(
+        resolved_title_id,
+        if treat_as_movie { None } else { season },
+        if treat_as_movie { None } else { episode },
+        is_series_hint,
+        None,
+        None,
+    );
+
+    let (
+        session,
+        pending_audio,
+        pending_sub,
+        pending_clear_sub,
+        pending_ext_sub,
+        pending_clear_ext_sub,
+        pending_sub_delay,
+        pending_audio_delay,
+    ) = {
+        let Ok(mut ov) = state.overlay.write() else {
+            return;
+        };
+        if ov.track_session.enrich_seq != expected_enrich_seq {
+            return;
+        }
+
+        let title_upgraded =
+            new_title_key.is_some() && ov.track_session.title_scope_key != new_title_key;
+        let item_upgraded =
+            new_item_key.is_some() && ov.track_session.item_scope_key != new_item_key;
+
+        if let Some(tk) = new_title_key {
+            ov.track_session.title_scope_key = Some(tk);
+            ov.track_session.is_stremio_tracked = true;
+        }
+        if let Some(ik) = new_item_key {
+            ov.track_session.item_scope_key = Some(ik);
+            ov.track_session.is_stremio_tracked = true;
+        }
+        if title_upgraded {
+            if !ov.track_session.user_overrode_audio {
+                ov.track_session.audio_restored = false;
+            }
+            if !ov.track_session.user_overrode_sub {
+                ov.track_session.sub_restored = false;
+            }
+        }
+        if item_upgraded
+            && !ov.track_session.user_overrode_sub_delay
+            && !ov.track_session.user_overrode_audio_delay
+        {
+            ov.track_session.delays_restored = false;
+        }
+
+        let has_canonical_title = ov.track_session.title_scope_key.is_some();
+        let has_canonical_item = ov.track_session.item_scope_key.is_some();
+        let pending_audio = if has_canonical_title {
+            ov.track_session.pending_user_audio.take()
+        } else {
+            None
+        };
+        let pending_sub = if has_canonical_title {
+            ov.track_session.pending_user_sub.take()
+        } else {
+            None
+        };
+        let pending_clear_sub = if has_canonical_title {
+            std::mem::take(&mut ov.track_session.pending_clear_sub)
+        } else {
+            false
+        };
+        let pending_ext_sub = if has_canonical_item {
+            ov.track_session.pending_user_external_sub.take()
+        } else {
+            None
+        };
+        let pending_clear_ext_sub = if has_canonical_item {
+            std::mem::take(&mut ov.track_session.pending_clear_external_sub)
+        } else {
+            false
+        };
+        let pending_sub_delay = if has_canonical_item {
+            ov.track_session.pending_user_sub_delay_ms.take()
+        } else {
+            None
+        };
+        let pending_audio_delay = if has_canonical_item {
+            ov.track_session.pending_user_audio_delay_ms.take()
+        } else {
+            None
+        };
+        (
+            ov.track_session.clone(),
+            pending_audio,
+            pending_sub,
+            pending_clear_sub,
+            pending_ext_sub,
+            pending_clear_ext_sub,
+            pending_sub_delay,
+            pending_audio_delay,
+        )
+    };
+
+    // Flush any manual choices made by the user while identity was still resolving.
+    let has_pending_writes = pending_audio.is_some()
+        || pending_sub.is_some()
+        || pending_clear_sub
+        || pending_ext_sub.is_some()
+        || pending_clear_ext_sub
+        || pending_sub_delay.is_some()
+        || pending_audio_delay.is_some();
+    if has_pending_writes {
+        let mut store_changed = false;
+        {
+            let mut store = state.profile_store.lock().await;
+            if let Some(ref title_key) = session.title_scope_key {
+                if pending_audio.is_some() || pending_sub.is_some() || pending_clear_sub {
+                    store_changed |= store.update_media_track_pref(title_key, |entry| {
+                        if let Some(ref a) = pending_audio {
+                            entry.audio = Some(a.clone());
+                        }
+                        if pending_clear_sub {
+                            entry.subtitle = None;
+                        } else if let Some(ref s) = pending_sub {
+                            entry.subtitle = Some(s.clone());
+                        }
+                    });
+                }
+            }
+            if let Some(ref item_key) = session.item_scope_key {
+                if pending_ext_sub.is_some()
+                    || pending_clear_ext_sub
+                    || pending_sub_delay.is_some()
+                    || pending_audio_delay.is_some()
+                {
+                    store_changed |= store.update_media_track_pref(item_key, |entry| {
+                        if pending_clear_ext_sub {
+                            entry.external_sub = None;
+                        } else if let Some(ref ext) = pending_ext_sub {
+                            entry.external_sub = Some(ext.clone());
+                        }
+                        if let Some(sub_d) = pending_sub_delay {
+                            entry.sub_delay_ms = sub_d;
+                        }
+                        if let Some(aud_d) = pending_audio_delay {
+                            entry.audio_delay_ms = aud_d;
+                        }
+                    });
+                }
+            }
+        }
+        if store_changed {
+            if let Err(err) = state.persist_profile_store_async().await {
+                warn!(error = %err, "failed to persist buffered Stremio track preferences");
+            }
+        }
+    }
+
+    if state.current_stremio_enrich_seq() != expected_enrich_seq || !session.has_title_scope() {
+        return;
+    }
+
+    let effective = resolve_effective_track_prefs_for_session(state, &session).await;
+    if state.current_stremio_enrich_seq() != expected_enrich_seq {
+        return;
+    }
+
+    // 1. Restore saved item delays if item scope just resolved and user hasn't edited delays.
+    if !session.delays_restored && session.effective_item_scope_key().is_some() {
+        let cur = state.engine.state().await.modifiers;
+        let target_sub = if session.user_overrode_sub_delay {
+            cur.sub_delay_ms
+        } else {
+            effective.sub_delay_ms.unwrap_or(0.0)
+        };
+        let target_audio = if session.user_overrode_audio_delay {
+            cur.audio.delay_ms
+        } else {
+            effective.audio_delay_ms.unwrap_or(0.0)
+        };
+        let delay_changed = apply_delays_to_engine(state, target_sub, target_audio).await;
+        if let Ok(mut ov) = state.overlay.write() {
+            if ov.track_session.enrich_seq == expected_enrich_seq {
+                ov.track_session.delays_restored = true;
+            }
+        }
+        if delay_changed {
+            emit_state_and_rpc(app, state).await;
+        }
+    }
+
+    // 2. Restore audio & embedded/disabled subtitles against already-loaded tracks.
+    let current_tracks = state.engine.state().await.tracks;
+    if !current_tracks.is_empty() {
+        restore_tracks_from_current_list(app, state, expected_enrich_seq, &current_tracks).await;
+    }
+
+    // 3. On same-movie / same-episode replay, restore exact saved external subtitle if compatible.
+    let should_try_exact_ext = state
+        .overlay
+        .read()
+        .map(|ov| {
+            ov.track_session.enrich_seq == expected_enrich_seq
+                && !ov.track_session.user_overrode_sub
+                && !ov.track_session.sub_restored
+        })
+        .unwrap_or(false);
+    if should_try_exact_ext {
+        if let Some(ref ext_ref) = effective.external_sub {
+            let _ =
+                try_restore_exact_external_subtitle(app, state, expected_enrich_seq, ext_ref).await;
+        }
+    }
+}
+
+async fn record_user_audio_preference(state: &Arc<AppState>, pref: AudioTrackPreference) {
+    let Some(clean_pref) = pref.sanitized() else {
+        return;
+    };
+    let (is_stremio, title_key, fallback_title_key) = {
+        let Ok(mut ov) = state.overlay.write() else {
+            return;
+        };
+        ov.track_session.user_overrode_audio = true;
+        ov.track_session.audio_restored = true;
+        if ov.track_session.is_stremio_tracked && ov.track_session.title_scope_key.is_none() {
+            ov.track_session.pending_user_audio = Some(clean_pref.clone());
+        }
+        (
+            ov.track_session.is_stremio_tracked,
+            ov.track_session.title_scope_key.clone(),
+            ov.track_session.fallback_title_scope_key.clone(),
+        )
+    };
+    if !is_stremio {
+        return;
+    }
+    let Some(target_key) = title_key.or(fallback_title_key) else {
+        return;
+    };
+    let changed = {
+        let mut store = state.profile_store.lock().await;
+        store.update_media_track_pref(&target_key, |entry| {
+            entry.audio = Some(clean_pref);
+        })
+    };
+    if changed {
+        if let Err(err) = state.persist_profile_store_async().await {
+            warn!(error = %err, "failed to persist Stremio audio track preference");
+        }
+    }
+}
+
+async fn record_user_subtitle_preference(
+    state: &Arc<AppState>,
+    pref: Option<SubtitleTrackPreference>,
+    clear_pref: bool,
+    external_sub: Option<ExternalSubtitleRef>,
+    clear_external_sub: bool,
+) {
+    let clean_pref = pref.and_then(|p| p.sanitized());
+    let clean_ext = external_sub.and_then(|e| e.sanitized());
+    let (is_stremio, title_key, fallback_title_key, item_key, fallback_item_key) = {
+        let Ok(mut ov) = state.overlay.write() else {
+            return;
+        };
+        ov.track_session.user_overrode_sub = true;
+        ov.track_session.sub_restored = true;
+        if ov.track_session.is_stremio_tracked {
+            if ov.track_session.title_scope_key.is_none() {
+                if clear_pref {
+                    ov.track_session.pending_clear_sub = true;
+                    ov.track_session.pending_user_sub = None;
+                } else if let Some(ref p) = clean_pref {
+                    ov.track_session.pending_clear_sub = false;
+                    ov.track_session.pending_user_sub = Some(p.clone());
+                }
+            }
+            if ov.track_session.item_scope_key.is_none() {
+                if clear_external_sub {
+                    ov.track_session.pending_clear_external_sub = true;
+                    ov.track_session.pending_user_external_sub = None;
+                } else if let Some(ref ext) = clean_ext {
+                    ov.track_session.pending_clear_external_sub = false;
+                    ov.track_session.pending_user_external_sub = Some(ext.clone());
+                }
+            }
+        }
+        (
+            ov.track_session.is_stremio_tracked,
+            ov.track_session.title_scope_key.clone(),
+            ov.track_session.fallback_title_scope_key.clone(),
+            ov.track_session.item_scope_key.clone(),
+            ov.track_session.fallback_item_scope_key.clone(),
+        )
+    };
+    if !is_stremio {
+        return;
+    }
+    let effective_title = title_key.or(fallback_title_key);
+    let effective_item = item_key.or(fallback_item_key);
+    if effective_title.is_none() && effective_item.is_none() {
+        return;
+    }
+
+    let mut changed = false;
+    {
+        let mut store = state.profile_store.lock().await;
+        if let Some(ref t_key) = effective_title {
+            if clear_pref || clean_pref.is_some() {
+                changed |= store.update_media_track_pref(t_key, |entry| {
+                    if clear_pref {
+                        entry.subtitle = None;
+                    } else if let Some(ref p) = clean_pref {
+                        entry.subtitle = Some(p.clone());
+                    }
+                });
+            }
+        }
+        if let Some(ref i_key) = effective_item {
+            if clear_external_sub || clean_ext.is_some() {
+                changed |= store.update_media_track_pref(i_key, |entry| {
+                    if clear_external_sub {
+                        entry.external_sub = None;
+                    } else if let Some(ref ext) = clean_ext {
+                        entry.external_sub = Some(ext.clone());
+                    }
+                });
+            }
+        }
+    }
+    if changed {
+        if let Err(err) = state.persist_profile_store_async().await {
+            warn!(error = %err, "failed to persist Stremio subtitle track preference");
+        }
+    }
+}
+
+async fn record_user_delay_preferences(
+    state: &Arc<AppState>,
+    sub_delay_ms: Option<f64>,
+    audio_delay_ms: Option<f64>,
+) {
+    if sub_delay_ms.is_none() && audio_delay_ms.is_none() {
+        return;
+    }
+    let norm_sub = sub_delay_ms.map(|v| {
+        if v.is_finite() && v.abs() >= 1e-6 {
+            Some(v)
+        } else {
+            None
+        }
+    });
+    let norm_audio = audio_delay_ms.map(|v| {
+        if v.is_finite() && v.abs() >= 1e-6 {
+            Some(v)
+        } else {
+            None
+        }
+    });
+
+    let (is_stremio, item_key, fallback_item_key) = {
+        let Ok(mut ov) = state.overlay.write() else {
+            return;
+        };
+        if !ov.track_session.is_stremio_tracked {
+            return;
+        }
+        if let Some(sub_opt) = norm_sub {
+            ov.track_session.user_overrode_sub_delay = true;
+            if ov.track_session.item_scope_key.is_none() {
+                ov.track_session.pending_user_sub_delay_ms = Some(sub_opt);
+            }
+        }
+        if let Some(aud_opt) = norm_audio {
+            ov.track_session.user_overrode_audio_delay = true;
+            if ov.track_session.item_scope_key.is_none() {
+                ov.track_session.pending_user_audio_delay_ms = Some(aud_opt);
+            }
+        }
+        (
+            ov.track_session.is_stremio_tracked,
+            ov.track_session.item_scope_key.clone(),
+            ov.track_session.fallback_item_scope_key.clone(),
+        )
+    };
+    if !is_stremio {
+        return;
+    }
+    let Some(target_item) = item_key.or(fallback_item_key) else {
+        return;
+    };
+
+    let changed = {
+        let mut store = state.profile_store.lock().await;
+        store.update_media_track_pref(&target_item, |entry| {
+            if let Some(sub_opt) = norm_sub {
+                entry.sub_delay_ms = sub_opt;
+            }
+            if let Some(aud_opt) = norm_audio {
+                entry.audio_delay_ms = aud_opt;
+            }
+        })
+    };
+    if changed {
+        if let Err(err) = state.persist_profile_store_async().await {
+            warn!(error = %err, "failed to persist Stremio item delay preferences");
+        }
+    }
+}
+
+/// Unified track selection handler shared by Tauri IPC (`commands::select_track`) and WebSocket RPC.
+/// Persists user audio/subtitle choices to per-title/per-item Stremio preferences without mutating
+/// global `UserPreferences.preferred_sub_lang`.
+pub async fn select_track_internal(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    track_type: TrackType,
+    track_id: Option<u64>,
+) -> Result<(), String> {
+    let tracks_before = state.engine.state().await.tracks;
+    if let Ok(mut ov) = state.overlay.write() {
+        match track_type {
+            TrackType::Audio => {
+                ov.track_session.user_overrode_audio = true;
+                ov.track_session.audio_restored = true;
+            }
+            TrackType::Sub => {
+                ov.track_session.user_overrode_sub = true;
+                ov.track_session.sub_restored = true;
+            }
+            TrackType::Video => {}
+        }
+    }
+    state
+        .engine
+        .select_track(track_type, track_id)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    match track_type {
+        TrackType::Audio => {
+            if let Some(tid) = track_id {
+                if let Some(track) = tracks_before
+                    .iter()
+                    .find(|t| t.track_type == TrackType::Audio && t.id == tid)
+                {
+                    let pref = AudioTrackPreference::from_track_info(track);
+                    record_user_audio_preference(state, pref).await;
+                } else if let Ok(mut ov) = state.overlay.write() {
+                    ov.track_session.user_overrode_audio = true;
+                }
+            } else if let Ok(mut ov) = state.overlay.write() {
+                ov.track_session.user_overrode_audio = true;
+            }
+        }
+        TrackType::Sub => match track_id {
+            None => {
+                record_user_subtitle_preference(
+                    state,
+                    Some(SubtitleTrackPreference::disabled()),
+                    false,
+                    None,
+                    true,
+                )
+                .await;
+            }
+            Some(tid) => {
+                let avail_match = state.overlay.read().ok().and_then(|ov| {
+                    ov.available_subtitles
+                        .iter()
+                        .find(|a| a.loaded_track_id == Some(tid))
+                        .cloned()
+                });
+                let cached_ext_match = state
+                    .overlay
+                    .read()
+                    .ok()
+                    .and_then(|ov| ov.track_session.loaded_external_subs.get(&tid).cloned());
+
+                if let Some(avail) = avail_match {
+                    let pref = SubtitleTrackPreference::from_external_metadata(
+                        Some(&avail.lang),
+                        Some(&avail.label),
+                        avail.source,
+                        avail.addon_name.as_deref(),
+                    );
+                    let ext_ref = ExternalSubtitleRef {
+                        url: avail.url,
+                        lang: Some(avail.lang),
+                        label: Some(avail.label),
+                        source: Some(avail.source),
+                        addon_name: avail.addon_name,
+                    };
+                    record_user_subtitle_preference(state, Some(pref), false, Some(ext_ref), false)
+                        .await;
+                } else if let Some(ext_ref) = cached_ext_match {
+                    let pref = SubtitleTrackPreference::from_external_metadata(
+                        ext_ref.lang.as_deref(),
+                        ext_ref.label.as_deref(),
+                        ext_ref.source.unwrap_or(SubtitleSource::External),
+                        ext_ref.addon_name.as_deref(),
+                    );
+                    record_user_subtitle_preference(state, Some(pref), false, Some(ext_ref), false)
+                        .await;
+                } else if let Some(track) = tracks_before
+                    .iter()
+                    .find(|t| t.track_type == TrackType::Sub && t.id == tid)
+                {
+                    let pref = SubtitleTrackPreference::from_track_info(track);
+                    let clear_ext = track.external != Some(true);
+                    record_user_subtitle_preference(state, Some(pref), false, None, clear_ext)
+                        .await;
+                } else if let Ok(mut ov) = state.overlay.write() {
+                    ov.track_session.user_overrode_sub = true;
+                }
+            }
+        },
+        TrackType::Video => {}
+    }
+
+    emit_state_and_rpc(app, state).await;
+    Ok(())
+}
+
+/// Unified modifier patch handler shared by Tauri IPC (`commands::set_modifiers`) and WebSocket RPC.
+/// Keeps Stremio per-item `sub_delay_ms` and `audio.delay_ms` isolated from global `UserPreferences`.
+pub async fn apply_modifiers_internal(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    modifiers: PartialVideoModifiers,
+) -> Result<VideoModifiers, String> {
+    let web_vol = modifiers.audio.as_ref().and_then(|a| a.volume);
+    let web_speed = modifiers.speed;
+    let sub_delay_patched = modifiers.sub_delay_ms.is_some();
+    let audio_delay_patched = modifiers.audio.as_ref().and_then(|a| a.delay_ms).is_some();
+
+    let updated = state
+        .engine
+        .apply_modifiers(modifiers)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let is_webview = state
+        .overlay
+        .read()
+        .map(|ov| ov.playback_backend == PlaybackBackend::Webview)
+        .unwrap_or(false);
+    if is_webview {
+        if let Some(app_handle) = app {
+            if let Some(vol) = web_vol {
+                crate::web_player::dispatch_web_player_command(
+                    app_handle,
+                    crate::web_player::WebPlayerCommand::SetVolume(vol),
+                );
+            }
+            if let Some(spd) = web_speed {
+                crate::web_player::dispatch_web_player_command(
+                    app_handle,
+                    crate::web_player::WebPlayerCommand::SetSpeed(spd),
+                );
+            }
+        }
+    }
+
+    let speed_transition = {
+        let Ok(mut skipper) = state.silence_skipper.lock() else {
+            return Err("silence skipper lock poisoned".to_string());
+        };
+        let tr1 = skipper.set_base_speed(updated.speed);
+        let tr2 = skipper.set_config(updated.silence_skip);
+        if tr1.speed_changed || tr2.speed_changed {
+            Some(tr2)
+        } else {
+            None
+        }
+    };
+
+    if let Some(tr) = speed_transition {
+        let _ = state
+            .engine
+            .set_effective_speed(
+                tr.new_effective_speed,
+                tr.state.silence_active,
+                tr.state.hold_boost_active,
+            )
+            .await;
+    }
+
+    let is_stremio_tracked = if let Ok(mut ov) = state.overlay.write() {
+        ov.modifiers = updated.clone();
+        if !ov.track_session.is_stremio_tracked {
+            if sub_delay_patched {
+                ov.global_sub_delay_ms = updated.sub_delay_ms;
+            }
+            if audio_delay_patched {
+                ov.global_audio_delay_ms = updated.audio.delay_ms;
+            }
+        }
+        ov.track_session.is_stremio_tracked
+    } else {
+        false
+    };
+
+    if is_stremio_tracked && (sub_delay_patched || audio_delay_patched) {
+        record_user_delay_preferences(
+            state,
+            sub_delay_patched.then_some(updated.sub_delay_ms),
+            audio_delay_patched.then_some(updated.audio.delay_ms),
+        )
+        .await;
+    }
+
+    emit_state_and_rpc(app, state).await;
+    state.mark_preferences_dirty();
+    emit_prefs_changed(app, state);
+    Ok(updated)
+}
+
+/// Unified modifier reset handler shared by Tauri IPC (`commands::reset_modifiers`) and WebSocket RPC.
+pub async fn reset_modifiers_internal(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+) -> Result<VideoModifiers, String> {
+    let updated = state
+        .engine
+        .reset_modifiers()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if let Ok(mut skipper) = state.silence_skipper.lock() {
+        skipper.set_base_speed(updated.speed);
+        skipper.set_config(updated.silence_skip);
+        skipper.set_hold_boost(false);
+    }
+    let is_stremio_tracked = if let Ok(mut ov) = state.overlay.write() {
+        ov.modifiers = updated.clone();
+        if !ov.track_session.is_stremio_tracked {
+            ov.global_sub_delay_ms = updated.sub_delay_ms;
+            ov.global_audio_delay_ms = updated.audio.delay_ms;
+        }
+        ov.track_session.is_stremio_tracked
+    } else {
+        false
+    };
+
+    if is_stremio_tracked {
+        record_user_delay_preferences(state, Some(0.0), Some(0.0)).await;
+    }
+
+    emit_state_and_rpc(app, state).await;
+    state.mark_preferences_dirty();
+    emit_prefs_changed(app, state);
+    Ok(updated)
+}
+
 async fn auto_load_supplied_subtitle(
     app: Option<&AppHandle>,
     state: &Arc<AppState>,
     expected_enrich_seq: u64,
     explicit_default_sub_id: Option<&str>,
 ) -> bool {
+    let session = match state.overlay.read() {
+        Ok(ov) => ov.track_session.clone(),
+        Err(_) => return false,
+    };
+    if session.enrich_seq == expected_enrich_seq && session.user_overrode_sub {
+        return false;
+    }
+
+    if session.enrich_seq == expected_enrich_seq
+        && session.is_stremio_tracked
+        && session.has_title_scope()
+    {
+        let effective_prefs = resolve_effective_track_prefs_for_session(state, &session).await;
+        if state.current_stremio_enrich_seq() != expected_enrich_seq {
+            return false;
+        }
+        if let Some(ref sub_pref) = effective_prefs.subtitle {
+            match sub_pref.mode {
+                SubtitlePreferenceMode::Disabled => {
+                    let _ = state.engine.select_track(TrackType::Sub, None).await;
+                    if let Ok(mut ov) = state.overlay.write() {
+                        if ov.track_session.enrich_seq == expected_enrich_seq {
+                            ov.track_session.sub_restored = true;
+                        }
+                    }
+                    emit_state_and_rpc(app, state).await;
+                    return true;
+                }
+                SubtitlePreferenceMode::Track => {
+                    let already_restored = state
+                        .overlay
+                        .read()
+                        .map(|ov| {
+                            ov.track_session.enrich_seq == expected_enrich_seq
+                                && ov.track_session.sub_restored
+                        })
+                        .unwrap_or(false);
+                    if already_restored {
+                        return true;
+                    }
+                    if sub_pref.is_external == Some(false) {
+                        // User explicitly prefers embedded subtitles: do not pre-emptively load a
+                        // supplied external subtitle before embedded tracks are checked.
+                        let current_tracks = state.engine.state().await.tracks;
+                        if current_tracks.is_empty()
+                            || match_embedded_subtitle_track(&current_tracks, sub_pref).is_some()
+                        {
+                            return false;
+                        }
+                    }
+                    let exact_avail_id = state.overlay.read().ok().and_then(|ov| {
+                        effective_prefs.external_sub.as_ref().and_then(|ext| {
+                            ov.available_subtitles
+                                .iter()
+                                .find(|s| s.url.trim() == ext.url.trim())
+                                .map(|s| s.id.clone())
+                        })
+                    });
+                    if exact_avail_id.is_none() {
+                        if let Some(ref ext_ref) = effective_prefs.external_sub {
+                            if try_restore_exact_external_subtitle(
+                                app,
+                                state,
+                                expected_enrich_seq,
+                                ext_ref,
+                            )
+                            .await
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    let chosen_id = exact_avail_id.or_else(|| {
+                        state.overlay.read().ok().and_then(|ov| {
+                            select_best_available_subtitle_for_pref(
+                                &ov.available_subtitles,
+                                sub_pref,
+                            )
+                            .map(|s| s.id.clone())
+                        })
+                    });
+                    let Some(sub_id) = chosen_id else {
+                        return false;
+                    };
+                    return match load_available_subtitle_for_seq(
+                        app,
+                        state,
+                        &sub_id,
+                        Some(expected_enrich_seq),
+                        false,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            if let Ok(mut ov) = state.overlay.write() {
+                                if ov.track_session.enrich_seq == expected_enrich_seq {
+                                    ov.track_session.sub_restored = true;
+                                }
+                            }
+                            true
+                        }
+                        Err(err) => {
+                            debug!(sub_id = %sub_id, error = %err, "failed to auto-load preferred supplied subtitle");
+                            false
+                        }
+                    };
+                }
+            }
+        }
+    }
+
     let effective = state.effective_sub_lang();
     if effective == "off" {
         return false;
@@ -3226,7 +4692,9 @@ async fn auto_load_supplied_subtitle(
         return false;
     };
 
-    match load_available_subtitle_for_seq(app, state, &sub_id, Some(expected_enrich_seq)).await {
+    match load_available_subtitle_for_seq(app, state, &sub_id, Some(expected_enrich_seq), false)
+        .await
+    {
         Ok(_) => true,
         Err(err) => {
             debug!(sub_id = %sub_id, error = %err, "failed to auto-load supplied subtitle");
@@ -3259,7 +4727,7 @@ pub async fn collect_enabled_subtitle_addon_bases(
 
 /// Queries OpenSubtitles v3 + enabled user Stremio subtitle addons using fast hash lookup,
 /// updates `ov.available_subtitles` (`floatplay://subtitles`), and optionally auto-attaches
-/// the single best subtitle matching `effective_sub_lang()`.
+/// the single best subtitle matching the saved per-title preference or global `effective_sub_lang()`.
 #[allow(clippy::too_many_arguments)]
 async fn auto_attach_best_subtitle(
     app: Option<&AppHandle>,
@@ -3320,14 +4788,36 @@ async fn auto_attach_best_subtitle(
         deduped.push(cand);
     }
 
-    let effective = state.effective_sub_lang();
+    let session_snap = state.overlay.read().ok().map(|ov| ov.track_session.clone());
+    let saved_prefs = match session_snap.as_ref() {
+        Some(sess)
+            if sess.enrich_seq == expected_enrich_seq
+                && sess.is_stremio_tracked
+                && sess.has_title_scope() =>
+        {
+            Some(resolve_effective_track_prefs_for_session(state, sess).await)
+        }
+        _ => None,
+    };
+    if state.current_stremio_enrich_seq() != expected_enrich_seq {
+        return;
+    }
+
+    let global_effective = state.effective_sub_lang();
     if !deduped.is_empty() {
-        let prefs = if effective != "off" {
-            vec![effective.clone()]
-        } else {
-            vec![state.system_sub_lang.clone()]
-        };
-        rank_subtitles(&mut deduped, &prefs, query.filename.as_deref());
+        let rank_lang = saved_prefs
+            .as_ref()
+            .and_then(|p| p.subtitle.as_ref())
+            .filter(|s| s.mode == SubtitlePreferenceMode::Track)
+            .and_then(|s| s.lang.clone())
+            .unwrap_or_else(|| {
+                if global_effective != "off" {
+                    global_effective.clone()
+                } else {
+                    state.system_sub_lang.clone()
+                }
+            });
+        rank_subtitles(&mut deduped, &[rank_lang], query.filename.as_deref());
     }
 
     let merged_available = {
@@ -3349,11 +4839,117 @@ async fn auto_attach_best_subtitle(
                 }
             }
         }
+        if ov.track_session.enrich_seq == expected_enrich_seq {
+            ov.track_session.external_subs_ready = true;
+        }
         ov.available_subtitles.clone()
     };
     emit_available_subtitles(app, &merged_available);
 
-    if skip_auto_attach || effective == "off" {
+    let (user_overrode_sub, already_restored) = state
+        .overlay
+        .read()
+        .map(|ov| {
+            if ov.track_session.enrich_seq == expected_enrich_seq {
+                (
+                    ov.track_session.user_overrode_sub,
+                    ov.track_session.sub_restored,
+                )
+            } else {
+                (true, true)
+            }
+        })
+        .unwrap_or((false, false));
+
+    // Never clobber an in-flight manual user choice or an already-restored subtitle.
+    if user_overrode_sub || already_restored {
+        return;
+    }
+
+    // Per-title Stremio subtitle preference takes precedence over global `effective_sub_lang()`.
+    if let Some(sub_pref) = saved_prefs.as_ref().and_then(|p| p.subtitle.as_ref()) {
+        match sub_pref.mode {
+            SubtitlePreferenceMode::Disabled => {
+                let _ = state.engine.select_track(TrackType::Sub, None).await;
+                if let Ok(mut ov) = state.overlay.write() {
+                    if ov.track_session.enrich_seq == expected_enrich_seq {
+                        ov.track_session.sub_restored = true;
+                    }
+                }
+                emit_state_and_rpc(app, state).await;
+                return;
+            }
+            SubtitlePreferenceMode::Track => {
+                let current_tracks = state.engine.state().await.tracks;
+                if sub_pref.is_external == Some(false) {
+                    // User prefers embedded subtitles: wait for TracksChanged if tracks are not
+                    // loaded yet, or select embedded immediately if present; only fall back to
+                    // external when loaded tracks contain no matching embedded subtitle.
+                    if current_tracks.is_empty() {
+                        return;
+                    }
+                    if let Some(emb_id) = match_embedded_subtitle_track(&current_tracks, sub_pref) {
+                        let _ = state
+                            .engine
+                            .select_track(TrackType::Sub, Some(emb_id))
+                            .await;
+                        if let Ok(mut ov) = state.overlay.write() {
+                            if ov.track_session.enrich_seq == expected_enrich_seq {
+                                ov.track_session.sub_restored = true;
+                            }
+                        }
+                        emit_state_and_rpc(app, state).await;
+                        return;
+                    }
+                }
+
+                let best_id = select_best_candidate_for_pref(&deduped, sub_pref)
+                    .and_then(candidate_to_available_dto)
+                    .map(|dto| dto.id)
+                    .or_else(|| {
+                        state.overlay.read().ok().and_then(|ov| {
+                            select_best_available_subtitle_for_pref(
+                                &ov.available_subtitles,
+                                sub_pref,
+                            )
+                            .map(|s| s.id.clone())
+                        })
+                    });
+
+                if let Some(sub_id) = best_id {
+                    match load_available_subtitle_for_seq(
+                        app,
+                        state,
+                        &sub_id,
+                        Some(expected_enrich_seq),
+                        false,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            if let Ok(mut ov) = state.overlay.write() {
+                                if ov.track_session.enrich_seq == expected_enrich_seq {
+                                    ov.track_session.sub_restored = true;
+                                }
+                            }
+                            return;
+                        }
+                        Err(err) => {
+                            debug!(sub_id = %sub_id, error = %err, "failed to attach preferred external subtitle; trying embedded fallback");
+                        }
+                    }
+                }
+
+                // External addon lookup returned no matching subtitle (or failed): fall back to a
+                // matching embedded subtitle track if available (or mark exhausted for TracksChanged).
+                finalize_subtitle_restoration_without_external(app, state, expected_enrich_seq)
+                    .await;
+                return;
+            }
+        }
+    }
+
+    if skip_auto_attach || global_effective == "off" {
         return;
     }
 
@@ -3361,33 +4957,98 @@ async fn auto_attach_best_subtitle(
         .iter()
         .find(|cand| {
             cand.url.as_deref().is_some_and(|u| !u.trim().is_empty())
-                && sub_lang_match_score(&cand.lang, &effective).is_some()
+                && sub_lang_match_score(&cand.lang, &global_effective).is_some()
         })
         .and_then(candidate_to_available_dto)
         .map(|dto| dto.id);
 
     if let Some(sub_id) = best_id {
         if let Err(err) =
-            load_available_subtitle_for_seq(app, state, &sub_id, Some(expected_enrich_seq)).await
+            load_available_subtitle_for_seq(app, state, &sub_id, Some(expected_enrich_seq), false)
+                .await
         {
             debug!(sub_id = %sub_id, error = %err, "failed to attach auto-discovered subtitle");
         }
     }
 }
 
-/// Downloads/prepares an external subtitle (if needed) and attaches it to `MediaEngine`.
+/// Downloads/prepares an external subtitle (if needed) and attaches it to `MediaEngine`,
+/// persisting the choice on active Stremio media.
 pub async fn add_subtitle_prepared(
     app: Option<&AppHandle>,
     state: &Arc<AppState>,
-    mut subtitle: SubtitleInput,
+    subtitle: SubtitleInput,
 ) -> Result<(), String> {
-    let prepared_path = download_and_prepare_subtitle(state, &subtitle.url).await?;
-    subtitle.url = prepared_path;
+    add_subtitle_prepared_for_seq(app, state, subtitle, None, true).await
+}
+
+async fn add_subtitle_prepared_for_seq(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    mut subtitle: SubtitleInput,
+    expected_enrich_seq: Option<u64>,
+    record_user_preference: bool,
+) -> Result<(), String> {
+    let original_url = subtitle.url.trim().to_string();
+    let orig_lang = subtitle.lang.clone();
+    let orig_label = subtitle.label.clone();
+    let orig_source = subtitle.source.unwrap_or(SubtitleSource::External);
+
+    let prepared_path = download_and_prepare_subtitle(state, &original_url).await?;
+    if let Some(seq) = expected_enrich_seq {
+        if state.current_stremio_enrich_seq() != seq {
+            return Ok(());
+        }
+        if !record_user_preference {
+            let user_took_over = state
+                .overlay
+                .read()
+                .map(|ov| ov.track_session.enrich_seq == seq && ov.track_session.user_overrode_sub)
+                .unwrap_or(false);
+            if user_took_over {
+                return Ok(());
+            }
+        }
+    }
+    if record_user_preference {
+        if let Ok(mut ov) = state.overlay.write() {
+            ov.track_session.user_overrode_sub = true;
+            ov.track_session.sub_restored = true;
+        }
+    }
+    subtitle.url = prepared_path.clone();
     state
         .engine
         .add_subtitle(subtitle)
         .await
         .map_err(|e| e.to_string())?;
+
+    let ext_ref = ExternalSubtitleRef {
+        url: original_url,
+        lang: Some(orig_lang.clone()),
+        label: Some(orig_label.clone()),
+        source: Some(orig_source),
+        addon_name: None,
+    };
+    let tracks = state.engine.state().await.tracks;
+    if let Some(tid) = find_matching_sub_track_id(&tracks, &orig_label, &prepared_path) {
+        if let Ok(mut ov) = state.overlay.write() {
+            ov.track_session
+                .loaded_external_subs
+                .insert(tid, ext_ref.clone());
+        }
+    }
+
+    if record_user_preference {
+        let sub_pref = SubtitleTrackPreference::from_external_metadata(
+            Some(&orig_lang),
+            Some(&orig_label),
+            orig_source,
+            None,
+        );
+        record_user_subtitle_preference(state, Some(sub_pref), false, Some(ext_ref), false).await;
+    }
+
     emit_state_and_rpc(app, state).await;
     Ok(())
 }
@@ -3399,7 +5060,7 @@ pub async fn load_available_subtitle_internal(
     state: &Arc<AppState>,
     sub_id: &str,
 ) -> Result<PlaybackState, String> {
-    load_available_subtitle_for_seq(app, state, sub_id, None).await
+    load_available_subtitle_for_seq(app, state, sub_id, None, true).await
 }
 
 async fn load_available_subtitle_for_seq(
@@ -3407,6 +5068,7 @@ async fn load_available_subtitle_for_seq(
     state: &Arc<AppState>,
     sub_id: &str,
     expected_enrich_seq: Option<u64>,
+    record_user_preference: bool,
 ) -> Result<PlaybackState, String> {
     let entry = state
         .overlay
@@ -3418,17 +5080,63 @@ async fn load_available_subtitle_for_seq(
         .cloned()
         .ok_or_else(|| format!("Subtitle `{sub_id}` not found"))?;
 
+    let ext_ref = ExternalSubtitleRef {
+        url: entry.url.clone(),
+        lang: Some(entry.lang.clone()),
+        label: Some(entry.label.clone()),
+        source: Some(entry.source),
+        addon_name: entry.addon_name.clone(),
+    };
+
     if let Some(tid) = entry.loaded_track_id {
         let current_tracks = state.engine.state().await.tracks;
+        if let Some(seq) = expected_enrich_seq {
+            if state.current_stremio_enrich_seq() != seq {
+                return Ok(state.compose_playback_state().await);
+            }
+            if !record_user_preference {
+                let user_took_over = state
+                    .overlay
+                    .read()
+                    .map(|ov| {
+                        ov.track_session.enrich_seq == seq && ov.track_session.user_overrode_sub
+                    })
+                    .unwrap_or(false);
+                if user_took_over {
+                    return Ok(state.compose_playback_state().await);
+                }
+            }
+        }
         if current_tracks
             .iter()
             .any(|t| t.track_type == TrackType::Sub && t.id == tid)
         {
+            if record_user_preference {
+                if let Ok(mut ov) = state.overlay.write() {
+                    ov.track_session.user_overrode_sub = true;
+                    ov.track_session.sub_restored = true;
+                }
+            }
             state
                 .engine
                 .select_track(TrackType::Sub, Some(tid))
                 .await
                 .map_err(|e| e.to_string())?;
+            if let Ok(mut ov) = state.overlay.write() {
+                ov.track_session
+                    .loaded_external_subs
+                    .insert(tid, ext_ref.clone());
+            }
+            if record_user_preference {
+                let sub_pref = SubtitleTrackPreference::from_external_metadata(
+                    Some(&entry.lang),
+                    Some(&entry.label),
+                    entry.source,
+                    entry.addon_name.as_deref(),
+                );
+                record_user_subtitle_preference(state, Some(sub_pref), false, Some(ext_ref), false)
+                    .await;
+            }
             emit_state_and_rpc(app, state).await;
             return Ok(state.compose_playback_state().await);
         }
@@ -3438,6 +5146,22 @@ async fn load_available_subtitle_for_seq(
     if let Some(seq) = expected_enrich_seq {
         if state.current_stremio_enrich_seq() != seq {
             return Ok(state.compose_playback_state().await);
+        }
+        if !record_user_preference {
+            let user_took_over = state
+                .overlay
+                .read()
+                .map(|ov| ov.track_session.enrich_seq == seq && ov.track_session.user_overrode_sub)
+                .unwrap_or(false);
+            if user_took_over {
+                return Ok(state.compose_playback_state().await);
+            }
+        }
+    }
+    if record_user_preference {
+        if let Ok(mut ov) = state.overlay.write() {
+            ov.track_session.user_overrode_sub = true;
+            ov.track_session.sub_restored = true;
         }
     }
 
@@ -3460,11 +5184,24 @@ async fn load_available_subtitle_for_seq(
             if let Some(item) = ov.available_subtitles.iter_mut().find(|s| s.id == sub_id) {
                 item.loaded_track_id = Some(tid);
             }
+            ov.track_session
+                .loaded_external_subs
+                .insert(tid, ext_ref.clone());
             ov.available_subtitles.clone()
         });
         if let Some(subs) = updated_subs {
             emit_available_subtitles(app, &subs);
         }
+    }
+
+    if record_user_preference {
+        let sub_pref = SubtitleTrackPreference::from_external_metadata(
+            Some(&entry.lang),
+            Some(&entry.label),
+            entry.source,
+            entry.addon_name.as_deref(),
+        );
+        record_user_subtitle_preference(state, Some(sub_pref), false, Some(ext_ref), false).await;
     }
 
     emit_state_and_rpc(app, state).await;
@@ -3517,11 +5254,24 @@ pub async fn load_available_audio_track_internal(
         (entry, headers, bound_initial)
     };
 
+    let audio_pref = AudioTrackPreference {
+        lang: media_intel::infer_effective_lang(entry.lang.as_deref(), Some(entry.label.as_str())),
+        title: Some(entry.label.clone()),
+        codec: entry.codec.clone().map(|c| c.to_ascii_lowercase()),
+        channels: None,
+        is_external: Some(true),
+        is_commentary: Some(media_intel::is_commentary_audio(Some(entry.label.as_str()))),
+    };
+
     if let Some(tid) = entry.loaded_track_id {
         if current_tracks
             .iter()
             .any(|t| t.track_type == TrackType::Audio && t.id == tid)
         {
+            if let Ok(mut ov) = state.overlay.write() {
+                ov.track_session.user_overrode_audio = true;
+                ov.track_session.audio_restored = true;
+            }
             state
                 .engine
                 .select_track(TrackType::Audio, Some(tid))
@@ -3536,6 +5286,7 @@ pub async fn load_available_audio_track_internal(
             if let Some(list) = updated {
                 emit_available_audio_tracks(app, &list);
             }
+            record_user_audio_preference(state, audio_pref).await;
             emit_state_and_rpc(app, state).await;
             return Ok(state.compose_playback_state().await);
         }
@@ -3562,6 +5313,10 @@ pub async fn load_available_audio_track_internal(
         .map(|t| t.id)
         .collect();
 
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.track_session.user_overrode_audio = true;
+        ov.track_session.audio_restored = true;
+    }
     state
         .engine
         .add_audio_track(attach_url, Some(entry.label.clone()), entry.lang.clone())
@@ -3607,12 +5362,14 @@ pub async fn load_available_audio_track_internal(
         }
     }
 
+    record_user_audio_preference(state, audio_pref).await;
     emit_state_and_rpc(app, state).await;
     Ok(state.compose_playback_state().await)
 }
 
-/// Persists preferred subtitle language (`"system"`, `"off"`, or canonical lang tag)
-/// and immediately applies it to active playback when applicable.
+/// Persists preferred subtitle language (`"system"`, `"off"`, or canonical lang tag),
+/// updates any active Stremio title's saved subtitle preference accordingly, and immediately
+/// applies it to active playback when applicable.
 pub async fn set_preferred_sub_lang_internal(
     app: Option<&AppHandle>,
     state: &Arc<AppState>,
@@ -3622,21 +5379,39 @@ pub async fn set_preferred_sub_lang_internal(
     let stored = if norm.is_empty() || norm == "system" {
         None
     } else {
-        Some(norm)
+        Some(norm.clone())
     };
 
     if let Ok(mut ov) = state.overlay.write() {
         ov.preferred_sub_lang = stored.clone();
     }
 
-    let (save_path, save_bytes) = {
+    {
         let mut store = state.profile_store.lock().await;
         store.set_preferred_sub_lang(stored.as_deref());
-        store.prepare_save_bytes().map_err(|e| e.to_string())?
-    };
-    write_snapshot_bytes_async(save_path, save_bytes)
+    }
+    state
+        .persist_profile_store_async()
         .await
         .map_err(|e| e.to_string())?;
+
+    // Sync active Stremio title subtitle preference:
+    // - `"off"` -> `Disabled`
+    // - `"system"` / empty -> clear saved per-title subtitle pref
+    // - explicit lang -> language-level `SubtitleTrackPreference`
+    let is_stremio_active = state
+        .overlay
+        .read()
+        .map(|ov| ov.track_session.is_stremio_tracked)
+        .unwrap_or(false);
+    if is_stremio_active {
+        if stored.is_none() {
+            record_user_subtitle_preference(state, None, true, None, true).await;
+        } else if let Some(ref lang_code) = stored {
+            let title_sub_pref = SubtitleTrackPreference::from_lang(lang_code);
+            record_user_subtitle_preference(state, title_sub_pref, false, None, true).await;
+        }
+    }
 
     emit_prefs_changed(app, state);
 
@@ -3652,7 +5427,7 @@ pub async fn set_preferred_sub_lang_internal(
                     .map(|s| s.id.clone())
             });
             if let Some(sub_id) = matching_avail {
-                let _ = load_available_subtitle_internal(app, state, &sub_id).await;
+                let _ = load_available_subtitle_for_seq(app, state, &sub_id, None, false).await;
             } else if let Some(track) = snap
                 .tracks
                 .iter()
@@ -4781,54 +6556,15 @@ impl PlayerControlBridge for HostRpcBridge {
         &self,
         patch: PartialVideoModifiers,
     ) -> Result<VideoModifiers, LocalRpcError> {
-        let updated = self.state.engine.apply_modifiers(patch).await?;
-        let transition = {
-            if let Ok(mut skipper) = self.state.silence_skipper.lock() {
-                let tr_base = skipper.set_base_speed(updated.speed);
-                let tr_cfg = skipper.set_config(updated.silence_skip);
-                if tr_base.speed_changed || tr_cfg.speed_changed {
-                    Some((
-                        tr_cfg.new_effective_speed,
-                        tr_cfg.state.silence_active,
-                        tr_cfg.state.hold_boost_active,
-                    ))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some((eff, s_act, h_act)) = transition {
-            let _ = self
-                .state
-                .engine
-                .set_effective_speed(eff, s_act, h_act)
-                .await;
-        }
-        if let Ok(mut ov) = self.state.overlay.write() {
-            ov.modifiers = updated.clone();
-        }
-        emit_state_and_rpc(self.app.as_ref(), &self.state).await;
-        self.state.mark_preferences_dirty();
-        emit_prefs_changed(self.app.as_ref(), &self.state);
-        Ok(updated)
+        apply_modifiers_internal(self.app.as_ref(), &self.state, patch)
+            .await
+            .map_err(LocalRpcError::PlayerControl)
     }
 
     async fn reset_modifiers(&self) -> Result<VideoModifiers, LocalRpcError> {
-        let updated = self.state.engine.reset_modifiers().await?;
-        if let Ok(mut skipper) = self.state.silence_skipper.lock() {
-            skipper.set_base_speed(updated.speed);
-            skipper.set_config(updated.silence_skip);
-            skipper.set_hold_boost(false);
-        }
-        if let Ok(mut ov) = self.state.overlay.write() {
-            ov.modifiers = updated.clone();
-        }
-        emit_state_and_rpc(self.app.as_ref(), &self.state).await;
-        self.state.mark_preferences_dirty();
-        emit_prefs_changed(self.app.as_ref(), &self.state);
-        Ok(updated)
+        reset_modifiers_internal(self.app.as_ref(), &self.state)
+            .await
+            .map_err(LocalRpcError::PlayerControl)
     }
 
     async fn set_window_mode(&self, mode: WindowMode) -> Result<(), LocalRpcError> {
@@ -4848,9 +6584,9 @@ impl PlayerControlBridge for HostRpcBridge {
         track_type: TrackType,
         track_id: Option<u64>,
     ) -> Result<(), LocalRpcError> {
-        self.state.engine.select_track(track_type, track_id).await?;
-        emit_state_and_rpc(self.app.as_ref(), &self.state).await;
-        Ok(())
+        select_track_internal(self.app.as_ref(), &self.state, track_type, track_id)
+            .await
+            .map_err(LocalRpcError::PlayerControl)
     }
 
     async fn add_subtitle(&self, subtitle: SubtitleInput) -> Result<(), LocalRpcError> {
@@ -5178,7 +6914,17 @@ pub async fn process_engine_event(
             if let Some(updated_audio) = sync_available_audio_tracks_with_tracks(state, &tracks) {
                 emit_available_audio_tracks(app, &updated_audio);
             }
-            state.broadcast_rpc(RpcEvent::TracksChanged { tracks });
+            let enrich_seq = state.current_stremio_enrich_seq();
+            restore_tracks_from_current_list(app, state, enrich_seq, &tracks).await;
+            let current_tracks = state.engine.state().await.tracks;
+            let broadcast_tracks = if current_tracks.is_empty() {
+                tracks
+            } else {
+                current_tracks
+            };
+            state.broadcast_rpc(RpcEvent::TracksChanged {
+                tracks: broadcast_tracks,
+            });
             emit_state_and_rpc(app, state).await;
         }
         EngineEvent::ChaptersChanged { chapters } => {

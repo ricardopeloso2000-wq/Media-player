@@ -779,6 +779,8 @@ export function InspectorPopover({
   useEffect(() => {
     setLoadingAudioId(null);
     setAudioActionError(null);
+    setLoadingSubId(null);
+    setSubActionError(null);
   }, [state.media?.url]);
 
   const audioTracks = state.tracks.filter((t) => t.type === 'audio');

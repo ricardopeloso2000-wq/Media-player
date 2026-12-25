@@ -339,6 +339,211 @@ describe('@floatplay/browser-extension Stremio Web hash & IMDb parser', () => {
     assert.equal(parsed.episode, 3);
     assert.equal(parsed.title, 'Game of Thrones S01E03');
   });
+
+  it('guards #/player/ streamUrl against addon manifest.json transport segments and later HTTP URLs', () => {
+    const streamSeg = Buffer.from(
+      JSON.stringify({
+        url: 'https://cdn.debrid.example/files/s01e02.mkv',
+        title: 'Show S01E02',
+      }),
+      'utf8',
+    ).toString('base64url');
+    const transportAddon = encodeURIComponent(
+      'https://torrentio.strem.fun/providers=yts|sort=qualitysize/manifest.json',
+    );
+    const metaAddon = encodeURIComponent('https://v3-cinemeta.strem.io/manifest.json');
+
+    const withManifests = parseStremioWebHash(
+      `https://web.stremio.com/#/player/${streamSeg}/${transportAddon}/${metaAddon}/series/tt0944947/tt0944947%3A1%3A2`,
+    );
+    assert.equal(withManifests.streamUrl, 'https://cdn.debrid.example/files/s01e02.mkv');
+    assert.equal(withManifests.imdbId, 'tt0944947');
+    assert.equal(withManifests.season, 1);
+    assert.equal(withManifests.episode, 2);
+
+    // When the first segment lacks a playable URL, manifest.json transport URLs must not be adopted as streamUrl.
+    const noUrlSeg = Buffer.from(JSON.stringify({ title: 'External Only' }), 'utf8').toString(
+      'base64url',
+    );
+    const manifestOnly = parseStremioWebHash(
+      `https://web.stremio.com/#/player/${noUrlSeg}/${transportAddon}/${metaAddon}/movie/tt0133093/tt0133093`,
+    );
+    assert.equal(manifestOnly.streamUrl, undefined);
+    assert.equal(manifestOnly.imdbId, 'tt0133093');
+
+    // Direct stream URL in segment 1 still allows subsequent metadata segments to be parsed without overwriting streamUrl.
+    const metaSeg = Buffer.from(
+      JSON.stringify({ title: 'Follow-up Meta', videoId: 'tt0944947:2:5' }),
+      'utf8',
+    ).toString('base64url');
+    const directThenMeta = parseStremioWebHash(
+      `https://web.stremio.com/#/player/${encodeURIComponent('https://cdn.debrid.example/direct.mkv')}/${transportAddon}/${metaSeg}`,
+    );
+    assert.equal(directThenMeta.streamUrl, 'https://cdn.debrid.example/direct.mkv');
+    assert.equal(directThenMeta.imdbId, 'tt0944947');
+    assert.equal(directThenMeta.season, 2);
+    assert.equal(directThenMeta.episode, 5);
+  });
+
+  it('parses kitsu:* and tmdb:* series, anime, and movie catalog IDs from hashes and stream JSON', () => {
+    const kitsu2Part = parseStremioWebHash(
+      'https://web.stremio.com/#/detail/anime/kitsu%3A12345/kitsu%3A12345%3A5',
+    );
+    assert.equal(kitsu2Part.route, 'detail');
+    assert.equal(kitsu2Part.mediaType, 'anime');
+    assert.equal(kitsu2Part.imdbId, 'kitsu:12345');
+    assert.equal(kitsu2Part.season, 1);
+    assert.equal(kitsu2Part.episode, 5);
+
+    const kitsu3Part = parseStremioWebHash(
+      'https://web.stremio.com/#/detail/anime/kitsu%3A12345/kitsu%3A12345%3A2%3A4',
+    );
+    assert.equal(kitsu3Part.imdbId, 'kitsu:12345');
+    assert.equal(kitsu3Part.season, 2);
+    assert.equal(kitsu3Part.episode, 4);
+
+    const kitsuMovie = parseStremioWebHash(
+      'https://web.stremio.com/#/detail/movie/kitsu%3A10381',
+    );
+    assert.equal(kitsuMovie.mediaType, 'movie');
+    assert.equal(kitsuMovie.imdbId, 'kitsu:10381');
+    assert.equal(kitsuMovie.season, undefined);
+    assert.equal(kitsuMovie.episode, undefined);
+
+    const tmdbSeries = parseStremioWebHash(
+      'https://web.stremio.com/#/detail/series/tmdb%3A1396/tmdb%3A1396%3A2%3A7',
+    );
+    assert.equal(tmdbSeries.mediaType, 'series');
+    assert.equal(tmdbSeries.imdbId, 'tmdb:1396');
+    assert.equal(tmdbSeries.season, 2);
+    assert.equal(tmdbSeries.episode, 7);
+
+    const tmdbMovie = parseStremioWebHash(
+      'https://web.stremio.com/#/detail/movie/tmdb%3A603',
+    );
+    assert.equal(tmdbMovie.mediaType, 'movie');
+    assert.equal(tmdbMovie.imdbId, 'tmdb:603');
+    assert.equal(tmdbMovie.season, undefined);
+    assert.equal(tmdbMovie.episode, undefined);
+
+    const jsonKitsuSeg = Buffer.from(
+      JSON.stringify({
+        url: 'https://cdn.debrid.example/frieren-ep6.mkv',
+        videoId: 'KITSU:12345:6',
+      }),
+      'utf8',
+    ).toString('base64url');
+    const jsonKitsuParsed = parseStremioWebHash(
+      `https://web.stremio.com/#/player/${jsonKitsuSeg}/${encodeURIComponent('https://anime-kitsu.strem.fun/manifest.json')}`,
+    );
+    assert.equal(jsonKitsuParsed.streamUrl, 'https://cdn.debrid.example/frieren-ep6.mkv');
+    assert.equal(jsonKitsuParsed.imdbId, 'kitsu:12345');
+    assert.equal(jsonKitsuParsed.season, 1);
+    assert.equal(jsonKitsuParsed.episode, 6);
+
+    const payload = buildStremioOpenMediaPayload({ hashState: jsonKitsuParsed });
+    assert.equal(payload?.imdbId, 'kitsu:12345');
+    assert.equal(payload?.season, 1);
+    assert.equal(payload?.episode, 6);
+  });
+
+  it('preserves explicitPayload imdbId/season/episode fallback while blocking cross-title/movie leakage from stale stremioState', () => {
+    const ringBuffer = new TabStreamRingBuffer(10);
+    const streamUrl = 'https://cdn.debrid.example/preferred-ep2.mkv';
+    const staleSeriesState = {
+      stremio: {
+        isStremioWeb: true,
+        route: 'player' as const,
+        mediaType: 'series' as const,
+        imdbId: 'tt0944947',
+        season: 1,
+        episode: 1,
+        title: 'Game of Thrones S01E01',
+        subtitles: [
+          {
+            url: 'https://subs.example/got-s01e01.srt',
+            lang: 'eng',
+            label: 'GoT English',
+            source: 'stremio' as const,
+          },
+        ],
+      },
+      updatedAt: Date.now(),
+    };
+
+    // 1. explicitPayload provides Stremio identity when stremioState is absent
+    const fromExplicitOnly = resolvePopOutPayload({
+      tabId: 5,
+      pageUrl: 'https://web.stremio.com/#/player/series',
+      preferredStreamUrl: streamUrl,
+      explicitPayload: {
+        imdbId: 'tmdb:1396',
+        season: 2,
+        episode: 7,
+        sourceOrigin: 'stremio-web',
+      },
+      ringBuffer,
+    });
+    assert.ok(fromExplicitOnly);
+    assert.equal(fromExplicitOnly!.payload.url, streamUrl);
+    assert.equal(fromExplicitOnly!.payload.imdbId, 'tmdb:1396');
+    assert.equal(fromExplicitOnly!.payload.season, 2);
+    assert.equal(fromExplicitOnly!.payload.episode, 7);
+
+    // 2. Same catalog ID (case-insensitive) falls back missing season from stremioState
+    const sameSeries = resolvePopOutPayload({
+      tabId: 5,
+      pageUrl: 'https://web.stremio.com/#/player/series',
+      preferredStreamUrl: streamUrl,
+      explicitPayload: {
+        imdbId: 'TT0944947',
+        episode: 2,
+      },
+      stremioState: staleSeriesState,
+      ringBuffer,
+    });
+    assert.ok(sameSeries);
+    assert.equal(sameSeries!.payload.imdbId, 'TT0944947');
+    assert.equal(sameSeries!.payload.season, 1);
+    assert.equal(sameSeries!.payload.episode, 2);
+
+    // 3. Different catalog ID in preferredStreamUrl must NOT inherit stale season/episode
+    const differentSeries = resolvePopOutPayload({
+      tabId: 5,
+      pageUrl: 'https://web.stremio.com/#/player/series',
+      preferredStreamUrl: streamUrl,
+      explicitPayload: {
+        imdbId: 'kitsu:12345',
+        episode: 9,
+      },
+      stremioState: staleSeriesState,
+      ringBuffer,
+    });
+    assert.ok(differentSeries);
+    assert.equal(differentSeries!.payload.imdbId, 'kitsu:12345');
+    assert.equal(differentSeries!.payload.season, undefined);
+    assert.equal(differentSeries!.payload.episode, 9);
+
+    // 4. Movie pop-out in isStremio branch must NOT inherit stale series season/episode/title/subtitles
+    const movieOverSeries = resolvePopOutPayload({
+      tabId: 5,
+      pageUrl: 'https://web.stremio.com/#/detail/movie/tt0133093',
+      pageTitle: 'The Matrix',
+      explicitPayload: {
+        url: 'https://cdn.debrid.example/matrix.mkv',
+        imdbId: 'tt0133093',
+        sourceOrigin: 'stremio-web',
+      },
+      stremioState: staleSeriesState,
+      ringBuffer,
+    });
+    assert.ok(movieOverSeries);
+    assert.equal(movieOverSeries!.payload.imdbId, 'tt0133093');
+    assert.equal(movieOverSeries!.payload.season, undefined);
+    assert.equal(movieOverSeries!.payload.episode, undefined);
+    assert.equal(movieOverSeries!.payload.title, 'The Matrix');
+    assert.equal(movieOverSeries!.payload.subtitles, undefined);
+  });
 });
 
 describe('@floatplay/browser-extension pop-out resolver & video threshold', () => {
@@ -6436,5 +6641,183 @@ describe('@floatplay/browser-extension YouTube PiP progress sync', () => {
       (globalThis as Record<string, unknown>).MutationObserver = prevGlobals.MutationObserver;
       (globalThis as Record<string, unknown>).requestAnimationFrame = prevGlobals.requestAnimationFrame;
     }
+  });
+
+  it('refreshes Stremio metadata on SPA episode transitions instead of reusing stale stremioCache', async () => {
+    let activeEpisode = 1;
+    let failCollect = false;
+    let collectCount = 0;
+    let onClickedListener:
+      | ((info: chrome.contextMenus.OnClickData, tab?: chrome.tabs.Tab) => void)
+      | undefined;
+
+    const base = createMockChromeApi({
+      tabUrl: 'https://web.stremio.com/#/player/series',
+      tabTitle: 'Stremio Web',
+    });
+
+    const chromeApi: ChromeApiSubset = {
+      ...base.chromeApi,
+      tabs: {
+        ...base.chromeApi.tabs,
+        sendMessage: (async (_tabId: number, message: unknown) => {
+          const typed = message as { type?: string };
+          if (typed.type === 'floatplay:collectStremioMedia') {
+            collectCount += 1;
+            if (failCollect) {
+              throw new Error('Content script unavailable');
+            }
+            const ep = activeEpisode;
+            const url = `https://cdn.debrid.example/show-s01e0${ep}.mkv`;
+            return {
+              stremio: {
+                isStremioWeb: true,
+                route: 'player' as const,
+                mediaType: 'series' as const,
+                imdbId: 'tt0944947',
+                season: 1,
+                episode: ep,
+                title: `Game of Thrones S01E0${ep}`,
+                streamUrl: url,
+                subtitles: [
+                  {
+                    url: `https://subs.example/got-s01e0${ep}.srt`,
+                    lang: 'eng',
+                    label: `GoT Ep${ep} English`,
+                    source: 'stremio' as const,
+                  },
+                ],
+              },
+              payload: {
+                url,
+                title: `Game of Thrones S01E0${ep}`,
+                imdbId: 'tt0944947',
+                season: 1,
+                episode: ep,
+                sourceOrigin: 'stremio-web',
+              },
+            };
+          }
+          if (typed.type === 'floatplay:captureContextVideo') {
+            return { ok: false };
+          }
+          return { ok: true };
+        }) as unknown as ChromeApiSubset['tabs']['sendMessage'],
+      },
+      contextMenus: {
+        removeAll: (cb?: () => void) => cb?.(),
+        create: () => 'floatplay-stremio-popout',
+        onClicked: {
+          addListener: (fn: typeof onClickedListener) => {
+            onClickedListener = fn;
+          },
+        } as unknown as NonNullable<ChromeApiSubset['contextMenus']>['onClicked'],
+      },
+    };
+
+    const openedPayloads: OpenMediaPayload[] = [];
+    const baseRpc = createMockBackgroundRpc({ available: true });
+    const rpcClient: BackgroundRpcClient = {
+      ...baseRpc.rpcClient,
+      isConnected: () => true,
+      open: async (payload) => {
+        openedPayloads.push(payload);
+      },
+    };
+
+    const controller = createBackgroundController({ chromeApi, rpcClient });
+    controller.registerListeners();
+
+    const stremioTab = {
+      id: 42,
+      url: 'https://web.stremio.com/#/player/series',
+      title: 'Stremio Web',
+    } as chrome.tabs.Tab;
+
+    // 1. Pop out Episode 1 -> populates stremioCache for tab 42 with S01E01
+    const ep1Res = await controller.handlePopOut(
+      {
+        type: 'floatplay:popOut',
+        pageUrl: stremioTab.url,
+      },
+      stremioTab,
+    );
+    assert.equal(ep1Res.ok, true);
+    assert.equal(openedPayloads.at(-1)?.imdbId, 'tt0944947');
+    assert.equal(openedPayloads.at(-1)?.season, 1);
+    assert.equal(openedPayloads.at(-1)?.episode, 1);
+    assert.equal(openedPayloads.at(-1)?.url, 'https://cdn.debrid.example/show-s01e01.mkv');
+    assert.equal(collectCount, 1);
+
+    // 2. SPA navigates to Episode 2 before stremioCache is updated; keyboard shortcut / pop-out without explicit payload must re-query
+    activeEpisode = 2;
+    const ep2Res = await controller.handlePopOut(
+      {
+        type: 'floatplay:popOut',
+        pageUrl: 'https://web.stremio.com/#/player/series-ep2',
+      },
+      stremioTab,
+    );
+    assert.equal(ep2Res.ok, true);
+    assert.equal(collectCount, 2);
+    assert.equal(openedPayloads.at(-1)?.imdbId, 'tt0944947');
+    assert.equal(openedPayloads.at(-1)?.season, 1);
+    assert.equal(openedPayloads.at(-1)?.episode, 2);
+    assert.equal(openedPayloads.at(-1)?.url, 'https://cdn.debrid.example/show-s01e02.mkv');
+
+    // 3. SPA navigates to Episode 3 detail card; contextMenus.onClicked with a stream link lacking episode info must refresh stremioCache
+    activeEpisode = 3;
+    const ep3LinkB64 = Buffer.from(
+      JSON.stringify({ url: 'https://cdn.debrid.example/card-s01e03.mkv' }),
+      'utf8',
+    ).toString('base64url');
+    onClickedListener?.(
+      {
+        menuItemId: 'floatplay-stremio-popout',
+        editable: false,
+        pageUrl: 'https://web.stremio.com/#/detail/series/tt0944947',
+        linkUrl: `https://web.stremio.com/#/player/${ep3LinkB64}`,
+      },
+      {
+        id: 42,
+        url: 'https://web.stremio.com/#/detail/series/tt0944947',
+        title: 'Game of Thrones',
+      } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(collectCount, 3);
+    assert.equal(openedPayloads.at(-1)?.url, 'https://cdn.debrid.example/card-s01e03.mkv');
+    assert.equal(openedPayloads.at(-1)?.imdbId, 'tt0944947');
+    assert.equal(openedPayloads.at(-1)?.season, 1);
+    assert.equal(openedPayloads.at(-1)?.episode, 3);
+    assert.equal(openedPayloads.at(-1)?.subtitles?.length, 1);
+
+    // 4. Right-clicking a movie link on the same tab (even when refresh fails and stremioCache still holds Series A) must NOT leak Series A metadata
+    failCollect = true;
+    const movieLinkB64 = Buffer.from(
+      JSON.stringify({ url: 'https://cdn.debrid.example/the-matrix.mkv' }),
+      'utf8',
+    ).toString('base64url');
+    onClickedListener?.(
+      {
+        menuItemId: 'floatplay-stremio-popout',
+        editable: false,
+        pageUrl: 'https://web.stremio.com/#/detail/movie/tt0133093',
+        linkUrl: `https://web.stremio.com/#/player/${movieLinkB64}/movie/tt0133093`,
+      },
+      {
+        id: 42,
+        url: 'https://web.stremio.com/#/detail/movie/tt0133093',
+        title: 'The Matrix',
+      } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(collectCount, 4);
+    assert.equal(openedPayloads.at(-1)?.url, 'https://cdn.debrid.example/the-matrix.mkv');
+    assert.equal(openedPayloads.at(-1)?.imdbId, 'tt0133093');
+    assert.equal(openedPayloads.at(-1)?.season, undefined);
+    assert.equal(openedPayloads.at(-1)?.episode, undefined);
+    assert.equal(openedPayloads.at(-1)?.title, 'The Matrix');
+    assert.equal(openedPayloads.at(-1)?.subtitles, undefined);
   });
 });

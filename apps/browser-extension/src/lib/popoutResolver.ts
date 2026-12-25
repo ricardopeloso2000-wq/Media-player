@@ -116,6 +116,20 @@ export function resolvePopOutPayload(input: PopOutResolveInput): ResolvedPopOutM
     const sourceOrigin =
       explicitPayload?.sourceOrigin ?? (isStremio ? 'stremio-web' : deriveSourceOrigin(pageUrl));
 
+    const explicitImdbId = explicitPayload?.imdbId?.trim() || undefined;
+    const cachedImdbId = stremioState?.stremio.imdbId?.trim() || undefined;
+    const canFallbackToStremio =
+      !explicitImdbId ||
+      !cachedImdbId ||
+      explicitImdbId.toLowerCase() === cachedImdbId.toLowerCase();
+    const canFallbackEpisode =
+      canFallbackToStremio && stremioState?.stremio.mediaType !== 'movie';
+    const imdbId = explicitImdbId ?? cachedImdbId;
+    const season =
+      explicitPayload?.season ?? (canFallbackEpisode ? stremioState?.stremio.season : undefined);
+    const episode =
+      explicitPayload?.episode ?? (canFallbackEpisode ? stremioState?.stremio.episode : undefined);
+
     return {
       payload: applyLiveSemantics(
         {
@@ -125,13 +139,9 @@ export function resolvePopOutPayload(input: PopOutResolveInput): ResolvedPopOutM
             : {}),
           ...(Object.keys(headers).length > 0 ? { headers } : {}),
           ...(mergedSubs ? { subtitles: mergedSubs } : {}),
-          ...(stremioState?.stremio.imdbId ? { imdbId: stremioState.stremio.imdbId } : {}),
-          ...(stremioState?.stremio.season !== undefined
-            ? { season: stremioState.stremio.season }
-            : {}),
-          ...(stremioState?.stremio.episode !== undefined
-            ? { episode: stremioState.stremio.episode }
-            : {}),
+          ...(imdbId ? { imdbId } : {}),
+          ...(season !== undefined ? { season } : {}),
+          ...(episode !== undefined ? { episode } : {}),
           ...(startTimeSec !== undefined && startTimeSec >= 0 ? { startTimeSec } : {}),
           ...(sourceOrigin ? { sourceOrigin } : {}),
         },
@@ -156,14 +166,28 @@ export function resolvePopOutPayload(input: PopOutResolveInput): ResolvedPopOutM
         ...(matchedStream?.headers ?? {}),
         ...(basePayload?.headers ?? {}),
       };
+      const baseImdbId = basePayload?.imdbId?.trim() || undefined;
+      const cachedImdbId = stremioState?.stremio.imdbId?.trim() || undefined;
+      const canFallbackToStremio =
+        !baseImdbId ||
+        !cachedImdbId ||
+        baseImdbId.toLowerCase() === cachedImdbId.toLowerCase();
+      const canFallbackEpisode =
+        canFallbackToStremio && stremioState?.stremio.mediaType !== 'movie';
       const mergedSubs = mergeSubtitles(
-        basePayload?.subtitles ?? stremioState?.stremio.subtitles,
+        basePayload?.subtitles ??
+          (canFallbackToStremio ? stremioState?.stremio.subtitles : undefined),
         subtitles,
       );
-      const imdbId = basePayload?.imdbId ?? stremioState?.stremio.imdbId;
-      const season = basePayload?.season ?? stremioState?.stremio.season;
-      const episode = basePayload?.episode ?? stremioState?.stremio.episode;
-      const title = basePayload?.title ?? stremioState?.stremio.title ?? pageTitle;
+      const imdbId = baseImdbId ?? cachedImdbId;
+      const season =
+        basePayload?.season ?? (canFallbackEpisode ? stremioState?.stremio.season : undefined);
+      const episode =
+        basePayload?.episode ?? (canFallbackEpisode ? stremioState?.stremio.episode : undefined);
+      const title =
+        basePayload?.title ??
+        (canFallbackToStremio ? stremioState?.stremio.title : undefined) ??
+        pageTitle;
       const finalStart =
         startTimeSec !== undefined && startTimeSec >= 0
           ? startTimeSec

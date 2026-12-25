@@ -1687,8 +1687,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     } else if (
       !msg.payload?.url &&
       effectiveStremioUrl &&
-      isStremioWebUrl(effectiveStremioUrl) &&
-      !stremioCache.get(tabId)?.payload?.url
+      isStremioWebUrl(effectiveStremioUrl)
     ) {
       await queryStremioMedia(tabId, msg.startTimeSec);
     }
@@ -2485,26 +2484,34 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         const pageTitle =
           (captured?.ok && captured.pageTitle ? captured.pageTitle : undefined) ?? tab.title;
 
-        if (!stremioCache.has(tabId)) {
-          await queryStremioMedia(tabId, startTimeSec);
-        }
-
         let linkPayload: OpenMediaPayload | undefined;
         let linkStreamUrl: string | undefined;
         if (typeof info.linkUrl === 'string' && info.linkUrl.trim()) {
           if (info.linkUrl.includes('#/player/')) {
+            await queryStremioMedia(tabId, startTimeSec);
             const parsedLink = parseStremioWebHash(info.linkUrl);
             const cachedStremio = stremioCache.get(tabId)?.stremio;
+            const sameCatalogItem =
+              !parsedLink.imdbId ||
+              !cachedStremio?.imdbId ||
+              parsedLink.imdbId.toLowerCase() === cachedStremio.imdbId.toLowerCase();
+            const isMovieLink = parsedLink.mediaType === 'movie';
             const mergedHash = {
               ...parsedLink,
               imdbId: parsedLink.imdbId ?? cachedStremio?.imdbId,
-              season: parsedLink.season ?? cachedStremio?.season,
-              episode: parsedLink.episode ?? cachedStremio?.episode,
-              title: parsedLink.title ?? cachedStremio?.title,
+              season: isMovieLink
+                ? undefined
+                : parsedLink.season ?? (sameCatalogItem ? cachedStremio?.season : undefined),
+              episode: isMovieLink
+                ? undefined
+                : parsedLink.episode ?? (sameCatalogItem ? cachedStremio?.episode : undefined),
+              title: parsedLink.title ?? (sameCatalogItem ? cachedStremio?.title : undefined),
               subtitles:
                 parsedLink.subtitles.length > 0
                   ? parsedLink.subtitles
-                  : cachedStremio?.subtitles ?? [],
+                  : sameCatalogItem
+                    ? cachedStremio?.subtitles ?? []
+                    : [],
             };
             linkPayload = buildStremioOpenMediaPayload({ hashState: mergedHash }) ?? undefined;
             linkStreamUrl = linkPayload?.url;

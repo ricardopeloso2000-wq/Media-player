@@ -2437,4 +2437,345 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     assert.equal(demoBridge.getSnapshot().availableAudioTracks[1]?.selected, false);
     demoBridge.dispose();
   });
+
+  it('routes selectTrack, addSubtitle, setModifiers, and resetModifiers through injected tauriApi and syncs returned modifiers', async () => {
+    const tauriCalls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+    const eventHandlers = new Map<string, (ev: { payload: unknown }) => void>();
+    const initialState: PlaybackState = {
+      ...createInitialPlaybackState(),
+      idle: false,
+      tracks: [
+        { id: 1, type: 'audio', title: 'English', lang: 'eng', selected: true },
+        { id: 2, type: 'audio', title: 'Japanese', lang: 'jpn', selected: false },
+        { id: 3, type: 'sub', title: 'English', lang: 'eng', selected: true },
+      ],
+    };
+
+    const bridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: {
+        invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+          tauriCalls.push({ command, args });
+          if (command === 'get_playback_state') {
+            return initialState as unknown as T;
+          }
+          if (command === 'set_modifiers') {
+            return {
+              ...initialState.modifiers,
+              subDelayMs: 350,
+              audio: { ...initialState.modifiers.audio, delayMs: -150 },
+            } as unknown as T;
+          }
+          if (command === 'reset_modifiers') {
+            return {
+              ...initialState.modifiers,
+              subDelayMs: 0,
+              audio: { ...initialState.modifiers.audio, delayMs: 0 },
+            } as unknown as T;
+          }
+          if (command === 'add_subtitle') {
+            // Simulate backend emitting floatplay://state before add_subtitle resolves
+            eventHandlers.get('floatplay://state')?.({
+              payload: {
+                ...bridge.getSnapshot().state,
+                tracks: [
+                  ...bridge.getSnapshot().state.tracks.map((tr) =>
+                    tr.type === 'sub' ? { ...tr, selected: false } : tr,
+                  ),
+                  {
+                    id: 99,
+                    type: 'sub',
+                    title: 'Portuguese (BR)',
+                    lang: 'pt-br',
+                    external: true,
+                    selected: true,
+                  },
+                ],
+              },
+            });
+            return undefined as unknown as T;
+          }
+          return undefined as unknown as T;
+        },
+        listen: async <T>(event: string, handler: (ev: { payload: T }) => void) => {
+          eventHandlers.set(event, handler as (ev: { payload: unknown }) => void);
+          return () => undefined;
+        },
+      },
+    });
+
+    await bridge.start();
+
+    await bridge.setModifiers({ subDelayMs: 250 });
+    assert.ok(
+      tauriCalls.some(
+        (c) =>
+          c.command === 'set_modifiers' &&
+          (c.args?.modifiers as { subDelayMs?: number } | undefined)?.subDelayMs === 250,
+      ),
+    );
+    // Uses canonical VideoModifiers returned by Tauri backend
+    assert.equal(bridge.getSnapshot().state.modifiers.subDelayMs, 350);
+    assert.equal(bridge.getSnapshot().state.modifiers.audio.delayMs, -150);
+
+    await bridge.selectTrack('audio', 2);
+    assert.ok(
+      tauriCalls.some(
+        (c) =>
+          c.command === 'select_track' &&
+          c.args?.trackType === 'audio' &&
+          c.args?.trackId === 2,
+      ),
+    );
+    assert.equal(bridge.getSnapshot().state.tracks.find((t) => t.id === 2)?.selected, true);
+
+    await bridge.selectTrack('sub', null);
+    assert.ok(
+      tauriCalls.some(
+        (c) =>
+          c.command === 'select_track' &&
+          c.args?.trackType === 'sub' &&
+          c.args?.trackId === null,
+      ),
+    );
+    assert.equal(
+      bridge.getSnapshot().state.tracks.some((t) => t.type === 'sub' && t.selected),
+      false,
+    );
+
+    await bridge.addSubtitle({
+      url: 'https://subs.example/pt-br.srt',
+      lang: 'pt-BR',
+      label: 'Portuguese (BR)',
+      source: 'opensubtitles',
+    });
+    assert.ok(tauriCalls.some((c) => c.command === 'add_subtitle'));
+    // Must not duplicate the external track already synced via floatplay://state even when lang casing differs
+    const ptSubs = bridge
+      .getSnapshot()
+      .state.tracks.filter(
+        (t) => t.type === 'sub' && (t.lang ?? '').toLowerCase() === 'pt-br',
+      );
+    assert.equal(ptSubs.length, 1);
+    assert.equal(ptSubs[0]?.id, 99);
+
+    await bridge.resetModifiers();
+    assert.ok(tauriCalls.some((c) => c.command === 'reset_modifiers'));
+    assert.equal(bridge.getSnapshot().state.modifiers.subDelayMs, 0);
+    assert.equal(bridge.getSnapshot().state.modifiers.audio.delayMs, 0);
+
+    bridge.dispose();
+  });
+
+  it('optimistically clears stale availableSubtitles and availableAudioTracks on Stremio episode/stream switches', async () => {
+    const eventHandlers = new Map<string, (ev: { payload: unknown }) => void>();
+    const staleSubs: AvailableSubtitleDto[] = [
+      {
+        id: 'ep1-sub-ptbr',
+        url: 'https://subs.example/ep1-ptbr.srt',
+        lang: 'pt-br',
+        label: 'EP1 Portuguese (BR)',
+        source: 'stremio',
+        isAuto: false,
+        loadedTrackId: 5,
+      },
+    ];
+    const staleAudio: AvailableAudioTrackDto[] = [
+      {
+        id: 'ep1-aud-jpn',
+        url: 'https://cdn.example/ep1-jpn.m4a',
+        lang: 'jpn',
+        label: 'EP1 Japanese',
+        isDefault: true,
+        isOriginal: true,
+        isAutoDubbed: false,
+        selected: true,
+        loadedTrackId: 2,
+      },
+    ];
+    const freshEp2Subs: AvailableSubtitleDto[] = [
+      {
+        id: 'ep2-sub-ptbr',
+        url: 'https://subs.example/ep2-ptbr.srt',
+        lang: 'pt-br',
+        label: 'EP2 Portuguese (BR)',
+        source: 'stremio',
+        isAuto: false,
+        loadedTrackId: null,
+      },
+    ];
+
+    const localDeferred: { resolve?: () => void } = {};
+    let shouldFailAddon = false;
+    let nextEpResult: NextStremioEpisodeResult = {
+      switched: true,
+      nextEpisode: {
+        id: 'tt0944947:1:3',
+        season: 1,
+        episode: 3,
+        title: 'Episode 3',
+        isCurrent: true,
+        watched: false,
+      },
+      fallback: null,
+      message: null,
+    };
+
+    const bridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: {
+        invoke: <T>(command: string): Promise<T> => {
+          if (command === 'get_available_subtitles') {
+            return Promise.resolve(staleSubs as unknown as T);
+          }
+          if (command === 'get_available_audio_tracks') {
+            return Promise.resolve(staleAudio as unknown as T);
+          }
+          if (command === 'play_stremio_local_episode') {
+            return new Promise<T>((resolve) => {
+              localDeferred.resolve = () =>
+                resolve({
+                  ...createInitialPlaybackState(),
+                  idle: false,
+                  media: {
+                    url: 'http://127.0.0.1:11470/abc/1',
+                    imdbId: 'tt0944947',
+                    season: 1,
+                    episode: 2,
+                  },
+                } as unknown as T);
+            });
+          }
+          if (command === 'play_stremio_addon_stream') {
+            if (shouldFailAddon) {
+              return Promise.reject(new Error('Stream dead'));
+            }
+            return Promise.resolve({
+              ...createInitialPlaybackState(),
+              idle: false,
+              media: {
+                url: 'https://cdn.debrid.example/ep2.mkv',
+                imdbId: 'tt0944947',
+                season: 1,
+                episode: 2,
+              },
+            } as unknown as T);
+          }
+          if (command === 'play_next_stremio_episode') {
+            return Promise.resolve(nextEpResult as unknown as T);
+          }
+          return Promise.resolve(undefined as unknown as T);
+        },
+        listen: async <T>(event: string, handler: (ev: { payload: T }) => void) => {
+          eventHandlers.set(event, handler as (ev: { payload: unknown }) => void);
+          return () => undefined;
+        },
+      },
+    });
+
+    await bridge.start();
+    assert.equal(bridge.getSnapshot().availableSubtitles.length, 1);
+    assert.equal(bridge.getSnapshot().availableAudioTracks.length, 1);
+
+    // 1. playStremioLocalEpisode clears immediately while in-flight and preserves fresh events emitted mid-switch
+    const localPromise = bridge.playStremioLocalEpisode(
+      'abc',
+      1,
+      'Show · S01E02',
+      'tt0944947',
+      1,
+      2,
+    );
+    assert.deepEqual(bridge.getSnapshot().availableSubtitles, []);
+    assert.deepEqual(bridge.getSnapshot().availableAudioTracks, []);
+    eventHandlers.get('floatplay://subtitles')?.({ payload: freshEp2Subs });
+    localDeferred.resolve?.();
+    await localPromise;
+    assert.deepEqual(bridge.getSnapshot().availableSubtitles, freshEp2Subs);
+
+    // 2. playStremioAddonStream restores previous lists if switching fails, and clears when it succeeds
+    eventHandlers.get('floatplay://audio-tracks')?.({ payload: staleAudio });
+    shouldFailAddon = true;
+    await assert.rejects(
+      () =>
+        bridge.playStremioAddonStream(
+          {
+            addonId: 'torrentio',
+            addonName: 'Torrentio',
+            streamKey: 'k1',
+            url: 'https://cdn.debrid.example/dead.mkv',
+          },
+          'tt0944947',
+          1,
+          2,
+          'Show · S01E02',
+        ),
+      /Stream dead/,
+    );
+    assert.deepEqual(bridge.getSnapshot().availableSubtitles, freshEp2Subs);
+    assert.deepEqual(bridge.getSnapshot().availableAudioTracks, staleAudio);
+
+    shouldFailAddon = false;
+    await bridge.playStremioAddonStream(
+      {
+        addonId: 'torrentio',
+        addonName: 'Torrentio',
+        streamKey: 'k2',
+        url: 'https://cdn.debrid.example/ep2.mkv',
+      },
+      'tt0944947',
+      1,
+      2,
+      'Show · S01E02',
+    );
+    assert.deepEqual(bridge.getSnapshot().availableSubtitles, []);
+    assert.deepEqual(bridge.getSnapshot().availableAudioTracks, []);
+
+    // 3. playNextStremioEpisode keeps tracks on fallback (switched: false), clears on switched: true (even with fallback: null)
+    eventHandlers.get('floatplay://subtitles')?.({ payload: freshEp2Subs });
+    eventHandlers.get('floatplay://audio-tracks')?.({ payload: staleAudio });
+    nextEpResult = {
+      switched: false,
+      nextEpisode: null,
+      fallback: {
+        imdbId: 'tt0944947',
+        season: 1,
+        episode: 3,
+        episodeTitle: 'Episode 3',
+        reasonKind: 'path_not_found',
+        message: 'No match',
+        sameAddonStreams: [],
+        otherAddonStreams: [],
+        hasDisabledAddons: false,
+      },
+      message: 'No match',
+    };
+    await bridge.playNextStremioEpisode();
+    assert.deepEqual(bridge.getSnapshot().availableSubtitles, freshEp2Subs);
+    assert.deepEqual(bridge.getSnapshot().availableAudioTracks, staleAudio);
+
+    nextEpResult = {
+      switched: true,
+      nextEpisode: {
+        id: 'tt0944947:1:3',
+        season: 1,
+        episode: 3,
+        title: 'Episode 3',
+        isCurrent: true,
+        watched: false,
+      },
+      fallback: null,
+      message: null,
+    };
+    await bridge.playNextStremioEpisode();
+    assert.deepEqual(bridge.getSnapshot().availableSubtitles, []);
+    assert.deepEqual(bridge.getSnapshot().availableAudioTracks, []);
+    assert.equal(bridge.getSnapshot().stremioPlayerFallback, null);
+
+    bridge.dispose();
+  });
 });

@@ -907,6 +907,13 @@ impl MediaEngine for LibMpvEngine {
         self.optimistic_seeking.store(false, Ordering::Release);
         self.user_paused.store(false, Ordering::Release);
         self.buffer_hold_active.store(false, Ordering::Release);
+        // Reset track selection properties to `auto` so explicit track IDs or `sid=no` from a
+        // previous file never leak into the newly loaded stream.
+        for track_prop in ["vid", "aid", "sid"] {
+            if let Err(err) = self.ctx.set_property_string(track_prop, "auto") {
+                debug!(property = track_prop, error = %err, "failed to reset track selection to auto on load");
+            }
+        }
         let _ = self.ctx.set_property_flag("pause", false);
 
         self.ctx.command(&["loadfile", &payload.url, "replace"])?;
@@ -1464,6 +1471,9 @@ impl MediaEngine for LibMpvEngine {
         self.buffer_hold_active.store(false, Ordering::Release);
         if self.had_external_audio.swap(false, Ordering::AcqRel) {
             let _ = self.ctx.set_property_string("audio-files", "");
+        }
+        for track_prop in ["vid", "aid", "sid"] {
+            let _ = self.ctx.set_property_string(track_prop, "auto");
         }
         self.ctx.command(&["stop"])?;
 
@@ -3051,6 +3061,12 @@ impl MediaEngine for MockMpvEngine {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            for track_prop in ["vid", "aid", "sid"] {
+                ops.push(MpvOp::SetPropertyString {
+                    name: track_prop.to_string(),
+                    value: "auto".to_string(),
+                });
+            }
             ops.push(MpvOp::Command(vec![
                 "loadfile".to_string(),
                 payload.url.clone(),
@@ -3456,6 +3472,27 @@ impl MediaEngine for MockMpvEngine {
                 track_type,
                 track_id,
             });
+            let prop = match track_type {
+                TrackType::Video => "vid",
+                TrackType::Audio => "aid",
+                TrackType::Sub => "sid",
+            };
+            match track_id {
+                Some(id) => {
+                    if let Ok(id_i64) = i64::try_from(id) {
+                        inner.mpv_ops.push(MpvOp::SetPropertyI64 {
+                            name: prop.to_string(),
+                            value: id_i64,
+                        });
+                    }
+                }
+                None => {
+                    inner.mpv_ops.push(MpvOp::SetPropertyString {
+                        name: prop.to_string(),
+                        value: "no".to_string(),
+                    });
+                }
+            }
             for track in &mut inner.state.tracks {
                 if track.track_type == track_type {
                     track.selected = track_id == Some(track.id);
@@ -3619,6 +3656,12 @@ impl MediaEngine for MockMpvEngine {
                 .write()
                 .map_err(|_| EngineError::Other("mock lock poisoned".to_string()))?;
             inner.commands.push_back(MockCommand::CloseMedia);
+            for track_prop in ["vid", "aid", "sid"] {
+                inner.mpv_ops.push(MpvOp::SetPropertyString {
+                    name: track_prop.to_string(),
+                    value: "auto".to_string(),
+                });
+            }
             let last_pos = inner.state.time_pos_sec;
             let last_url = inner.state.media.as_ref().map(|m| m.url.clone());
             inner.state.idle = true;
@@ -4649,5 +4692,75 @@ mod tests {
             Some("Portuguese (Brazil)")
         );
         assert_eq!(audio_tracks[1].lang.as_deref(), Some("pt-BR"));
+    }
+
+    #[tokio::test]
+    async fn mock_engine_resets_track_selection_props_to_auto_on_load_and_close() {
+        let engine = MockMpvEngine::new();
+        engine
+            .load_media(OpenMediaPayload {
+                url: "https://video.example/ep1.mkv".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        engine
+            .select_track(TrackType::Audio, Some(2))
+            .await
+            .unwrap();
+        engine.select_track(TrackType::Sub, None).await.unwrap();
+
+        let sel_ops = engine.mpv_ops_history();
+        assert!(sel_ops.iter().any(|op| matches!(
+            op,
+            MpvOp::SetPropertyI64 { name, value } if name == "aid" && *value == 2
+        )));
+        assert!(sel_ops.iter().any(|op| matches!(
+            op,
+            MpvOp::SetPropertyString { name, value } if name == "sid" && value == "no"
+        )));
+
+        engine.clear_history();
+        engine
+            .load_media(OpenMediaPayload {
+                url: "https://video.example/ep2.mkv".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let reload_ops = engine.mpv_ops_history();
+        let loadfile_idx = reload_ops
+            .iter()
+            .position(|op| matches!(op, MpvOp::Command(args) if args.first().map(String::as_str) == Some("loadfile")))
+            .expect("expected loadfile op");
+        for prop in ["vid", "aid", "sid"] {
+            let reset_idx = reload_ops
+                .iter()
+                .position(|op| {
+                    matches!(
+                        op,
+                        MpvOp::SetPropertyString { name, value } if name == prop && value == "auto"
+                    )
+                })
+                .unwrap_or_else(|| panic!("expected `{prop}=auto` reset before loadfile"));
+            assert!(
+                reset_idx < loadfile_idx,
+                "`{prop}=auto` must precede loadfile"
+            );
+        }
+
+        engine.clear_history();
+        engine.close_media().await.unwrap();
+        let close_ops = engine.mpv_ops_history();
+        for prop in ["vid", "aid", "sid"] {
+            assert!(
+                close_ops.iter().any(|op| matches!(
+                    op,
+                    MpvOp::SetPropertyString { name, value } if name == prop && value == "auto"
+                )),
+                "close_media must reset `{prop}=auto`"
+            );
+        }
     }
 }

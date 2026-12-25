@@ -166,6 +166,44 @@ describe('@floatplay/protocol URI helpers', () => {
     assert.equal(fileAllowed.ok, true);
   });
 
+  it('accepts and round-trips non-IMDb Stremio catalog IDs (kitsu:* and tmdb:*)', () => {
+    for (const sample of [
+      {
+        url: 'https://cdn.debrid.example/anime-ep5.mkv',
+        title: 'Frieren Ep 5',
+        imdbId: 'kitsu:12345',
+        season: 1,
+        episode: 5,
+        sourceOrigin: 'stremio-web',
+      },
+      {
+        url: 'https://cdn.debrid.example/movie.mkv',
+        title: 'The Matrix',
+        imdbId: 'tmdb:603',
+        sourceOrigin: 'stremio-web',
+      },
+      {
+        url: 'https://cdn.debrid.example/series-s02e07.mkv',
+        title: 'Breaking Bad S02E07',
+        imdbId: 'tmdb:1396',
+        season: 2,
+        episode: 7,
+        sourceOrigin: 'stremio-web',
+      },
+    ]) {
+      const validated = validateOpenMediaPayload(sample);
+      assert.equal(validated.ok, true);
+      const uri = buildPlayUri(sample);
+      const parsed = parseFloatPlayUri(uri);
+      assert.equal(parsed.ok, true);
+      if (parsed.ok && parsed.value.action === 'play') {
+        assert.equal(parsed.value.payload.imdbId, sample.imdbId);
+        assert.equal(parsed.value.payload.season, sample.season);
+        assert.equal(parsed.value.payload.episode, sample.episode);
+      }
+    }
+  });
+
   it('rejects malformed or wrong-scheme URIs', () => {
     assert.equal(parseFloatPlayUri('').ok, false);
     assert.equal(parseFloatPlayUri('https://example.com/watch').ok, false);

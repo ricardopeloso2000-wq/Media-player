@@ -1,6 +1,6 @@
 import type { OpenMediaPayload, SubtitleInput } from '@floatplay/protocol';
 
-export type StremioMediaType = 'movie' | 'series' | 'channel' | 'tv';
+export type StremioMediaType = 'movie' | 'series' | 'anime' | 'channel' | 'tv';
 
 export interface StremioParsedState {
   isStremioWeb: boolean;
@@ -64,6 +64,74 @@ function safeDecodeMulti(input: string, passes = 2): string {
     }
   }
   return current;
+}
+
+function isAddonManifestUrl(candidate: string): boolean {
+  try {
+    return /\/manifest\.json$/i.test(new URL(candidate).pathname);
+  } catch {
+    return /\/manifest\.json(?:[?#]|$)/i.test(candidate);
+  }
+}
+
+interface ExtractedStremioId {
+  imdbId?: string;
+  season?: number;
+  episode?: number;
+}
+
+function extractStremioCatalogId(input: string): ExtractedStremioId {
+  // 1. Canonical IMDb ID (`tt...`) with optional `:season:episode` tuple.
+  const imdbTuple = input.match(/\b(tt\d{6,10}):(\d{1,4}):(\d{1,4})\b/i);
+  if (imdbTuple?.[1] && imdbTuple[2] && imdbTuple[3]) {
+    return {
+      imdbId: imdbTuple[1].toLowerCase(),
+      season: Number(imdbTuple[2]),
+      episode: Number(imdbTuple[3]),
+    };
+  }
+  const imdbOnly = input.match(/\b(tt\d{6,10})\b/i);
+  if (imdbOnly?.[1]) {
+    return { imdbId: imdbOnly[1].toLowerCase() };
+  }
+
+  // 2. Kitsu anime catalog ID (`kitsu:<id>`, `kitsu:<id>:<episode>`, or `kitsu:<id>:<season>:<episode>`).
+  const kitsuSeasonEp = input.match(/\b(kitsu:\d{1,12}):(\d{1,4}):(\d{1,4})\b/i);
+  if (kitsuSeasonEp?.[1] && kitsuSeasonEp[2] && kitsuSeasonEp[3]) {
+    return {
+      imdbId: kitsuSeasonEp[1].toLowerCase(),
+      season: Number(kitsuSeasonEp[2]),
+      episode: Number(kitsuSeasonEp[3]),
+    };
+  }
+  const kitsuEp = input.match(/\b(kitsu:\d{1,12}):(\d{1,4})\b/i);
+  if (kitsuEp?.[1] && kitsuEp[2]) {
+    return {
+      imdbId: kitsuEp[1].toLowerCase(),
+      season: 1,
+      episode: Number(kitsuEp[2]),
+    };
+  }
+  const kitsuOnly = input.match(/\b(kitsu:\d{1,12})\b/i);
+  if (kitsuOnly?.[1]) {
+    return { imdbId: kitsuOnly[1].toLowerCase() };
+  }
+
+  // 3. TMDB catalog ID (`tmdb:<id>` or `tmdb:<id>:<season>:<episode>`).
+  const tmdbSeasonEp = input.match(/\b(tmdb:\d{1,12}):(\d{1,4}):(\d{1,4})\b/i);
+  if (tmdbSeasonEp?.[1] && tmdbSeasonEp[2] && tmdbSeasonEp[3]) {
+    return {
+      imdbId: tmdbSeasonEp[1].toLowerCase(),
+      season: Number(tmdbSeasonEp[2]),
+      episode: Number(tmdbSeasonEp[3]),
+    };
+  }
+  const tmdbOnly = input.match(/\b(tmdb:\d{1,12})\b/i);
+  if (tmdbOnly?.[1]) {
+    return { imdbId: tmdbOnly[1].toLowerCase() };
+  }
+
+  return {};
 }
 
 function tryDecodeBase64Json(segment: string): Record<string, unknown> | null {
@@ -155,7 +223,7 @@ function extractHeadersFromStreamObj(obj: Record<string, unknown>): Record<strin
 
 /**
  * Parses a Stremio Web URL or hash fragment (`#/detail/...`, `#/player/...`) to extract
- * IMDb `tt...` ID, `season`, `episode`, active stream URL, headers, and subtitles.
+ * IMDb/Kitsu/TMDB ID (`tt...`, `kitsu:...`, `tmdb:...`), `season`, `episode`, active stream URL, headers, and subtitles.
  */
 export function parseStremioWebHash(urlOrHash: string): StremioParsedState {
   let rawHash = urlOrHash.trim();
@@ -185,36 +253,32 @@ export function parseStremioWebHash(urlOrHash: string): StremioParsedState {
   }
 
   let mediaType: StremioMediaType | undefined;
-  const typeMatch = decodedFull.match(/(?:^|\/)(movie|series|channel|tv)(?:\/|$)/i);
+  const typeMatch = decodedFull.match(/(?:^|\/)(movie|series|anime|channel|tv)(?:\/|$)/i);
   if (typeMatch?.[1]) {
     mediaType = typeMatch[1].toLowerCase() as StremioMediaType;
   }
 
-  // Extract canonical IMDb ID (`tt...`) and optional `:season:episode` videoId tuple.
-  const episodeTupleMatch = decodedFull.match(/\b(tt\d{6,10}):(\d{1,4}):(\d{1,4})\b/i);
-  const imdbOnlyMatch = decodedFull.match(/\b(tt\d{6,10})\b/i);
-  let imdbId = (episodeTupleMatch?.[1] ?? imdbOnlyMatch?.[1])?.toLowerCase();
+  // Extract canonical catalog ID (`tt...`, `kitsu:...`, `tmdb:...`) and optional `:season:episode` videoId tuple.
+  const extractedFromHash = extractStremioCatalogId(decodedFull);
+  let imdbId = extractedFromHash.imdbId;
+  let season = extractedFromHash.season;
+  let episode = extractedFromHash.episode;
 
-  let season: number | undefined;
-  let episode: number | undefined;
-  if (episodeTupleMatch?.[2] && episodeTupleMatch?.[3]) {
-    season = Number(episodeTupleMatch[2]);
-    episode = Number(episodeTupleMatch[3]);
-  } else {
+  if (season === undefined || episode === undefined) {
     const queryParams = new URLSearchParams(hashQueryPart);
     const qSeason = queryParams.get('season');
     const qEpisode = queryParams.get('episode');
     if (qSeason !== null && /^\d+$/.test(qSeason)) {
-      season = Number(qSeason);
+      season = season ?? Number(qSeason);
     }
     if (qEpisode !== null && /^\d+$/.test(qEpisode)) {
-      episode = Number(qEpisode);
+      episode = episode ?? Number(qEpisode);
     }
     if (season === undefined || episode === undefined) {
       const sxxExx = decodedFull.match(/\bS(\d{1,2})E(\d{1,3})\b/i);
       if (sxxExx?.[1] && sxxExx?.[2]) {
-        season = Number(sxxExx[1]);
-        episode = Number(sxxExx[2]);
+        season = season ?? Number(sxxExx[1]);
+        episode = episode ?? Number(sxxExx[2]);
       }
     }
   }
@@ -232,8 +296,10 @@ export function parseStremioWebHash(urlOrHash: string): StremioParsedState {
       const decodedSeg = safeDecodeMulti(seg, 2).trim();
 
       if (/^https?:\/\//i.test(decodedSeg)) {
-        streamUrl = decodedSeg;
-        break;
+        if (!streamUrl && !isAddonManifestUrl(decodedSeg)) {
+          streamUrl = decodedSeg;
+        }
+        continue;
       }
 
       let jsonObj: Record<string, unknown> | null = null;
@@ -258,7 +324,8 @@ export function parseStremioWebHash(urlOrHash: string): StremioParsedState {
         if (
           !streamUrl &&
           typeof innerStream.url === 'string' &&
-          /^https?:\/\//i.test(innerStream.url)
+          /^https?:\/\//i.test(innerStream.url) &&
+          !isAddonManifestUrl(innerStream.url)
         ) {
           streamUrl = innerStream.url;
         } else if (
@@ -296,16 +363,13 @@ export function parseStremioWebHash(urlOrHash: string): StremioParsedState {
           innerStream.bingeGroup,
         ]) {
           if (typeof candidate !== 'string') continue;
-          const epTuple = candidate.match(/\b(tt\d{6,10}):(\d{1,4}):(\d{1,4})\b/i);
-          if (epTuple?.[1] && epTuple[2] && epTuple[3]) {
-            imdbId = imdbId ?? epTuple[1].toLowerCase();
-            season = season ?? Number(epTuple[2]);
-            episode = episode ?? Number(epTuple[3]);
-          } else if (!imdbId) {
-            const idOnly = candidate.match(/\b(tt\d{6,10})\b/i);
-            if (idOnly?.[1]) {
-              imdbId = idOnly[1].toLowerCase();
-            }
+          const extracted = extractStremioCatalogId(candidate);
+          if (extracted.imdbId) {
+            imdbId = imdbId ?? extracted.imdbId;
+          }
+          if (extracted.season !== undefined && extracted.episode !== undefined) {
+            season = season ?? extracted.season;
+            episode = episode ?? extracted.episode;
           }
         }
       }
@@ -314,7 +378,7 @@ export function parseStremioWebHash(urlOrHash: string): StremioParsedState {
     if (!streamUrl && hashQueryPart) {
       const q = new URLSearchParams(hashQueryPart);
       const qStream = q.get('stream') ?? q.get('url');
-      if (qStream && /^https?:\/\//i.test(qStream)) {
+      if (qStream && /^https?:\/\//i.test(qStream) && !isAddonManifestUrl(qStream)) {
         streamUrl = qStream;
       }
     }

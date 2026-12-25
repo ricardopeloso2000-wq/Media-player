@@ -7,6 +7,7 @@ pub mod silence_skipper;
 pub mod stremio;
 pub mod stremio_api;
 pub mod subtitles;
+pub mod track_prefs;
 pub mod trakt;
 
 use thiserror::Error;
@@ -56,6 +57,17 @@ pub use subtitles::{
     OpenSubtitlesSearchQuery, StremioOpenSubtitlesClient, StremioSubtitleQuery, SubtitleCandidate,
     SubtitleSourceKind, OPENSUBTITLES_HASH_CHUNK_BYTES, OPENSUBTITLES_REST_BASE_URL,
     STREMIO_OPENSUBTITLES_V3_BASE_URL,
+};
+pub use track_prefs::{
+    compute_stremio_item_scope_key, compute_stremio_title_scope_key,
+    external_sub_ref_compatible_with_pref, extract_stremio_title_id, infer_effective_lang,
+    is_commentary_audio, is_forced_subtitle, is_hearing_impaired_subtitle, match_audio_track,
+    match_embedded_subtitle_track, merge_effective_track_prefs, normalize_media_lang,
+    normalize_stremio_title_id, normalize_track_scope_key, score_external_subtitle_for_pref,
+    title_indicates_pt_br, title_indicates_pt_pt, AudioTrackPreference,
+    EffectiveMediaTrackPreferences, ExternalSubtitleDescriptor, ExternalSubtitleRef,
+    MediaTrackPreferenceEntry, SubtitlePreferenceMode, SubtitleTrackPreference, AUDIO_DELAY_MAX_MS,
+    AUDIO_DELAY_MIN_MS, MAX_MEDIA_TRACK_PREF_ENTRIES, SUB_DELAY_MAX_MS, SUB_DELAY_MIN_MS,
 };
 pub use trakt::{
     compute_progress_percent, progress_percent_to_seconds, ScrobbleAction, TraktClient,

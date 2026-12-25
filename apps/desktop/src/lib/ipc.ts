@@ -28,6 +28,7 @@ import type {
   SkipSegmentCategory,
   SubtitleInput,
   TrackType,
+  VideoModifiers,
   WindowMode,
 } from '@floatplay/protocol';
 import {
@@ -2332,19 +2333,24 @@ export class FloatPlayDesktopBridge {
   }
 
   async setModifiers(patch: PartialVideoModifiers): Promise<void> {
-    const merged = clampVideoModifiers(
+    let resolved = clampVideoModifiers(
       mergeVideoModifiers(this.snapshot.state.modifiers, patch),
     );
-    if (isTauriRuntime()) {
-      await this.invokeTauri('set_modifiers', { modifiers: patch });
+    if (this.isTauriActive()) {
+      const updated = await this.invokeTauri<VideoModifiers>('set_modifiers', {
+        modifiers: patch,
+      });
+      if (updated) {
+        resolved = clampVideoModifiers(updated);
+      }
     } else {
       this.sendWs({ type: 'setModifiers', modifiers: patch });
     }
     this.updateSnapshot((prev) => {
       const nextState: PlaybackState = {
         ...prev.state,
-        modifiers: merged,
-        silenceActive: merged.silenceSkip.enabled ? prev.state.silenceActive : false,
+        modifiers: resolved,
+        silenceActive: resolved.silenceSkip.enabled ? prev.state.silenceActive : false,
       };
       nextState.effectiveSpeed = computeEffectiveSpeed(
         nextState,
@@ -2355,9 +2361,12 @@ export class FloatPlayDesktopBridge {
   }
 
   async resetModifiers(): Promise<void> {
-    const defaults = createDefaultVideoModifiers();
-    if (isTauriRuntime()) {
-      await this.invokeTauri('reset_modifiers');
+    let resolved = createDefaultVideoModifiers();
+    if (this.isTauriActive()) {
+      const updated = await this.invokeTauri<VideoModifiers>('reset_modifiers');
+      if (updated) {
+        resolved = clampVideoModifiers(updated);
+      }
     } else {
       this.sendWs({ type: 'resetModifiers' });
     }
@@ -2365,10 +2374,10 @@ export class FloatPlayDesktopBridge {
       ...prev,
       state: {
         ...prev.state,
-        modifiers: defaults,
+        modifiers: resolved,
         silenceActive: false,
         holdBoostActive: false,
-        effectiveSpeed: defaults.speed,
+        effectiveSpeed: resolved.speed,
       },
     }));
   }
@@ -2704,7 +2713,7 @@ export class FloatPlayDesktopBridge {
   }
 
   async selectTrack(trackType: TrackType, trackId: number | null): Promise<void> {
-    if (isTauriRuntime()) {
+    if (this.isTauriActive()) {
       await this.invokeTauri('select_track', { trackType, trackId });
     } else {
       this.sendWs({ type: 'selectTrack', trackType, trackId });
@@ -2729,12 +2738,24 @@ export class FloatPlayDesktopBridge {
   }
 
   async addSubtitle(subtitle: SubtitleInput): Promise<void> {
-    if (isTauriRuntime()) {
+    if (this.isTauriActive()) {
       await this.invokeTauri('add_subtitle', { subtitle });
     } else {
       this.sendWs({ type: 'addSubtitle', subtitle });
     }
     this.updateSnapshot((prev) => {
+      const targetLang = (subtitle.lang ?? '').trim().toLowerCase();
+      const alreadySynced = prev.state.tracks.some(
+        (t) =>
+          t.type === 'sub' &&
+          t.external &&
+          t.selected &&
+          t.title === subtitle.label &&
+          (t.lang ?? '').trim().toLowerCase() === targetLang,
+      );
+      if (alreadySynced) {
+        return prev;
+      }
       const nextId =
         prev.state.tracks.reduce((max, t) => Math.max(max, t.id), 0) + 1;
       const updatedTracks = prev.state.tracks.map((t) =>
@@ -3819,14 +3840,37 @@ export class FloatPlayDesktopBridge {
     episode: number,
   ): Promise<PlaybackState> {
     if (this.isTauriActive()) {
-      const next = await this.invokeTauriStrict<PlaybackState>('play_stremio_local_episode', {
-        infoHash,
-        fileIndex,
-        title,
-        imdbId,
-        season,
-        episode,
-      });
+      const prevSubs = this.snapshot.availableSubtitles;
+      const prevAudio = this.snapshot.availableAudioTracks;
+      const clearedSubs: AvailableSubtitleDto[] = [];
+      const clearedAudio: AvailableAudioTrackDto[] = [];
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        availableSubtitles: clearedSubs,
+        availableAudioTracks: clearedAudio,
+      }));
+      let next: PlaybackState;
+      try {
+        next = await this.invokeTauriStrict<PlaybackState>('play_stremio_local_episode', {
+          infoHash,
+          fileIndex,
+          title,
+          imdbId,
+          season,
+          episode,
+        });
+      } catch (err) {
+        this.updateSnapshot((prev) => ({
+          ...prev,
+          ...(prev.availableSubtitles === clearedSubs
+            ? { availableSubtitles: prevSubs }
+            : {}),
+          ...(prev.availableAudioTracks === clearedAudio
+            ? { availableAudioTracks: prevAudio }
+            : {}),
+        }));
+        throw err;
+      }
       this.updateSnapshot((prev) => ({
         ...prev,
         state: next,
@@ -3878,6 +3922,8 @@ export class FloatPlayDesktopBridge {
       state: nextState,
       undoSkipToast: null,
       stremioPlayerFallback: null,
+      availableSubtitles: [],
+      availableAudioTracks: [],
       stremioContext: prev.stremioContext
         ? {
             ...prev.stremioContext,
@@ -4068,6 +4114,15 @@ export class FloatPlayDesktopBridge {
     const activePlayer = createStremioPlayerPreference(stream);
     const isMovie = mediaType === 'movie';
     if (this.isTauriActive()) {
+      const prevSubs = this.snapshot.availableSubtitles;
+      const prevAudio = this.snapshot.availableAudioTracks;
+      const clearedSubs: AvailableSubtitleDto[] = [];
+      const clearedAudio: AvailableAudioTrackDto[] = [];
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        availableSubtitles: clearedSubs,
+        availableAudioTracks: clearedAudio,
+      }));
       const args: Record<string, unknown> = {
         stream,
         imdbId,
@@ -4078,7 +4133,21 @@ export class FloatPlayDesktopBridge {
       if (mediaType !== undefined) {
         args.mediaType = mediaType;
       }
-      const next = await this.invokeTauriStrict<PlaybackState>('play_stremio_addon_stream', args);
+      let next: PlaybackState;
+      try {
+        next = await this.invokeTauriStrict<PlaybackState>('play_stremio_addon_stream', args);
+      } catch (err) {
+        this.updateSnapshot((prev) => ({
+          ...prev,
+          ...(prev.availableSubtitles === clearedSubs
+            ? { availableSubtitles: prevSubs }
+            : {}),
+          ...(prev.availableAudioTracks === clearedAudio
+            ? { availableAudioTracks: prevAudio }
+            : {}),
+        }));
+        throw err;
+      }
       this.updateSnapshot((prev) => ({
         ...prev,
         state: next,
@@ -4137,6 +4206,8 @@ export class FloatPlayDesktopBridge {
       state: nextState,
       undoSkipToast: null,
       stremioPlayerFallback: null,
+      availableSubtitles: [],
+      availableAudioTracks: [],
       stremioContext: prev.stremioContext
         ? {
             ...prev.stremioContext,
@@ -4160,18 +4231,25 @@ export class FloatPlayDesktopBridge {
 
   async playNextStremioEpisode(): Promise<NextStremioEpisodeResult> {
     if (this.isTauriActive()) {
+      const prevSubs = this.snapshot.availableSubtitles;
+      const prevAudio = this.snapshot.availableAudioTracks;
       const res = await this.invokeTauriStrict<NextStremioEpisodeResult>(
         'play_next_stremio_episode',
       );
-      if (res.fallback !== undefined) {
+      if (res.fallback !== undefined || res.switched) {
         this.updateSnapshot((prev) => ({
           ...prev,
-          stremioPlayerFallback: res.fallback ?? null,
-        }));
-      } else if (res.switched) {
-        this.updateSnapshot((prev) => ({
-          ...prev,
-          stremioPlayerFallback: null,
+          ...(res.fallback !== undefined
+            ? { stremioPlayerFallback: res.fallback ?? null }
+            : res.switched
+              ? { stremioPlayerFallback: null }
+              : {}),
+          ...(res.switched && prev.availableSubtitles === prevSubs
+            ? { availableSubtitles: [] }
+            : {}),
+          ...(res.switched && prev.availableAudioTracks === prevAudio
+            ? { availableAudioTracks: [] }
+            : {}),
         }));
       }
       return res;

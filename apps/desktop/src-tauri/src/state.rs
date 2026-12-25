@@ -7,12 +7,12 @@ use std::time::{Duration, Instant};
 use local_rpc::{OriginAuthStore, RpcEvent, RpcServerHandle, YtDlpManager};
 use media_intel::{
     canonicalize_resume_url, compute_media_key, detect_system_subtitle_lang,
-    normalize_sub_lang_code, AniSkipClient, Bookmark, CinemetaClient, IntroDbClient,
-    OpenSubtitlesRestClient, OpenSubtitlesRestConfig, PersistedSkipPreferences, ProfileStore,
-    SegmentSkipTracker, SilenceSkipper, SponsorBlockClient, StremioAddonDescriptor,
-    StremioAddonStream, StremioApiClient, StremioLocalServerClient, StremioOpenSubtitlesClient,
-    StremioPlayerPreference, TraktClient, TraktConfig, TraktToken, UserPreferences, WindowBounds,
-    DEFAULT_HOLD_BOOST_MULTIPLIER,
+    normalize_sub_lang_code, AniSkipClient, AudioTrackPreference, Bookmark, CinemetaClient,
+    ExternalSubtitleRef, IntroDbClient, OpenSubtitlesRestClient, OpenSubtitlesRestConfig,
+    PersistedSkipPreferences, ProfileStore, SegmentSkipTracker, SilenceSkipper, SponsorBlockClient,
+    StremioAddonDescriptor, StremioAddonStream, StremioApiClient, StremioLocalServerClient,
+    StremioOpenSubtitlesClient, StremioPlayerPreference, SubtitleTrackPreference, TraktClient,
+    TraktConfig, TraktToken, UserPreferences, WindowBounds, DEFAULT_HOLD_BOOST_MULTIPLIER,
 };
 use mpv_bridge::{
     AbLoopState, BufferPreset, GameProcessInfo, GraphicsApi as MpvGraphicsApi, MediaEngine,
@@ -551,6 +551,59 @@ pub struct PendingAddonPlayback {
     pub confirmed_playing: bool,
 }
 
+/// Per-playback session tracking Stremio audio/subtitle restoration state, manual user
+/// overrides, and buffered selections made before async Stremio enrichment finishes.
+#[derive(Debug, Clone, Default)]
+pub struct ActiveTrackSession {
+    pub enrich_seq: u64,
+    pub is_stremio_tracked: bool,
+    pub title_scope_key: Option<String>,
+    pub fallback_title_scope_key: Option<String>,
+    pub item_scope_key: Option<String>,
+    pub fallback_item_scope_key: Option<String>,
+    pub user_overrode_audio: bool,
+    pub user_overrode_sub: bool,
+    pub user_overrode_sub_delay: bool,
+    pub user_overrode_audio_delay: bool,
+    pub audio_restored: bool,
+    pub sub_restored: bool,
+    pub delays_restored: bool,
+    pub external_subs_ready: bool,
+    pub external_subs_exhausted: bool,
+    pub pending_user_audio: Option<AudioTrackPreference>,
+    pub pending_user_sub: Option<SubtitleTrackPreference>,
+    pub pending_clear_sub: bool,
+    pub pending_user_external_sub: Option<ExternalSubtitleRef>,
+    pub pending_clear_external_sub: bool,
+    pub pending_user_sub_delay_ms: Option<Option<f64>>,
+    pub pending_user_audio_delay_ms: Option<Option<f64>>,
+    pub loaded_external_subs: HashMap<u64, ExternalSubtitleRef>,
+}
+
+impl ActiveTrackSession {
+    /// Returns `true` when at least one title or fallback scope key is available for lookup/save.
+    #[must_use]
+    pub fn has_title_scope(&self) -> bool {
+        self.title_scope_key.is_some() || self.fallback_title_scope_key.is_some()
+    }
+
+    /// Returns the preferred scope key for title/series-level audio & subtitle persistence.
+    #[must_use]
+    pub fn effective_title_scope_key(&self) -> Option<&str> {
+        self.title_scope_key
+            .as_deref()
+            .or(self.fallback_title_scope_key.as_deref())
+    }
+
+    /// Returns the preferred scope key for item-level (movie/episode) delays & external sub replay.
+    #[must_use]
+    pub fn effective_item_scope_key(&self) -> Option<&str> {
+        self.item_scope_key
+            .as_deref()
+            .or(self.fallback_item_scope_key.as_deref())
+    }
+}
+
 /// Host-side window, overlay, loop, and status state layered over `MediaEngine::state()`.
 #[derive(Debug, Clone)]
 pub struct OverlayRuntimeState {
@@ -560,6 +613,8 @@ pub struct OverlayRuntimeState {
     pub hold_boost_multiplier: f64,
     pub buffer_preset: BufferPreset,
     pub modifiers: VideoModifiers,
+    pub global_sub_delay_ms: f64,
+    pub global_audio_delay_ms: f64,
     pub loading_media_label: Option<String>,
     pub canonical_media_url: Option<String>,
     pub origin_media_url: Option<String>,
@@ -590,6 +645,7 @@ pub struct OverlayRuntimeState {
     pub available_subtitles: Vec<AvailableSubtitleDto>,
     pub available_audio_tracks: Vec<AvailableAudioTrackDto>,
     pub available_audio_headers: BTreeMap<String, String>,
+    pub track_session: ActiveTrackSession,
     pub auto_restore_last_media: bool,
 }
 
@@ -602,6 +658,8 @@ impl Default for OverlayRuntimeState {
             hold_boost_multiplier: DEFAULT_HOLD_BOOST_MULTIPLIER,
             buffer_preset: BufferPreset::default(),
             modifiers: VideoModifiers::default(),
+            global_sub_delay_ms: 0.0,
+            global_audio_delay_ms: 0.0,
             loading_media_label: None,
             canonical_media_url: None,
             origin_media_url: None,
@@ -632,6 +690,7 @@ impl Default for OverlayRuntimeState {
             available_subtitles: Vec::new(),
             available_audio_tracks: Vec::new(),
             available_audio_headers: BTreeMap::new(),
+            track_session: ActiveTrackSession::default(),
             auto_restore_last_media: false,
         }
     }
@@ -839,6 +898,8 @@ impl AppState {
             hold_boost_multiplier: saved_prefs.hold_boost_multiplier,
             buffer_preset: saved_prefs.buffer_preset,
             modifiers: saved_prefs.modifiers.clone(),
+            global_sub_delay_ms: saved_prefs.modifiers.sub_delay_ms,
+            global_audio_delay_ms: saved_prefs.modifiers.audio.delay_ms,
             last_non_fullscreen_bounds: saved_prefs.window_bounds,
             fallback_error,
             exclude_from_capture: profile_store.exclude_from_capture(),
@@ -1020,12 +1081,17 @@ impl AppState {
             .unwrap_or_default();
 
         if let Ok(ov) = self.overlay.read() {
+            let mut modifiers = ov.modifiers.clone();
+            if ov.track_session.is_stremio_tracked {
+                modifiers.sub_delay_ms = ov.global_sub_delay_ms;
+                modifiers.audio.delay_ms = ov.global_audio_delay_ms;
+            }
             UserPreferences {
                 window_bounds: ov.last_non_fullscreen_bounds,
                 window_mode: ov.window_mode,
                 always_on_top: ov.always_on_top,
                 opacity: ov.opacity,
-                modifiers: ov.modifiers.clone(),
+                modifiers,
                 hold_boost_multiplier: ov.hold_boost_multiplier,
                 skip_prefs,
                 buffer_preset: ov.buffer_preset,
