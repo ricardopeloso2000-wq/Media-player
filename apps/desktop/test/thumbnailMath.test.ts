@@ -10,6 +10,7 @@ import {
   quantizeThumbnailBucket,
   resolvePreviewFrameTier,
   type StoryboardSpec,
+  type ThumbnailMetadata,
 } from '../src/lib/thumbnailMath.ts';
 
 const SAMPLE_SPEC: StoryboardSpec = {
@@ -170,5 +171,20 @@ describe('thumbnailMath', () => {
     assert.equal(findAdjacentChapter(CHAPTERS, 260, 'next'), null);
     assert.equal(findAdjacentChapter(CHAPTERS, 61, 'prev')?.index, 0);
     assert.equal(findAdjacentChapter(CHAPTERS, 75, 'prev')?.index, 1);
+  });
+
+  it('re-exports ThumbnailMetadata matching @floatplay/protocol nullable fields', () => {
+    const meta: ThumbnailMetadata = {
+      kind: 'none',
+      mediaSeq: 1,
+      storyboard: null,
+      endpointUrl: null,
+      bucketSec: null,
+      width: null,
+      height: null,
+    };
+    assert.equal(meta.kind, 'none');
+    assert.equal(meta.storyboard, null);
+    assert.equal(meta.endpointUrl, null);
   });
 });

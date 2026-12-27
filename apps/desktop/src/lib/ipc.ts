@@ -5375,6 +5375,7 @@ export class FloatPlayDesktopBridge {
     requireToken?: boolean;
     customRelayUrl?: string;
     controlMode?: WatchTogetherControlMode;
+    relayPort?: number;
   }): Promise<WatchTogetherStateDto> {
     if (this.isTauriActive()) {
       const next = await this.invokeTauriStrict<WatchTogetherStateDto>(

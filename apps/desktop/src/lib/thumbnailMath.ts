@@ -1,29 +1,12 @@
-import type { ChapterInfo } from '@floatplay/protocol';
+import type {
+  ChapterInfo,
+  StoryboardSpec,
+  ThumbnailMetadata,
+  ThumbnailSourceKind,
+} from '@floatplay/protocol';
 import { formatSegmentDuration, formatTimestamp } from './timeline.ts';
 
-/** Pre-expanded YouTube storyboard sprite-sheet metadata (mirrors Rust `StoryboardSpec`). */
-export interface StoryboardSpec {
-  tileWidth: number;
-  tileHeight: number;
-  cols: number;
-  rows: number;
-  intervalSec: number;
-  frameCount: number;
-  sheetUrls: string[];
-}
-
-export type ThumbnailSourceKind = 'none' | 'storyboard' | 'on_demand';
-
-/** Thumbnail preview metadata pushed via Tauri IPC `floatplay://thumbnails`. */
-export interface ThumbnailMetadata {
-  kind: ThumbnailSourceKind;
-  mediaSeq: number;
-  storyboard?: StoryboardSpec;
-  endpointUrl?: string;
-  bucketSec?: number;
-  width?: number;
-  height?: number;
-}
+export type { StoryboardSpec, ThumbnailMetadata, ThumbnailSourceKind };
 
 export interface PreviewFrameTier {
   visible: boolean;

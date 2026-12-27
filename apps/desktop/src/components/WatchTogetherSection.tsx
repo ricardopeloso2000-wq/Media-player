@@ -14,93 +14,28 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
+import type {
+  WatchTogetherActionToast,
+  WatchTogetherConnectionStatus,
+  WatchTogetherControlMode,
+  WatchTogetherMedia,
+  WatchTogetherMediaMismatch,
+  WatchTogetherParticipant,
+  WatchTogetherStateDto,
+  WatchTogetherSyncCorrection,
+} from '@floatplay/protocol';
 import { CollapsibleSection } from './CollapsibleSection.tsx';
 
-export type WatchTogetherStatus =
-  | 'disconnected'
-  | 'connecting'
-  | 'connected'
-  | 'reconnecting'
-  | 'error';
-
-export type WatchTogetherControlMode = 'anyone' | 'host_only';
-
-export type WatchTogetherSyncCorrection =
-  | 'none'
-  | 'nudge_up'
-  | 'nudge_down'
-  | 'hard_seek';
-
-export interface WatchTogetherParticipant {
-  peerId: string;
-  displayName: string;
-  isHost: boolean;
-  buffering: boolean;
-  mediaReady: boolean;
-  rttMs?: number | null;
-}
-
-export interface WatchTogetherMedia {
-  kind: 'stremio' | 'youtube' | 'streamUrl' | 'localFile';
-  imdbId?: string;
-  season?: number | null;
-  episode?: number | null;
-  videoId?: string;
-  url?: string;
-  title?: string | null;
-  fileName?: string;
-  durationSec?: number | null;
-  fileSizeBytes?: number | null;
-  isLive?: boolean;
-}
-
-export interface WatchTogetherMediaMismatch {
-  media: WatchTogetherMedia;
-  expectedLabel: string;
-  message: string;
-  suggestedFileName?: string | null;
-}
-
-export interface WatchTogetherToast {
-  id: string;
-  kind: string;
-  actorName: string;
-  message: string;
-  positionSec?: number | null;
-  timestampMs: number;
-}
-
-export interface WatchTogetherState {
-  status: WatchTogetherStatus;
-  roomCode?: string | null;
-  displayRoomCode?: string | null;
-  inviteUri?: string | null;
-  relayUrl?: string | null;
-  peerId?: string | null;
-  isHost: boolean;
-  usingBuiltinRelay: boolean;
-  lanExposed: boolean;
-  detectedLanIp?: string | null;
-  displayName: string;
-  customRelayUrl?: string | null;
-  controlMode: WatchTogetherControlMode;
-  requireToken: boolean;
-  joinToken?: string | null;
-  participants: WatchTogetherParticipant[];
-  bufferingPeers: string[];
-  roomPaused: boolean;
-  userPaused: boolean;
-  roomSpeed: number;
-  roomPositionSec: number;
-  driftMs: number;
-  syncCorrection: WatchTogetherSyncCorrection;
-  media?: WatchTogetherMedia | null;
-  mediaMismatch?: WatchTogetherMediaMismatch | null;
-  lastToast?: WatchTogetherToast | null;
-  reconnectAttempt: number;
-  rttMs?: number | null;
-  error?: string | null;
-}
+export type WatchTogetherStatus = WatchTogetherConnectionStatus;
+export type WatchTogetherToast = WatchTogetherActionToast;
+export type WatchTogetherState = WatchTogetherStateDto;
+export type {
+  WatchTogetherControlMode,
+  WatchTogetherMedia,
+  WatchTogetherMediaMismatch,
+  WatchTogetherParticipant,
+  WatchTogetherSyncCorrection,
+};
 
 export interface CreateWatchTogetherRoomInput {
   displayName?: string;
@@ -109,6 +44,7 @@ export interface CreateWatchTogetherRoomInput {
   exposeLan: boolean;
   advertiseHost?: string;
   customRelayUrl?: string;
+  relayPort?: number;
 }
 
 export interface JoinWatchTogetherRoomInput {

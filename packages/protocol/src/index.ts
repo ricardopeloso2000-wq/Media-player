@@ -506,6 +506,8 @@ export interface WatchTogetherMedia {
   imdbId?: string;
   season?: number | null;
   episode?: number | null;
+  infoHash?: string | null;
+  fileIdx?: number | null;
   videoId?: string;
   url?: string;
   title?: string | null;
@@ -945,13 +947,56 @@ export type ParsedFloatPlayUri =
       name?: string;
     };
 
+const MAX_WS_RELAY_URL_LENGTH = 2048;
+const MAX_ROOM_TOKEN_LENGTH = 256;
+const MAX_ROOM_DISPLAY_NAME_CHARS = 32;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_GLOBAL_RE = /[\u0000-\u001f\u007f]/g;
+
 function isValidWsRelayUrl(candidate: string): boolean {
+  if (
+    candidate.length === 0 ||
+    candidate.length > MAX_WS_RELAY_URL_LENGTH ||
+    CONTROL_CHAR_RE.test(candidate) ||
+    candidate.includes('#')
+  ) {
+    return false;
+  }
   try {
     const parsed = new URL(candidate);
-    return parsed.protocol === 'ws:' || parsed.protocol === 'wss:';
+    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+      return false;
+    }
+    if (!parsed.hostname || parsed.username !== '' || parsed.password !== '' || parsed.hash !== '') {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
+}
+
+function normalizeRoomCode(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+}
+
+function sanitizeRoomDisplayName(raw: string): string | undefined {
+  const cleaned = raw.replace(CONTROL_CHAR_GLOBAL_RE, '').trim();
+  if (cleaned.length === 0) {
+    return undefined;
+  }
+  const capped = [...cleaned].slice(0, MAX_ROOM_DISPLAY_NAME_CHARS).join('').trim();
+  return capped.length > 0 ? capped : undefined;
+}
+
+function isValidRoomToken(token: string): boolean {
+  return (
+    token.length > 0 &&
+    token.length <= MAX_ROOM_TOKEN_LENGTH &&
+    !CONTROL_CHAR_RE.test(token)
+  );
 }
 
 function encodeOpenMediaParams(payload: OpenMediaPayload): URLSearchParams {
@@ -1033,8 +1078,8 @@ export function buildQueueUri(
 }
 
 function isValidNormalizedRoomCode(raw: string): boolean {
-  const normalized = raw.replace(/-/g, '').trim().toUpperCase();
-  return /^[A-Z0-9]{4,16}$/.test(normalized);
+  const normalized = normalizeRoomCode(raw);
+  return normalized.length >= 4 && normalized.length <= 16;
 }
 
 /** Builds a `floatplay://room?...` invite URI for Watch-Together rooms. */
@@ -1044,24 +1089,45 @@ export function buildRoomUri(params: {
   token?: string;
   name?: string;
 }): string {
-  const code = params.code.trim().toUpperCase();
+  const code = normalizeRoomCode(params.code);
   if (!isValidNormalizedRoomCode(code)) {
     throw new Error('Watch-Together room code must be 4-16 alphanumeric characters');
   }
   const search = new URLSearchParams();
   search.set('code', code);
   if (params.relay !== undefined && params.relay.trim().length > 0) {
+    if (CONTROL_CHAR_RE.test(params.relay)) {
+      throw new Error(
+        'Watch-Together relay URL must use ws:// or wss:// without credentials, fragments, or control characters',
+      );
+    }
     const relay = params.relay.trim();
     if (!isValidWsRelayUrl(relay)) {
-      throw new Error('Watch-Together relay URL must use ws:// or wss://');
+      throw new Error(
+        'Watch-Together relay URL must use ws:// or wss:// without credentials, fragments, or control characters',
+      );
     }
     search.set('relay', relay);
   }
   if (params.token !== undefined && params.token.trim().length > 0) {
-    search.set('token', params.token.trim());
+    if (CONTROL_CHAR_RE.test(params.token)) {
+      throw new Error(
+        `Watch-Together token must be <= ${MAX_ROOM_TOKEN_LENGTH} characters without control characters`,
+      );
+    }
+    const token = params.token.trim();
+    if (!isValidRoomToken(token)) {
+      throw new Error(
+        `Watch-Together token must be <= ${MAX_ROOM_TOKEN_LENGTH} characters without control characters`,
+      );
+    }
+    search.set('token', token);
   }
-  if (params.name !== undefined && params.name.trim().length > 0) {
-    search.set('name', params.name.trim());
+  if (params.name !== undefined) {
+    const sanitizedName = sanitizeRoomDisplayName(params.name);
+    if (sanitizedName !== undefined) {
+      search.set('name', sanitizedName);
+    }
   }
   return `${FLOATPLAY_URI_PREFIX}room?${search.toString()}`;
 }
@@ -1101,17 +1167,45 @@ export function parseFloatPlayUri(
   }
 
   if (rawAction === 'room') {
-    const pathCode = parsed.pathname.replace(/^\/+/, '').split('/')[0]?.trim() ?? '';
-    const rawCode = (parsed.searchParams.get('code') ?? pathCode).trim().toUpperCase();
+    const rawPathCode = parsed.pathname.replace(/^\/+/, '').split('/')[0]?.trim() ?? '';
+    let pathCode = rawPathCode;
+    if (rawPathCode.includes('%')) {
+      try {
+        pathCode = decodeURIComponent(rawPathCode);
+      } catch {
+        return fail(['Room URI path code contains malformed percent-encoding']);
+      }
+    }
+    const rawCode = normalizeRoomCode(parsed.searchParams.get('code') ?? pathCode);
     if (!isValidNormalizedRoomCode(rawCode)) {
       return fail(['Room URI requires a valid "code" parameter or path segment']);
     }
-    const relay = parsed.searchParams.get('relay')?.trim() || undefined;
-    if (relay !== undefined && !isValidWsRelayUrl(relay)) {
-      return fail(['Room URI "relay" must use ws:// or wss://']);
+    const rawRelay = parsed.searchParams.get('relay');
+    if (rawRelay !== null && CONTROL_CHAR_RE.test(rawRelay)) {
+      return fail([
+        'Room URI "relay" must use ws:// or wss:// without credentials, fragments, or control characters',
+      ]);
     }
-    const token = parsed.searchParams.get('token')?.trim() || undefined;
-    const name = parsed.searchParams.get('name')?.trim() || undefined;
+    const relay = rawRelay?.trim() || undefined;
+    if (relay !== undefined && !isValidWsRelayUrl(relay)) {
+      return fail([
+        'Room URI "relay" must use ws:// or wss:// without credentials, fragments, or control characters',
+      ]);
+    }
+    const rawToken = parsed.searchParams.get('token');
+    if (rawToken !== null && CONTROL_CHAR_RE.test(rawToken)) {
+      return fail([
+        `Room URI "token" must be <= ${MAX_ROOM_TOKEN_LENGTH} characters without control characters`,
+      ]);
+    }
+    const token = rawToken?.trim() || undefined;
+    if (token !== undefined && !isValidRoomToken(token)) {
+      return fail([
+        `Room URI "token" must be <= ${MAX_ROOM_TOKEN_LENGTH} characters without control characters`,
+      ]);
+    }
+    const rawName = parsed.searchParams.get('name');
+    const name = rawName !== null ? sanitizeRoomDisplayName(rawName) : undefined;
     return {
       ok: true,
       value: {
@@ -1134,6 +1228,9 @@ export function parseFloatPlayUri(
   }
 
   const candidate: Record<string, unknown> = { url: urlParam };
+  const audioUrl = parsed.searchParams.get('audioUrl');
+  if (audioUrl !== null && audioUrl.trim().length > 0) candidate.audioUrl = audioUrl;
+
   const title = parsed.searchParams.get('title');
   if (title !== null) candidate.title = title;
 
@@ -2199,4 +2296,139 @@ export function validateRpcEvent(value: unknown): ValidationResult<RpcEvent> {
 
 export function isRpcEvent(value: unknown): value is RpcEvent {
   return validateRpcEvent(value).ok;
+}
+
+/** Validates a shared `WatchTogetherMedia` descriptor (mirroring Rust `validate_watch_together_media`). */
+export function validateWatchTogetherMedia(
+  value: unknown,
+): ValidationResult<WatchTogetherMedia> {
+  if (!isRecord(value) || !isNonEmptyString(value.kind)) {
+    return fail(['WatchTogetherMedia must be an object with a valid "kind"']);
+  }
+  const errors: string[] = [];
+
+  switch (value.kind) {
+    case 'stremio': {
+      if (!isNonEmptyString(value.imdbId) || value.imdbId.trim().length > 64) {
+        errors.push('stremio.imdbId must be a non-empty string up to 64 characters');
+      }
+      if (
+        value.season !== undefined &&
+        value.season !== null &&
+        (!Number.isInteger(value.season) || (value.season as number) < 0)
+      ) {
+        errors.push('stremio.season must be a non-negative integer or null');
+      }
+      if (
+        value.episode !== undefined &&
+        value.episode !== null &&
+        (!Number.isInteger(value.episode) || (value.episode as number) < 0)
+      ) {
+        errors.push('stremio.episode must be a non-negative integer or null');
+      }
+      if (value.infoHash !== undefined && value.infoHash !== null) {
+        if (
+          typeof value.infoHash !== 'string' ||
+          !/^[0-9a-fA-F]{1,64}$/.test(value.infoHash.trim())
+        ) {
+          errors.push('stremio.infoHash must be a 1-64 character hex string or null');
+        }
+      }
+      if (
+        value.fileIdx !== undefined &&
+        value.fileIdx !== null &&
+        (!Number.isInteger(value.fileIdx) || (value.fileIdx as number) < 0)
+      ) {
+        errors.push('stremio.fileIdx must be a non-negative integer or null');
+      }
+      if (value.title !== undefined && value.title !== null && typeof value.title !== 'string') {
+        errors.push('stremio.title must be a string or null');
+      }
+      break;
+    }
+    case 'youtube': {
+      if (
+        !isNonEmptyString(value.videoId) ||
+        value.videoId.trim().length > 32 ||
+        !/^[A-Za-z0-9_-]+$/.test(value.videoId.trim())
+      ) {
+        errors.push('youtube.videoId is invalid');
+      }
+      if (!isNonEmptyString(value.url)) {
+        errors.push('youtube.url must be a non-empty string');
+      } else {
+        try {
+          const parsed = new URL(value.url.trim());
+          const host = parsed.hostname.toLowerCase();
+          if (
+            (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+            !(host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be')
+          ) {
+            errors.push('youtube.url must be a canonical YouTube URL');
+          }
+        } catch {
+          errors.push('youtube.url must be a valid URL');
+        }
+      }
+      if (value.title !== undefined && value.title !== null && typeof value.title !== 'string') {
+        errors.push('youtube.title must be a string or null');
+      }
+      if (value.isLive !== undefined && typeof value.isLive !== 'boolean') {
+        errors.push('youtube.isLive must be a boolean');
+      }
+      break;
+    }
+    case 'streamUrl': {
+      if (!isNonEmptyString(value.url)) {
+        errors.push('streamUrl.url must be a non-empty string');
+      } else {
+        try {
+          const parsed = new URL(value.url.trim());
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            errors.push('streamUrl.url must use http:// or https://');
+          }
+          if (parsed.username !== '' || parsed.password !== '') {
+            errors.push('streamUrl.url must not contain embedded credentials');
+          }
+        } catch {
+          errors.push('streamUrl.url must be a valid URL');
+        }
+      }
+      if (value.title !== undefined && value.title !== null && typeof value.title !== 'string') {
+        errors.push('streamUrl.title must be a string or null');
+      }
+      if (value.isLive !== undefined && typeof value.isLive !== 'boolean') {
+        errors.push('streamUrl.isLive must be a boolean');
+      }
+      break;
+    }
+    case 'localFile': {
+      if (!isNonEmptyString(value.fileName) || value.fileName.trim().length > 255) {
+        errors.push('localFile.fileName must be a valid basename up to 255 characters');
+      }
+      if (
+        value.durationSec !== undefined &&
+        value.durationSec !== null &&
+        (!isFiniteNumber(value.durationSec) || value.durationSec < 0)
+      ) {
+        errors.push('localFile.durationSec must be a non-negative finite number or null');
+      }
+      if (
+        value.fileSizeBytes !== undefined &&
+        value.fileSizeBytes !== null &&
+        (!Number.isInteger(value.fileSizeBytes) || (value.fileSizeBytes as number) < 0)
+      ) {
+        errors.push('localFile.fileSizeBytes must be a non-negative integer or null');
+      }
+      break;
+    }
+    default:
+      errors.push(`Unsupported WatchTogetherMedia kind "${String(value.kind)}"`);
+  }
+
+  return errors.length > 0 ? fail(errors) : { ok: true, value: value as unknown as WatchTogetherMedia };
+}
+
+export function isWatchTogetherMedia(value: unknown): value is WatchTogetherMedia {
+  return validateWatchTogetherMedia(value).ok;
 }

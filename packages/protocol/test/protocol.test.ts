@@ -36,6 +36,7 @@ import {
   isRpcRequest,
   isSkipSegment,
   isTrackInfo,
+  isWatchTogetherMedia,
   isWebviewDrmSupport,
   isWindowMode,
   mergeVideoModifiers,
@@ -45,6 +46,7 @@ import {
   validateRpcEvent,
   validateRpcRequest,
   validateVideoModifiers,
+  validateWatchTogetherMedia,
 } from '../src/index.ts';
 
 describe('@floatplay/protocol constants & defaults', () => {
@@ -657,7 +659,7 @@ describe('@floatplay/protocol runtime validators', () => {
 
     // floatplay://room round-trip + shorthand path + ws/wss relay guard
     const roomUri = buildRoomUri({
-      code: 'k7m-9p2',
+      code: 'k7m- 9p2',
       relay: 'ws://192.168.1.42:21471/wt/ws',
       token: 'secret123',
       name: 'Alex',
@@ -665,21 +667,168 @@ describe('@floatplay/protocol runtime validators', () => {
     const parsedRoom = parseFloatPlayUri(roomUri);
     assert.equal(parsedRoom.ok, true);
     if (parsedRoom.ok && parsedRoom.value.action === 'room') {
-      assert.equal(parsedRoom.value.code, 'K7M-9P2');
+      assert.equal(parsedRoom.value.code, 'K7M9P2');
       assert.equal(parsedRoom.value.relay, 'ws://192.168.1.42:21471/wt/ws');
       assert.equal(parsedRoom.value.token, 'secret123');
       assert.equal(parsedRoom.value.name, 'Alex');
     }
-    const shortRoom = parseFloatPlayUri('floatplay://room/AB12CD?relay=wss://relay.example/wt/ws');
+    const shortRoom = parseFloatPlayUri('floatplay://room/AB-12 CD?relay=wss://relay.example/wt/ws');
     assert.equal(shortRoom.ok, true);
+    if (shortRoom.ok && shortRoom.value.action === 'room') {
+      assert.equal(shortRoom.value.code, 'AB12CD');
+    }
+
+    // Room display name sanitization (strip control chars, cap at 32 chars, drop blank)
+    const longNameUri = buildRoomUri({
+      code: 'AB12CD',
+      name: `  Al\u0000\nex-${'x'.repeat(40)}  `,
+    });
+    const parsedLongName = parseFloatPlayUri(longNameUri);
+    assert.equal(parsedLongName.ok, true);
+    if (parsedLongName.ok && parsedLongName.value.action === 'room') {
+      assert.equal(parsedLongName.value.name?.length, 32);
+      assert.equal(parsedLongName.value.name?.startsWith('Alex-'), true);
+    }
+    const blankNameParsed = parseFloatPlayUri('floatplay://room?code=AB12CD&name=%20%0A%09');
+    assert.equal(blankNameParsed.ok, true);
+    if (blankNameParsed.ok && blankNameParsed.value.action === 'room') {
+      assert.equal('name' in blankNameParsed.value, false);
+    }
+
+    // Relay URL hardening (reject non-ws, credentials, fragments, control chars, excessive length)
     assert.equal(
       parseFloatPlayUri('floatplay://room?code=AB12CD&relay=http://evil.example/wt').ok,
       false,
     );
+    assert.equal(
+      parseFloatPlayUri('floatplay://room?code=AB12CD&relay=ws://user:pass@relay.example/wt/ws').ok,
+      false,
+    );
+    assert.equal(
+      parseFloatPlayUri('floatplay://room?code=AB12CD&relay=wss://relay.example/wt/ws%23frag').ok,
+      false,
+    );
+    assert.equal(
+      parseFloatPlayUri('floatplay://room?code=AB12CD&relay=wss://relay.example/wt/ws%23').ok,
+      false,
+    );
+    assert.equal(
+      parseFloatPlayUri('floatplay://room?code=AB12CD&relay=wss://relay.example/wt/ws%0D%0A').ok,
+      false,
+    );
+    assert.throws(() =>
+      buildRoomUri({ code: 'AB12CD', relay: 'ws://user:pass@relay.example/wt/ws' }),
+    );
+    assert.throws(() =>
+      buildRoomUri({ code: 'AB12CD', relay: 'ws://relay.example/wt/ws#' }),
+    );
+    assert.throws(() =>
+      buildRoomUri({ code: 'AB12CD', relay: 'ws://relay.example/wt/ws\tbad' }),
+    );
+    assert.throws(() =>
+      buildRoomUri({ code: 'AB12CD', relay: `wss://relay.example/${'a'.repeat(2050)}` }),
+    );
+
+    // Room token cap (<= 256 allowed, > 256 or control chars rejected)
+    assert.equal(
+      parseFloatPlayUri(`floatplay://room?code=AB12CD&token=${'a'.repeat(256)}`).ok,
+      true,
+    );
+    assert.equal(
+      parseFloatPlayUri(`floatplay://room?code=AB12CD&token=${'a'.repeat(257)}`).ok,
+      false,
+    );
+    assert.throws(() => buildRoomUri({ code: 'AB12CD', token: 'a'.repeat(257) }));
+    assert.throws(() => buildRoomUri({ code: 'AB12CD', token: 'bad\ntoken' }));
+
     assert.equal(parseFloatPlayUri('floatplay://room?code=---').ok, false);
     assert.equal(parseFloatPlayUri('floatplay://room?code=A1B').ok, false);
     assert.throws(() => buildRoomUri({ code: '---' }));
     assert.throws(() => buildRoomUri({ code: 'A1B' }));
+
+    // audioUrl parsing in parseFloatPlayUri (respecting allowFileUrl)
+    const parsedAudio = parseFloatPlayUri(
+      'floatplay://play?url=https%3A%2F%2Fexample.com%2Fv.mp4&audioUrl=https%3A%2F%2Fexample.com%2Fa.m4a',
+    );
+    assert.equal(parsedAudio.ok, true);
+    if (parsedAudio.ok && parsedAudio.value.action === 'play') {
+      assert.equal(parsedAudio.value.payload.audioUrl, 'https://example.com/a.m4a');
+    }
+    const parsedBlankAudio = parseFloatPlayUri(
+      'floatplay://play?url=https%3A%2F%2Fexample.com%2Fv.mp4&audioUrl=%20%20',
+    );
+    assert.equal(parsedBlankAudio.ok, true);
+    if (parsedBlankAudio.ok && parsedBlankAudio.value.action === 'play') {
+      assert.equal('audioUrl' in parsedBlankAudio.value.payload, false);
+    }
+    assert.equal(
+      parseFloatPlayUri(
+        'floatplay://play?url=https%3A%2F%2Fexample.com%2Fv.mp4&audioUrl=file%3A%2F%2F%2Fetc%2Fpasswd',
+        { allowFileUrl: false },
+      ).ok,
+      false,
+    );
+    assert.equal(
+      parseFloatPlayUri(
+        'floatplay://play?url=https%3A%2F%2Fexample.com%2Fv.mp4&audioUrl=file%3A%2F%2F%2Ftmp%2Fa.m4a',
+        { allowFileUrl: true },
+      ).ok,
+      true,
+    );
+
+    // WatchTogetherMedia stremio infoHash & fileIdx validation
+    assert.equal(
+      isWatchTogetherMedia({
+        kind: 'stremio',
+        imdbId: 'tt0903747',
+        season: 1,
+        episode: 2,
+        infoHash: '0123456789abcdef0123456789abcdef01234567',
+        fileIdx: 0,
+      }),
+      true,
+    );
+    assert.equal(
+      validateWatchTogetherMedia({
+        kind: 'stremio',
+        imdbId: 'tt0903747',
+        infoHash: null,
+        fileIdx: null,
+      }).ok,
+      true,
+    );
+    assert.equal(
+      validateWatchTogetherMedia({
+        kind: 'stremio',
+        imdbId: 'tt0903747',
+        infoHash: 'not-hex!',
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateWatchTogetherMedia({
+        kind: 'stremio',
+        imdbId: 'tt0903747',
+        infoHash: 'a'.repeat(65),
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateWatchTogetherMedia({
+        kind: 'stremio',
+        imdbId: 'tt0903747',
+        fileIdx: -1,
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateWatchTogetherMedia({
+        kind: 'stremio',
+        imdbId: 'tt0903747',
+        fileIdx: 1.5,
+      }).ok,
+      false,
+    );
 
     // addToQueue & queueChanged RPC validation
     assert.equal(
