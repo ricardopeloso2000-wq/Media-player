@@ -623,6 +623,7 @@ impl RpcServerHandle {
 
     /// Signals the Axum server to stop accepting new connections and shut down gracefully.
     pub fn shutdown(&mut self) {
+        self.thumbnails.clear_active_media();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }

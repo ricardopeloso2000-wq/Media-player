@@ -12,6 +12,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{watch, Semaphore};
 use url::Url;
@@ -19,6 +20,7 @@ use uuid::Uuid;
 
 use crate::auth::is_trusted_hud_origin;
 use crate::server::RpcAppState;
+use crate::watch_together::constant_time_eq;
 pub use crate::ytdlp::StoryboardSpec;
 
 /// Default scrub-bucket granularity in seconds for on-demand local/Stremio extraction.
@@ -40,7 +42,9 @@ pub const THUMBNAIL_LOCAL_TIMEOUT: Duration = Duration::from_millis(3500);
 /// Subprocess timeout for local Stremio torrent server streams (`127.0.0.1:11470`).
 pub const THUMBNAIL_STREMIO_TIMEOUT: Duration = Duration::from_millis(4500);
 
-const STREMIO_EXCLUDED_PATH_PREFIXES: &[&str] = &["/stats", "/settings", "/subtitles", "/thumb"];
+const STREMIO_EXCLUDED_PATH_PREFIXES: &[&str] =
+    &["/stats", "/settings", "/subtitles", "/thumb", "/proxy"];
+const MAX_SUBPROCESS_STDERR_BYTES: usize = 16 * 1024;
 #[cfg(windows)]
 const WINDOWS_CREATE_NO_WINDOW_BELOW_NORMAL: u32 = 0x0800_4000;
 
@@ -258,10 +262,61 @@ pub fn locate_thumbnail_extractor(
     find_thumbnail_extractor_in_dirs(&dirs)
 }
 
+fn percent_decode_once(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn normalize_stremio_path(raw_path: &str) -> Option<String> {
+    let mut decoded = raw_path.to_string();
+    for _ in 0..3 {
+        let next = percent_decode_once(&decoded)?;
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    if decoded.chars().any(|c| c.is_control() || c == '\\') {
+        return None;
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            segments.pop();
+            continue;
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(format!("/{}", segments.join("/")).to_ascii_lowercase())
+}
+
 /// Strictly classifies whether `raw_url` is eligible for on-demand thumbnail extraction.
 ///
-/// Only verified local regular files (when `allow_file_url == true`) and non-metadata
-/// local Stremio torrent server endpoints (`127.0.0.1:11470` / `localhost:11470`) are allowed.
+/// Only verified local regular files (no symlinks, no UNC/remote hosts, only when
+/// `allow_file_url == true`) and non-metadata local Stremio torrent server endpoints
+/// (`127.0.0.1:11470` / `localhost:11470`) are allowed.
 /// Live streams, remote HTTP(S), RTSP, credentials, and unknown schemes are rejected.
 #[must_use]
 pub fn classify_thumbnail_source(
@@ -294,8 +349,19 @@ pub fn classify_thumbnail_source(
             if !allow_file_url {
                 return None;
             }
+            // Reject remote/UNC file:// hosts (e.g. Windows file://server/share/...).
+            if let Some(host) = parsed.host_str() {
+                if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+                    return None;
+                }
+            }
             let path = parsed.to_file_path().ok()?;
-            if !path.is_file() {
+            let path_str = path.to_string_lossy();
+            if path_str.starts_with(r"\\") || path_str.starts_with("//") {
+                return None;
+            }
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if !meta.file_type().is_file() {
                 return None;
             }
             Some(ThumbnailSourceTarget::LocalFile(path))
@@ -305,7 +371,7 @@ pub fn classify_thumbnail_source(
             if (host != "127.0.0.1" && host != "localhost") || parsed.port() != Some(11470) {
                 return None;
             }
-            let path_lower = parsed.path().to_ascii_lowercase();
+            let path_lower = normalize_stremio_path(parsed.path())?;
             if path_lower.len() <= 1 || path_lower.ends_with(".json") {
                 return None;
             }
@@ -364,13 +430,13 @@ fn origin_from_referer(raw_referer: &str) -> Option<String> {
     }
 }
 
-/// Validates both `Origin` and `Referer` headers on a `/v1/thumbnails/{token}` request.
+/// Validates every `Origin` and `Referer` header on a `/v1/thumbnails/{token}` request.
 ///
-/// If either header is present with an untrusted origin (including `"null"` or foreign websites),
+/// If any header instance carries an untrusted origin (including `"null"` or foreign websites),
 /// the request is rejected with `403 Forbidden`.
 #[must_use]
 pub fn validate_thumbnail_request_headers(headers: &HeaderMap) -> bool {
-    if let Some(val) = headers.get(header::ORIGIN) {
+    for val in headers.get_all(header::ORIGIN) {
         let Ok(raw) = val.to_str() else {
             return false;
         };
@@ -378,7 +444,7 @@ pub fn validate_thumbnail_request_headers(headers: &HeaderMap) -> bool {
             return false;
         }
     }
-    if let Some(val) = headers.get(header::REFERER) {
+    for val in headers.get_all(header::REFERER) {
         let Ok(raw) = val.to_str() else {
             return false;
         };
@@ -786,7 +852,7 @@ impl ThumbnailService {
             let Some(ref mut sess) = *guard else {
                 return Err(ThumbnailExtractError::NotFound);
             };
-            if sess.token != token {
+            if !constant_time_eq(&sess.token, token) {
                 return Err(ThumbnailExtractError::NotFound);
             }
 
@@ -1011,6 +1077,20 @@ fn target_cli_arg(target: &ThumbnailSourceTarget) -> String {
     }
 }
 
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader.take(max_bytes as u64).read_to_end(&mut buf).await?;
+    Ok(buf)
+}
+
+async fn terminate_child(child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+}
+
 async fn extract_with_ffmpeg(
     ffmpeg_path: &Path,
     target: &ThumbnailSourceTarget,
@@ -1025,8 +1105,16 @@ async fn extract_with_ffmpeg(
         .arg("-threads")
         .arg("1");
 
-    if matches!(target, ThumbnailSourceTarget::StremioLocal(_)) {
-        cmd.arg("-rw_timeout").arg("3000000");
+    match target {
+        ThumbnailSourceTarget::LocalFile(_) => {
+            cmd.arg("-protocol_whitelist").arg("file");
+        }
+        ThumbnailSourceTarget::StremioLocal(_) => {
+            cmd.arg("-protocol_whitelist")
+                .arg("http,tcp")
+                .arg("-rw_timeout")
+                .arg("3000000");
+        }
     }
 
     let filter = format!(
@@ -1052,6 +1140,8 @@ async fn extract_with_ffmpeg(
         .arg("6")
         .arg("pipe:1")
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
 
     #[cfg(windows)]
@@ -1059,24 +1149,54 @@ async fn extract_with_ffmpeg(
         cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW_BELOW_NORMAL);
     }
 
-    let output = tokio::select! {
-        biased;
-        _ = wait_until_cancelled(&mut cancel_rx) => {
-            return Err(ThumbnailExtractError::Cancelled);
-        }
-        res = cmd.output() => {
-            res.map_err(|e| ThumbnailExtractError::Failed(format!("ffmpeg spawn failed: {e}")))?
-        }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ThumbnailExtractError::Failed(format!("ffmpeg spawn failed: {e}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ThumbnailExtractError::Failed("ffmpeg stdout unavailable".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| ThumbnailExtractError::Failed("ffmpeg stderr unavailable".into()))?;
+
+    let read_fut = async {
+        let (out_res, err_res) = tokio::join!(
+            read_bounded(stdout, THUMBNAIL_MAX_IMAGE_BYTES + 1),
+            read_bounded(stderr, MAX_SUBPROCESS_STDERR_BYTES)
+        );
+        let status = child.wait().await;
+        (out_res, err_res, status)
     };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let (out_res, err_res, status_res) = tokio::select! {
+        biased;
+        _ = wait_until_cancelled(&mut cancel_rx) => {
+            terminate_child(&mut child).await;
+            return Err(ThumbnailExtractError::Cancelled);
+        }
+        res = read_fut => res,
+    };
+
+    let status = status_res
+        .map_err(|e| ThumbnailExtractError::Failed(format!("ffmpeg wait failed: {e}")))?;
+    if !status.success() {
+        let stderr_bytes = err_res.unwrap_or_default();
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
         return Err(ThumbnailExtractError::Failed(format!(
-            "ffmpeg exited with {:?}: {stderr}",
-            output.status.code()
+            "ffmpeg exited with {:?}: {stderr_text}",
+            status.code()
         )));
     }
-    Ok(output.stdout)
+    let out = out_res
+        .map_err(|e| ThumbnailExtractError::Failed(format!("ffmpeg stdout read failed: {e}")))?;
+    if out.len() > THUMBNAIL_MAX_IMAGE_BYTES {
+        return Err(ThumbnailExtractError::Failed(
+            "ffmpeg output exceeded thumbnail size limit".to_string(),
+        ));
+    }
+    Ok(out)
 }
 
 struct TempDirGuard(PathBuf);
@@ -1087,6 +1207,19 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn create_private_temp_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
 async fn extract_with_mpv(
     mpv_path: &Path,
     target: &ThumbnailSourceTarget,
@@ -1095,12 +1228,15 @@ async fn extract_with_mpv(
 ) -> Result<Vec<u8>, ThumbnailExtractError> {
     let temp_dir =
         std::env::temp_dir().join(format!("floatplay_thumb_{}", Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&temp_dir)
+    create_private_temp_dir(&temp_dir)
         .map_err(|e| ThumbnailExtractError::Failed(format!("temp dir failed: {e}")))?;
     let _cleanup = TempDirGuard(temp_dir.clone());
 
     let mut cmd = Command::new(mpv_path);
     cmd.arg("--no-config")
+        .arg("--load-scripts=no")
+        .arg("--ytdl=no")
+        .arg("--network-timeout=3")
         .arg("--no-audio")
         .arg("--no-sub")
         .arg("--no-terminal")
@@ -1118,6 +1254,8 @@ async fn extract_with_mpv(
         .arg("--")
         .arg(target_cli_arg(target))
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
 
     #[cfg(windows)]
@@ -1125,20 +1263,25 @@ async fn extract_with_mpv(
         cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW_BELOW_NORMAL);
     }
 
-    let output = tokio::select! {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ThumbnailExtractError::Failed(format!("mpv spawn failed: {e}")))?;
+
+    let status = tokio::select! {
         biased;
         _ = wait_until_cancelled(&mut cancel_rx) => {
+            terminate_child(&mut child).await;
             return Err(ThumbnailExtractError::Cancelled);
         }
-        res = cmd.output() => {
-            res.map_err(|e| ThumbnailExtractError::Failed(format!("mpv spawn failed: {e}")))?
+        res = child.wait() => {
+            res.map_err(|e| ThumbnailExtractError::Failed(format!("mpv wait failed: {e}")))?
         }
     };
 
-    if !output.status.success() {
+    if !status.success() {
         return Err(ThumbnailExtractError::Failed(format!(
             "mpv exited with {:?}",
-            output.status.code()
+            status.code()
         )));
     }
 
@@ -1150,10 +1293,22 @@ async fn extract_with_mpv(
             .extension()
             .and_then(|s| s.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"));
-        if is_jpg && path.is_file() {
-            return std::fs::read(&path)
-                .map_err(|e| ThumbnailExtractError::Failed(format!("read mpv frame failed: {e}")));
+        if !is_jpg {
+            continue;
         }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if meta.len() > THUMBNAIL_MAX_IMAGE_BYTES as u64 {
+            return Err(ThumbnailExtractError::Failed(
+                "mpv frame exceeded thumbnail size limit".to_string(),
+            ));
+        }
+        return std::fs::read(&path)
+            .map_err(|e| ThumbnailExtractError::Failed(format!("read mpv frame failed: {e}")));
     }
 
     Err(ThumbnailExtractError::Failed(
@@ -1353,10 +1508,56 @@ mod tests {
         )
         .is_none());
         assert!(classify_thumbnail_source("rtsp://cam.local/live", true, false, None).is_none());
+        // Bypass attempts for Stremio excluded paths and /proxy must be blocked.
+        assert!(
+            classify_thumbnail_source("http://127.0.0.1:11470//stats", false, false, None)
+                .is_none()
+        );
+        assert!(
+            classify_thumbnail_source("http://127.0.0.1:11470/%73tats", false, false, None)
+                .is_none()
+        );
+        assert!(classify_thumbnail_source(
+            "http://127.0.0.1:11470/%2573ettings",
+            false,
+            false,
+            None
+        )
+        .is_none());
+        assert!(
+            classify_thumbnail_source("http://127.0.0.1:11470/foo%2ejson", false, false, None)
+                .is_none()
+        );
+        assert!(classify_thumbnail_source(
+            "http://127.0.0.1:11470/proxy?d=https://example.com/v.mp4",
+            false,
+            false,
+            None
+        )
+        .is_none());
+        // Remote/UNC file:// hosts must be rejected even when allow_file_url == true.
+        assert!(classify_thumbnail_source(
+            "file://attacker.example/share/video.mp4",
+            true,
+            false,
+            Some(120.0)
+        )
+        .is_none());
+
+        #[cfg(unix)]
+        {
+            let link_path = std::env::temp_dir()
+                .join(format!("fp_thumb_symlink_{}.mp4", Uuid::new_v4().simple()));
+            if std::os::unix::fs::symlink(&file, &link_path).is_ok() {
+                let link_url = Url::from_file_path(&link_path).unwrap().to_string();
+                assert!(classify_thumbnail_source(&link_url, true, false, Some(120.0)).is_none());
+                let _ = std::fs::remove_file(&link_path);
+            }
+        }
 
         let _ = std::fs::remove_file(&file);
 
-        // Origin + Referer checks
+        // Origin + Referer checks (including duplicate headers)
         let mut h = HeaderMap::new();
         assert!(validate_thumbnail_request_headers(&h));
         h.insert(
@@ -1364,6 +1565,12 @@ mod tests {
             HeaderValue::from_static("tauri://localhost"),
         );
         assert!(validate_thumbnail_request_headers(&h));
+        h.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(!validate_thumbnail_request_headers(&h));
+        h.remove(header::ORIGIN);
         h.insert(
             header::ORIGIN,
             HeaderValue::from_static("https://evil.example"),
@@ -1382,6 +1589,11 @@ mod tests {
             HeaderValue::from_static("http://tauri.localhost/index.html"),
         );
         assert!(validate_thumbnail_request_headers(&h));
+        h.append(
+            header::REFERER,
+            HeaderValue::from_static("https://evil.example/probe"),
+        );
+        assert!(!validate_thumbnail_request_headers(&h));
     }
 
     #[test]

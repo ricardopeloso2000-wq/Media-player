@@ -172,6 +172,18 @@ pub fn is_trusted_hud_origin(raw_origin: Option<&str>) -> bool {
     let Ok(parsed) = Url::parse(raw) else {
         return false;
     };
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    let path = parsed.path();
+    if !path.is_empty() && path != "/" {
+        return false;
+    }
     let scheme = parsed.scheme().to_ascii_lowercase();
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
     matches!(
@@ -1236,5 +1248,12 @@ mod tests {
         assert!(is_trusted_hud_origin(Some("https://tauri.localhost")));
         assert!(!is_trusted_hud_origin(Some("https://evil.com")));
         assert!(!is_trusted_hud_origin(Some("http://localhost:3000")));
+        assert!(!is_trusted_hud_origin(Some("http://tauri.localhost:9999")));
+        assert!(!is_trusted_hud_origin(Some(
+            "http://user:pass@tauri.localhost"
+        )));
+        assert!(!is_trusted_hud_origin(Some("http://tauri.localhost/path")));
+        assert!(!is_trusted_hud_origin(Some("http://tauri.localhost?x=1")));
+        assert!(!is_trusted_hud_origin(Some("http://tauri.localhost#frag")));
     }
 }

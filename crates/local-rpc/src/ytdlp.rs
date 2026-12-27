@@ -22,6 +22,7 @@ pub const YOUTUBE_INNERTUBE_PLAYER_API: &str =
 const DEFAULT_EXTRACT_TIMEOUT_SECS: u64 = 30;
 const INNERTUBE_REQUEST_TIMEOUT: Duration = Duration::from_millis(2500);
 const INNERTUBE_VISITOR_TTL: Duration = Duration::from_secs(3600);
+const MAX_INNERTUBE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const VISIONOS_INNERTUBE_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const IOS_INNERTUBE_UA: &str =
@@ -1176,7 +1177,7 @@ impl YtDlpManager {
         }
 
         let fut = async {
-            let resp = req
+            let mut resp = req
                 .send()
                 .await
                 .map_err(|e| format!("{} request failed: {e}", profile.client_name))?;
@@ -1186,8 +1187,22 @@ impl YtDlpManager {
                 return Err(format!("{} HTTP {status}", profile.client_name));
             }
 
-            resp.json::<InnerTubePlayerResponse>()
+            let mut body_bytes = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
                 .await
+                .map_err(|e| format!("{} body read failed: {e}", profile.client_name))?
+            {
+                if body_bytes.len().saturating_add(chunk.len()) > MAX_INNERTUBE_RESPONSE_BYTES {
+                    return Err(format!(
+                        "{} response exceeded {} bytes",
+                        profile.client_name, MAX_INNERTUBE_RESPONSE_BYTES
+                    ));
+                }
+                body_bytes.extend_from_slice(&chunk);
+            }
+
+            serde_json::from_slice::<InnerTubePlayerResponse>(&body_bytes)
                 .map_err(|e| format!("{} JSON parse failed: {e}", profile.client_name))
         };
 
@@ -2481,34 +2496,58 @@ fn select_streams(
     ))
 }
 
+const MAX_CHAPTERS: usize = 200;
+const MAX_CHAPTER_TITLE_CHARS: usize = 200;
+
+fn truncate_chapter_title(raw: &str) -> String {
+    raw.chars().take(MAX_CHAPTER_TITLE_CHARS).collect()
+}
+
 fn parse_chapters(raw_chapters: Vec<RawYtDlpChapter>) -> Vec<ChapterInfo> {
     raw_chapters
         .into_iter()
-        .enumerate()
-        .filter_map(|(idx, ch)| {
+        .filter_map(|ch| {
             let start = ch.start_time?;
             if !start.is_finite() || start < 0.0 {
                 return None;
             }
             let end_sec = ch.end_time.filter(|e| e.is_finite() && *e >= start);
-            Some(ChapterInfo {
-                index: idx as u32,
-                title: ch
-                    .title
-                    .filter(|t| !t.trim().is_empty())
-                    .unwrap_or_else(|| format!("Chapter {}", idx + 1)),
-                start_sec: start,
-                end_sec,
-            })
+            Some((ch.title, start, end_sec))
+        })
+        .take(MAX_CHAPTERS)
+        .enumerate()
+        .map(|(idx, (title, start_sec, end_sec))| ChapterInfo {
+            index: idx as u32,
+            title: title
+                .filter(|t| !t.trim().is_empty())
+                .map(|t| truncate_chapter_title(&t))
+                .unwrap_or_else(|| format!("Chapter {}", idx + 1)),
+            start_sec,
+            end_sec,
         })
         .collect()
 }
 
 const MAX_STORYBOARD_SHEETS: usize = 500;
+const MAX_STORYBOARD_LEVELS: usize = 16;
+const MAX_STORYBOARD_FORMATS: usize = 16;
+const MAX_STORYBOARD_TILE_WIDTH: u32 = 1920;
+const MAX_STORYBOARD_TILE_HEIGHT: u32 = 1080;
+const MAX_STORYBOARD_GRID_DIM: u32 = 100;
+const MIN_STORYBOARD_INTERVAL_SEC: f64 = 0.1;
 
-fn normalize_and_validate_storyboard_url(raw: &str) -> Option<String> {
+const YOUTUBE_STORYBOARD_HOSTS: &[&str] = &["ytimg.com", "ggpht.com", "googleusercontent.com"];
+
+fn is_youtube_storyboard_host(host: &str) -> bool {
+    let bare = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    YOUTUBE_STORYBOARD_HOSTS
+        .iter()
+        .any(|domain| bare == *domain || bare.ends_with(&format!(".{domain}")))
+}
+
+fn normalize_and_validate_storyboard_url(raw: &str, innertube_only: bool) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return None;
     }
     let normalized = if trimmed.starts_with("//") {
@@ -2517,17 +2556,33 @@ fn normalize_and_validate_storyboard_url(raw: &str) -> Option<String> {
         trimmed.to_string()
     };
     let parsed = Url::parse(&normalized).ok()?;
-    let scheme = parsed.scheme().to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return None;
-    }
-    if parsed.host_str().map(str::is_empty).unwrap_or(true) {
-        return None;
-    }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return None;
     }
-    Some(normalized)
+    let host = parsed.host_str().filter(|h| !h.is_empty())?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if innertube_only {
+        if scheme != "https" || !is_youtube_storyboard_host(host) {
+            return None;
+        }
+    } else if (scheme != "http" && scheme != "https")
+        || crate::watch_together::is_private_loopback_or_link_local_host(host)
+    {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+fn encode_sigh_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'$') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn select_best_storyboard_tier(candidates: Vec<StoryboardSpec>) -> Option<StoryboardSpec> {
@@ -2559,7 +2614,7 @@ fn append_sigh_param(url: &str, sigh: &str) -> String {
         return url.to_string();
     }
     let sep = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{sep}sigh={trimmed_sigh}")
+    format!("{url}{sep}sigh={}", encode_sigh_value(trimmed_sigh))
 }
 
 fn parse_innertube_storyboards(
@@ -2588,7 +2643,7 @@ pub fn parse_innertube_storyboard_spec(
     }
 
     let mut candidates = Vec::new();
-    for (level_idx, level_raw) in parts.enumerate() {
+    for (level_idx, level_raw) in parts.enumerate().take(MAX_STORYBOARD_LEVELS) {
         let fields: Vec<&str> = level_raw.split('#').collect();
         if fields.len() < 7 {
             continue;
@@ -2611,7 +2666,16 @@ pub fn parse_innertube_storyboard_spec(
         let Ok(interval_ms) = fields[5].trim().parse::<f64>() else {
             continue;
         };
-        if tile_width == 0 || tile_height == 0 || raw_count == 0 || cols == 0 || rows == 0 {
+        if tile_width == 0
+            || tile_height == 0
+            || tile_width > MAX_STORYBOARD_TILE_WIDTH
+            || tile_height > MAX_STORYBOARD_TILE_HEIGHT
+            || raw_count == 0
+            || cols == 0
+            || rows == 0
+            || cols > MAX_STORYBOARD_GRID_DIM
+            || rows > MAX_STORYBOARD_GRID_DIM
+        {
             continue;
         }
         let interval_sec = if interval_ms.is_finite() && interval_ms > 0.0 {
@@ -2621,7 +2685,7 @@ pub fn parse_innertube_storyboard_spec(
         } else {
             continue;
         };
-        if !interval_sec.is_finite() || interval_sec <= 0.0 {
+        if !interval_sec.is_finite() || interval_sec < MIN_STORYBOARD_INTERVAL_SEC {
             continue;
         }
 
@@ -2652,7 +2716,7 @@ pub fn parse_innertube_storyboard_spec(
                 .replace("$N", name)
                 .replace("$M", &sheet_idx.to_string());
             let with_sigh = append_sigh_param(&expanded, sigh);
-            if let Some(valid_url) = normalize_and_validate_storyboard_url(&with_sigh) {
+            if let Some(valid_url) = normalize_and_validate_storyboard_url(&with_sigh, true) {
                 sheet_urls.push(valid_url);
             } else {
                 all_valid = false;
@@ -2685,6 +2749,7 @@ fn parse_ytdlp_storyboard(
 ) -> Option<StoryboardSpec> {
     let formats = formats?;
     let mut candidates = Vec::new();
+    let mut mhtml_seen = 0usize;
     for fmt in formats {
         let is_mhtml = fmt
             .protocol
@@ -2693,11 +2758,18 @@ fn parse_ytdlp_storyboard(
         if !is_mhtml {
             continue;
         }
+        if mhtml_seen >= MAX_STORYBOARD_FORMATS {
+            break;
+        }
+        mhtml_seen += 1;
         let (Some(tile_width), Some(tile_height), Some(cols), Some(rows)) = (
-            fmt.width.filter(|&w| w > 0),
-            fmt.height.filter(|&h| h > 0),
-            fmt.columns.filter(|&c| c > 0),
-            fmt.rows.filter(|&r| r > 0),
+            fmt.width
+                .filter(|&w| w > 0 && w <= MAX_STORYBOARD_TILE_WIDTH),
+            fmt.height
+                .filter(|&h| h > 0 && h <= MAX_STORYBOARD_TILE_HEIGHT),
+            fmt.columns
+                .filter(|&c| c > 0 && c <= MAX_STORYBOARD_GRID_DIM),
+            fmt.rows.filter(|&r| r > 0 && r <= MAX_STORYBOARD_GRID_DIM),
         ) else {
             continue;
         };
@@ -2708,7 +2780,7 @@ fn parse_ytdlp_storyboard(
         let mut total_frag_dur = 0.0f64;
         for frag in fragments.iter().take(MAX_STORYBOARD_SHEETS) {
             if let Some(ref raw_url) = frag.url {
-                if let Some(valid) = normalize_and_validate_storyboard_url(raw_url) {
+                if let Some(valid) = normalize_and_validate_storyboard_url(raw_url, false) {
                     sheet_urls.push(valid);
                     if let Some(d) = frag.duration.filter(|d| d.is_finite() && *d > 0.0) {
                         total_frag_dur += d;
@@ -2734,7 +2806,9 @@ fn parse_ytdlp_storyboard(
             .filter(|fps| fps.is_finite() && *fps > 0.0)
             .map(|fps| 1.0 / fps)
             .or_else(|| effective_duration.map(|d| d / f64::from(max_frames)));
-        let Some(interval_sec) = interval_sec.filter(|i| i.is_finite() && *i > 0.0) else {
+        let Some(interval_sec) =
+            interval_sec.filter(|i| i.is_finite() && *i >= MIN_STORYBOARD_INTERVAL_SEC)
+        else {
             continue;
         };
 
@@ -2757,9 +2831,15 @@ fn parse_ytdlp_storyboard(
 }
 
 fn parse_leading_timestamp_and_title(line: &str) -> Option<(f64, String)> {
-    let trimmed = line
-        .trim()
-        .trim_start_matches(['-', '•', '*', '|', '[', '('])
+    let mut trimmed = line.trim();
+    if let Some(after_dash) = trimmed.strip_prefix('-') {
+        if !after_dash.starts_with(|c: char| c.is_whitespace()) {
+            return None;
+        }
+        trimmed = after_dash;
+    }
+    let trimmed = trimmed
+        .trim_start_matches(['•', '*', '|', '[', '('])
         .trim_start();
     if trimmed.is_empty() {
         return None;
@@ -2815,12 +2895,12 @@ fn parse_leading_timestamp_and_title(line: &str) -> Option<(f64, String)> {
     if title.is_empty() {
         return None;
     }
-    Some((start_sec, title))
+    Some((start_sec, truncate_chapter_title(&title)))
 }
 
 /// Parses standard YouTube timestamp chapters from a video description.
 /// Enforces YouTube's official chapter rules: >= 3 entries, first entry at `0:00`,
-/// strictly increasing timestamps, and within `duration_sec` when known.
+/// strictly increasing timestamps, within `duration_sec` when known, and capped at `MAX_CHAPTERS`.
 #[must_use]
 pub fn parse_description_chapters(
     description: &str,
@@ -2830,6 +2910,9 @@ pub fn parse_description_chapters(
     let max_dur = duration_sec.filter(|d| d.is_finite() && *d > 0.0);
 
     for line in description.lines() {
+        if raw.len() >= MAX_CHAPTERS {
+            break;
+        }
         let Some((start_sec, title)) = parse_leading_timestamp_and_title(line) else {
             continue;
         };
@@ -4507,6 +4590,118 @@ mod tests {
             Some(25.0)
         )
         .is_none());
+        // InnerTube storyboards require https + YouTube image hosts (no SSRF/plain HTTP).
+        assert!(parse_innertube_storyboard_spec(
+            "http://i.ytimg.com/sb/abc/storyboard3_L$L/$N.jpg|160#90#5#5#1#5000#M$M#rs$A",
+            Some(25.0)
+        )
+        .is_none());
+        assert!(parse_innertube_storyboard_spec(
+            "https://evil.example/sb/abc/storyboard3_L$L/$N.jpg|160#90#5#5#1#5000#M$M#rs$A",
+            Some(25.0)
+        )
+        .is_none());
+        assert!(parse_innertube_storyboard_spec(
+            "https://127.0.0.1:21470/v1/state|160#90#5#5#1#5000#M$M#rs$A",
+            Some(25.0)
+        )
+        .is_none());
+        // sigh value injection characters are percent-encoded while `$` is preserved.
+        let encoded_sigh = parse_innertube_storyboard_spec(
+            "https://i.ytimg.com/sb/abc/storyboard3_L$L/$N.jpg|160#90#1#1#1#5000#M$M#rs$A&x=1?z=2",
+            Some(5.0),
+        )
+        .expect("encoded sigh");
+        assert!(encoded_sigh.sheet_urls[0].ends_with("sigh=rs$A%26x%3D1%3Fz%3D2"));
+        // Oversized tile dimensions and sub-0.1s intervals are skipped.
+        assert!(parse_innertube_storyboard_spec(
+            "https://i.ytimg.com/sb/abc/storyboard3_L$L/$N.jpg|9999#9999#5#5#1#5000#M$M#rs$A",
+            Some(25.0)
+        )
+        .is_none());
+        assert!(parse_innertube_storyboard_spec(
+            "https://i.ytimg.com/sb/abc/storyboard3_L$L/$N.jpg|160#90#5#5#1#10#M$M#rs$A",
+            Some(25.0)
+        )
+        .is_none());
+        // mhtml storyboard rejects loopback/private/link-local hosts.
+        assert!(parse_ytdlp_storyboard(
+            Some(&[RawYtDlpFormat {
+                url: None,
+                protocol: Some("mhtml".to_string()),
+                vcodec: None,
+                acodec: None,
+                width: Some(160),
+                height: Some(90),
+                rows: Some(5),
+                columns: Some(5),
+                fps: Some(0.2),
+                fragments: Some(vec![
+                    RawYtDlpFragment {
+                        url: Some("http://127.0.0.1:21470/v1/state".to_string()),
+                        duration: Some(10.0),
+                    },
+                    RawYtDlpFragment {
+                        url: Some("http://169.254.169.254/latest/meta-data/".to_string()),
+                        duration: Some(10.0),
+                    },
+                    RawYtDlpFragment {
+                        url: Some("http://192.168.1.5/sb.jpg".to_string()),
+                        duration: Some(10.0),
+                    },
+                ]),
+                tbr: None,
+                vbr: None,
+                abr: None,
+                http_headers: None,
+                language: None,
+                format_note: None,
+                format_id: None,
+                language_preference: None,
+            }]),
+            Some(30.0)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn caps_chapter_count_truncates_titles_and_ignores_negative_dash() {
+        let mut desc = String::new();
+        for i in 0..(MAX_CHAPTERS + 50) {
+            let mm = i / 60;
+            let ss = i % 60;
+            desc.push_str(&format!("{mm}:{ss:02} {}\n", "T".repeat(250)));
+        }
+        let chapters = parse_description_chapters(&desc, None);
+        assert_eq!(chapters.len(), MAX_CHAPTERS);
+        assert!(chapters
+            .iter()
+            .all(|c| c.title.chars().count() == MAX_CHAPTER_TITLE_CHARS));
+
+        // `-0:05` without space after `-` must not be parsed as positive 0:05.
+        let neg_desc = "0:00 Start\n-0:05 Negative\n1:00 Mid\n2:00 End";
+        let neg_chapters = parse_description_chapters(neg_desc, Some(200.0));
+        assert_eq!(neg_chapters.len(), 3);
+        assert!(neg_chapters.iter().all(|c| c.title != "Negative"));
+
+        // parse_chapters drops invalid entries, re-indexes sequentially, truncates titles, and caps count.
+        let mut raw = vec![RawYtDlpChapter {
+            title: Some("Bad".to_string()),
+            start_time: Some(-1.0),
+            end_time: None,
+        }];
+        for i in 0..(MAX_CHAPTERS + 20) {
+            raw.push(RawYtDlpChapter {
+                title: Some("X".repeat(300)),
+                start_time: Some(i as f64),
+                end_time: Some((i + 1) as f64),
+            });
+        }
+        let parsed = parse_chapters(raw);
+        assert_eq!(parsed.len(), MAX_CHAPTERS);
+        assert_eq!(parsed[0].index, 0);
+        assert_eq!(parsed[1].index, 1);
+        assert_eq!(parsed[0].title.chars().count(), MAX_CHAPTER_TITLE_CHARS);
     }
 
     #[test]

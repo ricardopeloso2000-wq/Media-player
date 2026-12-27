@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -72,6 +73,71 @@ pub const HOST_RECONNECT_GRACE: Duration = Duration::from_secs(30);
 
 /// Maximum number of active rooms allowed on one relay instance.
 pub const MAX_ACTIVE_ROOMS: usize = 128;
+
+/// Maximum active rooms created by a single source IP.
+pub const MAX_ROOMS_PER_IP: usize = 8;
+
+/// Maximum `createRoom` attempts allowed per source IP within [`CREATE_ROOM_RATE_WINDOW`].
+pub const MAX_CREATE_ROOMS_PER_IP: usize = 6;
+
+/// Sliding window used for per-IP `createRoom` throttling.
+pub const CREATE_ROOM_RATE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Maximum concurrent WebSocket connections accepted globally by one relay instance.
+pub const MAX_CONCURRENT_WS_CONNECTIONS: usize = 256;
+
+/// Maximum concurrent WebSocket connections accepted from a single source IP.
+pub const MAX_WS_CONNECTIONS_PER_IP: usize = 16;
+
+/// Maximum distinct IPs tracked in rate-limit maps before oldest entries are evicted.
+pub const MAX_TRACKED_RATE_LIMIT_IPS: usize = 1024;
+
+/// Maximum accepted length of a Watch-Together relay WebSocket URL.
+pub const MAX_RELAY_URL_LEN: usize = 512;
+
+/// Maximum accepted length of a `floatplay://room` invite URI.
+pub const MAX_INVITE_URI_LEN: usize = 1024;
+
+/// Maximum accepted length of a room join token.
+pub const MAX_ROOM_TOKEN_LEN: usize = 256;
+
+/// Maximum accepted length of a shared media URL or title.
+const MAX_MEDIA_URL_LEN: usize = 1024;
+const MAX_MEDIA_TITLE_LEN: usize = 256;
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
+
+const KNOWN_DEBRID_HOSTS: &[&str] = &[
+    "real-debrid.com",
+    "rdeb.io",
+    "alldebrid.com",
+    "alldebrid.org",
+    "premiumize.me",
+    "torbox.app",
+    "debrid-link.com",
+    "debrid-link.fr",
+    "offcloud.com",
+    "easynews.com",
+];
+
+const SECRET_QUERY_KEYS: &[&str] = &[
+    "token",
+    "api_key",
+    "apikey",
+    "sig",
+    "signature",
+    "auth",
+    "key",
+    "secret",
+    "pass",
+    "password",
+    "hash",
+    "session",
+    "access_token",
+    "expires",
+    "hdnts",
+    "policy",
+];
 
 /// Crockford-like alphabet omitting ambiguous characters (`I`, `O`, `0`, `1`).
 const ROOM_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -647,40 +713,86 @@ pub fn format_mmss(sec: f64) -> String {
     }
 }
 
-/// Returns `true` when `host` points to a loopback, unspecified, or link-local address.
+fn is_private_v4(v4: Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+    v4.is_loopback()
+        || v4.is_unspecified()
+        || v4.is_link_local()
+        || v4.is_private()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || is_cgnat
+}
+
+/// Returns `true` when `host` points to a loopback, unspecified, link-local,
+/// RFC1918 private, CGNAT/Tailscale, IPv6 ULA, multicast, or `.local`/`.internal` address.
 #[must_use]
 pub fn is_private_loopback_or_link_local_host(host: &str) -> bool {
     let bare = host
         .trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
-    if bare == "localhost" || bare.ends_with(".localhost") {
+    if bare.is_empty()
+        || bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare.ends_with(".local")
+        || bare.ends_with(".internal")
+    {
         return true;
     }
     if let Ok(ip) = bare.parse::<IpAddr>() {
         return match ip {
-            IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
+            IpAddr::V4(v4) => is_private_v4(v4),
             IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
                 v6.is_loopback()
                     || v6.is_unspecified()
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
-                    || v6.to_ipv4_mapped().is_some_and(|v4| {
-                        v4.is_loopback() || v4.is_unspecified() || v4.is_link_local()
-                    })
+                    || v6.is_multicast()
+                    || (seg0 & 0xffc0) == 0xfe80
+                    || (seg0 & 0xfe00) == 0xfc00
+                    || v6.to_ipv4_mapped().is_some_and(is_private_v4)
             }
         };
     }
     false
 }
 
+fn is_known_debrid_host(host: &str) -> bool {
+    let bare = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    KNOWN_DEBRID_HOSTS
+        .iter()
+        .any(|domain| bare == *domain || bare.ends_with(&format!(".{domain}")))
+}
+
+fn has_secret_query_param(parsed: &Url) -> bool {
+    parsed.query_pairs().any(|(k, _)| {
+        let lower = k.to_ascii_lowercase();
+        SECRET_QUERY_KEYS.contains(&lower.as_str())
+            || lower.starts_with("x-amz-")
+            || lower.starts_with("x-goog-")
+    })
+}
+
 /// Validates a custom Watch-Together relay WebSocket URL (`ws://` or `wss://` only).
 pub fn validate_relay_url(raw: &str) -> Result<String, LocalRpcError> {
+    if raw.chars().any(char::is_control) {
+        return Err(LocalRpcError::InvalidUri(
+            "relay URL must not contain control characters".to_string(),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(LocalRpcError::InvalidUri(
             "relay URL must not be empty".to_string(),
         ));
+    }
+    if trimmed.len() > MAX_RELAY_URL_LEN {
+        return Err(LocalRpcError::InvalidUri(format!(
+            "relay URL exceeds maximum length of {MAX_RELAY_URL_LEN} bytes"
+        )));
     }
     let parsed = Url::parse(trimmed)?;
     let scheme = parsed.scheme().to_ascii_lowercase();
@@ -705,18 +817,46 @@ pub fn validate_relay_url(raw: &str) -> Result<String, LocalRpcError> {
     Ok(parsed.into())
 }
 
+fn validate_media_title(title: Option<&str>) -> Result<(), LocalRpcError> {
+    if let Some(t) = title {
+        if t.len() > MAX_MEDIA_TITLE_LEN {
+            return Err(LocalRpcError::InvalidPayload(format!(
+                "media title exceeds maximum length of {MAX_MEDIA_TITLE_LEN} bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_watch_together_media(mut media: WatchTogetherMedia) -> WatchTogetherMedia {
+    if let WatchTogetherMedia::LocalFile {
+        ref mut file_name, ..
+    } = media
+    {
+        *file_name = extract_basename(file_name);
+    }
+    media
+}
+
 /// Validates a shared [`WatchTogetherMedia`] descriptor before relaying or applying it.
 pub fn validate_watch_together_media(media: &WatchTogetherMedia) -> Result<(), LocalRpcError> {
     match media {
         WatchTogetherMedia::Stremio {
-            imdb_id, info_hash, ..
+            imdb_id,
+            title,
+            info_hash,
+            ..
         } => {
+            validate_media_title(title.as_deref())?;
             let id = imdb_id.trim();
             if id.is_empty()
                 || id.len() > 64
+                || id.starts_with(':')
+                || id.ends_with(':')
+                || id.contains("::")
                 || !id
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == ':')
             {
                 return Err(LocalRpcError::InvalidPayload(
                     "stremio.imdbId must be a valid short identifier".to_string(),
@@ -732,7 +872,13 @@ pub fn validate_watch_together_media(media: &WatchTogetherMedia) -> Result<(), L
             }
             Ok(())
         }
-        WatchTogetherMedia::Youtube { video_id, url, .. } => {
+        WatchTogetherMedia::Youtube {
+            video_id,
+            url,
+            title,
+            ..
+        } => {
+            validate_media_title(title.as_deref())?;
             let vid = video_id.trim();
             if vid.is_empty()
                 || vid.len() > 32
@@ -744,19 +890,50 @@ pub fn validate_watch_together_media(media: &WatchTogetherMedia) -> Result<(), L
                     "youtube.videoId is invalid".to_string(),
                 ));
             }
+            if url.chars().any(char::is_control) || url.len() > MAX_MEDIA_URL_LEN {
+                return Err(LocalRpcError::InvalidPayload(
+                    "youtube.url is invalid or too long".to_string(),
+                ));
+            }
             let parsed = Url::parse(url.trim())?;
             let scheme = parsed.scheme().to_ascii_lowercase();
-            let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-            if (scheme != "http" && scheme != "https")
-                || !(host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtu.be")
+            let host = parsed
+                .host_str()
+                .unwrap_or_default()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if scheme != "https"
+                || (host != "www.youtube.com" && host != "youtube.com")
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.port().is_some()
+                || parsed.fragment().is_some()
+                || parsed.path() != "/watch"
             {
                 return Err(LocalRpcError::InvalidPayload(
-                    "youtube.url must be a canonical YouTube URL".to_string(),
+                    "youtube.url must be a canonical https://www.youtube.com/watch?v=<id> URL"
+                        .to_string(),
+                ));
+            }
+            let pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            if pairs.len() != 1 || pairs[0].0 != "v" || pairs[0].1 != vid {
+                return Err(LocalRpcError::InvalidPayload(
+                    "youtube.url must contain only the matching v=<videoId> query parameter"
+                        .to_string(),
                 ));
             }
             Ok(())
         }
-        WatchTogetherMedia::StreamUrl { url, .. } => {
+        WatchTogetherMedia::StreamUrl { url, title, .. } => {
+            validate_media_title(title.as_deref())?;
+            if url.chars().any(char::is_control) || url.len() > MAX_MEDIA_URL_LEN {
+                return Err(LocalRpcError::InvalidPayload(
+                    "streamUrl is invalid or too long".to_string(),
+                ));
+            }
             let parsed = Url::parse(url.trim())?;
             let scheme = parsed.scheme().to_ascii_lowercase();
             if scheme != "http" && scheme != "https" {
@@ -774,8 +951,18 @@ pub fn validate_watch_together_media(media: &WatchTogetherMedia) -> Result<(), L
             };
             if is_private_loopback_or_link_local_host(host) {
                 return Err(LocalRpcError::InvalidPayload(
-                    "loopback or link-local stream URLs cannot be shared in Watch-Together"
+                    "private, loopback, or link-local stream URLs cannot be shared in Watch-Together"
                         .to_string(),
+                ));
+            }
+            if is_known_debrid_host(host) {
+                return Err(LocalRpcError::InvalidPayload(
+                    "debrid stream URLs cannot be shared in Watch-Together".to_string(),
+                ));
+            }
+            if has_secret_query_param(&parsed) {
+                return Err(LocalRpcError::InvalidPayload(
+                    "streamUrl query parameters appear to contain secret tokens".to_string(),
                 ));
             }
             Ok(())
@@ -785,6 +972,15 @@ pub fn validate_watch_together_media(media: &WatchTogetherMedia) -> Result<(), L
             duration_sec,
             ..
         } => {
+            if file_name.chars().any(char::is_control)
+                || file_name.contains('/')
+                || file_name.contains('\\')
+            {
+                return Err(LocalRpcError::InvalidPayload(
+                    "localFile.fileName must be a bare basename without path separators"
+                        .to_string(),
+                ));
+            }
             let base = extract_basename(file_name);
             if base.is_empty() || base == "." || base == ".." || base.len() > 255 {
                 return Err(LocalRpcError::InvalidPayload(
@@ -849,11 +1045,26 @@ pub fn build_room_invite_uri(
 
 /// Parses a `floatplay://room?...` or shorthand `floatplay://room/<CODE>?...` invite URI.
 pub fn parse_room_invite_uri(uri: &str) -> Result<WatchTogetherInvite, LocalRpcError> {
+    if uri.chars().any(char::is_control) {
+        return Err(LocalRpcError::InvalidUri(
+            "invite URI must not contain control characters".to_string(),
+        ));
+    }
     let trimmed = uri.trim();
+    if trimmed.len() > MAX_INVITE_URI_LEN {
+        return Err(LocalRpcError::InvalidUri(format!(
+            "invite URI exceeds maximum length of {MAX_INVITE_URI_LEN} bytes"
+        )));
+    }
     let parsed = Url::parse(trimmed)?;
     if !parsed.scheme().eq_ignore_ascii_case("floatplay") {
         return Err(LocalRpcError::UnsupportedScheme(
             parsed.scheme().to_string(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return Err(LocalRpcError::InvalidUri(
+            "floatplay://room URI must not contain credentials or port".to_string(),
         ));
     }
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
@@ -863,6 +1074,11 @@ pub fn parse_room_invite_uri(uri: &str) -> Result<WatchTogetherInvite, LocalRpcE
     if !action_is_room {
         return Err(LocalRpcError::InvalidUri(
             "expected floatplay://room invite URI".to_string(),
+        ));
+    }
+    if host == "room" && !path_trimmed.is_empty() && path_trimmed.contains('/') {
+        return Err(LocalRpcError::InvalidUri(
+            "shorthand room code must be a single path segment".to_string(),
         ));
     }
 
@@ -884,6 +1100,12 @@ pub fn parse_room_invite_uri(uri: &str) -> Result<WatchTogetherInvite, LocalRpcE
         })
         .ok_or(LocalRpcError::MissingQueryParam("code"))?;
 
+    if raw_code.len() > 32 {
+        return Err(LocalRpcError::InvalidQueryParam {
+            name: "code",
+            reason: "room code is too long".to_string(),
+        });
+    }
     let room_code = normalize_room_code(&raw_code);
     if room_code.len() < 4 || room_code.len() > 16 {
         return Err(LocalRpcError::InvalidQueryParam {
@@ -897,10 +1119,25 @@ pub fn parse_room_invite_uri(uri: &str) -> Result<WatchTogetherInvite, LocalRpcE
         _ => None,
     };
 
-    let token = params
-        .remove("token")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let token = match params.remove("token") {
+        Some(raw_tok) => {
+            if raw_tok.chars().any(char::is_control) {
+                return Err(LocalRpcError::InvalidQueryParam {
+                    name: "token",
+                    reason: "token must not contain control characters".to_string(),
+                });
+            }
+            let tok = raw_tok.trim();
+            if tok.len() > MAX_ROOM_TOKEN_LEN {
+                return Err(LocalRpcError::InvalidQueryParam {
+                    name: "token",
+                    reason: format!("token exceeds maximum length of {MAX_ROOM_TOKEN_LEN} bytes"),
+                });
+            }
+            (!tok.is_empty()).then(|| tok.to_string())
+        }
+        None => None,
+    };
 
     let display_name = params.remove("name").map(|s| sanitize_display_name(&s));
 
@@ -939,6 +1176,7 @@ pub fn relay_ws_url_for_host(host: &str, port: u16) -> String {
 // ---------------------------------------------------------------------------
 
 struct PeerConn {
+    conn_id: u64,
     peer_id: String,
     display_name: String,
     is_host: bool,
@@ -964,6 +1202,7 @@ impl PeerConn {
 
 struct RoomRecord {
     _room_code: String,
+    creator_ip: IpAddr,
     join_token: Option<String>,
     host_secret: String,
     host_peer_id: String,
@@ -1077,42 +1316,147 @@ impl RoomRecord {
     }
 }
 
+fn prune_and_cap_rate_map(
+    map: &mut HashMap<IpAddr, VecDeque<Instant>>,
+    now: Instant,
+    window: Duration,
+    max_entries: usize,
+) {
+    if map.len() >= max_entries {
+        map.retain(|_, q| {
+            while let Some(front) = q.front() {
+                if now.saturating_duration_since(*front) >= window {
+                    q.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !q.is_empty()
+        });
+    }
+    while map.len() >= max_entries {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+            .map(|(ip, _)| *ip);
+        if let Some(ip) = oldest {
+            map.remove(&ip);
+        } else {
+            break;
+        }
+    }
+}
+
+#[derive(Default)]
+struct RateLimiter {
+    total_conns: usize,
+    conns_by_ip: HashMap<IpAddr, usize>,
+    failed_joins_by_ip: HashMap<IpAddr, VecDeque<Instant>>,
+    create_rooms_by_ip: HashMap<IpAddr, VecDeque<Instant>>,
+}
+
 struct RelayInner {
     rooms: RwLock<HashMap<String, RoomRecord>>,
-    failed_joins_by_ip: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    rate_limit: Mutex<RateLimiter>,
+    next_conn_id: AtomicU64,
+    shutdown_rx: watch::Receiver<bool>,
     config: WatchTogetherRelayConfig,
 }
 
-impl RelayInner {
-    async fn check_join_rate_limit(&self, ip: IpAddr) -> bool {
-        let now = Instant::now();
-        let guard = self.failed_joins_by_ip.lock().await;
-        if let Some(attempts) = guard.get(&ip) {
-            let recent = attempts
-                .iter()
-                .filter(|t| now.saturating_duration_since(**t) < JOIN_RATE_WINDOW)
-                .count();
-            return recent < MAX_FAILED_JOINS_PER_IP;
+struct ConnGuard {
+    relay: Arc<RelayInner>,
+    ip: IpAddr,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.relay.rate_limit.try_lock() {
+            guard.total_conns = guard.total_conns.saturating_sub(1);
+            if let Some(cnt) = guard.conns_by_ip.get_mut(&self.ip) {
+                if *cnt <= 1 {
+                    guard.conns_by_ip.remove(&self.ip);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        } else {
+            let relay = Arc::clone(&self.relay);
+            let ip = self.ip;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let mut guard = relay.rate_limit.lock().await;
+                    guard.total_conns = guard.total_conns.saturating_sub(1);
+                    if let Some(cnt) = guard.conns_by_ip.get_mut(&ip) {
+                        if *cnt <= 1 {
+                            guard.conns_by_ip.remove(&ip);
+                        } else {
+                            *cnt -= 1;
+                        }
+                    }
+                });
+            }
         }
+    }
+}
+
+impl RelayInner {
+    async fn try_acquire_conn(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
+        let mut guard = self.rate_limit.lock().await;
+        if guard.total_conns >= MAX_CONCURRENT_WS_CONNECTIONS {
+            return None;
+        }
+        let ip_count = guard.conns_by_ip.get(&ip).copied().unwrap_or(0);
+        if ip_count >= MAX_WS_CONNECTIONS_PER_IP {
+            return None;
+        }
+        guard.total_conns += 1;
+        guard.conns_by_ip.insert(ip, ip_count + 1);
+        Some(ConnGuard {
+            relay: Arc::clone(self),
+            ip,
+        })
+    }
+
+    async fn try_consume_create_room(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut guard = self.rate_limit.lock().await;
+        if !guard.create_rooms_by_ip.contains_key(&ip) {
+            prune_and_cap_rate_map(
+                &mut guard.create_rooms_by_ip,
+                now,
+                CREATE_ROOM_RATE_WINDOW,
+                MAX_TRACKED_RATE_LIMIT_IPS,
+            );
+        }
+        let q = guard.create_rooms_by_ip.entry(ip).or_default();
+        while let Some(front) = q.front() {
+            if now.saturating_duration_since(*front) >= CREATE_ROOM_RATE_WINDOW {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= MAX_CREATE_ROOMS_PER_IP {
+            return false;
+        }
+        q.push_back(now);
         true
     }
 
-    async fn record_failed_join(&self, ip: IpAddr) {
+    /// Atomically reserves a join-attempt timestamp so concurrent requests from the same IP
+    /// cannot race past `MAX_FAILED_JOINS_PER_IP`. Call `refund_join_attempt` on success.
+    async fn try_begin_join_attempt(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
-        let mut guard = self.failed_joins_by_ip.lock().await;
-        if guard.len() > 256 {
-            guard.retain(|_, q| {
-                while let Some(front) = q.front() {
-                    if now.saturating_duration_since(*front) >= JOIN_RATE_WINDOW {
-                        q.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                !q.is_empty()
-            });
+        let mut guard = self.rate_limit.lock().await;
+        if !guard.failed_joins_by_ip.contains_key(&ip) {
+            prune_and_cap_rate_map(
+                &mut guard.failed_joins_by_ip,
+                now,
+                JOIN_RATE_WINDOW,
+                MAX_TRACKED_RATE_LIMIT_IPS,
+            );
         }
-        let q = guard.entry(ip).or_default();
+        let q = guard.failed_joins_by_ip.entry(ip).or_default();
         while let Some(front) = q.front() {
             if now.saturating_duration_since(*front) >= JOIN_RATE_WINDOW {
                 q.pop_front();
@@ -1120,7 +1464,21 @@ impl RelayInner {
                 break;
             }
         }
+        if q.len() >= MAX_FAILED_JOINS_PER_IP {
+            return false;
+        }
         q.push_back(now);
+        true
+    }
+
+    async fn refund_join_attempt(&self, ip: IpAddr) {
+        let mut guard = self.rate_limit.lock().await;
+        if let Some(q) = guard.failed_joins_by_ip.get_mut(&ip) {
+            q.pop_back();
+            if q.is_empty() {
+                guard.failed_joins_by_ip.remove(&ip);
+            }
+        }
     }
 
     async fn sweep_timers(&self) {
@@ -1266,11 +1624,17 @@ impl WatchTogetherRelayHandle {
         }
     }
 
-    /// Signals shutdown and waits for the relay listener task to exit.
+    /// Signals shutdown and waits up to [`SHUTDOWN_GRACE_TIMEOUT`] for the relay task to exit.
     pub async fn stop(mut self) {
         self.shutdown();
-        if let Some(task) = self.server_task.take() {
-            let _ = task.await;
+        if let Some(mut task) = self.server_task.take() {
+            if tokio::time::timeout(SHUTDOWN_GRACE_TIMEOUT, &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
         }
     }
 }
@@ -1310,14 +1674,16 @@ pub async fn spawn_watch_together_relay(
     let addr = listener.local_addr()?;
     let bind_mode = config.bind_mode;
 
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let inner = Arc::new(RelayInner {
         rooms: RwLock::new(HashMap::new()),
-        failed_joins_by_ip: Mutex::new(HashMap::new()),
+        rate_limit: Mutex::new(RateLimiter::default()),
+        next_conn_id: AtomicU64::new(1),
+        shutdown_rx: shutdown_rx.clone(),
         config,
     });
 
     let app = build_watch_together_router(Arc::clone(&inner));
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     let sweep_inner = Arc::clone(&inner);
     let sweep_task = tokio::spawn(async move {
@@ -1375,6 +1741,7 @@ async fn wt_ws_handler(
 }
 
 struct JoinedIdentity {
+    conn_id: u64,
     room_code: String,
     peer_id: String,
     display_name: String,
@@ -1384,13 +1751,28 @@ async fn send_server_json(socket: &mut WebSocket, msg: &WtServerMessage) -> bool
     let Ok(json) = serde_json::to_string(msg) else {
         return false;
     };
-    socket
-        .send(ServerWsMessage::Text(json.into()))
-        .await
-        .is_ok()
+    tokio::time::timeout(
+        WS_SEND_TIMEOUT,
+        socket.send(ServerWsMessage::Text(json.into())),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
 }
 
 async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer_ip: IpAddr) {
+    let Some(_conn_guard) = relay.try_acquire_conn(peer_ip).await else {
+        let _ = send_server_json(
+            &mut socket,
+            &WtServerMessage::Error {
+                code: "RATE_LIMITED".to_string(),
+                message: "too many concurrent connections".to_string(),
+            },
+        )
+        .await;
+        return;
+    };
+    let conn_id = relay.next_conn_id.fetch_add(1, Ordering::Relaxed);
+    let mut shutdown_rx = relay.shutdown_rx.clone();
     let (out_tx, mut out_rx) = mpsc::channel::<WtServerMessage>(OUTBOUND_QUEUE_CAPACITY);
 
     // Phase 1: Require valid `createRoom` or `joinRoom` within `HANDSHAKE_TIMEOUT`.
@@ -1470,6 +1852,19 @@ async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer
                 }
             }
 
+            if !relay.try_consume_create_room(peer_ip).await {
+                let _ = send_server_json(
+                    &mut socket,
+                    &WtServerMessage::Error {
+                        code: "RATE_LIMITED".to_string(),
+                        message: "too many rooms created recently; try again later".to_string(),
+                    },
+                )
+                .await;
+                return;
+            }
+            let sanitized_initial_media = initial_media.map(sanitize_watch_together_media);
+
             let mut rooms = relay.rooms.write().await;
             if rooms.len() >= MAX_ACTIVE_ROOMS {
                 let _ = send_server_json(
@@ -1477,6 +1872,18 @@ async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer
                     &WtServerMessage::Error {
                         code: "RELAY_FULL".to_string(),
                         message: "relay room limit reached".to_string(),
+                    },
+                )
+                .await;
+                return;
+            }
+            let ip_room_count = rooms.values().filter(|r| r.creator_ip == peer_ip).count();
+            if ip_room_count >= MAX_ROOMS_PER_IP {
+                let _ = send_server_json(
+                    &mut socket,
+                    &WtServerMessage::Error {
+                        code: "RATE_LIMITED".to_string(),
+                        message: "maximum active rooms per IP reached".to_string(),
                     },
                 )
                 .await;
@@ -1497,11 +1904,12 @@ async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer
             peers.insert(
                 peer_id.clone(),
                 PeerConn {
+                    conn_id,
                     peer_id: peer_id.clone(),
                     display_name: clean_name.clone(),
                     is_host: true,
                     buffering: false,
-                    media_ready: initial_media.is_some(),
+                    media_ready: sanitized_initial_media.is_some(),
                     rtt_ms: None,
                     joined_at: Instant::now(),
                     tx: out_tx.clone(),
@@ -1510,13 +1918,14 @@ async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer
 
             let room = RoomRecord {
                 _room_code: room_code.clone(),
+                creator_ip: peer_ip,
                 join_token: join_token.clone(),
                 host_secret: host_secret.clone(),
                 host_peer_id: peer_id.clone(),
                 host_disconnected_at: None,
                 control_mode,
                 seq: 1,
-                media: initial_media,
+                media: sanitized_initial_media,
                 user_paused: initial_paused,
                 buffering_since: HashMap::new(),
                 position_sec: sanitize_room_position(initial_position_sec),
@@ -1548,6 +1957,7 @@ async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer
             }
 
             JoinedIdentity {
+                conn_id,
                 room_code,
                 peer_id,
                 display_name: clean_name,
@@ -1573,7 +1983,7 @@ async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer
                 return;
             }
 
-            if !relay.check_join_rate_limit(peer_ip).await {
+            if !relay.try_begin_join_attempt(peer_ip).await {
                 let _ = send_server_json(
                     &mut socket,
                     &WtServerMessage::Error {
@@ -1592,7 +2002,6 @@ async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer
             let mut rooms = relay.rooms.write().await;
             let Some(room) = rooms.get_mut(&norm_code) else {
                 drop(rooms);
-                relay.record_failed_join(peer_ip).await;
                 let _ = send_server_json(
                     &mut socket,
                     &WtServerMessage::Error {
@@ -1613,7 +2022,6 @@ async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer
                 let supplied = token.as_deref().unwrap_or("");
                 if !valid_host_secret && !constant_time_eq(supplied, required) {
                     drop(rooms);
-                    relay.record_failed_join(peer_ip).await;
                     let _ = send_server_json(
                         &mut socket,
                         &WtServerMessage::Error {
@@ -1626,17 +2034,42 @@ async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer
                 }
             }
 
-            // Reclaim peer ID cleanly on reconnect (avoid duplicate ghost entries).
-            let peer_id = match resume_peer_id
+            let requested_resume = resume_peer_id
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && s.len() <= 64)
-            {
-                Some(prev) => prev.to_string(),
-                None => generate_secret_token(),
+                .filter(|s| !s.is_empty() && s.len() <= 64);
+
+            // Only a verified hostSecret may reclaim the host peer ID or replace an active host socket.
+            // Unauthenticated resume_peer_id values must NEVER evict an active peer or grant host privileges.
+            let (peer_id, replacing) = if valid_host_secret {
+                let pid = match requested_resume {
+                    Some(prev) if prev == room.host_peer_id || !room.peers.contains_key(prev) => {
+                        prev.to_string()
+                    }
+                    _ => room.host_peer_id.clone(),
+                };
+                let old = room.peers.remove(&pid);
+                let was_replacing = old.is_some();
+                if let Some(old_peer) = old {
+                    let _ = old_peer.tx.try_send(WtServerMessage::Error {
+                        code: "SESSION_REPLACED".to_string(),
+                        message: "replaced by reconnecting host session".to_string(),
+                    });
+                }
+                (pid, was_replacing)
+            } else {
+                let pid = match requested_resume {
+                    Some(prev) if prev != room.host_peer_id && !room.peers.contains_key(prev) => {
+                        prev.to_string()
+                    }
+                    _ => generate_secret_token(),
+                };
+                (pid, false)
             };
-            let replacing = room.peers.remove(&peer_id).is_some();
+
             if !replacing && room.peers.len() >= MAX_PEERS_PER_ROOM {
+                drop(rooms);
+                relay.refund_join_attempt(peer_ip).await;
                 let _ = send_server_json(
                     &mut socket,
                     &WtServerMessage::Error {
@@ -1649,7 +2082,7 @@ async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer
             }
             room.buffering_since.remove(&peer_id);
 
-            let is_host = valid_host_secret || room.host_peer_id == peer_id;
+            let is_host = valid_host_secret;
             if is_host {
                 for existing in room.peers.values_mut() {
                     existing.is_host = false;
@@ -1661,6 +2094,7 @@ async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer
             room.peers.insert(
                 peer_id.clone(),
                 PeerConn {
+                    conn_id,
                     peer_id: peer_id.clone(),
                     display_name: clean_name.clone(),
                     is_host,
@@ -1693,13 +2127,16 @@ async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer
                 );
             }
             drop(rooms);
+            relay.refund_join_attempt(peer_ip).await;
 
             if !send_server_json(&mut socket, &reply).await {
-                remove_peer_from_room(&relay, &norm_code, &peer_id, &clean_name).await;
+                remove_peer_from_room(&relay, &norm_code, &peer_id, conn_id, &clean_name, false)
+                    .await;
                 return;
             }
 
             JoinedIdentity {
+                conn_id,
                 room_code: norm_code,
                 peer_id,
                 display_name: clean_name,
@@ -1720,8 +2157,21 @@ async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer
 
     // Phase 2: Bidirectional relay loop with per-peer rate limiting.
     let mut msg_window: VecDeque<Instant> = VecDeque::with_capacity(MAX_MESSAGES_PER_SEC + 2);
+    let mut explicit_leave = false;
     loop {
         tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    let _ = send_server_json(
+                        &mut socket,
+                        &WtServerMessage::RoomClosed {
+                            reason: "relay shutting down".to_string(),
+                        },
+                    )
+                    .await;
+                    break;
+                }
+            }
             outgoing = out_rx.recv() => {
                 let Some(msg) = outgoing else { break };
                 if !send_server_json(&mut socket, &msg).await {
@@ -1739,22 +2189,13 @@ async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer
                             });
                             continue;
                         }
-                        let now = Instant::now();
-                        while let Some(front) = msg_window.front() {
-                            if now.saturating_duration_since(*front) >= Duration::from_secs(1) {
-                                msg_window.pop_front();
-                            } else {
-                                break;
-                            }
-                        }
-                        if msg_window.len() >= MAX_MESSAGES_PER_SEC {
+                        if !allow_peer_frame(&mut msg_window, Instant::now()) {
                             let _ = out_tx.try_send(WtServerMessage::Error {
                                 code: "RATE_LIMITED".to_string(),
                                 message: "message rate exceeded".to_string(),
                             });
                             continue;
                         }
-                        msg_window.push_back(now);
 
                         let msg: WtClientMessage = match serde_json::from_str(text.as_str()) {
                             Ok(m) => m,
@@ -1768,6 +2209,7 @@ async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer
                         };
 
                         if matches!(msg, WtClientMessage::LeaveRoom {}) {
+                            explicit_leave = true;
                             break;
                         }
                         process_peer_message(&relay, &identity, msg, &out_tx).await;
@@ -1775,6 +2217,9 @@ async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer
                     ServerWsMessage::Close(_) => break,
                     ServerWsMessage::Ping(_) | ServerWsMessage::Pong(_) => {}
                     ServerWsMessage::Binary(_) => {
+                        if !allow_peer_frame(&mut msg_window, Instant::now()) {
+                            continue;
+                        }
                         let _ = out_tx.try_send(WtServerMessage::Error {
                             code: "INVALID_MESSAGE".to_string(),
                             message: "binary frames are not supported".to_string(),
@@ -1789,9 +2234,26 @@ async fn handle_relay_socket(mut socket: WebSocket, relay: Arc<RelayInner>, peer
         &relay,
         &identity.room_code,
         &identity.peer_id,
+        identity.conn_id,
         &identity.display_name,
+        explicit_leave,
     )
     .await;
+}
+
+fn allow_peer_frame(window: &mut VecDeque<Instant>, now: Instant) -> bool {
+    while let Some(front) = window.front() {
+        if now.saturating_duration_since(*front) >= Duration::from_secs(1) {
+            window.pop_front();
+        } else {
+            break;
+        }
+    }
+    if window.len() >= MAX_MESSAGES_PER_SEC {
+        return false;
+    }
+    window.push_back(now);
+    true
 }
 
 async fn process_peer_message(
@@ -1824,6 +2286,9 @@ async fn process_peer_message(
             let Some(peer) = room.peers.get_mut(&id.peer_id) else {
                 return;
             };
+            if peer.conn_id != id.conn_id {
+                return;
+            }
             let rtt_changed = rtt_ms.is_some() && peer.rtt_ms != rtt_ms;
             if let Some(rtt) = rtt_ms {
                 peer.rtt_ms = Some(rtt.min(60_000));
@@ -1854,6 +2319,9 @@ async fn process_peer_message(
                 return;
             };
             if let Some(peer) = room.peers.get_mut(&id.peer_id) {
+                if peer.conn_id != id.conn_id {
+                    return;
+                }
                 if peer.media_ready != ready {
                     peer.media_ready = ready;
                     room.broadcast_participants();
@@ -1865,12 +2333,13 @@ async fn process_peer_message(
             let Some(room) = rooms.get_mut(&id.room_code) else {
                 return;
             };
-            let is_host = room
-                .peers
-                .get(&id.peer_id)
-                .map(|p| p.is_host)
-                .unwrap_or(false);
-            if !is_host {
+            let Some(peer) = room.peers.get(&id.peer_id) else {
+                return;
+            };
+            if peer.conn_id != id.conn_id {
+                return;
+            }
+            if !peer.is_host {
                 let _ = out_tx.try_send(WtServerMessage::Error {
                     code: "HOST_ONLY".to_string(),
                     message: "only the host can change control permissions".to_string(),
@@ -1903,6 +2372,9 @@ async fn process_peer_message(
             let Some(peer) = room.peers.get_mut(&id.peer_id) else {
                 return;
             };
+            if peer.conn_id != id.conn_id {
+                return;
+            }
             if peer.buffering == buffering {
                 return;
             }
@@ -1967,11 +2439,13 @@ async fn process_peer_message(
             let Some(room) = rooms.get_mut(&id.room_code) else {
                 return;
             };
-            let is_host = room
-                .peers
-                .get(&id.peer_id)
-                .map(|p| p.is_host)
-                .unwrap_or(false);
+            let Some(peer) = room.peers.get(&id.peer_id) else {
+                return;
+            };
+            if peer.conn_id != id.conn_id {
+                return;
+            }
+            let is_host = peer.is_host;
             if room.control_mode == RoomControlMode::HostOnly && !is_host {
                 let _ = out_tx.try_send(WtServerMessage::Error {
                     code: "HOST_ONLY".to_string(),
@@ -2059,6 +2533,7 @@ async fn process_peer_message(
                     position_sec,
                     paused,
                 } => {
+                    let media = sanitize_watch_together_media(media);
                     let label = media.display_label();
                     room.media = Some(media);
                     room.position_sec = sanitize_room_position(position_sec);
@@ -2090,13 +2565,22 @@ async fn remove_peer_from_room(
     relay: &Arc<RelayInner>,
     room_code: &str,
     peer_id: &str,
+    conn_id: u64,
     display_name: &str,
+    explicit_leave: bool,
 ) {
     let server_now = now_ms();
     let mut rooms = relay.rooms.write().await;
     let Some(room) = rooms.get_mut(room_code) else {
         return;
     };
+    if !room
+        .peers
+        .get(peer_id)
+        .is_some_and(|p| p.conn_id == conn_id)
+    {
+        return;
+    }
     let Some(removed) = room.peers.remove(peer_id) else {
         return;
     };
@@ -2128,7 +2612,7 @@ async fn remove_peer_from_room(
                 server_now,
             );
         }
-    } else if !removed.is_host {
+    } else if !removed.is_host || explicit_leave {
         rooms.remove(room_code);
     }
 }
@@ -2159,14 +2643,21 @@ impl WatchTogetherClient {
         handshake: WtClientMessage,
     ) -> Result<(Self, mpsc::Receiver<WatchTogetherClientEvent>), LocalRpcError> {
         let valid_url = validate_relay_url(relay_url)?;
-        let (ws_stream, _) = tokio_tungstenite::connect_async(valid_url.as_str())
-            .await
-            .map_err(|err| {
-                LocalRpcError::Io(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionRefused,
-                    err.to_string(),
-                ))
-            })?;
+        let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(MAX_WS_FRAME_BYTES))
+            .max_frame_size(Some(MAX_WS_FRAME_BYTES));
+        let (ws_stream, _) = tokio_tungstenite::connect_async_with_config(
+            valid_url.as_str(),
+            Some(ws_config),
+            false,
+        )
+        .await
+        .map_err(|err| {
+            LocalRpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                err.to_string(),
+            ))
+        })?;
         let (mut sink, mut stream) = ws_stream.split();
 
         let handshake_json = serde_json::to_string(&handshake)?;
@@ -2350,9 +2841,306 @@ mod tests {
             file_idx: Some(0),
         })
         .is_ok());
+        // Stremio kitsu:/tmdb: catalog IDs allowed; malformed colons rejected.
+        assert!(validate_watch_together_media(&WatchTogetherMedia::Stremio {
+            imdb_id: "kitsu:12345".to_string(),
+            season: None,
+            episode: Some(1),
+            title: None,
+            info_hash: None,
+            file_idx: None,
+        })
+        .is_ok());
+        assert!(validate_watch_together_media(&WatchTogetherMedia::Stremio {
+            imdb_id: "tmdb:67890".to_string(),
+            season: None,
+            episode: None,
+            title: None,
+            info_hash: None,
+            file_idx: None,
+        })
+        .is_ok());
+        assert!(validate_watch_together_media(&WatchTogetherMedia::Stremio {
+            imdb_id: ":bad".to_string(),
+            season: None,
+            episode: None,
+            title: None,
+            info_hash: None,
+            file_idx: None,
+        })
+        .is_err());
+
+        // Reject localhost. trailing dot, RFC1918, CGNAT/Tailscale, ULA, .local/.internal, debrid, and secret queries.
+        for bad_stream in [
+            "http://localhost.:11470/hash/0",
+            "http://192.168.1.50:8096/stream.mp4",
+            "http://10.0.0.5/stream.mp4",
+            "http://172.16.0.1/stream.mp4",
+            "http://100.64.0.1/stream.mp4",
+            "http://[fd00::1]/stream.mp4",
+            "http://nas.local/movie.mkv",
+            "https://123-4.download.real-debrid.com/d/SECRET/Movie.mkv",
+            "https://api.torbox.app/v1/stream/abc",
+            "https://cdn.example.com/live.m3u8?token=SECRET",
+            "https://cdn.example.com/video.mp4?api_key=SECRET",
+            "https://cdn.example.com/video.mp4?X-Amz-Signature=deadbeef",
+        ] {
+            assert!(
+                validate_watch_together_media(&WatchTogetherMedia::StreamUrl {
+                    url: bad_stream.to_string(),
+                    title: None,
+                    is_live: false,
+                })
+                .is_err(),
+                "expected StreamUrl rejection: {bad_stream}"
+            );
+        }
+        assert!(
+            validate_watch_together_media(&WatchTogetherMedia::StreamUrl {
+                url: "https://cdn.example.com/public/movie.mp4".to_string(),
+                title: Some("Public Movie".to_string()),
+                is_live: false,
+            })
+            .is_ok()
+        );
+
+        // LocalFile rejects path separators; Youtube requires canonical https watch URL.
+        assert!(
+            validate_watch_together_media(&WatchTogetherMedia::LocalFile {
+                file_name: r"C:\Users\Alice\Private\movie.mkv".to_string(),
+                duration_sec: Some(120.0),
+                file_size_bytes: Some(1024),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_watch_together_media(&WatchTogetherMedia::LocalFile {
+                file_name: "/home/alice/movie.mkv".to_string(),
+                duration_sec: Some(120.0),
+                file_size_bytes: Some(1024),
+            })
+            .is_err()
+        );
+        assert!(validate_watch_together_media(&WatchTogetherMedia::Youtube {
+            video_id: "dQw4w9WgXcQ".to_string(),
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ&token=SECRET".to_string(),
+            title: None,
+            is_live: false,
+        })
+        .is_err());
+        assert!(validate_watch_together_media(&WatchTogetherMedia::Youtube {
+            video_id: "dQw4w9WgXcQ".to_string(),
+            url: "http://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+            title: None,
+            is_live: false,
+        })
+        .is_err());
+        assert!(validate_watch_together_media(&WatchTogetherMedia::Youtube {
+            video_id: "dQw4w9WgXcQ".to_string(),
+            url: "https://user:pass@www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+            title: None,
+            is_live: false,
+        })
+        .is_err());
+
+        // Invite URI hardening: control chars, extra slash, userinfo/port, oversized token.
+        assert!(validate_relay_url("ws://relay.example\r\n/wt/ws").is_err());
+        assert!(validate_relay_url(&format!(
+            "wss://relay.example/{}",
+            "a".repeat(MAX_RELAY_URL_LEN)
+        ))
+        .is_err());
+        assert!(parse_room_invite_uri("floatplay://room/AB/CD").is_err());
+        assert!(parse_room_invite_uri("floatplay://user@room/ABCDEF").is_err());
+        assert!(parse_room_invite_uri(&format!(
+            "floatplay://room?code=ABCDEF&token={}",
+            "x".repeat(MAX_ROOM_TOKEN_LEN + 1)
+        ))
+        .is_err());
+
         assert!(constant_time_eq("abc123", "abc123"));
         assert!(!constant_time_eq("abc123", "abc124"));
         assert!(!constant_time_eq("abc", "abcd"));
+    }
+
+    #[tokio::test]
+    async fn resume_peer_id_cannot_hijack_host_or_evict_peers() {
+        let relay = spawn_watch_together_relay(WatchTogetherRelayConfig::for_testing())
+            .await
+            .unwrap();
+        let ws_url = relay.local_ws_url();
+
+        let (host, mut host_rx) = WatchTogetherClient::connect(
+            &ws_url,
+            WtClientMessage::CreateRoom {
+                protocol_version: WATCH_TOGETHER_PROTOCOL_VERSION,
+                display_name: "Host".to_string(),
+                control_mode: RoomControlMode::HostOnly,
+                require_token: true,
+                initial_media: None,
+                initial_position_sec: 0.0,
+                initial_paused: true,
+                initial_speed: 1.0,
+            },
+        )
+        .await
+        .unwrap();
+        let (room_code, join_token, host_peer_id) = match recv_msg(&mut host_rx).await {
+            WtServerMessage::RoomCreated {
+                room_code,
+                join_token,
+                peer_id,
+                ..
+            } => (room_code, join_token.unwrap(), peer_id),
+            other => panic!("expected RoomCreated, got {other:?}"),
+        };
+
+        // Attacker attempts to impersonate host using public host_peer_id without host_secret.
+        let (attacker, mut attacker_rx) = WatchTogetherClient::connect(
+            &ws_url,
+            WtClientMessage::JoinRoom {
+                protocol_version: WATCH_TOGETHER_PROTOCOL_VERSION,
+                room_code: room_code.clone(),
+                token: Some(join_token.clone()),
+                host_secret: None,
+                display_name: "Mallory".to_string(),
+                resume_peer_id: Some(host_peer_id.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        match recv_msg(&mut attacker_rx).await {
+            WtServerMessage::RoomJoined {
+                peer_id,
+                is_host,
+                participants,
+                ..
+            } => {
+                assert!(
+                    !is_host,
+                    "resume_peer_id without host_secret must never grant host"
+                );
+                assert_ne!(
+                    peer_id, host_peer_id,
+                    "must assign fresh peer_id on collision"
+                );
+                assert_eq!(participants.len(), 2, "real host must remain in room");
+                assert!(participants
+                    .iter()
+                    .any(|p| p.peer_id == host_peer_id && p.is_host));
+            }
+            other => panic!("expected RoomJoined, got {other:?}"),
+        }
+
+        // Attacker is still blocked by HostOnly controls.
+        attacker
+            .send(WtClientMessage::Control {
+                action: RoomControlAction::Play { position_sec: 5.0 },
+            })
+            .await
+            .unwrap();
+        loop {
+            if let WtServerMessage::Error { code, .. } = recv_msg(&mut attacker_rx).await {
+                assert_eq!(code, "HOST_ONLY");
+                break;
+            }
+        }
+
+        // Explicit host leave drops the empty room immediately once no peers remain.
+        attacker.close().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        host.send(WtClientMessage::LeaveRoom {}).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (_probe, mut probe_rx) = WatchTogetherClient::connect(
+            &ws_url,
+            WtClientMessage::JoinRoom {
+                protocol_version: WATCH_TOGETHER_PROTOCOL_VERSION,
+                room_code,
+                token: Some(join_token),
+                host_secret: None,
+                display_name: "Late".to_string(),
+                resume_peer_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        match recv_msg(&mut probe_rx).await {
+            WtServerMessage::Error { code, .. } => assert_eq!(code, "INVALID_ROOM_OR_TOKEN"),
+            other => panic!("expected room removed on explicit host leave, got {other:?}"),
+        }
+
+        relay.stop().await;
+    }
+
+    #[tokio::test]
+    async fn relay_rate_limits_create_room_and_bounds_failed_join_map() {
+        let mut map = HashMap::new();
+        let now = Instant::now();
+        for i in 0..(MAX_TRACKED_RATE_LIMIT_IPS + 50) {
+            let ip = IpAddr::V4(Ipv4Addr::new(
+                10,
+                ((i >> 16) & 0xff) as u8,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ));
+            prune_and_cap_rate_map(&mut map, now, JOIN_RATE_WINDOW, MAX_TRACKED_RATE_LIMIT_IPS);
+            map.entry(ip).or_default().push_back(now);
+        }
+        assert!(map.len() <= MAX_TRACKED_RATE_LIMIT_IPS);
+
+        let relay = spawn_watch_together_relay(WatchTogetherRelayConfig::for_testing())
+            .await
+            .unwrap();
+        let ws_url = relay.local_ws_url();
+        let mut active_hosts = Vec::new();
+        for _ in 0..MAX_CREATE_ROOMS_PER_IP {
+            let (c, mut rx) = WatchTogetherClient::connect(
+                &ws_url,
+                WtClientMessage::CreateRoom {
+                    protocol_version: WATCH_TOGETHER_PROTOCOL_VERSION,
+                    display_name: "Creator".to_string(),
+                    control_mode: RoomControlMode::Anyone,
+                    require_token: true,
+                    initial_media: None,
+                    initial_position_sec: 0.0,
+                    initial_paused: true,
+                    initial_speed: 1.0,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                recv_msg(&mut rx).await,
+                WtServerMessage::RoomCreated { .. }
+            ));
+            active_hosts.push((c, rx));
+        }
+        let (_extra, mut extra_rx) = WatchTogetherClient::connect(
+            &ws_url,
+            WtClientMessage::CreateRoom {
+                protocol_version: WATCH_TOGETHER_PROTOCOL_VERSION,
+                display_name: "Creator".to_string(),
+                control_mode: RoomControlMode::Anyone,
+                require_token: true,
+                initial_media: None,
+                initial_position_sec: 0.0,
+                initial_paused: true,
+                initial_speed: 1.0,
+            },
+        )
+        .await
+        .unwrap();
+        match recv_msg(&mut extra_rx).await {
+            WtServerMessage::Error { code, .. } => assert_eq!(code, "RATE_LIMITED"),
+            other => panic!("expected RATE_LIMITED on excessive createRoom, got {other:?}"),
+        }
+
+        // stop() must complete promptly even with active WebSocket connections open.
+        tokio::time::timeout(Duration::from_secs(4), relay.stop())
+            .await
+            .expect("relay stop must not hang on open sockets");
+        drop(active_hosts);
     }
 
     #[test]

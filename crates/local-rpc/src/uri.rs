@@ -26,6 +26,9 @@ pub const FLOATPLAY_URI_PREFIX: &str = "floatplay://";
 /// Canonical wake URI used to launch or focus a single-instance FloatPlay window.
 pub const FLOATPLAY_URI_WAKE: &str = "floatplay://wake";
 
+/// Hard upper bound on `floatplay://` deep-link URI length accepted by [`parse_floatplay_uri`].
+pub const MAX_FLOATPLAY_URI_LEN: usize = 16 * 1024;
+
 const PLAYLIST_EXTENSIONS: &[&str] = &["m3u", "m3u8"];
 const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "vtt", "ass", "ssa", "sub", "idx", "smi"];
 
@@ -90,10 +93,15 @@ pub fn validate_open_media_payload(
     }
 
     if let Some(headers) = &payload.headers {
-        for key in headers.keys() {
+        for (key, value) in headers {
             if key.trim().is_empty() {
                 return Err(LocalRpcError::InvalidPayload(
                     "headers keys must be non-empty strings".to_string(),
+                ));
+            }
+            if key.contains(['\r', '\n', '\0']) || value.contains(['\r', '\n', '\0']) {
+                return Err(LocalRpcError::InvalidPayload(
+                    "headers must not contain CR, LF, or NUL characters".to_string(),
                 ));
             }
         }
@@ -166,21 +174,23 @@ pub fn build_wake_uri(origin: Option<&str>, client: Option<&str>) -> String {
 
 /// Builds a `floatplay://play?...` URI encoding an [`OpenMediaPayload`].
 pub fn build_play_uri(payload: &OpenMediaPayload) -> Result<String, LocalRpcError> {
-    build_media_action_uri("play", payload)
+    build_media_action_uri("play", payload, true)
 }
 
 /// Builds a `floatplay://open?...` URI encoding an [`OpenMediaPayload`].
 pub fn build_open_uri(payload: &OpenMediaPayload) -> Result<String, LocalRpcError> {
-    build_media_action_uri("open", payload)
+    build_media_action_uri("open", payload, true)
 }
 
 /// Builds a `floatplay://queue?...` URI encoding an [`OpenMediaPayload`] plus optional queue flags.
+///
+/// Always forbids `file://` URLs since `floatplay://queue` is strictly for non-local media.
 pub fn build_queue_uri(
     payload: &OpenMediaPayload,
     resolve_with_ytdlp: Option<bool>,
     play_next: bool,
 ) -> Result<String, LocalRpcError> {
-    let base = build_media_action_uri("queue", payload)?;
+    let base = build_media_action_uri("queue", payload, false)?;
     let mut extras = url::form_urlencoded::Serializer::new(String::new());
     let mut count = 0usize;
     if let Some(resolve) = resolve_with_ytdlp {
@@ -201,8 +211,9 @@ pub fn build_queue_uri(
 fn build_media_action_uri(
     action: &str,
     payload: &OpenMediaPayload,
+    allow_file_url: bool,
 ) -> Result<String, LocalRpcError> {
-    validate_open_media_payload(payload, true)?;
+    validate_open_media_payload(payload, allow_file_url)?;
 
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
     serializer.append_pair("url", &payload.url);
@@ -260,6 +271,11 @@ pub fn parse_floatplay_uri(
         return Err(LocalRpcError::InvalidUri(
             "URI must be a non-empty string".to_string(),
         ));
+    }
+    if trimmed.len() > MAX_FLOATPLAY_URI_LEN {
+        return Err(LocalRpcError::InvalidUri(format!(
+            "URI exceeds maximum length of {MAX_FLOATPLAY_URI_LEN} bytes"
+        )));
     }
 
     let parsed = Url::parse(trimmed)?;
@@ -401,7 +417,8 @@ pub fn parse_floatplay_uri(
                 playback_backend,
             };
 
-            validate_open_media_payload(&payload, allow_file_url)?;
+            let effective_allow_file_url = allow_file_url && raw_action != "queue";
+            validate_open_media_payload(&payload, effective_allow_file_url)?;
 
             if raw_action == "play" {
                 Ok(ParsedFloatPlayUri::Play { payload })
@@ -915,6 +932,47 @@ mod tests {
         )
         .is_err());
         assert!(parse_floatplay_uri("floatplay://play?url=javascript:alert(1)", true).is_err());
+
+        // Oversized URI rejected.
+        let huge_uri = format!(
+            "floatplay://open?url=https://example.com/{}",
+            "a".repeat(MAX_FLOATPLAY_URI_LEN)
+        );
+        assert!(matches!(
+            parse_floatplay_uri(&huge_uri, false),
+            Err(LocalRpcError::InvalidUri(_))
+        ));
+    }
+
+    #[test]
+    fn queue_uri_always_forbids_file_urls_and_headers_reject_crlf() {
+        assert!(matches!(
+            parse_floatplay_uri(
+                "floatplay://queue?url=file%3A%2F%2F%2FC%3A%2Fsecret.mkv",
+                true
+            ),
+            Err(LocalRpcError::FileUrlForbidden(_))
+        ));
+        let file_payload = OpenMediaPayload {
+            url: "file:///C:/secret.mkv".to_string(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_queue_uri(&file_payload, None, false),
+            Err(LocalRpcError::FileUrlForbidden(_))
+        ));
+
+        let mut bad_headers = BTreeMap::new();
+        bad_headers.insert("X-Test".to_string(), "ok\r\nInjected: yes".to_string());
+        let crlf_payload = OpenMediaPayload {
+            url: "https://example.com/v.mp4".to_string(),
+            headers: Some(bad_headers),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_open_media_payload(&crlf_payload, false),
+            Err(LocalRpcError::InvalidPayload(_))
+        ));
     }
 
     #[test]
