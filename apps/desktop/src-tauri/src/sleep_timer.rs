@@ -139,6 +139,7 @@ struct SleepTimerInner {
     triggered: bool,
     pre_fade_volume: Option<f64>,
     last_applied_fade_volume: Option<f64>,
+    user_volume_seq: u64,
     generation: u64,
     task_abort: Option<tokio::task::AbortHandle>,
     last_emitted_remaining_sec: Option<u64>,
@@ -159,9 +160,11 @@ impl SleepTimerInner {
         }
     }
 
-    fn reset_runtime(&mut self, triggered: bool) {
+    fn reset_runtime(&mut self, triggered: bool, abort_task: bool) {
         if let Some(handle) = self.task_abort.take() {
-            handle.abort();
+            if abort_task {
+                handle.abort();
+            }
         }
         self.mode = SleepTimerMode::Off;
         self.total_sec = None;
@@ -246,7 +249,7 @@ impl SleepTimerController {
     pub fn cancel_sync(&self) {
         if let Ok(mut g) = self.inner.lock() {
             g.generation = g.generation.wrapping_add(1);
-            g.reset_runtime(false);
+            g.reset_runtime(false, true);
         }
     }
 
@@ -265,6 +268,7 @@ impl SleepTimerController {
         }
         let clamped = new_volume.clamp(VOLUME_MIN, VOLUME_MAX);
         if let Ok(mut g) = self.inner.lock() {
+            g.user_volume_seq = g.user_volume_seq.wrapping_add(1);
             if g.pre_fade_volume.is_some() {
                 g.pre_fade_volume = Some(clamped);
                 g.last_applied_fade_volume = None;
@@ -452,7 +456,7 @@ impl SleepTimerController {
                 Ok(mut g) => {
                     g.generation = g.generation.wrapping_add(1);
                     let restore = g.pre_fade_volume.take();
-                    g.reset_runtime(false);
+                    g.reset_runtime(false, true);
                     (restore, g.to_dto())
                 }
                 Err(_) => (None, SleepTimerStateDto::default()),
@@ -578,17 +582,42 @@ impl SleepTimerController {
             }
             g.generation = g.generation.wrapping_add(1);
             let my_gen = g.generation;
+            let vol_seq = g.user_volume_seq;
+            let expected_faded_vol = g.last_applied_fade_volume;
             let action = g.action;
             let restore_vol = g.pre_fade_volume.take();
-            g.reset_runtime(true);
+            g.reset_runtime(true, true);
             let dto = g.to_dto();
-            (my_gen, action, restore_vol, dto)
+            (
+                my_gen,
+                vol_seq,
+                expected_faded_vol,
+                action,
+                restore_vol,
+                dto,
+            )
         };
 
-        let (my_gen, action, restore_vol, dto) = claimed;
+        let (my_gen, vol_seq, expected_faded_vol, action, restore_vol, dto) = claimed;
         Self::emit_state(app, &dto);
-        execute_sleep_action(app, state, action, restore_vol, my_gen, self.restore_delay).await;
+        execute_sleep_action(
+            app,
+            state,
+            action,
+            restore_vol,
+            expected_faded_vol,
+            my_gen,
+            vol_seq,
+            self.restore_delay,
+        )
+        .await;
         true
+    }
+
+    /// Clears any residual `EndOfEpisode` fade state when media is closed manually so volume
+    /// is restored cleanly while keeping the armed mode intact.
+    pub async fn on_media_closed(&self, app: Option<&AppHandle>, state: &Arc<AppState>) {
+        self.on_playback_resumed_or_opened(app, state).await;
     }
 
     /// Clears any residual `EndOfEpisode` fade state when new media is opened so playback
@@ -626,10 +655,10 @@ impl SleepTimerController {
         self.inner.lock().ok().map(|g| g.generation)
     }
 
-    fn is_generation_active(&self, gen: u64) -> bool {
+    fn should_restore_after_delay(&self, gen: u64, captured_vol_seq: u64) -> bool {
         self.inner
             .lock()
-            .map(|g| g.generation == gen)
+            .map(|g| g.generation == gen && g.user_volume_seq == captured_vol_seq)
             .unwrap_or(false)
     }
 }
@@ -683,19 +712,24 @@ async fn run_countdown_loop(app: Option<AppHandle>, state: Arc<AppState>, my_gen
                     return;
                 }
                 let action = g.action;
+                let vol_seq = g.user_volume_seq;
+                let expected_faded_vol = g.last_applied_fade_volume;
                 let restore_vol = g.pre_fade_volume.take();
-                g.reset_runtime(true);
+                // Do not abort our own running task before `execute_sleep_action` completes!
+                g.reset_runtime(true, false);
                 let dto = g.to_dto();
-                (action, restore_vol, dto)
+                (action, vol_seq, expected_faded_vol, restore_vol, dto)
             };
-            let (action, restore_vol, dto) = triggered;
+            let (action, vol_seq, expected_faded_vol, restore_vol, dto) = triggered;
             SleepTimerController::emit_state(app.as_ref(), &dto);
             execute_sleep_action(
                 app.as_ref(),
                 &state,
                 action,
                 restore_vol,
+                expected_faded_vol,
                 my_gen,
+                vol_seq,
                 state.sleep_timer.restore_delay,
             )
             .await;
@@ -819,12 +853,43 @@ async fn pause_active_backend(app: Option<&AppHandle>, state: &Arc<AppState>) {
     crate::player::emit_state_and_rpc(app, state).await;
 }
 
+async fn should_apply_delayed_restore(
+    state: &AppState,
+    my_gen: u64,
+    captured_vol_seq: u64,
+    expected_faded_vol: Option<f64>,
+) -> bool {
+    if !state
+        .sleep_timer
+        .should_restore_after_delay(my_gen, captured_vol_seq)
+    {
+        return false;
+    }
+    let is_webview = state
+        .overlay
+        .read()
+        .map(|ov| ov.playback_backend == PlaybackBackend::Webview)
+        .unwrap_or(false);
+    if !is_webview {
+        if let Some(faded) = expected_faded_vol {
+            let live_vol = state.engine.state().await.modifiers.audio.volume;
+            if live_vol.is_finite() && (live_vol - faded).abs() > 1.0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_sleep_action(
     app: Option<&AppHandle>,
     state: &Arc<AppState>,
     action: SleepTimerAction,
     restore_vol: Option<f64>,
+    expected_faded_vol: Option<f64>,
     my_gen: u64,
+    captured_vol_seq: u64,
     restore_delay: Duration,
 ) {
     match action {
@@ -834,7 +899,9 @@ async fn execute_sleep_action(
                 tokio::time::sleep(restore_delay).await;
             }
             if let Some(vol) = restore_vol {
-                if state.sleep_timer.is_generation_active(my_gen) {
+                if should_apply_delayed_restore(state, my_gen, captured_vol_seq, expected_faded_vol)
+                    .await
+                {
                     apply_engine_volume_only(app, state, vol).await;
                 }
             }
@@ -845,7 +912,9 @@ async fn execute_sleep_action(
                 tokio::time::sleep(restore_delay).await;
             }
             if let Some(vol) = restore_vol {
-                if state.sleep_timer.is_generation_active(my_gen) {
+                if should_apply_delayed_restore(state, my_gen, captured_vol_seq, expected_faded_vol)
+                    .await
+                {
                     apply_engine_volume_only(app, state, vol).await;
                 }
             }
@@ -863,7 +932,11 @@ async fn execute_sleep_action(
                 debug!(error = %err, "sleep timer failed to stop active media");
             }
             if let Some(vol) = restore_vol {
-                apply_engine_volume_only(app, state, vol).await;
+                if should_apply_delayed_restore(state, my_gen, captured_vol_seq, expected_faded_vol)
+                    .await
+                {
+                    apply_engine_volume_only(app, state, vol).await;
+                }
             }
         }
         SleepTimerAction::CloseApp => {
@@ -1024,5 +1097,102 @@ mod tests {
         assert_eq!(dto.mode, SleepTimerMode::Off);
         assert!(!dto.triggered);
         assert!((state.engine.state().await.modifiers.audio.volume - 55.0).abs() < 0.1);
+    }
+
+    #[tokio::test]
+    async fn countdown_expiry_completes_without_self_abort_and_restores_volume() {
+        let state = make_test_state(85.0).await;
+        let timer = &state.sleep_timer;
+        let started = timer
+            .start(
+                None,
+                &state,
+                SleepTimerMode::Countdown,
+                Some(1),
+                Some(SleepTimerAction::Pause),
+            )
+            .await
+            .unwrap();
+        assert_eq!(started.mode, SleepTimerMode::Countdown);
+
+        // Wait past the 1s countdown + 150ms post-pause restore delay + tick jitter.
+        tokio::time::sleep(Duration::from_millis(1650)).await;
+
+        let after = state.engine.state().await;
+        assert!(after.paused, "countdown timer should pause playback");
+        assert!(
+            (after.modifiers.audio.volume - 85.0).abs() < 0.1,
+            "expected pre-fade volume 85.0 to be restored after countdown expiry, got {}",
+            after.modifiers.audio.volume
+        );
+        let dto = timer.state_dto();
+        assert_eq!(dto.mode, SleepTimerMode::Off);
+        assert!(dto.triggered);
+        assert!(!dto.fading_out);
+    }
+
+    #[tokio::test]
+    async fn user_volume_change_during_post_pause_delay_is_not_overwritten() {
+        let state = make_test_state(80.0).await;
+        let timer = &state.sleep_timer;
+        timer
+            .start(
+                None,
+                &state,
+                SleepTimerMode::Countdown,
+                Some(1),
+                Some(SleepTimerAction::Pause),
+            )
+            .await
+            .unwrap();
+
+        // Wait until timer fires and enters the 150ms post-pause restore window.
+        let mut fired = false;
+        for _ in 0..40 {
+            if timer.state_dto().triggered {
+                fired = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(fired, "countdown should have fired");
+
+        // User changes volume during the 150ms post-pause window.
+        timer.on_user_volume_change(42.0);
+        apply_engine_volume_only(None, &state, 42.0).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let vol = state.engine.state().await.modifiers.audio.volume;
+        assert!(
+            (vol - 42.0).abs() < 0.1,
+            "manual volume tweak (42.0) during restore delay should win, got {vol}"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_media_closed_restores_end_of_episode_fade_volume() {
+        let state = make_test_state(77.0).await;
+        let timer = &state.sleep_timer;
+        timer
+            .start(
+                None,
+                &state,
+                SleepTimerMode::EndOfEpisode,
+                None,
+                Some(SleepTimerAction::Pause),
+            )
+            .await
+            .unwrap();
+
+        timer
+            .on_time_pos(None, &state, 96.0, 100.0, false, false)
+            .await;
+        assert!(timer.is_fading());
+        assert!(state.engine.state().await.modifiers.audio.volume < 30.0);
+
+        timer.on_media_closed(None, &state).await;
+        assert!(!timer.is_fading());
+        assert_eq!(timer.state_dto().mode, SleepTimerMode::EndOfEpisode);
+        assert!((state.engine.state().await.modifiers.audio.volume - 77.0).abs() < 0.1);
     }
 }

@@ -112,6 +112,10 @@ pub async fn set_paused(
         emit_state_and_rpc(Some(&app), &state).await;
         return Ok(());
     }
+    if state.watch_together.is_host_only_guest() {
+        state.watch_together.notify_host_only_blocked().await;
+        return Err("Host-only controls are active".to_string());
+    }
     state
         .engine
         .set_paused(paused)
@@ -134,6 +138,10 @@ pub async fn toggle_pause(app: AppHandle, state: State<'_, Arc<AppState>>) -> Re
         dispatch_web_player_command(&app, WebPlayerCommand::TogglePause);
         emit_state_and_rpc(Some(&app), &state).await;
         return Ok(false);
+    }
+    if state.watch_together.is_host_only_guest() {
+        state.watch_together.notify_host_only_blocked().await;
+        return Err("Host-only controls are active".to_string());
     }
     let next = state
         .engine
@@ -158,6 +166,10 @@ pub async fn seek_media(
     if is_webview_backend(&state) {
         dispatch_web_player_command(&app, WebPlayerCommand::Seek { time_sec, relative });
         return Ok(());
+    }
+    if state.watch_together.is_host_only_guest() {
+        state.watch_together.notify_host_only_blocked().await;
+        return Err("Host-only controls are active".to_string());
     }
     let prev = if state.watch_together.is_active() {
         Some(state.engine.state().await)
@@ -275,25 +287,31 @@ pub async fn set_hold_boost(
         if let Some(mult) = clamped_multiplier {
             skipper.set_hold_boost_multiplier(mult);
         }
-        skipper.set_hold_boost(active)
+        if state.watch_together.is_active() {
+            skipper.set_hold_boost(false)
+        } else {
+            skipper.set_hold_boost(active)
+        }
     };
 
-    state
-        .engine
-        .set_effective_speed(
-            tr.new_effective_speed,
-            tr.state.silence_active,
-            tr.state.hold_boost_active,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    if !state.watch_together.is_active() {
+        state
+            .engine
+            .set_effective_speed(
+                tr.new_effective_speed,
+                tr.state.silence_active,
+                tr.state.hold_boost_active,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
 
-    state.broadcast_rpc(RpcEvent::Speed {
-        speed: tr.state.base_speed,
-        effective_speed: tr.new_effective_speed,
-        silence_active: Some(tr.state.silence_active),
-        hold_boost_active: Some(tr.state.hold_boost_active),
-    });
+        state.broadcast_rpc(RpcEvent::Speed {
+            speed: tr.state.base_speed,
+            effective_speed: tr.new_effective_speed,
+            silence_active: Some(tr.state.silence_active),
+            hold_boost_active: Some(tr.state.hold_boost_active),
+        });
+    }
     emit_state_and_rpc(Some(&app), &state).await;
     if multiplier_updated {
         state.mark_preferences_dirty();

@@ -28,11 +28,14 @@ pub struct QueueStateDto {
     pub auto_advance: bool,
 }
 
-/// Emits `floatplay://queue-changed` to all Tauri windows when running inside Tauri.
-pub fn emit_queue_changed(app: Option<&AppHandle>, dto: &QueueStateDto) {
+/// Emits `floatplay://queue-changed` to all Tauri windows when running inside Tauri
+/// and broadcasts `RpcEvent::QueueChanged` to connected WebSocket RPC clients.
+pub fn emit_queue_changed(app: Option<&AppHandle>, state: &AppState, dto: &QueueStateDto) {
     if let Some(app_handle) = app {
         let _ = app_handle.emit(QUEUE_CHANGED_EVENT, dto);
     }
+    let queue_length = dto.items.iter().filter(|item| !item.played).count();
+    state.broadcast_rpc(local_rpc::RpcEvent::QueueChanged { queue_length });
 }
 
 /// Returns the current [`QueueStateDto`] without touching disk.
@@ -111,7 +114,7 @@ pub async fn enqueue_item(
         active_item_id: after_id,
         auto_advance,
     };
-    emit_queue_changed(app, &dto);
+    emit_queue_changed(app, state, &dto);
     Ok(dto)
 }
 
@@ -149,7 +152,7 @@ pub async fn remove_item(
         active_item_id,
         auto_advance,
     };
-    emit_queue_changed(app, &dto);
+    emit_queue_changed(app, state, &dto);
     Ok(dto)
 }
 
@@ -182,7 +185,7 @@ pub async fn reorder_item(
         auto_advance,
     };
     if changed {
-        emit_queue_changed(app, &dto);
+        emit_queue_changed(app, state, &dto);
     }
     Ok(dto)
 }
@@ -233,7 +236,7 @@ pub async fn clear(
         active_item_id,
         auto_advance,
     };
-    emit_queue_changed(app, &dto);
+    emit_queue_changed(app, state, &dto);
     Ok(dto)
 }
 
@@ -265,7 +268,7 @@ pub async fn set_auto_advance(
         active_item_id,
         auto_advance: enabled,
     };
-    emit_queue_changed(app, &dto);
+    emit_queue_changed(app, state, &dto);
     crate::player::emit_prefs_changed(app, state);
     Ok(dto)
 }
@@ -303,6 +306,7 @@ pub async fn play_item(
 
     emit_queue_changed(
         app,
+        state,
         &QueueStateDto {
             items: items_after_mark,
             active_item_id: Some(item.id.clone()),
@@ -354,6 +358,7 @@ pub async fn play_item(
             }
             emit_queue_changed(
                 app,
+                state,
                 &QueueStateDto {
                     items: reverted_items,
                     active_item_id: prev_active,
@@ -568,5 +573,66 @@ mod tests {
         let after = get_queue_state(&state).await;
         assert_eq!(after.active_item_id.as_deref(), Some(id.as_str()));
         assert!(after.items[0].played);
+    }
+
+    #[tokio::test]
+    async fn queue_mutations_broadcast_rpc_queue_changed_events() {
+        let state = make_test_state().await;
+        let mut rx = state.rpc_events_tx.subscribe();
+
+        let q = enqueue_item(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://example.com/rpc-q1.mkv".to_string(),
+                title: Some("RPC Q1".to_string()),
+                ..Default::default()
+            },
+            Some(false),
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let id1 = q.items[0].id.clone();
+        match rx.try_recv().unwrap() {
+            local_rpc::RpcEvent::QueueChanged { queue_length } => assert_eq!(queue_length, 1),
+            other => panic!("expected QueueChanged(1), got {other:?}"),
+        }
+
+        enqueue_item(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://example.com/rpc-q2.mkv".to_string(),
+                title: Some("RPC Q2".to_string()),
+                ..Default::default()
+            },
+            Some(false),
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        match rx.try_recv().unwrap() {
+            local_rpc::RpcEvent::QueueChanged { queue_length } => assert_eq!(queue_length, 2),
+            other => panic!("expected QueueChanged(2), got {other:?}"),
+        }
+
+        remove_item(None, &state, &id1).await.unwrap();
+        match rx.try_recv().unwrap() {
+            local_rpc::RpcEvent::QueueChanged { queue_length } => assert_eq!(queue_length, 1),
+            other => panic!("expected QueueChanged(1) after remove, got {other:?}"),
+        }
+
+        clear(None, &state, false).await.unwrap();
+        match rx.try_recv().unwrap() {
+            local_rpc::RpcEvent::QueueChanged { queue_length } => assert_eq!(queue_length, 0),
+            other => panic!("expected QueueChanged(0) after clear, got {other:?}"),
+        }
     }
 }

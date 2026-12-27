@@ -564,6 +564,7 @@ async fn apply_profile_modifiers_to_engine(
         .unwrap_or_else(|| (VideoModifiers::default(), VideoModifiers::default(), false));
 
     let sanitized_patch = profile.map(|p| sanitize_profile_modifier_patch(&p.modifiers));
+    let wt_active = state.watch_together.is_active();
     let target = compose_modifiers_with_profile(
         &base_global,
         sanitized_patch.as_ref(),
@@ -571,7 +572,11 @@ async fn apply_profile_modifiers_to_engine(
         live_mods.sub_delay_ms,
         live_mods.audio.delay_ms,
     );
-    let apply_patch = modifiers_to_profile_apply_patch(&target);
+    let mut apply_patch = modifiers_to_profile_apply_patch(&target);
+    if wt_active {
+        // Keep room playback speed and DriftController nudges untouched while Watch-Together is active.
+        apply_patch.speed = None;
+    }
 
     if let Ok(mut ov) = state.overlay.write() {
         ov.active_profile_id = profile.map(|p| p.id.clone());
@@ -583,30 +588,32 @@ async fn apply_profile_modifiers_to_engine(
             if let Ok(mut ov) = state.overlay.write() {
                 ov.modifiers = updated.clone();
             }
-            if let Ok(mut skipper) = state.silence_skipper.lock() {
-                let tr1 = skipper.set_base_speed(updated.speed);
-                let tr2 = skipper.set_config(updated.silence_skip);
-                let _ = (tr1, tr2);
-            }
-            let effective_speed = state.silence_skipper.lock().ok().map(|sk| {
-                (
-                    sk.state().base_speed,
-                    sk.state().silence_active,
-                    sk.state().hold_boost_active,
-                )
-            });
-            if let Some((speed, silence_active, hold_boost_active)) = effective_speed {
-                let _ = state
-                    .engine
-                    .set_effective_speed(speed, silence_active, hold_boost_active)
-                    .await;
-            }
-            if is_webview {
-                if let Some(app_handle) = app {
-                    crate::web_player::dispatch_web_player_command(
-                        app_handle,
-                        crate::web_player::WebPlayerCommand::SetSpeed(updated.speed),
-                    );
+            if !wt_active {
+                if let Ok(mut skipper) = state.silence_skipper.lock() {
+                    let tr1 = skipper.set_base_speed(updated.speed);
+                    let tr2 = skipper.set_config(updated.silence_skip);
+                    let _ = (tr1, tr2);
+                }
+                let effective_speed = state.silence_skipper.lock().ok().map(|sk| {
+                    (
+                        sk.state().base_speed,
+                        sk.state().silence_active,
+                        sk.state().hold_boost_active,
+                    )
+                });
+                if let Some((speed, silence_active, hold_boost_active)) = effective_speed {
+                    let _ = state
+                        .engine
+                        .set_effective_speed(speed, silence_active, hold_boost_active)
+                        .await;
+                }
+                if is_webview {
+                    if let Some(app_handle) = app {
+                        crate::web_player::dispatch_web_player_command(
+                            app_handle,
+                            crate::web_player::WebPlayerCommand::SetSpeed(updated.speed),
+                        );
+                    }
                 }
             }
         }

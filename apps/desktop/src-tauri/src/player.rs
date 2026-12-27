@@ -436,6 +436,7 @@ pub async fn close_media_internal(
     }
 
     clear_stremio_playback_state(state, false);
+    state.sleep_timer.on_media_closed(app, state).await;
     crate::queue::clear_active_item_on_close(state);
     crate::context_profiles::clear_active_profile_on_close(app, state).await;
     clear_thumbnail_metadata(app, state).await;
@@ -702,6 +703,13 @@ pub(crate) async fn open_media_unified_impl(
         // Switch `ov.playback_backend` and `active_resume` to Webview before stopping mpv so no
         // async EngineEvent::Closed can mistake the prior mpv stop for a webview close.
         let _ = state.close_mpv_engine_suppressing_closed_event().await;
+        crate::queue::clear_active_item_on_close(state);
+        crate::context_profiles::clear_active_profile_on_close(app, state).await;
+        clear_thumbnail_metadata(app, state).await;
+        state
+            .sleep_timer
+            .on_playback_resumed_or_opened(app, state)
+            .await;
         reset_track_session_and_restore_global_delays(state).await;
         if let Ok(mut host) = state.overlay_host.lock() {
             let _ = host.set_visible(false);
@@ -811,6 +819,9 @@ pub(crate) async fn open_media_unified_impl(
                 }
                 if opts.preloaded_audio_tracks.is_empty() && !resolved.audio_tracks.is_empty() {
                     opts.preloaded_audio_tracks = resolved.audio_tracks.clone();
+                }
+                if opts.preloaded_storyboard.is_none() && resolved.storyboard.is_some() {
+                    opts.preloaded_storyboard = resolved.storyboard.clone();
                 }
                 let orig_title = payload.title.clone();
                 let orig_subs = payload.subtitles.clone();
@@ -1219,6 +1230,8 @@ pub(crate) async fn open_media_unified_impl(
             }
             emit_available_subtitles(app, &[]);
             emit_available_audio_tracks(app, &[]);
+            crate::context_profiles::clear_active_profile_on_close(app, state).await;
+            clear_thumbnail_metadata(app, state).await;
             emit_state_and_rpc(app, state).await;
         }
         return Err(msg);
@@ -2933,22 +2946,8 @@ pub async fn download_and_prepare_subtitle(
     });
 
     if !is_http {
-        let local_path = if let Some(ref u) = parsed_url {
-            if u.scheme().eq_ignore_ascii_case("file") {
-                u.to_file_path()
-                    .map_err(|_| format!("invalid subtitle file:// URL: {trimmed}"))?
-            } else {
-                PathBuf::from(trimmed)
-            }
-        } else {
-            PathBuf::from(trimmed)
-        };
-        let bytes = tokio::fs::read(&local_path).await.map_err(|e| {
-            format!(
-                "failed to read local subtitle {}: {e}",
-                local_path.display()
-            )
-        })?;
+        let local_path = parse_local_subtitle_path(trimmed)?;
+        let bytes = read_local_subtitle_capped(&local_path).await?;
         if bytes.is_empty() {
             return Err("subtitle file is empty".to_string());
         }
@@ -3644,7 +3643,9 @@ async fn restore_tracks_from_current_list(
     }
     let need_audio = !session.user_overrode_audio && !session.audio_restored;
     let need_sub = !session.user_overrode_sub;
-    if !need_audio && !need_sub {
+    let need_secondary_sub =
+        !session.user_overrode_secondary_sub && !session.secondary_sub_restored;
+    if !need_audio && !need_sub && !need_secondary_sub {
         return;
     }
 
@@ -4568,15 +4569,15 @@ pub async fn select_secondary_subtitle_internal(
     track_id: Option<u64>,
 ) -> Result<(), String> {
     let tracks_before = state.engine.state().await.tracks;
-    if let Ok(mut ov) = state.overlay.write() {
-        ov.track_session.user_overrode_secondary_sub = true;
-        ov.track_session.secondary_sub_restored = true;
-    }
     state
         .engine
         .select_secondary_subtitle(track_id)
         .await
         .map_err(|e| e.to_string())?;
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.track_session.user_overrode_secondary_sub = true;
+        ov.track_session.secondary_sub_restored = true;
+    }
 
     match track_id {
         None => {
@@ -4685,6 +4686,11 @@ pub async fn load_available_secondary_subtitle_internal(
             .iter()
             .any(|t| t.track_type == TrackType::Sub && t.id == tid)
         {
+            state
+                .engine
+                .select_secondary_subtitle(Some(tid))
+                .await
+                .map_err(|e| e.to_string())?;
             if let Ok(mut ov) = state.overlay.write() {
                 ov.track_session.user_overrode_secondary_sub = true;
                 ov.track_session.secondary_sub_restored = true;
@@ -4692,11 +4698,6 @@ pub async fn load_available_secondary_subtitle_internal(
                     .loaded_external_subs
                     .insert(tid, ext_ref.clone());
             }
-            state
-                .engine
-                .select_secondary_subtitle(Some(tid))
-                .await
-                .map_err(|e| e.to_string())?;
             let sub_pref = SubtitleTrackPreference::from_external_metadata(
                 Some(&entry.lang),
                 Some(&entry.label),
@@ -4717,10 +4718,12 @@ pub async fn load_available_secondary_subtitle_internal(
     }
 
     let prepared_path = download_and_prepare_subtitle(state, &entry.url).await?;
-    if let Ok(mut ov) = state.overlay.write() {
-        ov.track_session.user_overrode_secondary_sub = true;
-        ov.track_session.secondary_sub_restored = true;
-    }
+    let prev_sec_flags = state.overlay.read().ok().map(|ov| {
+        (
+            ov.track_session.user_overrode_secondary_sub,
+            ov.track_session.secondary_sub_restored,
+        )
+    });
     let sub_input = SubtitleInput {
         url: prepared_path.clone(),
         lang: entry.lang.clone(),
@@ -4736,7 +4739,18 @@ pub async fn load_available_secondary_subtitle_internal(
 
     let tracks = state.engine.state().await.tracks;
     if let Some(tid) = find_matching_sub_track_id(&tracks, &entry.label, &prepared_path) {
+        if let Err(err) = state.engine.select_secondary_subtitle(Some(tid)).await {
+            if let Some((prev_override, prev_restored)) = prev_sec_flags {
+                if let Ok(mut ov) = state.overlay.write() {
+                    ov.track_session.user_overrode_secondary_sub = prev_override;
+                    ov.track_session.secondary_sub_restored = prev_restored;
+                }
+            }
+            return Err(err.to_string());
+        }
         let updated_subs = state.overlay.write().ok().map(|mut ov| {
+            ov.track_session.user_overrode_secondary_sub = true;
+            ov.track_session.secondary_sub_restored = true;
             if let Some(item) = ov.available_subtitles.iter_mut().find(|s| s.id == sub_id) {
                 item.loaded_track_id = Some(tid);
             }
@@ -4748,11 +4762,9 @@ pub async fn load_available_secondary_subtitle_internal(
         if let Some(subs) = updated_subs {
             emit_available_subtitles(app, &subs);
         }
-        state
-            .engine
-            .select_secondary_subtitle(Some(tid))
-            .await
-            .map_err(|e| e.to_string())?;
+    } else if let Ok(mut ov) = state.overlay.write() {
+        ov.track_session.user_overrode_secondary_sub = true;
+        ov.track_session.secondary_sub_restored = true;
     }
 
     let sub_pref = SubtitleTrackPreference::from_external_metadata(
@@ -4767,6 +4779,69 @@ pub async fn load_available_secondary_subtitle_internal(
     Ok(state.compose_playback_state().await)
 }
 
+/// Maximum byte size allowed when reading local subtitle files into memory (20 MiB).
+pub const MAX_LOCAL_SUBTITLE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Parses a local subtitle path or `file://` URL while safely accepting Windows drive-letter
+/// paths (e.g. `C:\...`) and rejecting UNC/SMB shares, non-local `file://` hosts, and remote URLs.
+pub(crate) fn parse_local_subtitle_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Subtitle file path must not be empty.".to_string());
+    }
+    if trimmed.contains("://") {
+        let url = url::Url::parse(trimmed)
+            .map_err(|_| format!("Invalid subtitle file:// URL: {trimmed}"))?;
+        if !url.scheme().eq_ignore_ascii_case("file") {
+            return Err("Only local subtitle files can be dropped here.".to_string());
+        }
+        if let Some(host) = url.host_str() {
+            if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+                return Err("Remote or UNC file:// subtitle hosts are not allowed.".to_string());
+            }
+        }
+        return url
+            .to_file_path()
+            .map_err(|_| format!("Invalid subtitle file:// URL: {trimmed}"));
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err("UNC/network subtitle paths are not allowed.".to_string());
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+async fn validate_local_subtitle_file(path: &Path) -> Result<(), String> {
+    let meta = tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(|e| format!("Failed to read subtitle file {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(
+            "Subtitle path must be a regular local file (not a directory or symlink).".to_string(),
+        );
+    }
+    if meta.len() > MAX_LOCAL_SUBTITLE_BYTES {
+        return Err("Subtitle file exceeds the 20 MiB maximum allowed size.".to_string());
+    }
+    Ok(())
+}
+
+async fn read_local_subtitle_capped(path: &Path) -> Result<Vec<u8>, String> {
+    use tokio::io::AsyncReadExt as _;
+    validate_local_subtitle_file(path).await?;
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("Failed to open subtitle file {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_LOCAL_SUBTITLE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| format!("Failed to read subtitle file {}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_LOCAL_SUBTITLE_BYTES {
+        return Err("Subtitle file exceeds the 20 MiB maximum allowed size.".to_string());
+    }
+    Ok(bytes)
+}
+
 /// Validates and attaches a local subtitle file dropped onto the player window (`.srt`, `.vtt`,
 /// `.ass`, `.ssa`), persisting the choice on active Stremio media.
 pub async fn attach_dropped_subtitle_file_internal(
@@ -4774,20 +4849,7 @@ pub async fn attach_dropped_subtitle_file_internal(
     state: &Arc<AppState>,
     raw_path: &str,
 ) -> Result<(), String> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() {
-        return Err("Subtitle file path must not be empty.".to_string());
-    }
-    let path = if let Ok(url) = url::Url::parse(trimmed) {
-        if url.scheme().eq_ignore_ascii_case("file") {
-            url.to_file_path()
-                .map_err(|_| format!("Invalid subtitle file:// URL: {trimmed}"))?
-        } else {
-            return Err("Only local subtitle files can be dropped here.".to_string());
-        }
-    } else {
-        PathBuf::from(trimmed)
-    };
+    let path = parse_local_subtitle_path(raw_path)?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -4798,12 +4860,7 @@ pub async fn attach_dropped_subtitle_file_internal(
             "Unsupported subtitle format `.{ext}`. Drop an .srt, .vtt, .ass, or .ssa file."
         ));
     }
-    let meta = tokio::fs::metadata(&path)
-        .await
-        .map_err(|e| format!("Failed to read subtitle file {}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err("Dropped subtitle path is not a regular file.".to_string());
-    }
+    validate_local_subtitle_file(&path).await?;
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -4835,14 +4892,7 @@ fn resolve_cached_subtitle_path(state: &AppState, url_or_path: &str) -> Option<P
             return Some(candidate);
         }
     }
-    if let Ok(parsed) = url::Url::parse(trimmed) {
-        if parsed.scheme().eq_ignore_ascii_case("file") {
-            let p = parsed.to_file_path().ok()?;
-            return p.is_file().then_some(p);
-        }
-        return None;
-    }
-    let p = PathBuf::from(trimmed);
+    let p = parse_local_subtitle_path(trimmed).ok()?;
     p.is_file().then_some(p)
 }
 
@@ -4904,9 +4954,7 @@ pub async fn search_subtitle_dialogue_internal(
             track_label,
         ));
     };
-    let bytes = tokio::fs::read(&local_path)
-        .await
-        .map_err(|e| format!("Failed to read subtitle file {}: {e}", local_path.display()))?;
+    let bytes = read_local_subtitle_capped(&local_path).await?;
     let decoded = decode_subtitle_bytes_to_utf8(&bytes);
     let hint = local_path.to_str().or(Some(src.as_str()));
     let cues = parse_subtitle_cues(&decoded, hint);
@@ -5001,7 +5049,9 @@ pub async fn select_track_internal(
     track_type: TrackType,
     track_id: Option<u64>,
 ) -> Result<(), String> {
-    let tracks_before = state.engine.state().await.tracks;
+    let eng_before = state.engine.state().await;
+    let tracks_before = eng_before.tracks;
+    let secondary_before = eng_before.secondary_sub_id;
     if let Ok(mut ov) = state.overlay.write() {
         match track_type {
             TrackType::Audio => {
@@ -5049,6 +5099,11 @@ pub async fn select_track_internal(
                 .await;
             }
             Some(tid) => {
+                if secondary_before == Some(tid) {
+                    // Engine clears `secondary-sid` when promoting the secondary track to primary;
+                    // clear the persisted secondary preference too so it doesn't linger stale.
+                    record_user_secondary_subtitle_preference(state, None, true, None, true).await;
+                }
                 let avail_match = state.overlay.read().ok().and_then(|ov| {
                     ov.available_subtitles
                         .iter()
@@ -5119,6 +5174,18 @@ pub async fn apply_modifiers_internal(
     let audio_delay_patched = modifiers.audio.as_ref().and_then(|a| a.delay_ms).is_some();
     let subtitle_patched = modifiers.subtitle.is_some();
 
+    if web_speed.is_some() && state.watch_together.is_host_only_guest() {
+        let is_webview = state
+            .overlay
+            .read()
+            .map(|ov| ov.playback_backend == PlaybackBackend::Webview)
+            .unwrap_or(false);
+        if !is_webview {
+            state.watch_together.notify_host_only_blocked().await;
+            return Err("Host-only controls are active".to_string());
+        }
+    }
+
     let updated = state
         .engine
         .apply_modifiers(modifiers)
@@ -5188,6 +5255,19 @@ pub async fn apply_modifiers_internal(
                 next_global.audio.delay_ms = ov.global_audio_delay_ms;
             }
             ov.base_global_modifiers = next_global;
+        } else {
+            // Keep non-profile global preferences (volume and non-Stremio delays) persisted even while profiled.
+            if web_vol.is_some() {
+                ov.base_global_modifiers.audio.volume = updated.audio.volume;
+            }
+            if !ov.track_session.is_stremio_tracked {
+                if sub_delay_patched {
+                    ov.base_global_modifiers.sub_delay_ms = updated.sub_delay_ms;
+                }
+                if audio_delay_patched {
+                    ov.base_global_modifiers.audio.delay_ms = updated.audio.delay_ms;
+                }
+            }
         }
         if subtitle_patched {
             ov.last_effective_sub_scale = None;
@@ -5256,6 +5336,12 @@ pub async fn reset_modifiers_internal(
                 next_global.audio.delay_ms = ov.global_audio_delay_ms;
             }
             ov.base_global_modifiers = next_global;
+        } else {
+            ov.base_global_modifiers.audio.volume = updated.audio.volume;
+            if !ov.track_session.is_stremio_tracked {
+                ov.base_global_modifiers.sub_delay_ms = updated.sub_delay_ms;
+                ov.base_global_modifiers.audio.delay_ms = updated.audio.delay_ms;
+            }
         }
         ov.last_effective_sub_scale = None;
         ov.track_session.is_stremio_tracked
@@ -7283,6 +7369,12 @@ impl PlayerControlBridge for HostRpcBridge {
     }
 
     async fn set_paused(&self, paused: bool) -> Result<(), LocalRpcError> {
+        if self.state.watch_together.is_host_only_guest() {
+            self.state.watch_together.notify_host_only_blocked().await;
+            return Err(LocalRpcError::PlayerControl(
+                "Host-only controls are active".to_string(),
+            ));
+        }
         self.state.engine.set_paused(paused).await?;
         if self.state.watch_together.is_active() {
             let pos = self.state.engine.state().await.time_pos_sec;
@@ -7296,6 +7388,12 @@ impl PlayerControlBridge for HostRpcBridge {
     }
 
     async fn toggle_pause(&self) -> Result<bool, LocalRpcError> {
+        if self.state.watch_together.is_host_only_guest() {
+            self.state.watch_together.notify_host_only_blocked().await;
+            return Err(LocalRpcError::PlayerControl(
+                "Host-only controls are active".to_string(),
+            ));
+        }
         let next = self.state.engine.toggle_pause().await?;
         if self.state.watch_together.is_active() {
             let pos = self.state.engine.state().await.time_pos_sec;
@@ -7309,6 +7407,12 @@ impl PlayerControlBridge for HostRpcBridge {
     }
 
     async fn seek(&self, time_sec: f64, relative: bool) -> Result<(), LocalRpcError> {
+        if self.state.watch_together.is_host_only_guest() {
+            self.state.watch_together.notify_host_only_blocked().await;
+            return Err(LocalRpcError::PlayerControl(
+                "Host-only controls are active".to_string(),
+            ));
+        }
         let prev = if self.state.watch_together.is_active() {
             Some(self.state.engine.state().await)
         } else {
@@ -7422,6 +7526,9 @@ pub fn spawn_engine_event_loop(app: AppHandle, state: Arc<AppState>) {
                     }
                 }
                 _ = guard_tick.tick() => {
+                    if state.watch_together.is_active() {
+                        continue;
+                    }
                     let transition = {
                         let Ok(mut skipper) = state.silence_skipper.lock() else {
                             continue;
@@ -7687,7 +7794,7 @@ pub async fn process_engine_event(
                 let pos = state.engine.state().await.time_pos_sec;
                 state
                     .watch_together
-                    .on_local_pause_changed(paused, pos)
+                    .on_engine_pause_changed(paused, pos)
                     .await;
             }
             state.broadcast_rpc(RpcEvent::Paused { paused });
@@ -7880,6 +7987,7 @@ pub async fn process_engine_event(
             if is_webview {
                 return;
             }
+            state.sleep_timer.on_media_closed(app, state).await;
             crate::queue::clear_active_item_on_close(state);
             crate::context_profiles::clear_active_profile_on_close(app, state).await;
             clear_thumbnail_metadata(app, state).await;
@@ -7965,6 +8073,16 @@ pub async fn process_engine_event(
         }
         EngineEvent::StateChanged { state: eng_state } => {
             let composed = state.merge_host_fields(eng_state);
+            if state.watch_together.is_active()
+                && state
+                    .watch_together
+                    .observe_buffering_edge(composed.buffering)
+            {
+                state
+                    .watch_together
+                    .on_local_buffering_changed(composed.buffering, composed.time_pos_sec)
+                    .await;
+            }
             if let Some(app_handle) = app {
                 let _ = app_handle.emit("floatplay://state", &composed);
             }
@@ -10670,16 +10788,12 @@ pub fn watch_together_media_from_open(
         }
     }
 
-    if let Some(vid) = yt_id
+    let yt_video_id = yt_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| extract_youtube_video_id(origin_url).as_deref().map(|_| ""))
-    {
-        let video_id = if !vid.is_empty() {
-            vid.to_string()
-        } else {
-            extract_youtube_video_id(origin_url)?
-        };
+        .map(ToOwned::to_owned)
+        .or_else(|| extract_youtube_video_id(origin_url));
+    if let Some(video_id) = yt_video_id {
         let url = format!("https://www.youtube.com/watch?v={video_id}");
         let candidate = WatchTogetherMedia::Youtube {
             video_id,
@@ -10719,7 +10833,10 @@ pub fn watch_together_media_from_open(
                 .ok()
                 .map(|()| candidate);
         }
-        if matches!(parsed.scheme(), "http" | "https") && !is_stremio_local {
+        if matches!(parsed.scheme(), "http" | "https")
+            && !is_stremio_local
+            && is_safe_watch_together_stream_url(&parsed)
+        {
             let candidate = WatchTogetherMedia::StreamUrl {
                 url: check_url.to_string(),
                 title: payload.title.clone(),
@@ -10732,6 +10849,108 @@ pub fn watch_together_media_from_open(
     }
 
     None
+}
+
+fn is_safe_watch_together_stream_url(parsed: &url::Url) -> bool {
+    const DEBRID_DOMAIN_NEEDLES: &[&str] = &[
+        "real-debrid",
+        "alldebrid",
+        "premiumize",
+        "torbox",
+        "debrid-link",
+        "offcloud",
+        "easynews",
+    ];
+    const SECRET_QUERY_KEYS: &[&str] = &[
+        "token",
+        "api_key",
+        "apikey",
+        "sig",
+        "signature",
+        "auth",
+        "auth_key",
+        "access_token",
+        "key",
+        "secret",
+        "pass",
+        "password",
+        "hash",
+        "session",
+        "expires",
+        "hdnts",
+        "policy",
+    ];
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(raw_host) = parsed.host_str() else {
+        return false;
+    };
+    let host = raw_host
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let is_disallowed = match ip {
+            std::net::IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+            std::net::IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    is_disallowed_ipv4(mapped)
+                } else {
+                    let seg0 = v6.segments()[0];
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                        || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+                }
+            }
+        };
+        if is_disallowed {
+            return false;
+        }
+    }
+    if host == "rdeb.io"
+        || host.ends_with(".rdeb.io")
+        || DEBRID_DOMAIN_NEEDLES.iter().any(|needle| {
+            host.split('.')
+                .any(|label| label == *needle || label.ends_with(&format!("-{needle}")))
+        })
+    {
+        return false;
+    }
+    if let Some(query) = parsed.query() {
+        for pair in query.split('&') {
+            if let Some((raw_key, _)) = pair.split_once('=') {
+                let key = raw_key.trim().to_ascii_lowercase();
+                if SECRET_QUERY_KEYS.contains(&key.as_str())
+                    || key.starts_with("x-amz-")
+                    || key.starts_with("x-goog-")
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn is_disallowed_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64) // CGNAT / Tailscale 100.64.0.0/10
 }
 
 /// Host adapter connecting [`crate::watch_together::WatchTogetherController`] to `AppState`.
@@ -10829,6 +11048,9 @@ impl crate::watch_together::WatchTogetherHostAdapter for HostWatchTogetherAdapte
             .map_err(|e| e.to_string())?;
         if let Ok(mut ov) = state.overlay.write() {
             ov.modifiers.speed = updated.speed;
+        }
+        if let Ok(mut skipper) = state.silence_skipper.lock() {
+            skipper.set_base_speed(updated.speed);
         }
         emit_state_and_rpc(self.app.as_ref(), &state).await;
         Ok(())

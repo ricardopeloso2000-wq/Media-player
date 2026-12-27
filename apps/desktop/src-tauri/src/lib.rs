@@ -277,7 +277,7 @@ fn create_platform_game_hook() -> Box<dyn GameHookBackend> {
     }
 }
 
-fn flush_on_shutdown(state: &Arc<AppState>) {
+fn flush_on_shutdown(state: &Arc<AppState>, shutdown_wt_sync: bool) {
     if let Some(vol) = state.sleep_timer.take_pre_fade_volume() {
         if let Ok(mut ov) = state.overlay.write() {
             ov.modifiers.audio.volume = vol;
@@ -285,11 +285,8 @@ fn flush_on_shutdown(state: &Arc<AppState>) {
         }
     }
     state.sleep_timer.cancel_sync();
-    let wt = Arc::clone(&state.watch_together);
-    if tokio::runtime::Handle::try_current().is_ok() {
-        tokio::spawn(async move {
-            wt.shutdown().await;
-        });
+    if shutdown_wt_sync {
+        state.watch_together.shutdown_sync();
     }
     if let Err(err) = state.save_preferences_now() {
         warn!(error = %err, "failed to flush user preferences on shutdown");
@@ -319,7 +316,7 @@ fn flush_on_shutdown(state: &Arc<AppState>) {
 }
 
 pub(crate) fn begin_graceful_shutdown(app_handle: &tauri::AppHandle) {
-    if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+    let wt_to_shutdown = if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
         if state.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -332,10 +329,16 @@ pub(crate) fn begin_graceful_shutdown(app_handle: &tauri::AppHandle) {
         if let Some(web_win) = app_handle.get_webview_window("web-player") {
             let _ = web_win.destroy();
         }
-        flush_on_shutdown(state.inner());
-    }
+        flush_on_shutdown(state.inner(), false);
+        Some(Arc::clone(&state.watch_together))
+    } else {
+        None
+    };
     let exit_handle = app_handle.clone();
     tauri::async_runtime::spawn(async move {
+        if let Some(wt) = wt_to_shutdown {
+            let _ = tokio::time::timeout(Duration::from_millis(250), wt.shutdown()).await;
+        }
         tokio::time::sleep(Duration::from_millis(150)).await;
         exit_handle.exit(0);
     });
@@ -1083,7 +1086,7 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
                     if !state.shutting_down.swap(true, Ordering::SeqCst) {
-                        flush_on_shutdown(state.inner());
+                        flush_on_shutdown(state.inner(), true);
                     }
                 }
             }
@@ -8507,5 +8510,388 @@ mod tests {
         assert!(state.compose_playback_state().await.chapters.is_empty());
 
         let _ = std::fs::remove_dir_all(&state.app_data_dir);
+    }
+
+    #[tokio::test]
+    async fn profile_active_volume_edits_persist_in_base_global_modifiers() {
+        let mock = Arc::new(MockMpvEngine::new());
+        let state = unique_test_app_state_with_engine(
+            Arc::clone(&mock) as Arc<dyn MediaEngine>,
+            None,
+            None,
+        );
+        let saved = crate::context_profiles::save_profile(
+            None,
+            &state,
+            crate::context_profiles::SaveContextProfileInput {
+                id: None,
+                key_type: media_intel::ContextProfileKeyType::Preset,
+                key: "cinema".to_string(),
+                name: "Cinema".to_string(),
+                modifiers: Some(mpv_bridge::PartialVideoModifiers {
+                    speed: Some(1.25),
+                    ..Default::default()
+                }),
+                include_crop: false,
+                auto_skip_categories: None,
+                preferred_audio_lang: None,
+                preferred_sub_lang: None,
+            },
+        )
+        .await
+        .unwrap();
+        let prof_id = saved.profiles[0].id.clone();
+        crate::context_profiles::apply_profile(None, &state, Some(&prof_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            state.overlay.read().unwrap().active_profile_id.as_deref(),
+            Some(prof_id.as_str())
+        );
+
+        crate::player::apply_modifiers_internal(
+            None,
+            &state,
+            mpv_bridge::PartialVideoModifiers {
+                audio: Some(mpv_bridge::PartialAudioSettings {
+                    volume: Some(37.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let prefs = state.snapshot_user_preferences();
+        assert!(
+            (prefs.modifiers.audio.volume - 37.0).abs() < 1e-6,
+            "volume change while profiled must persist in base_global_modifiers, got {}",
+            prefs.modifiers.audio.volume
+        );
+        assert!(
+            (prefs.modifiers.speed - 1.0).abs() < 1e-6,
+            "profile speed must NOT leak into base_global_modifiers, got {}",
+            prefs.modifiers.speed
+        );
+
+        let _ = std::fs::remove_dir_all(&state.app_data_dir);
+    }
+
+    #[tokio::test]
+    async fn secondary_sub_late_restore_error_rollback_and_promote_clears_pref() {
+        let mock = Arc::new(MockMpvEngine::new());
+        let state = unique_test_app_state_with_engine(
+            Arc::clone(&mock) as Arc<dyn MediaEngine>,
+            None,
+            None,
+        );
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://cdn.example.com/dual-late/ep1.mkv".to_string(),
+                imdb_id: Some("tt7777777".to_string()),
+                season: Some(1),
+                episode: Some(1),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        // Colliding with active primary track must fail WITHOUT latching override flags.
+        let initial_tracks = vec![
+            test_video_track(),
+            test_audio_track(1, Some("jpn"), Some("JP"), Some("aac"), Some(2), true, true),
+            test_sub_track(1, Some("eng"), Some("English"), false, true, true),
+            test_sub_track(2, Some("jpn"), Some("Japanese"), false, false, false),
+        ];
+        mock.set_mock_tracks(initial_tracks.clone());
+        crate::player::process_engine_event(
+            None,
+            &state,
+            EngineEvent::TracksChanged {
+                tracks: initial_tracks,
+            },
+        )
+        .await;
+        assert!(
+            crate::player::select_secondary_subtitle_internal(None, &state, Some(1))
+                .await
+                .is_err()
+        );
+        {
+            let ov = state.overlay.read().unwrap();
+            assert!(!ov.track_session.user_overrode_secondary_sub);
+            assert!(!ov.track_session.secondary_sub_restored);
+        }
+
+        // Persist secondary track 2 (jpn), then move to S01E02 where audio+primary resolve first
+        // and Japanese secondary arrives only on a late TracksChanged event.
+        crate::player::select_secondary_subtitle_internal(None, &state, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(mock.state().await.secondary_sub_id, Some(2));
+
+        // Promoting secondary track 2 to primary must clear persisted secondary preference.
+        crate::player::select_track_internal(None, &state, mpv_bridge::TrackType::Sub, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(mock.state().await.secondary_sub_id, None);
+        {
+            let store = state.profile_store.lock().await;
+            let pref = store.get_media_track_pref("imdb:tt7777777").unwrap();
+            assert!(
+                pref.secondary_subtitle.is_none(),
+                "promoting secondary sub to primary should clear persisted secondary_subtitle"
+            );
+        }
+
+        // Re-save secondary Japanese on E01, then test late restore on E02 after audio+primary are already done.
+        crate::player::select_track_internal(None, &state, mpv_bridge::TrackType::Sub, Some(1))
+            .await
+            .unwrap();
+        crate::player::select_secondary_subtitle_internal(None, &state, Some(2))
+            .await
+            .unwrap();
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://cdn.example.com/dual-late/ep2.mkv".to_string(),
+                imdb_id: Some("tt7777777".to_string()),
+                season: Some(1),
+                episode: Some(2),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let early_tracks = vec![
+            test_video_track(),
+            test_audio_track(1, Some("jpn"), Some("JP"), Some("aac"), Some(2), true, true),
+            test_sub_track(1, Some("eng"), Some("English"), false, true, true),
+        ];
+        mock.set_mock_tracks(early_tracks.clone());
+        crate::player::process_engine_event(
+            None,
+            &state,
+            EngineEvent::TracksChanged {
+                tracks: early_tracks,
+            },
+        )
+        .await;
+        // Manually mark audio+primary resolved while secondary has NOT arrived yet.
+        assert_eq!(mock.state().await.secondary_sub_id, None);
+        let late_tracks = vec![
+            test_video_track(),
+            test_audio_track(1, Some("jpn"), Some("JP"), Some("aac"), Some(2), true, true),
+            test_sub_track(1, Some("eng"), Some("English"), false, true, true),
+            test_sub_track(5, Some("ja"), Some("Japanese"), false, false, false),
+        ];
+        mock.set_mock_tracks(late_tracks.clone());
+        crate::player::process_engine_event(
+            None,
+            &state,
+            EngineEvent::TracksChanged {
+                tracks: late_tracks,
+            },
+        )
+        .await;
+        assert_eq!(
+            mock.state().await.secondary_sub_id,
+            Some(5),
+            "late TracksChanged must still restore secondary subtitle even when audio+primary are resolved"
+        );
+
+        let _ = std::fs::remove_dir_all(&state.app_data_dir);
+    }
+
+    #[tokio::test]
+    async fn host_only_guest_rejects_control_before_mutating_engine() {
+        use local_rpc::PlayerControlBridge as _;
+
+        let mock = Arc::new(MockMpvEngine::new());
+        let state = unique_test_app_state_with_engine(
+            Arc::clone(&mock) as Arc<dyn MediaEngine>,
+            None,
+            None,
+        );
+        mock.load_media(OpenMediaPayload {
+            url: "https://cdn.example.com/wt.mp4".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let host_state = unique_test_app_state(None, None);
+        host_state
+            .watch_together
+            .create_room(crate::watch_together::CreateWatchTogetherRoomOptions {
+                expose_lan: false,
+                relay_port: Some(0),
+                require_token: true,
+                control_mode: local_rpc::watch_together::RoomControlMode::HostOnly,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut invite_opt = None;
+        for _ in 0..40 {
+            if let Some(uri) = host_state.watch_together.state().await.invite_uri {
+                invite_opt = Some(uri);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let invite = invite_opt.expect("host should receive RoomCreated invite URI");
+
+        state
+            .watch_together
+            .join_room(crate::watch_together::JoinWatchTogetherRoomOptions {
+                invite_or_code: invite,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for _ in 0..30 {
+            if state.watch_together.is_host_only_guest() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(state.watch_together.is_host_only_guest());
+
+        let bridge = HostRpcBridge::new(Arc::clone(&state), None);
+        assert!(bridge.set_paused(true).await.is_err());
+        assert!(!mock.state().await.paused, "engine must not be paused");
+        assert!(bridge.toggle_pause().await.is_err());
+        assert!(!mock.state().await.paused, "engine must not be toggled");
+        assert!(bridge.seek(50.0, false).await.is_err());
+        assert!(
+            mock.state().await.time_pos_sec.abs() < 1e-6,
+            "engine must not seek"
+        );
+        assert!(crate::player::apply_modifiers_internal(
+            None,
+            &state,
+            mpv_bridge::PartialVideoModifiers {
+                speed: Some(2.0),
+                ..Default::default()
+            },
+        )
+        .await
+        .is_err());
+        assert!(
+            (mock.state().await.modifiers.speed - 1.0).abs() < 1e-6,
+            "engine speed must not change"
+        );
+
+        state.watch_together.leave_room().await;
+        host_state.watch_together.leave_room().await;
+        let _ = std::fs::remove_dir_all(&state.app_data_dir);
+        let _ = std::fs::remove_dir_all(&host_state.app_data_dir);
+    }
+
+    #[tokio::test]
+    async fn local_subtitle_path_rules_and_20_mib_size_cap() {
+        // Windows drive-letter paths accepted; UNC/remote file:// hosts rejected.
+        assert!(crate::player::parse_local_subtitle_path(r"C:\Users\Rick\subs\ep1.srt").is_ok());
+        assert!(crate::player::parse_local_subtitle_path(r"\\server\share\ep1.srt").is_err());
+        assert!(crate::player::parse_local_subtitle_path("//server/share/ep1.srt").is_err());
+        assert!(
+            crate::player::parse_local_subtitle_path("file://attacker.example/share/ep1.srt")
+                .is_err()
+        );
+        assert!(crate::player::parse_local_subtitle_path("https://example.com/ep1.srt").is_err());
+
+        let mock = Arc::new(MockMpvEngine::new());
+        let state = unique_test_app_state_with_engine(
+            Arc::clone(&mock) as Arc<dyn MediaEngine>,
+            None,
+            None,
+        );
+        let oversized = state.app_data_dir.join("huge.srt");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(crate::player::MAX_LOCAL_SUBTITLE_BYTES + 1)
+            .unwrap();
+        drop(file);
+
+        assert!(crate::player::attach_dropped_subtitle_file_internal(
+            None,
+            &state,
+            &oversized.to_string_lossy(),
+        )
+        .await
+        .is_err());
+        assert!(
+            crate::player::download_and_prepare_subtitle(&state, &oversized.to_string_lossy(),)
+                .await
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&state.app_data_dir);
+    }
+
+    #[test]
+    fn watch_together_media_refuses_debrid_secret_query_and_private_urls() {
+        let disallowed = [
+            "https://fra1.download.real-debrid.com/d/SECRET123/Movie.mkv",
+            "https://cdn.alldebrid.com/file/abc/video.mp4",
+            "https://dl.premiumize.me/abc/video.mp4",
+            "https://debrid.torbox.app/abc/video.mp4",
+            "https://fra.debrid-link.com/abc/video.mp4",
+            "https://offcloud.com/cloud/abc.mp4",
+            "https://members.easynews.com/dl/abc.mp4",
+            "https://cdn.example.com/video.mp4?token=secret",
+            "https://cdn.example.com/video.mp4?api_key=abc",
+            "https://cdn.example.com/video.mp4?apikey=abc",
+            "https://cdn.example.com/video.mp4?sig=xyz",
+            "https://cdn.example.com/video.mp4?auth=xyz",
+            "https://cdn.example.com/video.mp4?key=xyz",
+            "https://cdn.example.com/video.mp4?secret=xyz",
+            "https://cdn.example.com/video.mp4?pass=xyz",
+            "https://cdn.example.com/video.mp4?hash=xyz",
+            "https://cdn.example.com/video.mp4?session=xyz",
+            "http://localhost.:11470/abcdef/0",
+            "http://10.0.0.5/video.mp4",
+            "http://192.168.1.10/video.mp4",
+            "http://100.64.0.1/video.mp4",
+            "http://[fd00::1]/video.mp4",
+            "http://[::ffff:127.0.0.1]/video.mp4",
+            "https://mybox.local/video.mp4",
+        ];
+        for url in disallowed {
+            let payload = OpenMediaPayload {
+                url: url.to_string(),
+                ..Default::default()
+            };
+            assert!(
+                crate::player::watch_together_media_from_open(&payload, url, None, None).is_none(),
+                "expected watch_together_media_from_open to refuse {url}"
+            );
+        }
+
+        let allowed = "https://cdn.example.com/public/movie.mp4?quality=1080p";
+        let payload = OpenMediaPayload {
+            url: allowed.to_string(),
+            title: Some("Public".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            crate::player::watch_together_media_from_open(&payload, allowed, None, None),
+            Some(local_rpc::watch_together::WatchTogetherMedia::StreamUrl { .. })
+        ));
     }
 }

@@ -6,7 +6,7 @@
 //! unit-testable without a Tauri runtime or live `libmpv` handle.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -790,6 +790,7 @@ struct ActiveSession {
     drift: DriftController,
     clock: ClockOffsetEstimator,
     echo: EchoGuard,
+    local_pause_dedup: Option<(bool, i64)>,
     buffering: BufferingDebounce,
     backoff: ReconnectBackoff,
     last_emit_ms: i64,
@@ -832,6 +833,7 @@ impl ActiveSession {
             drift: DriftController::default(),
             clock: ClockOffsetEstimator::default(),
             echo: EchoGuard::default(),
+            local_pause_dedup: None,
             buffering: BufferingDebounce::default(),
             backoff: ReconnectBackoff::default(),
             last_emit_ms: 0,
@@ -910,6 +912,8 @@ pub struct WatchTogetherController {
     settings: Mutex<ControllerSettings>,
     session: Mutex<Option<ActiveSession>>,
     session_gen: AtomicU64,
+    last_engine_buffering: AtomicBool,
+    last_closed_error: std::sync::RwLock<Option<String>>,
     active_cache: std::sync::RwLock<(bool, bool, RoomControlMode)>, // (active, is_host, control_mode)
 }
 
@@ -935,6 +939,8 @@ impl WatchTogetherController {
             }),
             session: Mutex::new(None),
             session_gen: AtomicU64::new(0),
+            last_engine_buffering: AtomicBool::new(false),
+            last_closed_error: std::sync::RwLock::new(None),
             active_cache: std::sync::RwLock::new((false, false, RoomControlMode::Anyone)),
         }
     }
@@ -964,6 +970,41 @@ impl WatchTogetherController {
             .unwrap_or(false)
     }
 
+    /// Lock-free check returning `true` when the local user is a non-host guest in a `HostOnly` room.
+    #[must_use]
+    pub fn is_host_only_guest(&self) -> bool {
+        self.suppress_active_room_auto_advance()
+    }
+
+    /// Emits a transient toast notifying the guest that host-only controls are active.
+    pub async fn notify_host_only_blocked(&self) {
+        let now = now_epoch_ms();
+        let updated = {
+            let mut sess = self.session.lock().await;
+            if let Some(active) = sess.as_mut() {
+                active.last_toast = Some(WatchTogetherToastDto {
+                    id: format!("local_ho_{now}"),
+                    kind: RoomNoticeKind::ControlModeChanged,
+                    actor_name: "Room".to_string(),
+                    message: "Host-only controls are active".to_string(),
+                    position_sec: None,
+                    timestamp_ms: now,
+                });
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.emit_current_state().await;
+        }
+    }
+
+    /// Returns `true` when the engine buffering flag flipped since the last observation.
+    pub fn observe_buffering_edge(&self, buffering: bool) -> bool {
+        self.last_engine_buffering.swap(buffering, Ordering::SeqCst) != buffering
+    }
+
     /// Returns the latest frontend DTO snapshot.
     pub async fn state(&self) -> WatchTogetherStateDto {
         let (display_name, custom_relay_url) = {
@@ -976,6 +1017,7 @@ impl WatchTogetherController {
             None => WatchTogetherStateDto {
                 display_name,
                 custom_relay_url,
+                error: self.last_closed_error.read().ok().and_then(|g| g.clone()),
                 ..WatchTogetherStateDto::default()
             },
         }
@@ -1219,9 +1261,17 @@ impl WatchTogetherController {
 
     /// Cleanly leaves the active room, stops any built-in relay, and restores local speed.
     pub async fn leave_room(&self) -> WatchTogetherStateDto {
+        self.leave_room_with_error(None).await
+    }
+
+    async fn leave_room_with_error(&self, closed_error: Option<String>) -> WatchTogetherStateDto {
         self.session_gen.fetch_add(1, Ordering::SeqCst);
         let removed = self.session.lock().await.take();
         self.set_active_cache(false, false, RoomControlMode::Anyone);
+        self.last_engine_buffering.store(false, Ordering::SeqCst);
+        if let Ok(mut err_guard) = self.last_closed_error.write() {
+            *err_guard = closed_error;
+        }
 
         if let Some(mut sess) = removed {
             if let Some(client) = sess.client.take() {
@@ -1236,6 +1286,35 @@ impl WatchTogetherController {
         let dto = self.state().await;
         self.adapter.emit_state(dto.clone());
         dto
+    }
+
+    /// Synchronously tears down session state and stops any built-in relay without requiring
+    /// the caller to execute on a Tokio worker thread (e.g. Tauri UI shutdown hooks).
+    pub fn shutdown_sync(&self) {
+        self.session_gen.fetch_add(1, Ordering::SeqCst);
+        self.set_active_cache(false, false, RoomControlMode::Anyone);
+        self.last_engine_buffering.store(false, Ordering::SeqCst);
+        if let Ok(mut err_guard) = self.last_closed_error.write() {
+            *err_guard = None;
+        }
+        let removed = self.session.try_lock().ok().and_then(|mut g| g.take());
+        if let Some(mut sess) = removed {
+            if let Some(relay) = sess.relay_handle.take() {
+                // Dropping `WatchTogetherRelayHandle` invokes `relay.shutdown()` synchronously.
+                drop(relay);
+            }
+            if let Some(client) = sess.client.take() {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        client.close().await;
+                    });
+                } else {
+                    tauri::async_runtime::spawn(async move {
+                        client.close().await;
+                    });
+                }
+            }
+        }
     }
 
     /// Changes room control permissions (`anyone` vs `host_only`); relay enforces host role.
@@ -1313,6 +1392,7 @@ impl WatchTogetherController {
                 });
                 None
             } else {
+                active.local_pause_dedup = Some((paused, now + ECHO_PAUSE_WINDOW_MS));
                 active.client.clone()
             }
         };
@@ -1329,6 +1409,37 @@ impl WatchTogetherController {
             let _ = c.send(WtClientMessage::Control { action }).await;
         } else {
             self.emit_current_state().await;
+        }
+    }
+
+    /// Call from `EngineEvent::Paused`: ignores echoes from remote room updates and
+    /// duplicates of explicit local commands already forwarded via [`Self::on_local_pause_changed`].
+    pub async fn on_engine_pause_changed(&self, paused: bool, position_sec: f64) {
+        let now = now_epoch_ms();
+        let should_forward = {
+            let mut sess = self.session.lock().await;
+            let Some(active) = sess.as_mut() else {
+                return;
+            };
+            if active.status != WatchTogetherStatus::Connected {
+                return;
+            }
+            if active.echo.should_suppress_pause(paused, now) {
+                return;
+            }
+            if let Some((expected, until)) = active.local_pause_dedup {
+                if now <= until && expected == paused {
+                    active.local_pause_dedup = None;
+                    return;
+                }
+                if now > until || expected != paused {
+                    active.local_pause_dedup = None;
+                }
+            }
+            true
+        };
+        if should_forward {
+            self.on_local_pause_changed(paused, position_sec).await;
         }
     }
 
@@ -1751,6 +1862,8 @@ impl WatchTogetherController {
 
     async fn run_sync_tick(&self, gen: u64) {
         let pb = self.adapter.snapshot_playback().await;
+        self.on_local_buffering_changed(pb.buffering, pb.time_pos_sec)
+            .await;
         let now = now_epoch_ms();
         let (decision, should_emit) = {
             let mut sess = self.session.lock().await;
@@ -2023,17 +2136,10 @@ impl WatchTogetherController {
                 self.emit_current_state().await;
             }
             WtServerMessage::RoomClosed { reason } => {
-                {
-                    let mut sess = self.session.lock().await;
-                    if self.session_gen.load(Ordering::SeqCst) != gen {
-                        return;
-                    }
-                    if let Some(active) = sess.as_mut() {
-                        active.status = WatchTogetherStatus::Disconnected;
-                        active.error = Some(reason);
-                    }
+                if self.session_gen.load(Ordering::SeqCst) != gen {
+                    return;
                 }
-                let _ = self.leave_room().await;
+                let _ = self.leave_room_with_error(Some(reason)).await;
             }
         }
     }
@@ -2093,6 +2199,15 @@ impl WatchTogetherController {
                             },
                         },
                     };
+                    if matches!(outcome, MediaOpenOutcome::Opened) {
+                        // Refresh suppression window AFTER slow extractions (e.g. yt-dlp > 3s) complete.
+                        let mut sess = self.session.lock().await;
+                        if let Some(active) = sess.as_mut() {
+                            active
+                                .echo
+                                .suppress_media(media.identity_key(), now_epoch_ms());
+                        }
+                    }
                     let c = self
                         .session
                         .lock()
@@ -2508,5 +2623,65 @@ mod tests {
         host.leave_room().await;
         assert_eq!(host.state().await.status, WatchTogetherStatus::Disconnected);
         assert!(!host.is_active());
+    }
+
+    #[tokio::test]
+    async fn room_closed_preserves_error_reason_and_shutdown_sync_cleans_up() {
+        let adapter = Arc::new(MockHostAdapter::new());
+        let ctrl = Arc::new(WatchTogetherController::new(
+            adapter,
+            Some("Alex".to_string()),
+            None,
+        ));
+        ctrl.create_room(CreateWatchTogetherRoomOptions {
+            expose_lan: false,
+            relay_port: Some(0),
+            require_token: true,
+            control_mode: RoomControlMode::HostOnly,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let gen = ctrl.session_gen.load(Ordering::SeqCst);
+        assert!(ctrl.is_active());
+        assert!(!ctrl.is_host_only_guest());
+
+        // Simulate receiving RoomClosed -> error reason must survive leave_room.
+        ctrl.handle_server_message(
+            gen,
+            WtServerMessage::RoomClosed {
+                reason: "Host ended the room".to_string(),
+            },
+        )
+        .await;
+        let after = ctrl.state().await;
+        assert_eq!(after.status, WatchTogetherStatus::Disconnected);
+        assert_eq!(after.error.as_deref(), Some("Host ended the room"));
+        assert!(!ctrl.is_active());
+
+        // Re-create room and verify synchronous shutdown tears it down cleanly.
+        ctrl.create_room(CreateWatchTogetherRoomOptions {
+            expose_lan: false,
+            relay_port: Some(0),
+            require_token: true,
+            control_mode: RoomControlMode::Anyone,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(ctrl.is_active());
+        ctrl.shutdown_sync();
+        assert!(!ctrl.is_active());
+        assert_eq!(ctrl.state().await.status, WatchTogetherStatus::Disconnected);
+    }
+
+    #[test]
+    fn observe_buffering_edge_reports_only_transitions() {
+        let adapter = Arc::new(MockHostAdapter::new());
+        let ctrl = WatchTogetherController::new(adapter, Some("Alex".to_string()), None);
+        assert!(!ctrl.observe_buffering_edge(false));
+        assert!(ctrl.observe_buffering_edge(true));
+        assert!(!ctrl.observe_buffering_edge(true));
+        assert!(ctrl.observe_buffering_edge(false));
     }
 }
