@@ -33,6 +33,10 @@ const EVENT_CHANNEL_CAPACITY: usize = 256;
 const AUDIO_UNDERRUN_MIN_CACHE_SEC: f64 = 0.25;
 const VIDEO_UNDERRUN_MIN_CACHE_SEC: f64 = 0.25;
 const DEMUXER_CACHE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// `libmpv` error code `MPV_ERROR_OPTION_NOT_FOUND` (`mpv/client.h`).
+const MPV_ERROR_OPTION_NOT_FOUND: i32 = -5;
+/// `libmpv` error code `MPV_ERROR_PROPERTY_NOT_FOUND` (`mpv/client.h`).
+const MPV_ERROR_PROPERTY_NOT_FOUND: i32 = -8;
 
 /// Consolidated buffering signals evaluated uniformly by [`BufferingTracker::compute`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1348,12 +1352,40 @@ impl MediaEngine for LibMpvEngine {
             TrackType::Audio => "aid",
             TrackType::Sub => "sid",
         };
-        match track_id {
-            Some(id) => {
-                let id_i64 = i64::try_from(id).map_err(|_| {
-                    EngineError::InvalidArgument(format!("track id {id} overflows i64"))
-                })?;
-                self.ctx.set_property_i64(prop, id_i64)?;
+        let id_i64 = match track_id {
+            Some(id) => Some(i64::try_from(id).map_err(|_| {
+                EngineError::InvalidArgument(format!("track id {id} overflows i64"))
+            })?),
+            None => None,
+        };
+        let clears_secondary = track_type == TrackType::Sub
+            && track_id.is_some()
+            && self
+                .state
+                .read()
+                .map(|st| st.secondary_sub_id == track_id)
+                .unwrap_or(false);
+        let mut cleared_secondary_in_mpv = false;
+        if clears_secondary {
+            match self.ctx.set_property_string("secondary-sid", "no") {
+                Ok(()) => cleared_secondary_in_mpv = true,
+                Err(err) => {
+                    debug!(error = %err, "failed to clear conflicting secondary-sid before setting primary sid");
+                }
+            }
+        }
+        match id_i64 {
+            Some(id_val) => {
+                if let Err(err) = self.ctx.set_property_i64(prop, id_val) {
+                    if cleared_secondary_in_mpv {
+                        if let Ok(mut state) = self.state.write() {
+                            if state.secondary_sub_id == track_id {
+                                state.secondary_sub_id = None;
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
             }
             None => {
                 self.ctx.set_property_string(prop, "no")?;
@@ -1365,11 +1397,7 @@ impl MediaEngine for LibMpvEngine {
                 .state
                 .write()
                 .map_err(|_| EngineError::Other("state lock poisoned".to_string()))?;
-            if track_type == TrackType::Sub
-                && track_id.is_some()
-                && state.secondary_sub_id == track_id
-            {
-                let _ = self.ctx.set_property_string("secondary-sid", "no");
+            if clears_secondary {
                 state.secondary_sub_id = None;
             }
             for track in &mut state.tracks {
@@ -1678,14 +1706,24 @@ impl LibMpvEngine {
     fn refresh_tracks_after_external_add(&self) -> Result<(), EngineError> {
         if let Ok(Some(json_tracks)) = self.ctx.get_property_string("track-list") {
             if let Ok(tracks) = parse_mpv_track_list(&json_tracks) {
-                let updated_state = {
+                let (clear_secondary, updated_state) = {
                     let mut state = self
                         .state
                         .write()
                         .map_err(|_| EngineError::Other("state lock poisoned".to_string()))?;
+                    let clear_secondary =
+                        secondary_sub_needs_clear(state.secondary_sub_id, &tracks);
+                    if clear_secondary {
+                        state.secondary_sub_id = None;
+                    }
                     state.tracks = tracks.clone();
-                    state.clone()
+                    (clear_secondary, state.clone())
                 };
+                if clear_secondary {
+                    if let Err(err) = self.ctx.set_property_string("secondary-sid", "no") {
+                        debug!(error = %err, "failed to clear stale secondary-sid after track refresh");
+                    }
+                }
                 self.emit_event(EngineEvent::TracksChanged { tracks });
                 self.emit_event(EngineEvent::StateChanged {
                     state: updated_state,
@@ -1696,17 +1734,39 @@ impl LibMpvEngine {
     }
 }
 
+fn secondary_sub_needs_clear(secondary_sub_id: Option<u64>, tracks: &[TrackInfo]) -> bool {
+    let Some(sec_id) = secondary_sub_id else {
+        return false;
+    };
+    let mut found = false;
+    for track in tracks {
+        if track.track_type == TrackType::Sub && track.id == sec_id {
+            if track.selected {
+                return true;
+            }
+            found = true;
+        }
+    }
+    !found
+}
+
 fn execute_mpv_op(ctx: &MpvContext, op: &MpvOp) -> Result<(), EngineError> {
     match op {
         MpvOp::SetPropertyString { name, value } => match ctx.set_property_string(name, value) {
-            Err(EngineError::Mpv { code: -5 | -8, .. }) if name == "sub-border-style" => {
+            Err(EngineError::Mpv {
+                code: MPV_ERROR_OPTION_NOT_FOUND | MPV_ERROR_PROPERTY_NOT_FOUND,
+                ..
+            }) if name == "sub-border-style" => {
                 debug!(property = %name, "sub-border-style unsupported by this libmpv version");
                 Ok(())
             }
             other => other,
         },
         MpvOp::SetPropertyF64 { name, value } => match ctx.set_property_f64(name, *value) {
-            Err(EngineError::Mpv { code: -5 | -8, .. }) if name == "secondary-sub-pos" => {
+            Err(EngineError::Mpv {
+                code: MPV_ERROR_OPTION_NOT_FOUND | MPV_ERROR_PROPERTY_NOT_FOUND,
+                ..
+            }) if name == "secondary-sub-pos" => {
                 debug!(property = %name, "secondary-sub-pos unsupported by this libmpv version");
                 Ok(())
             }
@@ -1930,6 +1990,7 @@ fn run_mpv_event_loop(
                     poll_demuxer_cache_readiness(ctx, expecting_ext, ext_ready, min_ready_sec);
                 last_cache_state_poll = Some(Instant::now());
 
+                let mut clear_secondary = false;
                 let snapshot = {
                     let mut tracker = buffering_tracker.lock().ok();
                     let mut next_tracker = BufferingTracker {
@@ -1974,6 +2035,10 @@ fn run_mpv_event_loop(
                         if let Some(d) = duration {
                             guard.duration_sec = d;
                         }
+                        if secondary_sub_needs_clear(guard.secondary_sub_id, &tracks) {
+                            guard.secondary_sub_id = None;
+                            clear_secondary = true;
+                        }
                         guard.tracks = tracks.clone();
                         guard.chapters = chapters.clone();
                         let (next_buffering, next_reason) = next_tracker.compute(
@@ -1991,6 +2056,11 @@ fn run_mpv_event_loop(
                         guard.clone()
                     })
                 };
+                if clear_secondary {
+                    if let Err(err) = ctx.set_property_string("secondary-sid", "no") {
+                        debug!(error = %err, "failed to clear stale secondary-sid on file loaded");
+                    }
+                }
 
                 if let Some(snapshot) = snapshot {
                     let _ = events_tx.send(EngineEvent::TracksChanged { tracks });
@@ -2141,6 +2211,7 @@ fn run_mpv_event_loop(
                     let mut is_local_file = false;
                     let mut eof_val = eof_flag.unwrap_or(false);
                     let mut idle_val = false;
+                    let mut clear_secondary = false;
                     if let Ok(mut guard) = state.write() {
                         if !buffer_hold_active.load(Ordering::Acquire) {
                             if let Some(paused) = paused_flag {
@@ -2162,10 +2233,19 @@ fn run_mpv_event_loop(
                             );
                         }
                         if let Some(tracks) = parsed_tracks {
+                            if secondary_sub_needs_clear(guard.secondary_sub_id, &tracks) {
+                                guard.secondary_sub_id = None;
+                                clear_secondary = true;
+                            }
                             if guard.tracks != tracks {
                                 guard.tracks = tracks.clone();
                                 changed_tracks = Some(tracks);
                             }
+                        }
+                    }
+                    if clear_secondary {
+                        if let Err(err) = ctx.set_property_string("secondary-sid", "no") {
+                            debug!(error = %err, "failed to clear stale secondary-sid on playback restart");
                         }
                     }
 
@@ -2413,12 +2493,22 @@ fn handle_property_change(
                     *last_cache_state_poll = Some(Instant::now());
 
                     let mut should_sync_hold = false;
+                    let mut clear_secondary = false;
                     if let Ok(mut tracker) = buffering_tracker.lock() {
                         tracker.expecting_external_audio = expecting_ext;
                         tracker.external_audio_ready = ext_ready;
                         apply_readiness_to_tracker(&mut tracker, readiness);
                         if let Ok(mut guard) = state.write() {
+                            if secondary_sub_needs_clear(guard.secondary_sub_id, &tracks) {
+                                guard.secondary_sub_id = None;
+                                clear_secondary = true;
+                            }
                             guard.tracks = tracks.clone();
+                        }
+                        if clear_secondary {
+                            if let Err(err) = ctx.set_property_string("secondary-sid", "no") {
+                                debug!(error = %err, "failed to clear stale secondary-sid on track-list update");
+                            }
                         }
                         let _ = events_tx.send(EngineEvent::TracksChanged {
                             tracks: tracks.clone(),
@@ -2437,7 +2527,16 @@ fn handle_property_change(
                     }
                     if !should_sync_hold {
                         if let Ok(mut guard) = state.write() {
+                            if secondary_sub_needs_clear(guard.secondary_sub_id, &tracks) {
+                                guard.secondary_sub_id = None;
+                                clear_secondary = true;
+                            }
                             guard.tracks = tracks.clone();
+                        }
+                        if clear_secondary {
+                            if let Err(err) = ctx.set_property_string("secondary-sid", "no") {
+                                debug!(error = %err, "failed to clear stale secondary-sid on track-list update");
+                            }
                         }
                         let _ = events_tx.send(EngineEvent::TracksChanged {
                             tracks: tracks.clone(),
@@ -3630,12 +3729,13 @@ impl MediaEngine for MockMpvEngine {
                         "secondary subtitle cannot match the active primary subtitle".to_string(),
                     ));
                 }
-                if let Ok(id_i64) = i64::try_from(id) {
-                    inner.mpv_ops.push(MpvOp::SetPropertyI64 {
-                        name: "secondary-sid".to_string(),
-                        value: id_i64,
-                    });
-                }
+                let id_i64 = i64::try_from(id).map_err(|_| {
+                    EngineError::InvalidArgument(format!("secondary track id {id} overflows i64"))
+                })?;
+                inner.mpv_ops.push(MpvOp::SetPropertyI64 {
+                    name: "secondary-sid".to_string(),
+                    value: id_i64,
+                });
             } else {
                 inner.mpv_ops.push(MpvOp::SetPropertyString {
                     name: "secondary-sid".to_string(),
@@ -4993,12 +5093,57 @@ mod tests {
             },
         ]);
 
+        // Reject overflowing secondary track IDs just like LibMpvEngine.
+        assert!(matches!(
+            engine.select_secondary_subtitle(Some(u64::MAX)).await,
+            Err(EngineError::InvalidArgument(_))
+        ));
+
         // Reject choosing active primary subtitle as secondary.
         assert!(engine.select_secondary_subtitle(Some(1)).await.is_err());
 
         // Select distinct secondary subtitle.
         engine.select_secondary_subtitle(Some(2)).await.unwrap();
         assert_eq!(engine.state().await.secondary_sub_id, Some(2));
+
+        // Track-list reconciliation clears secondary_sub_id if missing or promoted to primary.
+        assert!(secondary_sub_needs_clear(Some(2), &[]));
+        assert!(secondary_sub_needs_clear(
+            Some(2),
+            &[TrackInfo {
+                id: 2,
+                track_type: TrackType::Sub,
+                title: None,
+                lang: None,
+                codec: None,
+                selected: true,
+                default: None,
+                forced: None,
+                external: None,
+                channels: None,
+                sample_rate_hz: None,
+                width: None,
+                height: None,
+            }]
+        ));
+        assert!(!secondary_sub_needs_clear(
+            Some(2),
+            &[TrackInfo {
+                id: 2,
+                track_type: TrackType::Sub,
+                title: None,
+                lang: None,
+                codec: None,
+                selected: false,
+                default: None,
+                forced: None,
+                external: None,
+                channels: None,
+                sample_rate_hz: None,
+                width: None,
+                height: None,
+            }]
+        ));
 
         // Selecting track 2 as primary must automatically clear secondary-sid.
         engine.clear_history();

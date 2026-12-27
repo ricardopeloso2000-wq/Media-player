@@ -665,17 +665,20 @@ impl SubtitleStyleSettings {
         }
     }
 
+    fn mpv_back_alpha(&self) -> u8 {
+        (clamp_finite(self.bg_opacity, 0.0, 1.0, 0.0) * 255.0).round() as u8
+    }
+
     /// Returns the `libmpv` `sub-back-color` string derived from `bg_opacity`.
     #[must_use]
     pub fn mpv_back_color(&self) -> String {
-        let alpha = (clamp_finite(self.bg_opacity, 0.0, 1.0, 0.0) * 255.0).round() as u8;
-        format!("#{alpha:02X}000000")
+        format!("#{:02X}000000", self.mpv_back_alpha())
     }
 
     /// Returns the `libmpv` `sub-border-style` string derived from `bg_opacity`.
     #[must_use]
     pub fn mpv_border_style(&self) -> &'static str {
-        if clamp_finite(self.bg_opacity, 0.0, 1.0, 0.0) > 0.005 {
+        if self.mpv_back_alpha() > 0 {
             "opaque-box"
         } else {
             "outline-and-shadow"

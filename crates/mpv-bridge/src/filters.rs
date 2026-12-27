@@ -330,13 +330,21 @@ fn interpolate_eq_db(bands_db: &EqBandsDb, freq_hz: f64) -> f64 {
     let log_f = freq_hz.ln();
     let first_hz = f64::from(EQ_BAND_FREQUENCIES_HZ[0]);
     if freq_hz <= first_hz {
-        return bands_db[0];
+        return if bands_db[0].is_finite() {
+            bands_db[0]
+        } else {
+            0.0
+        };
     }
 
     let last_idx = EQ_BAND_FREQUENCIES_HZ.len() - 1;
     let last_hz = f64::from(EQ_BAND_FREQUENCIES_HZ[last_idx]);
     if freq_hz >= last_hz {
-        return bands_db[last_idx];
+        return if bands_db[last_idx].is_finite() {
+            bands_db[last_idx]
+        } else {
+            0.0
+        };
     }
 
     for i in 0..last_idx {
@@ -1044,5 +1052,42 @@ mod tests {
             let cmd = build_eq_filter_command(&preset.bands_db);
             assert_eq!(cmd[0], "af");
         }
+
+        // Direct unclamped NaN endpoint values must fall back to 0 dB instead of emitting `NaN`.
+        let nan_eq = build_eq_filter_command(&[
+            f64::NAN,
+            0.0,
+            0.0,
+            0.0,
+            6.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            f64::INFINITY,
+        ]);
+        assert!(!nan_eq[2].contains("NaN"));
+        assert!(!nan_eq[2].contains("inf"));
+
+        // `mpv_border_style` stays consistent with `mpv_back_color` alpha rounding.
+        let tiny_alpha = VideoModifiers::default().merge(&PartialVideoModifiers {
+            subtitle: Some(PartialSubtitleStyleSettings {
+                bg_opacity: Some(0.003),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(tiny_alpha.subtitle.mpv_back_color(), "#01000000");
+        assert_eq!(tiny_alpha.subtitle.mpv_border_style(), "opaque-box");
+
+        let zero_alpha = VideoModifiers::default().merge(&PartialVideoModifiers {
+            subtitle: Some(PartialSubtitleStyleSettings {
+                bg_opacity: Some(0.001),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(zero_alpha.subtitle.mpv_back_color(), "#00000000");
+        assert_eq!(zero_alpha.subtitle.mpv_border_style(), "outline-and-shadow");
     }
 }

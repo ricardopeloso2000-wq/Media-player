@@ -43,6 +43,8 @@ pub const MAX_QUEUE_ITEMS: usize = 200;
 /// Maximum length in Unicode scalar values for persisted Watch-Together display names.
 pub const MAX_WATCH_TOGETHER_DISPLAY_NAME_CHARS: usize = 48;
 
+const MAX_PERSISTED_URL_LEN: usize = 2048;
+
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -211,19 +213,36 @@ fn normalize_watch_together_display_name(raw: &str) -> Option<String> {
     (!final_trimmed.is_empty()).then(|| final_trimmed.to_string())
 }
 
-fn normalize_watch_together_relay_url(raw: &str) -> Option<String> {
+fn validate_persisted_url(raw: &str, allowed_schemes: &[&str]) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.len() > MAX_PERSISTED_URL_LEN {
         return None;
     }
     let parsed = url::Url::parse(trimmed).ok()?;
-    if !matches!(parsed.scheme(), "ws" | "wss") {
+    if !allowed_schemes.contains(&parsed.scheme()) {
         return None;
     }
     if parsed.host_str().is_none_or(|h| h.trim().is_empty()) {
         return None;
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.fragment().is_some() {
+        return None;
+    }
     Some(parsed.to_string())
+}
+
+fn sanitize_http_thumbnail_url(raw: &str) -> Option<String> {
+    validate_persisted_url(raw, &["http", "https"])
+}
+
+fn normalize_watch_together_relay_url(raw: &str) -> Option<String> {
+    validate_persisted_url(raw, &["ws", "wss"])
 }
 
 impl UserPreferences {
@@ -466,7 +485,7 @@ impl ProfileStore {
         let data: StoreSnapshot = serde_json::from_slice(&bytes)?;
         let mut store = Self { path, data };
         store.prune_ephemeral_resumes();
-        store.prune_ephemeral_queue_items();
+        store.sanitize_queue_items();
         store.sanitize_media_track_prefs();
         Ok(store)
     }
@@ -482,7 +501,7 @@ impl ProfileStore {
                 let data: StoreSnapshot = serde_json::from_slice(&bytes)?;
                 let mut store = Self { path, data };
                 store.prune_ephemeral_resumes();
-                store.prune_ephemeral_queue_items();
+                store.sanitize_queue_items();
                 store.sanitize_media_track_prefs();
                 Ok(store)
             }
@@ -630,11 +649,8 @@ impl ProfileStore {
     // Queue
     // -----------------------------------------------------------------------
 
-    pub fn enqueue(&mut self, mut item: QueueItem) {
-        if item.added_at.trim().is_empty() {
-            item.added_at = now_rfc3339();
-        }
-        self.data.queue.push(item);
+    pub fn enqueue(&mut self, item: QueueItem) {
+        let _ = self.enqueue_with_position(item, false, None);
     }
 
     /// Sanitizes, canonicalizes, deduplicates unplayed URLs, optionally inserts right after
@@ -656,14 +672,10 @@ impl ProfileStore {
         }
         item.payload.url = canonical_url.clone();
         item.duration_sec = item.duration_sec.filter(|d| d.is_finite() && *d > 0.0);
-        item.thumbnail_url = item.thumbnail_url.and_then(|u| {
-            let trimmed = u.trim();
-            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                Some(trimmed.to_string())
-            } else {
-                None
-            }
-        });
+        item.thumbnail_url = item
+            .thumbnail_url
+            .as_deref()
+            .and_then(sanitize_http_thumbnail_url);
         if item.id.trim().is_empty() {
             item.id = generate_id("q");
         }
@@ -671,11 +683,9 @@ impl ProfileStore {
             item.added_at = now_rfc3339();
         }
 
-        // Deduplicate against an existing unplayed item with the same canonical URL.
+        // Deduplicate against an existing unplayed item with the exact canonical URL.
         let target_id = if let Some(existing_idx) = self.data.queue.iter().position(|q| {
-            !q.played
-                && canonicalize_resume_url(q.payload.url.trim())
-                    .eq_ignore_ascii_case(&canonical_url)
+            !q.played && canonicalize_resume_url(q.payload.url.trim()) == canonical_url
         }) {
             let existing = &mut self.data.queue[existing_idx];
             if existing.payload.title.is_none() {
@@ -821,6 +831,23 @@ impl ProfileStore {
             !q.payload.url.trim().is_empty() && !is_ephemeral_stream_url(&q.payload.url)
         });
         self.data.queue.len() != before
+    }
+
+    /// Prunes ephemeral queue entries, sanitizes `duration_sec` / `thumbnail_url` on existing
+    /// items, and enforces [`MAX_QUEUE_ITEMS`] (evicting oldest played items first).
+    pub fn sanitize_queue_items(&mut self) {
+        self.prune_ephemeral_queue_items();
+        for item in &mut self.data.queue {
+            item.duration_sec = item.duration_sec.filter(|d| d.is_finite() && *d > 0.0);
+            item.thumbnail_url = item
+                .thumbnail_url
+                .as_deref()
+                .and_then(sanitize_http_thumbnail_url);
+        }
+        while self.data.queue.len() > MAX_QUEUE_ITEMS {
+            let evict_idx = self.data.queue.iter().position(|q| q.played).unwrap_or(0);
+            self.data.queue.remove(evict_idx);
+        }
     }
 
     pub fn clear_queue(&mut self) {
@@ -2810,5 +2837,198 @@ mod tests {
             Some("Show Profile")
         );
         assert!(store.get_profile_by_id("missing").is_none());
+
+        // Relay URLs with credentials, fragments, control chars, or excessive length are rejected.
+        let long_relay = format!(
+            "wss://relay.example.com/{}",
+            "a".repeat(MAX_PERSISTED_URL_LEN)
+        );
+        for bad_relay in [
+            "wss://user:pass@relay.example.com/wt",
+            "wss://relay.example.com/wt#frag",
+            "wss://relay.example.com/wt\r\nX-Test: 1",
+            "wss://relay.example.com/\twt",
+            long_relay.as_str(),
+        ] {
+            let sanitized = UserPreferences {
+                watch_together_relay_url: Some(bad_relay.to_string()),
+                ..Default::default()
+            }
+            .sanitized_for_restore();
+            assert!(
+                sanitized.watch_together_relay_url.is_none(),
+                "expected relay URL `{bad_relay}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn queue_case_sensitive_dedupe_url_validation_and_load_time_bounds() {
+        let temp = TempDirGuard::new("queue_bounds");
+        let store_path = store_path_in_app_data(&temp.path);
+
+        let mut store = ProfileStore::new(&store_path);
+        // Distinct case-sensitive YouTube IDs must NOT collide.
+        store
+            .enqueue_with_position(
+                QueueItem {
+                    id: "yt_upper".to_string(),
+                    payload: OpenMediaPayload {
+                        url: "https://www.youtube.com/watch?v=AbCdEfGhIjK".to_string(),
+                        ..Default::default()
+                    },
+                    added_at: String::new(),
+                    played: false,
+                    resolve_with_ytdlp: true,
+                    duration_sec: None,
+                    thumbnail_url: Some("https://user:pass@img.example/a.jpg".to_string()),
+                },
+                false,
+                None,
+            )
+            .unwrap();
+        store
+            .enqueue_with_position(
+                QueueItem {
+                    id: "yt_lower".to_string(),
+                    payload: OpenMediaPayload {
+                        url: "https://www.youtube.com/watch?v=abcdefghijk".to_string(),
+                        ..Default::default()
+                    },
+                    added_at: String::new(),
+                    played: false,
+                    resolve_with_ytdlp: true,
+                    duration_sec: None,
+                    thumbnail_url: Some("https://img.example/a.jpg#frag".to_string()),
+                },
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.queue().len(), 2);
+        assert!(store.queue()[0].thumbnail_url.is_none());
+        assert!(store.queue()[1].thumbnail_url.is_none());
+
+        // Control chars and oversized thumbnail URLs are rejected; uppercase HTTPS is accepted.
+        let long_thumb = format!("https://img.example/{}", "x".repeat(MAX_PERSISTED_URL_LEN));
+        store
+            .enqueue_with_position(
+                QueueItem {
+                    id: "thumb_ctrl".to_string(),
+                    payload: OpenMediaPayload {
+                        url: "https://example.com/ctrl.mp4".to_string(),
+                        ..Default::default()
+                    },
+                    added_at: String::new(),
+                    played: false,
+                    resolve_with_ytdlp: false,
+                    duration_sec: None,
+                    thumbnail_url: Some("https://img.example/a.jpg\r\n".to_string()),
+                },
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(store
+            .get_queue_item("thumb_ctrl")
+            .unwrap()
+            .thumbnail_url
+            .is_none());
+        store
+            .enqueue_with_position(
+                QueueItem {
+                    id: "thumb_long".to_string(),
+                    payload: OpenMediaPayload {
+                        url: "https://example.com/long.mp4".to_string(),
+                        ..Default::default()
+                    },
+                    added_at: String::new(),
+                    played: false,
+                    resolve_with_ytdlp: false,
+                    duration_sec: None,
+                    thumbnail_url: Some(long_thumb),
+                },
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(store
+            .get_queue_item("thumb_long")
+            .unwrap()
+            .thumbnail_url
+            .is_none());
+        store
+            .enqueue_with_position(
+                QueueItem {
+                    id: "thumb_upper".to_string(),
+                    payload: OpenMediaPayload {
+                        url: "https://example.com/upper.mp4".to_string(),
+                        ..Default::default()
+                    },
+                    added_at: String::new(),
+                    played: false,
+                    resolve_with_ytdlp: false,
+                    duration_sec: None,
+                    thumbnail_url: Some("HTTPS://img.example/ok.jpg".to_string()),
+                },
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_queue_item("thumb_upper")
+                .unwrap()
+                .thumbnail_url
+                .as_deref(),
+            Some("https://img.example/ok.jpg")
+        );
+
+        // Public `enqueue()` enforces MAX_QUEUE_ITEMS and sanitization.
+        for i in 0..(MAX_QUEUE_ITEMS + 10) {
+            store.enqueue(QueueItem {
+                id: format!("enq_{i}"),
+                payload: OpenMediaPayload {
+                    url: format!("https://example.com/enq_{i}.mp4"),
+                    ..Default::default()
+                },
+                added_at: String::new(),
+                played: false,
+                resolve_with_ytdlp: false,
+                duration_sec: Some(-5.0),
+                thumbnail_url: Some("javascript:alert(1)".to_string()),
+            });
+        }
+        assert_eq!(store.queue().len(), MAX_QUEUE_ITEMS);
+        let last = store
+            .get_queue_item(&format!("enq_{}", MAX_QUEUE_ITEMS + 9))
+            .unwrap();
+        assert!(last.duration_sec.is_none());
+        assert!(last.thumbnail_url.is_none());
+
+        // load_or_init sanitizes invalid fields and truncates oversized on-disk queues.
+        let mut disk_items = Vec::new();
+        for i in 0..(MAX_QUEUE_ITEMS + 15) {
+            disk_items.push(serde_json::json!({
+                "id": format!("disk_{i}"),
+                "payload": { "url": format!("https://example.com/disk_{i}.mp4") },
+                "addedAt": "2026-12-01T00:00:00Z",
+                "played": i < 5,
+                "durationSec": -10.0,
+                "thumbnailUrl": "https://user:pw@bad.example/thumb.jpg"
+            }));
+        }
+        let disk_json = serde_json::json!({
+            "version": 1,
+            "queue": disk_items,
+        });
+        std::fs::write(&store_path, serde_json::to_vec(&disk_json).unwrap()).unwrap();
+        let loaded = ProfileStore::load_or_init(&store_path).unwrap();
+        assert_eq!(loaded.queue().len(), MAX_QUEUE_ITEMS);
+        assert!(loaded.get_queue_item("disk_0").is_none());
+        assert!(loaded
+            .queue()
+            .iter()
+            .all(|item| item.duration_sec.is_none() && item.thumbnail_url.is_none()));
     }
 }

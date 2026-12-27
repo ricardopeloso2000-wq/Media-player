@@ -8,6 +8,12 @@ use serde::{Deserialize, Serialize};
 /// Default maximum number of matching dialogue hits returned by [`search_subtitle_cues`].
 pub const MAX_SUBTITLE_SEARCH_HITS: usize = 50;
 
+/// Maximum accepted raw subtitle payload size in bytes (20 MiB).
+pub const MAX_SUBTITLE_BYTES: usize = 20 * 1024 * 1024;
+
+/// Maximum number of timed cues extracted from a single subtitle file.
+pub const MAX_SUBTITLE_CUES: usize = 50_000;
+
 /// Single timed dialogue cue extracted from a subtitle file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,23 +123,20 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
 }
 
 /// Decodes raw subtitle bytes (UTF-8, UTF-8 BOM, UTF-16 LE/BE, or CP1252/Latin-1) into UTF-8.
+/// Returns an empty string if `bytes.len() > MAX_SUBTITLE_BYTES`.
 #[must_use]
 pub fn decode_subtitle_bytes_to_utf8(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
+    if bytes.is_empty() || bytes.len() > MAX_SUBTITLE_BYTES {
         return String::new();
     }
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        let rest = &bytes[3..];
-        return match std::str::from_utf8(rest) {
-            Ok(s) => s.to_string(),
-            Err(_) => decode_cp1252(rest),
-        };
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest).into_owned();
     }
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        return decode_utf16(&bytes[2..], true);
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, true);
     }
-    if bytes.starts_with(&[0xFE, 0xFF]) {
-        return decode_utf16(&bytes[2..], false);
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, false);
     }
     // Heuristic for BOM-less UTF-16 when alternating NUL bytes clearly dominate.
     if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
@@ -154,47 +157,154 @@ pub fn decode_subtitle_bytes_to_utf8(bytes: &[u8]) -> String {
     }
 }
 
-/// Strips ASS override blocks (`{\...}`), HTML/VTT tags (`<i>`, `<c.yellow>`), and normalizes
-/// line breaks (`\N`, `\n`, `\h`) into single spaces for clean dialogue display/matching.
+fn iter_subtitle_lines(content: &str) -> impl Iterator<Item = &str> {
+    content
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .flat_map(|line| line.split('\r'))
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let len = prefix.len();
+    if s.len() >= len && s.is_char_boundary(len) && s[..len].eq_ignore_ascii_case(prefix) {
+        Some(&s[len..])
+    } else {
+        None
+    }
+}
+
+fn update_ass_drawing_mode(tag_block: &str, drawing_mode: &mut bool) {
+    let bytes = tag_block.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'\\' && bytes[i + 1] == b'p' && bytes[i + 2].is_ascii_digit() {
+            let mut j = i + 2;
+            let mut scale: u32 = 0;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                scale = scale
+                    .saturating_mul(10)
+                    .saturating_add(u32::from(bytes[j] - b'0'));
+                j += 1;
+            }
+            *drawing_mode = scale > 0;
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn strip_ass_override_and_drawings(raw: &str) -> String {
+    static ASS_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let ass_re = ASS_TAG_RE
+        .get_or_init(|| Regex::new(r"\{[^}]*\}|\{\\[^}]*$").expect("valid ass tag regex"));
+
+    let mut out = String::with_capacity(raw.len());
+    let mut drawing_mode = false;
+    let mut last_end = 0usize;
+
+    for m in ass_re.find_iter(raw) {
+        if !drawing_mode {
+            out.push_str(&raw[last_end..m.start()]);
+        }
+        update_ass_drawing_mode(m.as_str(), &mut drawing_mode);
+        last_end = m.end();
+    }
+    if !drawing_mode {
+        out.push_str(&raw[last_end..]);
+    }
+    out
+}
+
+/// Strips ASS override blocks (`{\...}`), vector drawing segments (`\p1`..`\p9+` until `\p0`),
+/// HTML/VTT tags (`<i>`, `<c.yellow>`), YouTube VTT inline timestamps (`<00:00:01.200>`), and
+/// normalizes line breaks (`\N`, `\n`, `\h`) into single spaces for clean dialogue display/matching.
 #[must_use]
 pub fn clean_subtitle_cue_text(raw: &str) -> String {
-    static ASS_TAG_RE: OnceLock<Regex> = OnceLock::new();
     static HTML_TAG_RE: OnceLock<Regex> = OnceLock::new();
-    let ass_re = ASS_TAG_RE.get_or_init(|| Regex::new(r"\{[^}]*\}").expect("valid ass tag regex"));
-    let html_re =
-        HTML_TAG_RE.get_or_init(|| Regex::new(r"</?[A-Za-z][^>]*>").expect("valid html tag regex"));
+    let html_re = HTML_TAG_RE.get_or_init(|| {
+        Regex::new(r"</?(?:[A-Za-z][^>]*|\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,6})?)>")
+            .expect("valid html tag regex")
+    });
 
-    let no_ass = ass_re.replace_all(raw, "");
+    let no_ass = strip_ass_override_and_drawings(raw);
     let replaced_esc = no_ass
         .replace("\\N", " ")
         .replace("\\n", " ")
         .replace("\\h", " ");
     let no_html = html_re.replace_all(&replaced_esc, "");
     no_html
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
+        .replace("&#34;", "\"")
         .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&#X27;", "'")
+        .replace("&apos;", "'")
         .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
 }
 
+fn parse_ascii_uint(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+fn parse_seconds_component(s: &str) -> Option<f64> {
+    if s.is_empty() {
+        return None;
+    }
+    let (int_part, frac_part) = match s.split_once('.').or_else(|| s.split_once(',')) {
+        Some((i, f)) => {
+            if f.is_empty() || f.len() > 9 || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (i, Some(f))
+        }
+        None => (s, None),
+    };
+    let whole = parse_ascii_uint(int_part)?;
+    if whole >= 60 {
+        return None;
+    }
+    let frac = match frac_part {
+        Some(f) => {
+            let val = f.parse::<u64>().ok()? as f64;
+            val / 10_f64.powi(f.len() as i32)
+        }
+        None => 0.0,
+    };
+    Some(whole as f64 + frac)
+}
+
 fn parse_timestamp_sec(raw: &str) -> Option<f64> {
-    let cleaned = raw.trim().replace(',', ".");
-    let parts: Vec<&str> = cleaned.split(':').collect();
-    let (h, m, s) = match parts.as_slice() {
-        [hh, mm, ss] => (
-            hh.parse::<f64>().ok()?,
-            mm.parse::<f64>().ok()?,
-            ss.parse::<f64>().ok()?,
+    let trimmed = raw.trim();
+    let mut iter = trimmed.split(':');
+    let first = iter.next()?;
+    let second = iter.next()?;
+    let (h, m, s) = match (iter.next(), iter.next()) {
+        (None, None) => (
+            0_u64,
+            parse_ascii_uint(first)?,
+            parse_seconds_component(second)?,
         ),
-        [mm, ss] => (0.0, mm.parse::<f64>().ok()?, ss.parse::<f64>().ok()?),
+        (Some(third), None) => (
+            parse_ascii_uint(first)?,
+            parse_ascii_uint(second)?,
+            parse_seconds_component(third)?,
+        ),
         _ => return None,
     };
-    let total = h * 3600.0 + m * 60.0 + s;
+    if m >= 60 || s >= 60.0 {
+        return None;
+    }
+    let total = (h as f64) * 3600.0 + (m as f64) * 60.0 + s;
     (total.is_finite() && total >= 0.0).then_some(total)
 }
 
@@ -206,28 +316,59 @@ fn parse_timing_arrow_line(line: &str) -> Option<(f64, f64)> {
     Some((start_sec, end_sec.max(start_sec)))
 }
 
-fn parse_srt_or_vtt_cues(content: &str) -> Vec<SubtitleCue> {
-    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = normalized.lines().collect();
-    let mut cues = Vec::new();
-    let mut i = 0usize;
+fn is_vtt_metadata_block_header(line: &str) -> bool {
+    line == "STYLE"
+        || line == "REGION"
+        || line == "NOTE"
+        || line.starts_with("NOTE ")
+        || line.starts_with("NOTE\t")
+}
 
-    while i < lines.len() {
-        let line = lines[i].trim();
+fn parse_srt_or_vtt_cues(content: &str) -> Vec<SubtitleCue> {
+    let mut lines = iter_subtitle_lines(content).peekable();
+    let mut cues = Vec::new();
+
+    while let Some(raw_line) = lines.next() {
+        if cues.len() >= MAX_SUBTITLE_CUES {
+            break;
+        }
+        let line = raw_line.trim();
+        if is_vtt_metadata_block_header(line) {
+            for meta_line in lines.by_ref() {
+                if meta_line.trim().is_empty() {
+                    break;
+                }
+            }
+            continue;
+        }
         if let Some((start_sec, end_sec)) = parse_timing_arrow_line(line) {
-            i += 1;
             let mut text_parts = Vec::new();
-            while i < lines.len() {
-                let body_line = lines[i].trim();
+            while let Some(&next_raw) = lines.peek() {
+                let body_line = next_raw.trim();
                 if body_line.is_empty() {
+                    lines.next();
                     break;
                 }
                 // Guard against malformed files missing blank lines between cues.
                 if parse_timing_arrow_line(body_line).is_some() {
                     break;
                 }
+                // Skip stray numeric cue index lines immediately before another timing arrow.
+                if body_line.bytes().all(|b| b.is_ascii_digit()) {
+                    let consumed = lines.next();
+                    let next_is_timing = lines
+                        .peek()
+                        .is_some_and(|after| parse_timing_arrow_line(after.trim()).is_some());
+                    if next_is_timing {
+                        break;
+                    }
+                    if let Some(val) = consumed {
+                        text_parts.push(val.trim());
+                    }
+                    continue;
+                }
+                lines.next();
                 text_parts.push(body_line);
-                i += 1;
             }
             let text = clean_subtitle_cue_text(&text_parts.join(" "));
             if !text.is_empty() {
@@ -237,69 +378,67 @@ fn parse_srt_or_vtt_cues(content: &str) -> Vec<SubtitleCue> {
                     text,
                 });
             }
-        } else {
-            i += 1;
         }
     }
 
+    cues.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
     cues
 }
 
 fn parse_ass_or_ssa_cues(content: &str) -> Vec<SubtitleCue> {
-    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
     let mut in_events = false;
-    let mut start_idx: usize = 1;
-    let mut end_idx: usize = 2;
-    let mut text_idx: usize = 9;
-    let mut field_count: usize = 10;
+    let mut format_cols: Option<(usize, usize, usize, usize)> = None;
     let mut cues = Vec::new();
 
-    for raw_line in normalized.lines() {
+    for raw_line in iter_subtitle_lines(content) {
+        if cues.len() >= MAX_SUBTITLE_CUES {
+            break;
+        }
         let line = raw_line.trim();
         if line.starts_with('[') && line.ends_with(']') {
             in_events = line.eq_ignore_ascii_case("[Events]");
+            if in_events {
+                format_cols = None;
+            }
             continue;
         }
         if !in_events {
             continue;
         }
-        if let Some(fmt_rest) = line.strip_prefix("Format:") {
+        if let Some(fmt_rest) = strip_ascii_prefix_ignore_case(line, "Format:") {
             let cols: Vec<String> = fmt_rest
                 .split(',')
                 .map(|c| c.trim().to_ascii_lowercase())
                 .collect();
-            if !cols.is_empty() {
-                field_count = cols.len();
-                if let Some(idx) = cols.iter().position(|c| c == "start") {
-                    start_idx = idx;
-                }
-                if let Some(idx) = cols.iter().position(|c| c == "end") {
-                    end_idx = idx;
-                }
-                if let Some(idx) = cols.iter().position(|c| c == "text") {
-                    text_idx = idx;
-                }
-            }
+            let start_idx = cols.iter().position(|c| c == "start");
+            let end_idx = cols.iter().position(|c| c == "end");
+            let text_idx = cols.iter().position(|c| c == "text");
+            format_cols = match (start_idx, end_idx, text_idx) {
+                (Some(s), Some(e), Some(t)) => Some((cols.len(), s, e, t)),
+                _ => None,
+            };
             continue;
         }
-        let Some(rest) = line.strip_prefix("Dialogue:") else {
+        let Some(rest) = strip_ascii_prefix_ignore_case(line, "Dialogue:") else {
             continue;
         };
-        let fields: Vec<&str> = rest.splitn(field_count.max(text_idx + 1), ',').collect();
-        if fields.len() <= text_idx {
+        let Some((field_count, start_idx, end_idx, text_idx)) = format_cols else {
             continue;
-        }
-        let (Some(start_sec), Some(end_sec)) = (
-            parse_timestamp_sec(fields[start_idx]),
-            parse_timestamp_sec(fields[end_idx]),
+        };
+        let max_idx = start_idx.max(end_idx).max(text_idx);
+        let fields: Vec<&str> = rest.splitn(field_count.max(max_idx + 1), ',').collect();
+        let (Some(start_raw), Some(end_raw), Some(raw_text)) = (
+            fields.get(start_idx),
+            fields.get(end_idx),
+            fields.get(text_idx),
         ) else {
             continue;
         };
-        // Skip vector drawing lines (`{\p1}...`) which contain coordinate commands instead of dialogue.
-        let raw_text = fields[text_idx];
-        if raw_text.contains("\\p1") {
+        let (Some(start_sec), Some(end_sec)) =
+            (parse_timestamp_sec(start_raw), parse_timestamp_sec(end_raw))
+        else {
             continue;
-        }
+        };
         let text = clean_subtitle_cue_text(raw_text);
         if !text.is_empty() {
             cues.push(SubtitleCue {
@@ -315,16 +454,25 @@ fn parse_ass_or_ssa_cues(content: &str) -> Vec<SubtitleCue> {
 }
 
 /// Parses `.srt`, `.vtt`, or `.ass`/`.ssa` subtitle text into clean timed [`SubtitleCue`] entries.
+/// Returns an empty vector if `content.len() > MAX_SUBTITLE_BYTES`.
 #[must_use]
 pub fn parse_subtitle_cues(content: &str, path_or_ext_hint: Option<&str>) -> Vec<SubtitleCue> {
+    if content.len() > MAX_SUBTITLE_BYTES {
+        return Vec::new();
+    }
     let trimmed = content.trim_start_matches('\u{FEFF}');
     let ext_lower = path_or_ext_hint
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    let is_ass = ext_lower.ends_with(".ass")
-        || ext_lower.ends_with(".ssa")
-        || trimmed.contains("[Script Info]")
-        || trimmed.contains("[Events]");
+    let is_explicit_srt_or_vtt = ext_lower.ends_with(".srt") || ext_lower.ends_with(".vtt");
+    let is_ass = if is_explicit_srt_or_vtt {
+        false
+    } else {
+        ext_lower.ends_with(".ass")
+            || ext_lower.ends_with(".ssa")
+            || trimmed.contains("[Script Info]")
+            || trimmed.contains("[Events]")
+    };
     if is_ass {
         parse_ass_or_ssa_cues(trimmed)
     } else {
@@ -333,7 +481,7 @@ pub fn parse_subtitle_cues(content: &str, path_or_ext_hint: Option<&str>) -> Vec
 }
 
 /// Performs a case-insensitive substring search over `cues`, returning up to `max_hits` hits.
-/// An empty/whitespace query returns `hits: []` alongside `total_cues`.
+/// An empty/whitespace query or `max_hits == 0` returns `hits: []` alongside `total_cues`.
 #[must_use]
 pub fn search_subtitle_cues(
     cues: &[SubtitleCue],
@@ -343,7 +491,7 @@ pub fn search_subtitle_cues(
     max_hits: usize,
 ) -> SubtitleSearchResult {
     let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
+    if needle.is_empty() || max_hits == 0 {
         return SubtitleSearchResult {
             searchable: true,
             reason: None,
@@ -353,7 +501,6 @@ pub fn search_subtitle_cues(
         };
     }
 
-    let cap = max_hits.max(1);
     let mut hits = Vec::new();
     for (index, cue) in cues.iter().enumerate() {
         if cue.text.to_lowercase().contains(&needle) {
@@ -365,7 +512,7 @@ pub fn search_subtitle_cues(
                 track_id,
                 track_label: track_label.clone(),
             });
-            if hits.len() >= cap {
+            if hits.len() >= max_hits {
                 break;
             }
         }
@@ -458,5 +605,106 @@ Dialogue: 0,0:02:10.00,0:02:12.00,Drawing,,0,0,0,,{\p1}m 0 0 l 100 100
             utf16_le.extend_from_slice(&unit.to_le_bytes());
         }
         assert_eq!(decode_subtitle_bytes_to_utf8(&utf16_le), "Olá");
+
+        // Explicit UTF-8 BOM with an invalid byte preserves valid UTF-8 via lossy decoding.
+        let utf8_bom_invalid: Vec<u8> =
+            [0xEF, 0xBB, 0xBF, b'O', b'l', 0xC3, 0xA1, b' ', 0xFF].to_vec();
+        assert_eq!(
+            decode_subtitle_bytes_to_utf8(&utf8_bom_invalid),
+            "Olá \u{FFFD}"
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_subtitle_payloads_and_caps_cues() {
+        let oversized_bytes = vec![b'a'; MAX_SUBTITLE_BYTES + 1];
+        assert!(decode_subtitle_bytes_to_utf8(&oversized_bytes).is_empty());
+
+        let oversized_str = "a".repeat(MAX_SUBTITLE_BYTES + 1);
+        assert!(parse_subtitle_cues(&oversized_str, Some("huge.srt")).is_empty());
+
+        let mut many = String::new();
+        for i in 0..(MAX_SUBTITLE_CUES + 5) {
+            many.push_str(&format!(
+                "{}\n00:00:01,000 --> 00:00:02,000\nline {i}\n\n",
+                i + 1
+            ));
+        }
+        assert_eq!(
+            parse_subtitle_cues(&many, Some("many.srt")).len(),
+            MAX_SUBTITLE_CUES
+        );
+    }
+
+    #[test]
+    fn ass_parser_handles_malformed_formats_case_and_drawings_without_panicking() {
+        let malformed =
+            "[Events]\nFormat: Text, Start, End\nDialogue: hello\nFormat: Text\nDialogue: hi\n";
+        assert!(parse_subtitle_cues(malformed, Some("bad.ass")).is_empty());
+
+        // Missing required column in Format skips subsequent Dialogue lines.
+        let missing_col = "[Events]\nFormat: Layer, Start, Text\nDialogue: 0,0:00:01.00,Hello\n";
+        assert!(parse_subtitle_cues(missing_col, Some("missing.ass")).is_empty());
+
+        // Case-insensitive prefixes, \p2 drawing skipped, dialogue after {\p0} preserved, unclosed tag safe.
+        let ass = concat!(
+            "[Events]\r",
+            "format: Layer, Start, End, Text\r",
+            "dialogue: 0,0:00:02.00,0:00:04.00,{\\p2}m 0 0 b 1 2 3 4{\\p0}Keep me\r",
+            "DIALOGUE: 0,0:00:01.00,0:00:02.00,{\\an8}First line\r",
+            "Dialogue: 0,0:00:05.00,0:00:06.00,Safe {unclosed and {\\pos(1,2)\r",
+        );
+        let cues = parse_subtitle_cues(ass, Some("show.ass"));
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[0].text, "First line");
+        assert_eq!(cues[1].text, "Keep me");
+        assert_eq!(cues[2].text, "Safe {unclosed and");
+    }
+
+    #[test]
+    fn cleans_entities_vtt_blocks_inline_timestamps_and_srt_heuristics() {
+        assert_eq!(
+            clean_subtitle_cue_text("&amp;lt;tag&amp;gt; &#x27;hi&#x27; &apos;ok&apos; &#34;q&#34; <00:00:01.200><c>word</c>"),
+            "&lt;tag&gt; 'hi' 'ok' \"q\" word"
+        );
+
+        let srt_with_events = "1\n00:00:02,000 --> 00:00:03,000\nSecond [Events]\n\n2\n00:00:01,000 --> 00:00:01,500\nFirst\n3\n00:00:04,000 --> 00:00:05,000\nThird\n";
+        let cues = parse_subtitle_cues(srt_with_events, Some("dialogue.srt"));
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[0].text, "First");
+        assert_eq!(cues[1].text, "Second [Events]");
+        assert_eq!(cues[2].text, "Third");
+
+        let vtt = concat!(
+            "WEBVTT\n\n",
+            "NOTE\n00:00:01.000 --> 00:00:02.000\nignored note\n\n",
+            "STYLE\n::cue { color: red; }\n00:00:02.000 --> 00:00:03.000\nignored style\n\n",
+            "REGION\nid:r1\n00:00:03.000 --> 00:00:04.000\nignored region\n\n",
+            "00:00:05.000 --> 00:00:06.000\nReal cue\n",
+        );
+        let vtt_cues = parse_subtitle_cues(vtt, Some("track.vtt"));
+        assert_eq!(vtt_cues.len(), 1);
+        assert_eq!(vtt_cues[0].text, "Real cue");
+
+        // Malformed timestamps are rejected.
+        for bad in [
+            "-1:90:00",
+            "00:99:99.999",
+            "00:01,02:03",
+            "+1:+2:+3",
+            "1e2:00:00",
+        ] {
+            assert_eq!(
+                parse_timestamp_sec(bad),
+                None,
+                "expected `{bad}` to be rejected"
+            );
+        }
+
+        // max_hits == 0 returns empty hits cleanly.
+        let zero_hits = search_subtitle_cues(&vtt_cues, "real", Some(1), None, 0);
+        assert!(zero_hits.searchable);
+        assert_eq!(zero_hits.total_cues, 1);
+        assert!(zero_hits.hits.is_empty());
     }
 }
