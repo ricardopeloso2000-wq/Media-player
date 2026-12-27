@@ -8894,4 +8894,160 @@ mod tests {
             Some(local_rpc::watch_together::WatchTogetherMedia::StreamUrl { .. })
         ));
     }
+
+    #[test]
+    fn build_initial_track_session_prefers_explicit_media_type_over_context_and_title_digits() {
+        use crate::state::StremioSeriesContextDto;
+
+        let stale_series_ctx = StremioSeriesContextDto {
+            imdb_id: "tt15239678".to_string(),
+            series_title: "Dune".to_string(),
+            media_type: "series".to_string(),
+            active_info_hash: None,
+            active_file_index: None,
+            active_season: Some(1),
+            active_episode: Some(2),
+            seasons: vec![1],
+            episodes: Vec::new(),
+            addon_streams_available: false,
+            active_binge_group: None,
+            active_player: None,
+        };
+
+        let movie_payload = OpenMediaPayload {
+            url: "http://127.0.0.1:11470/abcdef1234567890/0".to_string(),
+            title: Some("Dune Part 2 S01E03".to_string()),
+            imdb_id: Some("tt15239678".to_string()),
+            media_type: Some("movie".to_string()),
+            season: Some(1),
+            episode: Some(3),
+            source_origin: Some("stremio-web".to_string()),
+            ..Default::default()
+        };
+        let movie_session = crate::player::build_initial_track_session(
+            1,
+            &movie_payload,
+            Some(&stale_series_ctx),
+            true,
+            Some("abcdef1234567890"),
+            Some(0),
+            None,
+        );
+        assert_eq!(
+            movie_session.item_scope_key.as_deref(),
+            Some("imdb:tt15239678")
+        );
+
+        let stale_movie_ctx = StremioSeriesContextDto {
+            media_type: "movie".to_string(),
+            active_season: None,
+            active_episode: None,
+            seasons: Vec::new(),
+            ..stale_series_ctx
+        };
+        let series_payload = OpenMediaPayload {
+            url: "http://127.0.0.1:11470/abcdef1234567890/1".to_string(),
+            title: Some("Dune".to_string()),
+            imdb_id: Some("tt15239678".to_string()),
+            media_type: Some("series".to_string()),
+            season: Some(2),
+            episode: Some(4),
+            source_origin: Some("stremio-web".to_string()),
+            ..Default::default()
+        };
+        let series_session = crate::player::build_initial_track_session(
+            2,
+            &series_payload,
+            Some(&stale_movie_ctx),
+            true,
+            Some("abcdef1234567890"),
+            Some(1),
+            None,
+        );
+        assert_eq!(
+            series_session.item_scope_key.as_deref(),
+            Some("imdb:tt15239678:s02e04")
+        );
+
+        let series_no_se_payload = OpenMediaPayload {
+            season: None,
+            episode: None,
+            ..series_payload
+        };
+        let series_no_se_session = crate::player::build_initial_track_session(
+            3,
+            &series_no_se_payload,
+            Some(&stale_movie_ctx),
+            true,
+            Some("abcdef1234567890"),
+            Some(1),
+            None,
+        );
+        assert_eq!(series_no_se_session.item_scope_key, None);
+        assert_eq!(
+            series_no_se_session.fallback_item_scope_key.as_deref(),
+            Some("stremio-local:abcdef1234567890:1")
+        );
+    }
+
+    #[tokio::test]
+    async fn open_media_unified_does_not_preserve_mismatched_media_type_context() {
+        use crate::state::StremioSeriesContextDto;
+
+        let state = unique_test_app_state(None, None);
+        {
+            let mut store = state.profile_store.lock().await;
+            store.set_stremio_session(media_intel::StremioSession {
+                auth_key: "test-auth".to_string(),
+                email: "user@example.com".to_string(),
+                user_id: None,
+                sync_progress_enabled: true,
+            });
+        }
+        {
+            let mut ov = state.overlay.write().unwrap();
+            ov.stremio_context = Some(StremioSeriesContextDto {
+                imdb_id: "tt15239678".to_string(),
+                series_title: "Dune".to_string(),
+                media_type: "series".to_string(),
+                active_info_hash: None,
+                active_file_index: None,
+                active_season: Some(1),
+                active_episode: Some(2),
+                seasons: vec![1],
+                episodes: Vec::new(),
+                addon_streams_available: false,
+                active_binge_group: None,
+                active_player: None,
+            });
+        }
+
+        let _ = open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://cdn.example.com/dune-part-2.mp4".to_string(),
+                title: Some("Dune Part 2".to_string()),
+                imdb_id: Some("tt15239678".to_string()),
+                media_type: Some("movie".to_string()),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("open explicit movie");
+
+        assert!(
+            state.overlay.read().unwrap().stremio_context.is_none(),
+            "stale series stremio_context must be cleared when opening explicit mediaType=movie"
+        );
+        let session = state.overlay.read().unwrap().track_session.clone();
+        assert_eq!(session.item_scope_key.as_deref(), Some("imdb:tt15239678"));
+
+        let _ = std::fs::remove_dir_all(&state.app_data_dir);
+    }
 }

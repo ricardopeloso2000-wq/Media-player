@@ -843,6 +843,69 @@ describe('@floatplay/protocol runtime validators', () => {
     assert.equal(validateRpcEvent({ type: 'queueChanged', queueLength: 3 }).ok, true);
     assert.equal(validateRpcEvent({ type: 'queueChanged', queueLength: -1 }).ok, false);
   });
+
+  it('validates and round-trips optional mediaType on OpenMediaPayload', () => {
+    assert.equal(
+      validateOpenMediaPayload({
+        url: 'https://example.com/dune.mp4',
+        imdbId: 'tt15239678',
+        mediaType: 'movie',
+      }).ok,
+      true,
+    );
+    assert.equal(
+      validateOpenMediaPayload({
+        url: 'https://example.com/show.mp4',
+        imdbId: 'tt0944947',
+        mediaType: 'series',
+        season: 1,
+        episode: 2,
+      }).ok,
+      true,
+    );
+    assert.equal(
+      validateOpenMediaPayload({
+        url: 'https://example.com/anime.mp4',
+        mediaType: 'anime',
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateOpenMediaPayload({
+        url: 'https://example.com/movie.mp4',
+        mediaType: 'Movie',
+      }).ok,
+      false,
+    );
+
+    const movieUri = buildPlayUri({
+      url: 'https://example.com/dune.mp4',
+      title: 'Dune Part 2',
+      imdbId: 'tt15239678',
+      mediaType: 'movie',
+    });
+    assert.equal(movieUri.includes('mediaType=movie'), true);
+    const parsedMovie = parseFloatPlayUri(movieUri);
+    assert.equal(parsedMovie.ok, true);
+    if (parsedMovie.ok && parsedMovie.value.action === 'play') {
+      assert.equal(parsedMovie.value.payload.mediaType, 'movie');
+    }
+
+    const queueSeriesUri = buildQueueUri({
+      url: 'https://example.com/show-s01e02.mp4',
+      mediaType: 'series',
+    });
+    const parsedQueue = parseFloatPlayUri(queueSeriesUri);
+    assert.equal(parsedQueue.ok, true);
+    if (parsedQueue.ok && parsedQueue.value.action === 'queue') {
+      assert.equal(parsedQueue.value.payload.mediaType, 'series');
+    }
+
+    assert.equal(
+      parseFloatPlayUri('floatplay://play?url=https%3A%2F%2Fexample.com%2Fv.mp4&mediaType=anime').ok,
+      false,
+    );
+  });
 });
 
 type VideoModifiersEq = [

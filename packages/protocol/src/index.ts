@@ -161,6 +161,7 @@ export interface OpenMediaPayload {
   headers?: Record<string, string>; // Cookie, Referer, User-Agent, Authorization
   subtitles?: SubtitleInput[];
   imdbId?: string;
+  mediaType?: 'movie' | 'series';
   season?: number;
   episode?: number;
   startTimeSec?: number;
@@ -1014,6 +1015,9 @@ function encodeOpenMediaParams(payload: OpenMediaPayload): URLSearchParams {
   if (payload.imdbId !== undefined) {
     params.set('imdbId', payload.imdbId);
   }
+  if (payload.mediaType !== undefined) {
+    params.set('mediaType', payload.mediaType);
+  }
   if (payload.season !== undefined) {
     params.set('season', String(payload.season));
   }
@@ -1236,6 +1240,9 @@ export function parseFloatPlayUri(
 
   const imdbId = parsed.searchParams.get('imdbId');
   if (imdbId !== null) candidate.imdbId = imdbId;
+
+  const mediaType = parsed.searchParams.get('mediaType');
+  if (mediaType !== null) candidate.mediaType = mediaType;
 
   const sourceOrigin = parsed.searchParams.get('sourceOrigin');
   if (sourceOrigin !== null) candidate.sourceOrigin = sourceOrigin;
@@ -1840,6 +1847,14 @@ export function validateOpenMediaPayload(
 
   if (value.imdbId !== undefined && !isNonEmptyString(value.imdbId)) {
     errors.push('imdbId must be a non-empty string');
+  }
+
+  if (
+    value.mediaType !== undefined &&
+    value.mediaType !== 'movie' &&
+    value.mediaType !== 'series'
+  ) {
+    errors.push('mediaType must be "movie" or "series"');
   }
 
   if (value.season !== undefined && (!Number.isInteger(value.season) || (value.season as number) < 0)) {

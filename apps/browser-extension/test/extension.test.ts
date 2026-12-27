@@ -448,6 +448,31 @@ describe('@floatplay/browser-extension Stremio Web hash & IMDb parser', () => {
     assert.equal(payload?.imdbId, 'kitsu:12345');
     assert.equal(payload?.season, 1);
     assert.equal(payload?.episode, 6);
+    assert.equal('mediaType' in (payload ?? {}), false);
+
+    const moviePayload = buildStremioOpenMediaPayload({
+      hashState: {
+        ...tmdbMovie,
+        streamUrl: 'https://cdn.debrid.example/matrix.mkv',
+      },
+    });
+    assert.equal(moviePayload?.mediaType, 'movie');
+
+    const seriesPayload = buildStremioOpenMediaPayload({
+      hashState: {
+        ...tmdbSeries,
+        streamUrl: 'https://cdn.debrid.example/bb-s02e07.mkv',
+      },
+    });
+    assert.equal(seriesPayload?.mediaType, 'series');
+
+    const animePayload = buildStremioOpenMediaPayload({
+      hashState: {
+        ...kitsu2Part,
+        streamUrl: 'https://cdn.debrid.example/ep5.mkv',
+      },
+    });
+    assert.equal('mediaType' in (animePayload ?? {}), false);
   });
 
   it('preserves explicitPayload imdbId/season/episode fallback while blocking cross-title/movie leakage from stale stremioState', () => {

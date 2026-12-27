@@ -69,6 +69,7 @@ pub enum ParsedFloatPlayUri {
 
 /// Classification of a CLI / OS file-association argument passed to the desktop executable.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum CliTarget {
     /// `floatplay://wake`, `floatplay://play?...`, or `floatplay://open?...`
     DeepLink(ParsedFloatPlayUri),
@@ -117,6 +118,14 @@ pub fn validate_open_media_payload(
         if imdb_id.trim().is_empty() {
             return Err(LocalRpcError::InvalidPayload(
                 "imdbId must be a non-empty string".to_string(),
+            ));
+        }
+    }
+
+    if let Some(media_type) = &payload.media_type {
+        if media_type != "movie" && media_type != "series" {
+            return Err(LocalRpcError::InvalidPayload(
+                "mediaType must be \"movie\" or \"series\"".to_string(),
             ));
         }
     }
@@ -229,6 +238,9 @@ fn build_media_action_uri(
     }
     if let Some(imdb_id) = &payload.imdb_id {
         serializer.append_pair("imdbId", imdb_id);
+    }
+    if let Some(media_type) = &payload.media_type {
+        serializer.append_pair("mediaType", media_type);
     }
     if let Some(season) = payload.season {
         serializer.append_pair("season", &season.to_string());
@@ -402,6 +414,17 @@ pub fn parse_floatplay_uri(
                 }
             };
 
+            let media_type = match params.remove("mediaType") {
+                None => None,
+                Some(mt) if mt == "movie" || mt == "series" => Some(mt),
+                Some(other) => {
+                    return Err(LocalRpcError::InvalidQueryParam {
+                        name: "mediaType",
+                        reason: format!("expected \"movie\" or \"series\", got `{other}`"),
+                    });
+                }
+            };
+
             let payload = OpenMediaPayload {
                 url: url_param,
                 audio_url: params.remove("audioUrl").filter(|u| !u.trim().is_empty()),
@@ -409,6 +432,7 @@ pub fn parse_floatplay_uri(
                 headers,
                 subtitles,
                 imdb_id: params.remove("imdbId"),
+                media_type,
                 season,
                 episode,
                 start_time_sec,
@@ -825,6 +849,7 @@ mod tests {
                 source: Some(SubtitleSource::Stremio),
             }]),
             imdb_id: Some("tt0944947".to_string()),
+            media_type: Some("series".to_string()),
             season: Some(1),
             episode: Some(2),
             start_time_sec: Some(142.5),
@@ -889,6 +914,42 @@ mod tests {
             false
         )
         .is_err());
+
+        let movie_payload = OpenMediaPayload {
+            url: "https://example.com/dune.mp4".to_string(),
+            title: Some("Dune Part 2".to_string()),
+            imdb_id: Some("tt15239678".to_string()),
+            media_type: Some("movie".to_string()),
+            ..Default::default()
+        };
+        let movie_uri = build_play_uri(&movie_payload).unwrap();
+        assert!(movie_uri.contains("mediaType=movie"));
+        assert_eq!(
+            parse_floatplay_uri(&movie_uri, false).unwrap(),
+            ParsedFloatPlayUri::Play {
+                payload: movie_payload
+            }
+        );
+
+        assert!(matches!(
+            parse_floatplay_uri(
+                "floatplay://play?url=https%3A%2F%2Fexample.com%2Fv.mp4&mediaType=anime",
+                false
+            ),
+            Err(LocalRpcError::InvalidQueryParam {
+                name: "mediaType",
+                ..
+            })
+        ));
+        let invalid_mt_payload = OpenMediaPayload {
+            url: "https://example.com/v.mp4".to_string(),
+            media_type: Some("Movie".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_open_media_payload(&invalid_mt_payload, false),
+            Err(LocalRpcError::InvalidPayload(_))
+        ));
     }
 
     #[test]

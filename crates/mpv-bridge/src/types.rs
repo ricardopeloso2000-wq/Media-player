@@ -234,6 +234,8 @@ pub struct OpenMediaPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imdb_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub season: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episode: Option<u32>,

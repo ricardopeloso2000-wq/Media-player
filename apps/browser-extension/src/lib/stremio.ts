@@ -527,6 +527,10 @@ export function buildStremioOpenMediaPayload(params: {
 
   const title = params.hashState.title ?? params.dom?.title;
   const imdbId = params.hashState.imdbId ?? params.dom?.imdbId;
+  const mediaType =
+    params.hashState.mediaType === 'movie' || params.hashState.mediaType === 'series'
+      ? params.hashState.mediaType
+      : undefined;
   const season = params.hashState.season ?? params.dom?.season;
   const episode = params.hashState.episode ?? params.dom?.episode;
 
@@ -536,6 +540,7 @@ export function buildStremioOpenMediaPayload(params: {
     ...(Object.keys(headers).length > 0 ? { headers } : {}),
     ...(mergedSubtitles.length > 0 ? { subtitles: mergedSubtitles } : {}),
     ...(imdbId ? { imdbId } : {}),
+    ...(mediaType ? { mediaType } : {}),
     ...(season !== undefined ? { season } : {}),
     ...(episode !== undefined ? { episode } : {}),
     ...(params.startTimeSec !== undefined && params.startTimeSec >= 0

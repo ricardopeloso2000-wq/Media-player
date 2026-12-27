@@ -269,6 +269,7 @@ pub trait PlayerControlBridge: Send + Sync {
             merged.subtitles = Some(subs);
         }
         merged.imdb_id = original.imdb_id;
+        merged.media_type = original.media_type;
         merged.season = original.season;
         merged.episode = original.episode;
         merged.is_live = resolved.is_live || original.is_live;

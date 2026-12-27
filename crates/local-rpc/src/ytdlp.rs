@@ -423,6 +423,7 @@ impl YtDlpMediaInfo {
                 Some(self.subtitles.clone())
             },
             imdb_id: None,
+            media_type: None,
             season: None,
             episode: None,
             start_time_sec: if self.is_live { None } else { start_time_sec },

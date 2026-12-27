@@ -1043,6 +1043,38 @@ pub fn build_room_invite_uri(
     Ok(format!("floatplay://room?{}", serializer.finish()))
 }
 
+fn decode_percent_strict(input: &str) -> Result<String, LocalRpcError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(LocalRpcError::InvalidUri(
+                    "room URI path code contains malformed percent-encoding".to_string(),
+                ));
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            let (Some(hi), Some(lo)) = (hi, lo) else {
+                return Err(LocalRpcError::InvalidUri(
+                    "room URI path code contains malformed percent-encoding".to_string(),
+                ));
+            };
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| {
+        LocalRpcError::InvalidUri(
+            "room URI path code contains invalid UTF-8 percent-encoding".to_string(),
+        )
+    })
+}
+
 /// Parses a `floatplay://room?...` or shorthand `floatplay://room/<CODE>?...` invite URI.
 pub fn parse_room_invite_uri(uri: &str) -> Result<WatchTogetherInvite, LocalRpcError> {
     if uri.chars().any(char::is_control) {
@@ -1082,6 +1114,23 @@ pub fn parse_room_invite_uri(uri: &str) -> Result<WatchTogetherInvite, LocalRpcE
         ));
     }
 
+    let decoded_path_code = if host == "room" && !path_trimmed.is_empty() {
+        let decoded = decode_percent_strict(path_trimmed)?;
+        if decoded.contains('/') {
+            return Err(LocalRpcError::InvalidUri(
+                "shorthand room code must be a single path segment".to_string(),
+            ));
+        }
+        if decoded.chars().any(char::is_control) {
+            return Err(LocalRpcError::InvalidUri(
+                "room URI path code must not contain control characters".to_string(),
+            ));
+        }
+        Some(decoded)
+    } else {
+        None
+    };
+
     let mut params: HashMap<String, String> = HashMap::new();
     for (k, v) in parsed.query_pairs() {
         params
@@ -1091,13 +1140,7 @@ pub fn parse_room_invite_uri(uri: &str) -> Result<WatchTogetherInvite, LocalRpcE
 
     let raw_code = params
         .remove("code")
-        .or_else(|| {
-            if !path_trimmed.is_empty() && !path_trimmed.eq_ignore_ascii_case("room") {
-                Some(path_trimmed.to_string())
-            } else {
-                None
-            }
-        })
+        .or(decoded_path_code)
         .ok_or(LocalRpcError::MissingQueryParam("code"))?;
 
     if raw_code.len() > 32 {
@@ -2809,6 +2852,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(short.room_code, "AB3CD4");
+
+        let spaced_short = parse_room_invite_uri("floatplay://room/AB-12%20CD").unwrap();
+        assert_eq!(spaced_short.room_code, "AB12CD");
+        assert!(parse_room_invite_uri("floatplay://room/AB-12%ZZ").is_err());
+        assert!(parse_room_invite_uri("floatplay://room/AB-12%2").is_err());
+        assert!(parse_room_invite_uri("floatplay://room/AB%FF12").is_err());
+        assert!(parse_room_invite_uri("floatplay://room/AB%0ACD").is_err());
+        assert!(parse_room_invite_uri("floatplay://room/AB%2FCD").is_err());
 
         // Reject unsafe schemes or credentials in relay URL.
         assert!(validate_relay_url("http://192.168.1.42:21471/wt/ws").is_err());
