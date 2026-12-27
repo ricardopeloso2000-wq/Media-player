@@ -1,6 +1,8 @@
 export {
   FloatPlayClient,
   FloatPlayError,
+  type AddToQueueOptions,
+  type AddToQueueResult,
   type ConnectOptions,
   type FloatPlayClientOptions,
   type FloatPlayEventListener,
@@ -35,6 +37,7 @@ export {
   VOLUME_MAX,
   VOLUME_MIN,
   buildPlayUri,
+  buildQueueUri,
   buildWakeUri,
   clampVideoModifiers,
   createDefaultVideoModifiers,

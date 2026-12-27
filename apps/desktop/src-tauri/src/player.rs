@@ -12,30 +12,33 @@ use local_rpc::{
     validate_open_media_payload, CliTarget, LocalRpcError, ParsedFloatPlayUri, PlayerControlBridge,
     RpcEvent, YtDlpAudioTrack, YtDlpMediaInfo,
 };
+pub use media_intel::decode_subtitle_bytes_to_utf8;
 use media_intel::profiles::{HOLD_BOOST_MAX, HOLD_BOOST_MIN};
 use media_intel::{
     canonicalize_resume_url, chapters_to_skip_segments, compute_hash_for_url_fast,
     compute_media_key, compute_player_signature, compute_stream_key,
-    compute_stremio_item_scope_key, compute_stremio_title_scope_key, extract_domain_from_url,
-    extract_stream_url_hints, extract_stremio_title_id, extract_youtube_video_id,
-    fetch_subtitles_from_addons, load_stremio_addons_cache_async, match_audio_track,
+    compute_stremio_item_scope_key, compute_stremio_title_scope_key, extract_stream_url_hints,
+    extract_stremio_title_id, extract_youtube_video_id, fetch_subtitles_from_addons,
+    infer_effective_lang, load_stremio_addons_cache_async, match_audio_track,
     match_embedded_subtitle_track, match_stream_for_player_path, merge_and_sort_segments,
     normalize_stremio_title_id, normalize_sub_lang_code, parse_release_info,
-    parse_stremio_local_url, parse_stremio_m3u_payloads, parse_stremio_video_id, rank_subtitles,
-    save_stremio_addons_cache_async, score_external_subtitle_for_pref, stremio_addons_cache_path,
+    parse_stremio_local_url, parse_stremio_m3u_payloads, parse_stremio_video_id,
+    parse_subtitle_cues, rank_subtitles, save_stremio_addons_cache_async,
+    score_external_subtitle_for_pref, search_subtitle_cues, stremio_addons_cache_path,
     write_snapshot_bytes_async, AudioTrackPreference, CinemetaMediaType, CinemetaSeriesMeta,
     ContextProfileKeyType, EffectiveMediaTrackPreferences, ExternalSubtitleDescriptor,
     ExternalSubtitleRef, ResumeEntry, StremioAddonDescriptor, StremioAddonManifest,
     StremioAddonResource, StremioAddonStream, StremioAddonsDiskCache, StremioLibraryItem,
     StremioLibraryItemState, StremioPlayerPreference, StremioSession, StremioSubtitleQuery,
-    StremioTorrentFile, SubtitleCandidate, SubtitlePreferenceMode, SubtitleSourceKind,
-    SubtitleTrackPreference, DEFAULT_RECENT_RESUMES_LIMIT, STREMIO_OPENSUBTITLES_V3_BASE_URL,
+    StremioTorrentFile, SubtitleCandidate, SubtitlePreferenceMode, SubtitleSearchResult,
+    SubtitleSourceKind, SubtitleTrackPreference, DEFAULT_RECENT_RESUMES_LIMIT,
+    MAX_SUBTITLE_SEARCH_HITS, STREMIO_OPENSUBTITLES_V3_BASE_URL,
 };
 use mpv_bridge::{
-    BufferPreset, ChapterInfo, EngineEvent, FrameStepDirection, LazyMpvEngine, LibMpvConfig,
-    OpenMediaPayload, PartialAudioSettings, PartialVideoModifiers, PlaybackBackend, PlaybackState,
-    SkipSegment, SubtitleInput, SubtitleSource, TrackInfo, TrackType, VideoModifiers, WindowMode,
-    OPACITY_MAX, OPACITY_MIN,
+    compute_pip_sub_scale, BufferPreset, ChapterInfo, EngineEvent, FrameStepDirection,
+    LazyMpvEngine, LibMpvConfig, OpenMediaPayload, PartialAudioSettings, PartialVideoModifiers,
+    PlaybackBackend, PlaybackState, SkipSegment, SubtitleInput, SubtitleSource, TrackInfo,
+    TrackType, VideoModifiers, WindowMode, OPACITY_MAX, OPACITY_MIN,
 };
 use overlay_win32::{compute_inspector_bounds, MonitorWorkArea, Rect, SnapConfig};
 use tauri::{
@@ -433,6 +436,9 @@ pub async fn close_media_internal(
     }
 
     clear_stremio_playback_state(state, false);
+    crate::queue::clear_active_item_on_close(state);
+    crate::context_profiles::clear_active_profile_on_close(app, state).await;
+    clear_thumbnail_metadata(app, state).await;
     reset_track_session_and_restore_global_delays(state).await;
     if let Ok(mut tracker) = state.segment_tracker.lock() {
         tracker.reset(Vec::new());
@@ -443,6 +449,30 @@ pub async fn close_media_internal(
     emit_stremio_player_fallback(app, None);
     emit_state_and_rpc(app, state).await;
     Ok(())
+}
+
+/// Emits `floatplay://thumbnails` strictly over Tauri IPC (never broadcast over WS RPC).
+pub fn emit_thumbnail_metadata(app: Option<&AppHandle>, metadata: &local_rpc::ThumbnailMetadata) {
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit("floatplay://thumbnails", metadata);
+    }
+}
+
+/// Revokes any active thumbnail capability token, cancels in-flight extraction, and resets HUD metadata.
+pub async fn clear_thumbnail_metadata(app: Option<&AppHandle>, state: &Arc<AppState>) {
+    let rpc_thumbs = {
+        let guard = state.rpc_server.lock().await;
+        guard.as_ref().map(|h| h.thumbnails())
+    };
+    if let Some(thumbs) = rpc_thumbs {
+        thumbs.clear_active_media();
+    }
+    let next_seq = state.media_open_seq.load(Ordering::SeqCst);
+    let empty = local_rpc::ThumbnailMetadata::none(next_seq);
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.thumbnail_metadata = empty.clone();
+    }
+    emit_thumbnail_metadata(app, &empty);
 }
 
 /// Opens media through the unified desktop + RPC pipeline:
@@ -472,18 +502,19 @@ pub async fn open_media_unified(
     .await
 }
 
-#[derive(Debug, Clone)]
-struct OpenMediaUnifiedOptions {
-    extract_with_ytdlp: bool,
-    persist_resolve_with_ytdlp: bool,
-    allow_file_url: bool,
-    youtube_id_hint: Option<String>,
-    preloaded_chapters: Vec<ChapterInfo>,
-    preloaded_audio_tracks: Vec<YtDlpAudioTrack>,
-    origin_url_hint: Option<String>,
-    duration_hint_sec: Option<f64>,
-    start_paused: bool,
-    mark_explicit: bool,
+#[derive(Debug, Clone, Default)]
+pub struct OpenMediaUnifiedOptions {
+    pub extract_with_ytdlp: bool,
+    pub persist_resolve_with_ytdlp: bool,
+    pub allow_file_url: bool,
+    pub youtube_id_hint: Option<String>,
+    pub preloaded_chapters: Vec<ChapterInfo>,
+    pub preloaded_audio_tracks: Vec<YtDlpAudioTrack>,
+    pub preloaded_storyboard: Option<local_rpc::StoryboardSpec>,
+    pub origin_url_hint: Option<String>,
+    pub duration_hint_sec: Option<f64>,
+    pub start_paused: bool,
+    pub mark_explicit: bool,
 }
 
 /// Extended entry point for [`open_media_unified`] supporting canonical `origin_url_hint`,
@@ -512,6 +543,7 @@ pub async fn open_media_unified_with_options(
             youtube_id_hint,
             preloaded_chapters,
             preloaded_audio_tracks: Vec::new(),
+            preloaded_storyboard: None,
             origin_url_hint,
             duration_hint_sec: None,
             start_paused,
@@ -521,7 +553,7 @@ pub async fn open_media_unified_with_options(
     .await
 }
 
-async fn open_media_unified_impl(
+pub(crate) async fn open_media_unified_impl(
     app: Option<&AppHandle>,
     state: &Arc<AppState>,
     mut payload: OpenMediaPayload,
@@ -632,6 +664,8 @@ async fn open_media_unified_impl(
                 ov.available_subtitles.clear();
                 ov.available_audio_tracks.clear();
                 ov.available_audio_headers.clear();
+                ov.preloaded_chapters.clear();
+                ov.last_effective_sub_scale = None;
                 ov.track_session = ActiveTrackSession::default();
                 ov.stremio_player_fallback.take().is_some()
             } else {
@@ -874,7 +908,6 @@ async fn open_media_unified_impl(
     } else {
         payload.url.as_str()
     };
-    let domain = extract_domain_from_url(lookup_url);
     let media_key = compute_media_key(
         payload.imdb_id.as_deref(),
         payload.season,
@@ -882,7 +915,7 @@ async fn open_media_unified_impl(
         lookup_url,
     );
 
-    let (profile_patch, stremio_signed_in, existing_resume_duration_sec) = {
+    let (stremio_signed_in, existing_resume_duration_sec) = {
         let store = state.profile_store.lock().await;
         let existing_resume = store.get_resume(&media_key);
         let existing_duration_sec = existing_resume
@@ -898,27 +931,20 @@ async fn open_media_unified_impl(
                 }
             }
         }
-        (
-            store
-                .resolve_profile_for_media(domain.as_deref(), payload.imdb_id.as_deref(), None)
-                .map(|p| p.modifiers.clone()),
-            store.stremio_session().is_some(),
-            existing_duration_sec,
-        )
+        (store.stremio_session().is_some(), existing_duration_sec)
     };
 
     if is_superseded_auto_restore() {
         return Ok(state.compose_playback_state().await);
     }
 
-    let profile_patch_for_delays = profile_patch.clone();
-    if let Some(patch) = profile_patch {
-        if prev_engine_state.modifiers.merge(&patch).clamp() != prev_engine_state.modifiers {
-            if let Err(err) = state.engine.apply_modifiers(patch).await {
-                debug!(error = %err, "failed to apply context profile modifiers");
-            }
-        }
-    }
+    let profile_patch_for_delays = crate::context_profiles::resolve_and_apply_for_open(
+        app,
+        state,
+        lookup_url,
+        payload.imdb_id.as_deref(),
+    )
+    .await;
 
     // Invalidate any prior in-flight enrichment before resetting host per-playback state,
     // preserving same-series Stremio context in-place when signed in.
@@ -1137,6 +1163,12 @@ async fn open_media_unified_impl(
         ov.available_subtitles = available_subs.clone();
         ov.available_audio_tracks = available_audio.clone();
         ov.available_audio_headers = available_audio_headers;
+        ov.preloaded_chapters = if payload.is_live {
+            Vec::new()
+        } else {
+            chapters.clone()
+        };
+        ov.last_effective_sub_scale = None;
     }
     if let Ok(mut prefetched) = state.next_episode_prefetched_key.lock() {
         *prefetched = None;
@@ -1180,6 +1212,8 @@ async fn open_media_unified_impl(
                 ov.available_subtitles.clear();
                 ov.available_audio_tracks.clear();
                 ov.available_audio_headers.clear();
+                ov.preloaded_chapters.clear();
+                ov.last_effective_sub_scale = None;
                 ov.track_session = ActiveTrackSession::default();
                 ov.last_error = Some(msg.clone());
             }
@@ -1189,8 +1223,56 @@ async fn open_media_unified_impl(
         }
         return Err(msg);
     }
+    sync_pip_subtitle_scale(state, None).await;
+    // Register scrubber thumbnails (storyboard spec takes priority; otherwise capability-gated local/Stremio-local extraction).
+    let thumb_meta = {
+        let rpc_info = {
+            let guard = state.rpc_server.lock().await;
+            guard.as_ref().map(|h| (h.http_url(), h.thumbnails()))
+        };
+        if let Some(spec) = opts.preloaded_storyboard.clone() {
+            if let Some((_, thumbs)) = &rpc_info {
+                thumbs.clear_active_media();
+            }
+            local_rpc::ThumbnailMetadata::storyboard(open_seq, spec)
+        } else if let Some((base_url, thumbs)) = rpc_info {
+            thumbs.register_active_media(
+                &base_url,
+                open_seq,
+                &payload.url,
+                opts.allow_file_url,
+                payload.is_live,
+                opts.duration_hint_sec,
+            )
+        } else {
+            local_rpc::ThumbnailMetadata::none(open_seq)
+        }
+    };
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.thumbnail_metadata = thumb_meta.clone();
+    }
+    emit_thumbnail_metadata(app, &thumb_meta);
+
+    state
+        .sleep_timer
+        .on_playback_resumed_or_opened(app, state)
+        .await;
     if opts.start_paused {
         let _ = state.engine.set_paused(true).await;
+    }
+    if state.watch_together.is_active() {
+        let wt_media = watch_together_media_from_open(
+            &payload,
+            &origin_url,
+            yt_id.as_deref(),
+            opts.duration_hint_sec,
+        );
+        if let Some(m) = wt_media {
+            state
+                .watch_together
+                .on_local_media_opened(m, payload.start_time_sec.unwrap_or(0.0), opts.start_paused)
+                .await;
+        }
     }
     if let Ok(mut ov) = state.overlay.write() {
         if state.media_open_seq.load(Ordering::SeqCst) == open_seq
@@ -2533,101 +2615,6 @@ fn fnv1a_128_hex(input: &str) -> String {
     format!("{h1:016x}{h2:016x}")
 }
 
-#[inline]
-fn cp1252_byte_to_char(b: u8) -> char {
-    match b {
-        0x80 => '\u{20AC}',
-        0x82 => '\u{201A}',
-        0x83 => '\u{0192}',
-        0x84 => '\u{201E}',
-        0x85 => '\u{2026}',
-        0x86 => '\u{2020}',
-        0x87 => '\u{2021}',
-        0x88 => '\u{02C6}',
-        0x89 => '\u{2030}',
-        0x8A => '\u{0160}',
-        0x8B => '\u{2039}',
-        0x8C => '\u{0152}',
-        0x8E => '\u{017D}',
-        0x91 => '\u{2018}',
-        0x92 => '\u{2019}',
-        0x93 => '\u{201C}',
-        0x94 => '\u{201D}',
-        0x95 => '\u{2022}',
-        0x96 => '\u{2013}',
-        0x97 => '\u{2014}',
-        0x98 => '\u{02DC}',
-        0x99 => '\u{2122}',
-        0x9A => '\u{0161}',
-        0x9B => '\u{203A}',
-        0x9C => '\u{0153}',
-        0x9E => '\u{017E}',
-        0x9F => '\u{0178}',
-        0x81 | 0x8D | 0x8F | 0x90 | 0x9D => '\u{FFFD}',
-        other => char::from(other),
-    }
-}
-
-fn decode_cp1252(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    for &b in bytes {
-        out.push(cp1252_byte_to_char(b));
-    }
-    out
-}
-
-fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
-    let mut units = Vec::with_capacity(bytes.len() / 2);
-    let (chunks, _) = bytes.as_chunks::<2>();
-    for pair in chunks {
-        let u = if little_endian {
-            u16::from_le_bytes(*pair)
-        } else {
-            u16::from_be_bytes(*pair)
-        };
-        units.push(u);
-    }
-    let decoded = String::from_utf16_lossy(&units);
-    decoded.trim_start_matches('\u{FEFF}').to_string()
-}
-
-/// Decodes raw subtitle bytes (UTF-8, UTF-8 BOM, UTF-16 LE/BE, or CP1252/Latin-1) into UTF-8.
-pub fn decode_subtitle_bytes_to_utf8(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        let rest = &bytes[3..];
-        return match std::str::from_utf8(rest) {
-            Ok(s) => s.to_string(),
-            Err(_) => decode_cp1252(rest),
-        };
-    }
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        return decode_utf16(&bytes[2..], true);
-    }
-    if bytes.starts_with(&[0xFE, 0xFF]) {
-        return decode_utf16(&bytes[2..], false);
-    }
-    // Heuristic for BOM-less UTF-16 when alternating NUL bytes clearly dominate.
-    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
-        let sample_len = bytes.len().min(64);
-        let pairs = sample_len / 2;
-        let even_zeros = (0..pairs).filter(|&i| bytes[i * 2] == 0).count();
-        let odd_zeros = (0..pairs).filter(|&i| bytes[i * 2 + 1] == 0).count();
-        if odd_zeros * 4 >= pairs && even_zeros == 0 {
-            return decode_utf16(bytes, true);
-        }
-        if even_zeros * 4 >= pairs && odd_zeros == 0 {
-            return decode_utf16(bytes, false);
-        }
-    }
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.trim_start_matches('\u{FEFF}').to_string(),
-        Err(_) => decode_cp1252(bytes),
-    }
-}
-
 fn decode_xml_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -3855,6 +3842,74 @@ async fn restore_tracks_from_current_list(
         }
     }
 
+    // 3. Secondary subtitle track restoration (dual subtitles; never duplicates primary `sid`).
+    let need_secondary_sub = state
+        .overlay
+        .read()
+        .map(|ov| {
+            ov.track_session.enrich_seq == expected_enrich_seq
+                && !ov.track_session.user_overrode_secondary_sub
+                && !ov.track_session.secondary_sub_restored
+        })
+        .unwrap_or(false);
+    if need_secondary_sub {
+        if let Some(ref sec_pref) = effective.secondary_subtitle {
+            if sec_pref.mode == SubtitlePreferenceMode::Track {
+                let allow_embedded_now =
+                    sec_pref.is_external != Some(true) || session.external_subs_exhausted;
+                if allow_embedded_now {
+                    let current_tracks = state.engine.state().await.tracks;
+                    let active_primary_id = current_tracks
+                        .iter()
+                        .find(|t| t.track_type == TrackType::Sub && t.selected)
+                        .map(|t| t.id);
+                    let candidates: Vec<TrackInfo> = current_tracks
+                        .iter()
+                        .filter(|t| {
+                            t.track_type == TrackType::Sub && Some(t.id) != active_primary_id
+                        })
+                        .cloned()
+                        .collect();
+                    if let Some(matched_id) = match_embedded_subtitle_track(&candidates, sec_pref) {
+                        let can_apply = state
+                            .overlay
+                            .write()
+                            .map(|mut ov| {
+                                if ov.track_session.enrich_seq == expected_enrich_seq
+                                    && !ov.track_session.user_overrode_secondary_sub
+                                    && !ov.track_session.secondary_sub_restored
+                                {
+                                    ov.track_session.secondary_sub_restored = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if can_apply {
+                            if let Err(err) = state
+                                .engine
+                                .select_secondary_subtitle(Some(matched_id))
+                                .await
+                            {
+                                debug!(track_id = matched_id, error = %err, "failed to restore secondary subtitle track");
+                                if let Ok(mut ov) = state.overlay.write() {
+                                    if ov.track_session.enrich_seq == expected_enrich_seq
+                                        && !ov.track_session.user_overrode_secondary_sub
+                                    {
+                                        ov.track_session.secondary_sub_restored = false;
+                                    }
+                                }
+                            } else {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if changed {
         emit_state_and_rpc(app, state).await;
     }
@@ -3909,8 +3964,12 @@ async fn on_stremio_identity_resolved(
         pending_audio,
         pending_sub,
         pending_clear_sub,
+        pending_sec_sub,
+        pending_clear_sec_sub,
         pending_ext_sub,
         pending_clear_ext_sub,
+        pending_sec_ext_sub,
+        pending_clear_sec_ext_sub,
         pending_sub_delay,
         pending_audio_delay,
     ) = {
@@ -3941,6 +4000,9 @@ async fn on_stremio_identity_resolved(
             if !ov.track_session.user_overrode_sub {
                 ov.track_session.sub_restored = false;
             }
+            if !ov.track_session.user_overrode_secondary_sub {
+                ov.track_session.secondary_sub_restored = false;
+            }
         }
         if item_upgraded
             && !ov.track_session.user_overrode_sub_delay
@@ -3966,6 +4028,16 @@ async fn on_stremio_identity_resolved(
         } else {
             false
         };
+        let pending_sec_sub = if has_canonical_title {
+            ov.track_session.pending_user_secondary_sub.take()
+        } else {
+            None
+        };
+        let pending_clear_sec_sub = if has_canonical_title {
+            std::mem::take(&mut ov.track_session.pending_clear_secondary_sub)
+        } else {
+            false
+        };
         let pending_ext_sub = if has_canonical_item {
             ov.track_session.pending_user_external_sub.take()
         } else {
@@ -3973,6 +4045,16 @@ async fn on_stremio_identity_resolved(
         };
         let pending_clear_ext_sub = if has_canonical_item {
             std::mem::take(&mut ov.track_session.pending_clear_external_sub)
+        } else {
+            false
+        };
+        let pending_sec_ext_sub = if has_canonical_item {
+            ov.track_session.pending_user_secondary_external_sub.take()
+        } else {
+            None
+        };
+        let pending_clear_sec_ext_sub = if has_canonical_item {
+            std::mem::take(&mut ov.track_session.pending_clear_secondary_external_sub)
         } else {
             false
         };
@@ -3991,8 +4073,12 @@ async fn on_stremio_identity_resolved(
             pending_audio,
             pending_sub,
             pending_clear_sub,
+            pending_sec_sub,
+            pending_clear_sec_sub,
             pending_ext_sub,
             pending_clear_ext_sub,
+            pending_sec_ext_sub,
+            pending_clear_sec_ext_sub,
             pending_sub_delay,
             pending_audio_delay,
         )
@@ -4002,8 +4088,12 @@ async fn on_stremio_identity_resolved(
     let has_pending_writes = pending_audio.is_some()
         || pending_sub.is_some()
         || pending_clear_sub
+        || pending_sec_sub.is_some()
+        || pending_clear_sec_sub
         || pending_ext_sub.is_some()
         || pending_clear_ext_sub
+        || pending_sec_ext_sub.is_some()
+        || pending_clear_sec_ext_sub
         || pending_sub_delay.is_some()
         || pending_audio_delay.is_some();
     if has_pending_writes {
@@ -4011,7 +4101,12 @@ async fn on_stremio_identity_resolved(
         {
             let mut store = state.profile_store.lock().await;
             if let Some(ref title_key) = session.title_scope_key {
-                if pending_audio.is_some() || pending_sub.is_some() || pending_clear_sub {
+                if pending_audio.is_some()
+                    || pending_sub.is_some()
+                    || pending_clear_sub
+                    || pending_sec_sub.is_some()
+                    || pending_clear_sec_sub
+                {
                     store_changed |= store.update_media_track_pref(title_key, |entry| {
                         if let Some(ref a) = pending_audio {
                             entry.audio = Some(a.clone());
@@ -4021,12 +4116,19 @@ async fn on_stremio_identity_resolved(
                         } else if let Some(ref s) = pending_sub {
                             entry.subtitle = Some(s.clone());
                         }
+                        if pending_clear_sec_sub {
+                            entry.secondary_subtitle = None;
+                        } else if let Some(ref s) = pending_sec_sub {
+                            entry.secondary_subtitle = Some(s.clone());
+                        }
                     });
                 }
             }
             if let Some(ref item_key) = session.item_scope_key {
                 if pending_ext_sub.is_some()
                     || pending_clear_ext_sub
+                    || pending_sec_ext_sub.is_some()
+                    || pending_clear_sec_ext_sub
                     || pending_sub_delay.is_some()
                     || pending_audio_delay.is_some()
                 {
@@ -4035,6 +4137,11 @@ async fn on_stremio_identity_resolved(
                             entry.external_sub = None;
                         } else if let Some(ref ext) = pending_ext_sub {
                             entry.external_sub = Some(ext.clone());
+                        }
+                        if pending_clear_sec_ext_sub {
+                            entry.secondary_external_sub = None;
+                        } else if let Some(ref ext) = pending_sec_ext_sub {
+                            entry.secondary_external_sub = Some(ext.clone());
                         }
                         if let Some(sub_d) = pending_sub_delay {
                             entry.sub_delay_ms = sub_d;
@@ -4055,6 +4162,16 @@ async fn on_stremio_identity_resolved(
 
     if state.current_stremio_enrich_seq() != expected_enrich_seq || !session.has_title_scope() {
         return;
+    }
+
+    if let Some(imdb_id) = resolved_title_id.filter(|id| id.starts_with("tt")) {
+        let _ = crate::context_profiles::re_resolve_after_imdb_enrichment(
+            app,
+            state,
+            expected_enrich_seq,
+            imdb_id,
+        )
+        .await;
     }
 
     let effective = resolve_effective_track_prefs_for_session(state, &session).await;
@@ -4106,6 +4223,28 @@ async fn on_stremio_identity_resolved(
         if let Some(ref ext_ref) = effective.external_sub {
             let _ =
                 try_restore_exact_external_subtitle(app, state, expected_enrich_seq, ext_ref).await;
+        }
+    }
+
+    // 4. On same-movie / same-episode replay, restore exact saved secondary external subtitle.
+    let should_try_sec_ext = state
+        .overlay
+        .read()
+        .map(|ov| {
+            ov.track_session.enrich_seq == expected_enrich_seq
+                && !ov.track_session.user_overrode_secondary_sub
+                && !ov.track_session.secondary_sub_restored
+        })
+        .unwrap_or(false);
+    if should_try_sec_ext {
+        if let Some(ref ext_ref) = effective.secondary_external_sub {
+            let _ = try_restore_exact_secondary_external_subtitle(
+                app,
+                state,
+                expected_enrich_seq,
+                ext_ref,
+            )
+            .await;
         }
     }
 }
@@ -4231,6 +4370,553 @@ async fn record_user_subtitle_preference(
             warn!(error = %err, "failed to persist Stremio subtitle track preference");
         }
     }
+}
+
+/// Updates runtime `sub-scale` for small PiP windows (diff-guarded so resize events don't churn mpv).
+/// Never mutates the user's saved `modifiers.subtitle.scale`.
+pub async fn sync_pip_subtitle_scale(state: &Arc<AppState>, window_height_px: Option<u32>) {
+    let target = {
+        let Ok(mut ov) = state.overlay.write() else {
+            return;
+        };
+        if let Some(h) = window_height_px {
+            ov.last_window_height_px = h;
+        }
+        let h = ov.last_window_height_px;
+        let next = compute_pip_sub_scale(
+            ov.modifiers.subtitle.scale,
+            h,
+            ov.modifiers.subtitle.auto_scale_pip,
+        );
+        if ov
+            .last_effective_sub_scale
+            .is_some_and(|prev| (prev - next).abs() < 0.005)
+        {
+            return;
+        }
+        ov.last_effective_sub_scale = Some(next);
+        next
+    };
+
+    if let Err(err) = state.engine.set_effective_sub_scale(target).await {
+        debug!(target, error = %err, "failed to update runtime PiP subtitle scale");
+    }
+}
+
+async fn record_user_secondary_subtitle_preference(
+    state: &Arc<AppState>,
+    pref: Option<SubtitleTrackPreference>,
+    clear_pref: bool,
+    external_sub: Option<ExternalSubtitleRef>,
+    clear_external_sub: bool,
+) {
+    let clean_pref = pref.and_then(|p| p.sanitized());
+    let clean_ext = external_sub.and_then(|e| e.sanitized());
+    let (is_stremio, title_key, fallback_title_key, item_key, fallback_item_key) = {
+        let Ok(mut ov) = state.overlay.write() else {
+            return;
+        };
+        ov.track_session.user_overrode_secondary_sub = true;
+        ov.track_session.secondary_sub_restored = true;
+        if ov.track_session.is_stremio_tracked {
+            if ov.track_session.title_scope_key.is_none() {
+                if clear_pref {
+                    ov.track_session.pending_clear_secondary_sub = true;
+                    ov.track_session.pending_user_secondary_sub = None;
+                } else if let Some(ref p) = clean_pref {
+                    ov.track_session.pending_clear_secondary_sub = false;
+                    ov.track_session.pending_user_secondary_sub = Some(p.clone());
+                }
+            }
+            if ov.track_session.item_scope_key.is_none() {
+                if clear_external_sub {
+                    ov.track_session.pending_clear_secondary_external_sub = true;
+                    ov.track_session.pending_user_secondary_external_sub = None;
+                } else if let Some(ref ext) = clean_ext {
+                    ov.track_session.pending_clear_secondary_external_sub = false;
+                    ov.track_session.pending_user_secondary_external_sub = Some(ext.clone());
+                }
+            }
+        }
+        (
+            ov.track_session.is_stremio_tracked,
+            ov.track_session.title_scope_key.clone(),
+            ov.track_session.fallback_title_scope_key.clone(),
+            ov.track_session.item_scope_key.clone(),
+            ov.track_session.fallback_item_scope_key.clone(),
+        )
+    };
+    if !is_stremio {
+        return;
+    }
+    let effective_title = title_key.or(fallback_title_key);
+    let effective_item = item_key.or(fallback_item_key);
+    if effective_title.is_none() && effective_item.is_none() {
+        return;
+    }
+
+    let mut changed = false;
+    {
+        let mut store = state.profile_store.lock().await;
+        if let Some(ref t_key) = effective_title {
+            if clear_pref || clean_pref.is_some() {
+                changed |= store.update_media_track_pref(t_key, |entry| {
+                    if clear_pref {
+                        entry.secondary_subtitle = None;
+                    } else if let Some(ref p) = clean_pref {
+                        entry.secondary_subtitle = Some(p.clone());
+                    }
+                });
+            }
+        }
+        if let Some(ref i_key) = effective_item {
+            if clear_external_sub || clean_ext.is_some() {
+                changed |= store.update_media_track_pref(i_key, |entry| {
+                    if clear_external_sub {
+                        entry.secondary_external_sub = None;
+                    } else if let Some(ref ext) = clean_ext {
+                        entry.secondary_external_sub = Some(ext.clone());
+                    }
+                });
+            }
+        }
+    }
+    if changed {
+        if let Err(err) = state.persist_profile_store_async().await {
+            warn!(error = %err, "failed to persist Stremio secondary subtitle preference");
+        }
+    }
+}
+
+async fn try_restore_exact_secondary_external_subtitle(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    expected_enrich_seq: u64,
+    ext_ref: &ExternalSubtitleRef,
+) -> bool {
+    if state.current_stremio_enrich_seq() != expected_enrich_seq {
+        return false;
+    }
+    let prepared_path = match download_and_prepare_subtitle(state, &ext_ref.url).await {
+        Ok(path) => path,
+        Err(err) => {
+            debug!(url = %ext_ref.url, error = %err, "failed to download saved secondary external subtitle");
+            return false;
+        }
+    };
+    if state.current_stremio_enrich_seq() != expected_enrich_seq {
+        return false;
+    }
+    let took_over = state
+        .overlay
+        .read()
+        .map(|ov| {
+            ov.track_session.enrich_seq != expected_enrich_seq
+                || ov.track_session.user_overrode_secondary_sub
+                || ov.track_session.secondary_sub_restored
+        })
+        .unwrap_or(true);
+    if took_over {
+        return false;
+    }
+
+    let label = ext_ref
+        .label
+        .clone()
+        .unwrap_or_else(|| "Secondary Subtitle".to_string());
+    let lang = ext_ref.lang.clone().unwrap_or_default();
+    let sub_input = SubtitleInput {
+        url: prepared_path.clone(),
+        lang,
+        label: label.clone(),
+        is_default: Some(false),
+        source: Some(ext_ref.source.unwrap_or(SubtitleSource::External)),
+    };
+    if let Err(err) = state.engine.add_subtitle(sub_input).await {
+        debug!(error = %err, "failed to add saved secondary external subtitle");
+        return false;
+    }
+    let tracks = state.engine.state().await.tracks;
+    let Some(tid) = find_matching_sub_track_id(&tracks, &label, &prepared_path) else {
+        return false;
+    };
+    if let Ok(mut ov) = state.overlay.write() {
+        if ov.track_session.enrich_seq == expected_enrich_seq {
+            ov.track_session
+                .loaded_external_subs
+                .insert(tid, ext_ref.clone());
+            ov.track_session.secondary_sub_restored = true;
+        }
+    }
+    if state
+        .engine
+        .select_secondary_subtitle(Some(tid))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    emit_state_and_rpc(app, state).await;
+    true
+}
+
+/// Selects a secondary subtitle track (`secondary-sid`) or clears it (`None`), persisting
+/// per-title/per-item choices on active Stremio media without touching global `preferred_sub_lang`.
+pub async fn select_secondary_subtitle_internal(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    track_id: Option<u64>,
+) -> Result<(), String> {
+    let tracks_before = state.engine.state().await.tracks;
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.track_session.user_overrode_secondary_sub = true;
+        ov.track_session.secondary_sub_restored = true;
+    }
+    state
+        .engine
+        .select_secondary_subtitle(track_id)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    match track_id {
+        None => {
+            record_user_secondary_subtitle_preference(state, None, true, None, true).await;
+        }
+        Some(tid) => {
+            let avail_match = state.overlay.read().ok().and_then(|ov| {
+                ov.available_subtitles
+                    .iter()
+                    .find(|a| a.loaded_track_id == Some(tid))
+                    .cloned()
+            });
+            let cached_ext_match = state
+                .overlay
+                .read()
+                .ok()
+                .and_then(|ov| ov.track_session.loaded_external_subs.get(&tid).cloned());
+
+            if let Some(avail) = avail_match {
+                let pref = SubtitleTrackPreference::from_external_metadata(
+                    Some(&avail.lang),
+                    Some(&avail.label),
+                    avail.source,
+                    avail.addon_name.as_deref(),
+                );
+                let ext_ref = ExternalSubtitleRef {
+                    url: avail.url,
+                    lang: Some(avail.lang),
+                    label: Some(avail.label),
+                    source: Some(avail.source),
+                    addon_name: avail.addon_name,
+                };
+                record_user_secondary_subtitle_preference(
+                    state,
+                    Some(pref),
+                    false,
+                    Some(ext_ref),
+                    false,
+                )
+                .await;
+            } else if let Some(ext_ref) = cached_ext_match {
+                let pref = SubtitleTrackPreference::from_external_metadata(
+                    ext_ref.lang.as_deref(),
+                    ext_ref.label.as_deref(),
+                    ext_ref.source.unwrap_or(SubtitleSource::External),
+                    ext_ref.addon_name.as_deref(),
+                );
+                record_user_secondary_subtitle_preference(
+                    state,
+                    Some(pref),
+                    false,
+                    Some(ext_ref),
+                    false,
+                )
+                .await;
+            } else if let Some(track) = tracks_before
+                .iter()
+                .find(|t| t.track_type == TrackType::Sub && t.id == tid)
+            {
+                let pref = SubtitleTrackPreference::from_track_info(track);
+                let clear_ext = track.external != Some(true);
+                record_user_secondary_subtitle_preference(
+                    state,
+                    Some(pref),
+                    false,
+                    None,
+                    clear_ext,
+                )
+                .await;
+            }
+        }
+    }
+
+    emit_state_and_rpc(app, state).await;
+    Ok(())
+}
+
+/// Attaches an available external subtitle directly into `secondary-sid` without clobbering
+/// the active primary subtitle track.
+pub async fn load_available_secondary_subtitle_internal(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    sub_id: &str,
+) -> Result<PlaybackState, String> {
+    let entry = state
+        .overlay
+        .read()
+        .map_err(|_| "overlay state lock poisoned".to_string())?
+        .available_subtitles
+        .iter()
+        .find(|s| s.id == sub_id)
+        .cloned()
+        .ok_or_else(|| format!("Subtitle `{sub_id}` not found"))?;
+
+    let ext_ref = ExternalSubtitleRef {
+        url: entry.url.clone(),
+        lang: Some(entry.lang.clone()),
+        label: Some(entry.label.clone()),
+        source: Some(entry.source),
+        addon_name: entry.addon_name.clone(),
+    };
+
+    if let Some(tid) = entry.loaded_track_id {
+        let current_tracks = state.engine.state().await.tracks;
+        if current_tracks
+            .iter()
+            .any(|t| t.track_type == TrackType::Sub && t.id == tid)
+        {
+            if let Ok(mut ov) = state.overlay.write() {
+                ov.track_session.user_overrode_secondary_sub = true;
+                ov.track_session.secondary_sub_restored = true;
+                ov.track_session
+                    .loaded_external_subs
+                    .insert(tid, ext_ref.clone());
+            }
+            state
+                .engine
+                .select_secondary_subtitle(Some(tid))
+                .await
+                .map_err(|e| e.to_string())?;
+            let sub_pref = SubtitleTrackPreference::from_external_metadata(
+                Some(&entry.lang),
+                Some(&entry.label),
+                entry.source,
+                entry.addon_name.as_deref(),
+            );
+            record_user_secondary_subtitle_preference(
+                state,
+                Some(sub_pref),
+                false,
+                Some(ext_ref),
+                false,
+            )
+            .await;
+            emit_state_and_rpc(app, state).await;
+            return Ok(state.compose_playback_state().await);
+        }
+    }
+
+    let prepared_path = download_and_prepare_subtitle(state, &entry.url).await?;
+    if let Ok(mut ov) = state.overlay.write() {
+        ov.track_session.user_overrode_secondary_sub = true;
+        ov.track_session.secondary_sub_restored = true;
+    }
+    let sub_input = SubtitleInput {
+        url: prepared_path.clone(),
+        lang: entry.lang.clone(),
+        label: entry.label.clone(),
+        is_default: Some(false),
+        source: Some(entry.source),
+    };
+    state
+        .engine
+        .add_subtitle(sub_input)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let tracks = state.engine.state().await.tracks;
+    if let Some(tid) = find_matching_sub_track_id(&tracks, &entry.label, &prepared_path) {
+        let updated_subs = state.overlay.write().ok().map(|mut ov| {
+            if let Some(item) = ov.available_subtitles.iter_mut().find(|s| s.id == sub_id) {
+                item.loaded_track_id = Some(tid);
+            }
+            ov.track_session
+                .loaded_external_subs
+                .insert(tid, ext_ref.clone());
+            ov.available_subtitles.clone()
+        });
+        if let Some(subs) = updated_subs {
+            emit_available_subtitles(app, &subs);
+        }
+        state
+            .engine
+            .select_secondary_subtitle(Some(tid))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    let sub_pref = SubtitleTrackPreference::from_external_metadata(
+        Some(&entry.lang),
+        Some(&entry.label),
+        entry.source,
+        entry.addon_name.as_deref(),
+    );
+    record_user_secondary_subtitle_preference(state, Some(sub_pref), false, Some(ext_ref), false)
+        .await;
+    emit_state_and_rpc(app, state).await;
+    Ok(state.compose_playback_state().await)
+}
+
+/// Validates and attaches a local subtitle file dropped onto the player window (`.srt`, `.vtt`,
+/// `.ass`, `.ssa`), persisting the choice on active Stremio media.
+pub async fn attach_dropped_subtitle_file_internal(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    raw_path: &str,
+) -> Result<(), String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("Subtitle file path must not be empty.".to_string());
+    }
+    let path = if let Ok(url) = url::Url::parse(trimmed) {
+        if url.scheme().eq_ignore_ascii_case("file") {
+            url.to_file_path()
+                .map_err(|_| format!("Invalid subtitle file:// URL: {trimmed}"))?
+        } else {
+            return Err("Only local subtitle files can be dropped here.".to_string());
+        }
+    } else {
+        PathBuf::from(trimmed)
+    };
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "srt" | "vtt" | "ass" | "ssa") {
+        return Err(format!(
+            "Unsupported subtitle format `.{ext}`. Drop an .srt, .vtt, .ass, or .ssa file."
+        ));
+    }
+    let meta = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| format!("Failed to read subtitle file {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err("Dropped subtitle path is not a regular file.".to_string());
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Dropped Subtitle")
+        .to_string();
+    let lang = infer_effective_lang(None, Some(&stem)).unwrap_or_default();
+
+    let subtitle = SubtitleInput {
+        url: path.to_string_lossy().to_string(),
+        lang,
+        label: stem,
+        is_default: Some(true),
+        source: Some(SubtitleSource::External),
+    };
+    add_subtitle_prepared_for_seq(app, state, subtitle, None, true).await
+}
+
+fn resolve_cached_subtitle_path(state: &AppState, url_or_path: &str) -> Option<PathBuf> {
+    let trimmed = url_or_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let hash_key = fnv1a_128_hex(trimmed);
+    for ext in ["vtt", "srt", "ass", "ssa", "lrc"] {
+        let candidate = state.subtitle_cache_dir.join(format!("{hash_key}.{ext}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        if parsed.scheme().eq_ignore_ascii_case("file") {
+            let p = parsed.to_file_path().ok()?;
+            return p.is_file().then_some(p);
+        }
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    p.is_file().then_some(p)
+}
+
+/// Searches dialogue cues of the active primary (default) or secondary external subtitle file.
+pub async fn search_subtitle_dialogue_internal(
+    state: &Arc<AppState>,
+    query: &str,
+    target: Option<&str>,
+) -> Result<SubtitleSearchResult, String> {
+    let use_secondary = target
+        .map(|s| s.trim().eq_ignore_ascii_case("secondary"))
+        .unwrap_or(false);
+    let snap = state.engine.state().await;
+    let active_track_id = if use_secondary {
+        snap.secondary_sub_id
+    } else {
+        snap.tracks
+            .iter()
+            .find(|t| t.track_type == TrackType::Sub && t.selected)
+            .map(|t| t.id)
+    };
+    let Some(tid) = active_track_id else {
+        return Ok(SubtitleSearchResult::unavailable(
+            if use_secondary {
+                "No secondary subtitle track is active."
+            } else {
+                "No subtitle track is currently active."
+            },
+            None,
+        ));
+    };
+    let track_label = snap
+        .tracks
+        .iter()
+        .find(|t| t.track_type == TrackType::Sub && t.id == tid)
+        .and_then(|t| t.title.clone().or_else(|| t.lang.clone()));
+
+    let source_url = state.overlay.read().ok().and_then(|ov| {
+        ov.track_session
+            .loaded_external_subs
+            .get(&tid)
+            .map(|r| r.url.clone())
+            .or_else(|| {
+                ov.available_subtitles
+                    .iter()
+                    .find(|s| s.loaded_track_id == Some(tid))
+                    .map(|s| s.url.clone())
+            })
+    });
+    let Some(src) = source_url else {
+        return Ok(SubtitleSearchResult::unavailable(
+            "Dialogue search requires an external subtitle file (.srt, .vtt, .ass). Embedded container subtitles aren't indexed yet.",
+            track_label,
+        ));
+    };
+    let Some(local_path) = resolve_cached_subtitle_path(state, &src) else {
+        return Ok(SubtitleSearchResult::unavailable(
+            "External subtitle file is not cached locally yet.",
+            track_label,
+        ));
+    };
+    let bytes = tokio::fs::read(&local_path)
+        .await
+        .map_err(|e| format!("Failed to read subtitle file {}: {e}", local_path.display()))?;
+    let decoded = decode_subtitle_bytes_to_utf8(&bytes);
+    let hint = local_path.to_str().or(Some(src.as_str()));
+    let cues = parse_subtitle_cues(&decoded, hint);
+    Ok(search_subtitle_cues(
+        &cues,
+        query,
+        Some(tid),
+        track_label,
+        MAX_SUBTITLE_SEARCH_HITS,
+    ))
 }
 
 async fn record_user_delay_preferences(
@@ -4431,6 +5117,7 @@ pub async fn apply_modifiers_internal(
     let web_speed = modifiers.speed;
     let sub_delay_patched = modifiers.sub_delay_ms.is_some();
     let audio_delay_patched = modifiers.audio.as_ref().and_then(|a| a.delay_ms).is_some();
+    let subtitle_patched = modifiers.subtitle.is_some();
 
     let updated = state
         .engine
@@ -4494,10 +5181,36 @@ pub async fn apply_modifiers_internal(
                 ov.global_audio_delay_ms = updated.audio.delay_ms;
             }
         }
+        if ov.active_profile_id.is_none() {
+            let mut next_global = updated.clone();
+            if ov.track_session.is_stremio_tracked {
+                next_global.sub_delay_ms = ov.global_sub_delay_ms;
+                next_global.audio.delay_ms = ov.global_audio_delay_ms;
+            }
+            ov.base_global_modifiers = next_global;
+        }
+        if subtitle_patched {
+            ov.last_effective_sub_scale = None;
+        }
         ov.track_session.is_stremio_tracked
     } else {
         false
     };
+
+    if subtitle_patched {
+        sync_pip_subtitle_scale(state, None).await;
+    }
+
+    if let Some(vol) = web_vol {
+        state.sleep_timer.on_user_volume_change(vol);
+    }
+
+    if let Some(spd) = web_speed {
+        if state.watch_together.is_active() {
+            let pos = state.engine.state().await.time_pos_sec;
+            state.watch_together.on_local_speed_changed(spd, pos).await;
+        }
+    }
 
     if is_stremio_tracked && (sub_delay_patched || audio_delay_patched) {
         record_user_delay_preferences(
@@ -4536,10 +5249,21 @@ pub async fn reset_modifiers_internal(
             ov.global_sub_delay_ms = updated.sub_delay_ms;
             ov.global_audio_delay_ms = updated.audio.delay_ms;
         }
+        if ov.active_profile_id.is_none() {
+            let mut next_global = updated.clone();
+            if ov.track_session.is_stremio_tracked {
+                next_global.sub_delay_ms = ov.global_sub_delay_ms;
+                next_global.audio.delay_ms = ov.global_audio_delay_ms;
+            }
+            ov.base_global_modifiers = next_global;
+        }
+        ov.last_effective_sub_scale = None;
         ov.track_session.is_stremio_tracked
     } else {
         false
     };
+
+    sync_pip_subtitle_scale(state, None).await;
 
     if is_stremio_tracked {
         record_user_delay_preferences(state, Some(0.0), Some(0.0)).await;
@@ -6070,6 +6794,7 @@ fn normalize_inspector_tab(raw: &str) -> Option<&'static str> {
         "color" => Some("color"),
         "audio" => Some("audio"),
         "tracks" => Some("tracks"),
+        "queue" => Some("queue"),
         "sync" => Some("sync"),
         "overlay" => Some("overlay"),
         "keys" => Some("keys"),
@@ -6507,6 +7232,7 @@ impl PlayerControlBridge for HostRpcBridge {
 
         let duration_hint_sec = resolved.duration_sec;
         let audio_tracks = resolved.audio_tracks.clone();
+        let storyboard = resolved.storyboard.clone();
         open_media_unified_impl(
             self.app.as_ref(),
             &self.state,
@@ -6518,6 +7244,7 @@ impl PlayerControlBridge for HostRpcBridge {
                 youtube_id_hint: youtube_id,
                 preloaded_chapters: chapters,
                 preloaded_audio_tracks: audio_tracks,
+                preloaded_storyboard: storyboard,
                 origin_url_hint,
                 duration_hint_sec,
                 start_paused: false,
@@ -6529,20 +7256,76 @@ impl PlayerControlBridge for HostRpcBridge {
         .map_err(LocalRpcError::PlayerControl)
     }
 
+    async fn add_to_queue(
+        &self,
+        payload: OpenMediaPayload,
+        resolve_with_ytdlp: Option<bool>,
+        play_next: bool,
+    ) -> Result<usize, LocalRpcError> {
+        let dto = crate::queue::enqueue_item(
+            self.app.as_ref(),
+            &self.state,
+            payload,
+            resolve_with_ytdlp,
+            play_next,
+            None,
+            None,
+            false,
+        )
+        .await
+        .map_err(LocalRpcError::InvalidPayload)?;
+        Ok(dto.items.iter().filter(|item| !item.played).count())
+    }
+
+    async fn queue_length(&self) -> Result<usize, LocalRpcError> {
+        let dto = crate::queue::get_queue_state(&self.state).await;
+        Ok(dto.items.iter().filter(|item| !item.played).count())
+    }
+
     async fn set_paused(&self, paused: bool) -> Result<(), LocalRpcError> {
         self.state.engine.set_paused(paused).await?;
+        if self.state.watch_together.is_active() {
+            let pos = self.state.engine.state().await.time_pos_sec;
+            self.state
+                .watch_together
+                .on_local_pause_changed(paused, pos)
+                .await;
+        }
         emit_state_and_rpc(self.app.as_ref(), &self.state).await;
         Ok(())
     }
 
     async fn toggle_pause(&self) -> Result<bool, LocalRpcError> {
         let next = self.state.engine.toggle_pause().await?;
+        if self.state.watch_together.is_active() {
+            let pos = self.state.engine.state().await.time_pos_sec;
+            self.state
+                .watch_together
+                .on_local_pause_changed(next, pos)
+                .await;
+        }
         emit_state_and_rpc(self.app.as_ref(), &self.state).await;
         Ok(next)
     }
 
     async fn seek(&self, time_sec: f64, relative: bool) -> Result<(), LocalRpcError> {
+        let prev = if self.state.watch_together.is_active() {
+            Some(self.state.engine.state().await)
+        } else {
+            None
+        };
         self.state.engine.seek(time_sec, relative).await?;
+        if let Some(prev_snap) = prev {
+            let target = if relative {
+                (prev_snap.time_pos_sec + time_sec).max(0.0)
+            } else {
+                time_sec.max(0.0)
+            };
+            self.state
+                .watch_together
+                .on_local_seek(target, prev_snap.paused)
+                .await;
+        }
         Ok(())
     }
 
@@ -6728,6 +7511,21 @@ pub async fn process_engine_event(
             if time_pos_sec > 0.5 {
                 confirm_pending_addon_playback(app, state, true).await;
             }
+            if let Some(dur) = duration_sec.filter(|d| d.is_finite() && *d > 0.0) {
+                let seq = state.media_open_seq.load(Ordering::SeqCst);
+                let rpc_thumbs = {
+                    let guard = state.rpc_server.lock().await;
+                    guard.as_ref().map(|h| h.thumbnails())
+                };
+                if let Some(thumbs) = rpc_thumbs {
+                    thumbs.update_duration(seq, dur);
+                }
+                let snap = state.engine.state().await;
+                state
+                    .sleep_timer
+                    .on_time_pos(app, state, time_pos_sec, dur, snap.is_live, snap.paused)
+                    .await;
+            }
 
             // Enforce A-B loop.
             let ab_target = state.overlay.read().ok().and_then(|ov| {
@@ -6885,6 +7683,13 @@ pub async fn process_engine_event(
                     }
                 }
             }
+            if state.watch_together.is_active() {
+                let pos = state.engine.state().await.time_pos_sec;
+                state
+                    .watch_together
+                    .on_local_pause_changed(paused, pos)
+                    .await;
+            }
             state.broadcast_rpc(RpcEvent::Paused { paused });
             emit_state_and_rpc(app, state).await;
         }
@@ -6951,6 +7756,9 @@ pub async fn process_engine_event(
             emit_state_and_rpc(app, state).await;
         }
         EngineEvent::SilenceLog { .. } => {
+            if state.watch_together.is_active() {
+                return;
+            }
             let transition = {
                 let Ok(mut skipper) = state.silence_skipper.lock() else {
                     return;
@@ -6997,6 +7805,17 @@ pub async fn process_engine_event(
                         }
                     }
                     flush_active_resume_async(app, state, Some(true), true).await;
+                }
+                // EOF precedence: Sleep Timer EndOfEpisode > Up-Next Queue > Stremio Next Episode.
+                if state.sleep_timer.on_eof_clean(app, state).await {
+                    emit_state_and_rpc(app, state).await;
+                    return;
+                }
+                if !state.watch_together.suppress_active_room_auto_advance()
+                    && crate::queue::advance_on_eof(app, state, snap.is_live).await
+                {
+                    emit_state_and_rpc(app, state).await;
+                    return;
                 }
             }
             if let Some(err) = reason_error
@@ -7053,12 +7872,17 @@ pub async fn process_engine_event(
                     ov.available_subtitles.clear();
                     ov.available_audio_tracks.clear();
                     ov.available_audio_headers.clear();
+                    ov.preloaded_chapters.clear();
+                    ov.last_effective_sub_scale = None;
                     (false, prev_live, origin)
                 })
                 .unwrap_or((false, false, None));
             if is_webview {
                 return;
             }
+            crate::queue::clear_active_item_on_close(state);
+            crate::context_profiles::clear_active_profile_on_close(app, state).await;
+            clear_thumbnail_metadata(app, state).await;
             if let Ok(mut prefetched) = state.next_episode_prefetched_key.lock() {
                 *prefetched = None;
             }
@@ -7610,6 +8434,54 @@ pub async fn handle_cli_args(
                         let _ = win.set_focus();
                     }
                 }
+                ParsedFloatPlayUri::Queue {
+                    payload,
+                    resolve_with_ytdlp,
+                    play_next,
+                } => {
+                    if let Err(err) = crate::queue::enqueue_item(
+                        Some(app),
+                        state,
+                        payload,
+                        resolve_with_ytdlp,
+                        play_next,
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                    {
+                        warn!(error = %err, "failed to enqueue deep-link payload");
+                    }
+                }
+                ParsedFloatPlayUri::Room(invite) => {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.show();
+                        let _ = win.unminimize();
+                        let _ = win.set_focus();
+                    }
+                    if let Some(relay_url) = invite.relay_url.clone() {
+                        let wt = Arc::clone(&state.watch_together);
+                        let code = invite.room_code.clone();
+                        let token = invite.token.clone();
+                        let display_name = invite.display_name.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(err) = wt
+                                .join_room(crate::watch_together::JoinWatchTogetherRoomOptions {
+                                    invite_or_code: code,
+                                    relay_url: Some(relay_url),
+                                    token,
+                                    display_name,
+                                })
+                                .await
+                            {
+                                warn!(error = %err, "failed to join Watch-Together room from deep link");
+                            }
+                        });
+                    } else {
+                        let _ = sync_inspector_window(app, state, true, Some("sync".to_string()));
+                    }
+                }
                 ParsedFloatPlayUri::Play { mut payload }
                 | ParsedFloatPlayUri::Open { mut payload } => {
                     state.explicit_media_open.store(true, Ordering::SeqCst);
@@ -8153,6 +9025,8 @@ pub fn clear_stremio_playback_state(state: &Arc<AppState>, clear_account_addons:
         ov.available_subtitles.clear();
         ov.available_audio_tracks.clear();
         ov.available_audio_headers.clear();
+        ov.preloaded_chapters.clear();
+        ov.last_effective_sub_scale = None;
     }
 }
 
@@ -9758,4 +10632,362 @@ pub async fn spawn_stremio_progress_sync_for_media(
             debug!(error = %err, "failed to sync playback progress to Stremio");
         }
     });
+}
+
+/// Converts opened media metadata into a privacy-safe [`local_rpc::watch_together::WatchTogetherMedia`]
+/// identity (never leaking loopback `127.0.0.1:11470`, debrid tokens, or full local filesystem paths).
+pub fn watch_together_media_from_open(
+    payload: &OpenMediaPayload,
+    origin_url: &str,
+    yt_id: Option<&str>,
+    duration_hint_sec: Option<f64>,
+) -> Option<local_rpc::watch_together::WatchTogetherMedia> {
+    use local_rpc::watch_together::{
+        extract_basename, validate_watch_together_media, WatchTogetherMedia,
+    };
+
+    let (is_stremio_local, local_hash, local_file_idx) = parse_stremio_local_url(&payload.url);
+    if let Some(imdb_id) = payload
+        .imdb_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let candidate = WatchTogetherMedia::Stremio {
+            imdb_id: imdb_id.to_string(),
+            season: payload.season,
+            episode: payload.episode,
+            title: payload.title.clone(),
+            info_hash: if is_stremio_local { local_hash } else { None },
+            file_idx: if is_stremio_local {
+                local_file_idx
+            } else {
+                None
+            },
+        };
+        if validate_watch_together_media(&candidate).is_ok() {
+            return Some(candidate);
+        }
+    }
+
+    if let Some(vid) = yt_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| extract_youtube_video_id(origin_url).as_deref().map(|_| ""))
+    {
+        let video_id = if !vid.is_empty() {
+            vid.to_string()
+        } else {
+            extract_youtube_video_id(origin_url)?
+        };
+        let url = format!("https://www.youtube.com/watch?v={video_id}");
+        let candidate = WatchTogetherMedia::Youtube {
+            video_id,
+            url,
+            title: payload.title.clone(),
+            is_live: payload.is_live,
+        };
+        if validate_watch_together_media(&candidate).is_ok() {
+            return Some(candidate);
+        }
+    }
+
+    let check_url = if !origin_url.trim().is_empty() && !is_ephemeral_stream_url(origin_url) {
+        origin_url.trim()
+    } else {
+        payload.url.trim()
+    };
+    if let Ok(parsed) = url::Url::parse(check_url) {
+        if parsed.scheme().eq_ignore_ascii_case("file") {
+            let path = parsed.to_file_path().ok();
+            let file_name = path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| extract_basename(check_url));
+            let file_size_bytes = path
+                .as_deref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len());
+            let candidate = WatchTogetherMedia::LocalFile {
+                file_name,
+                duration_sec: duration_hint_sec.filter(|d| d.is_finite() && *d > 0.0),
+                file_size_bytes,
+            };
+            return validate_watch_together_media(&candidate)
+                .ok()
+                .map(|()| candidate);
+        }
+        if matches!(parsed.scheme(), "http" | "https") && !is_stremio_local {
+            let candidate = WatchTogetherMedia::StreamUrl {
+                url: check_url.to_string(),
+                title: payload.title.clone(),
+                is_live: payload.is_live,
+            };
+            if validate_watch_together_media(&candidate).is_ok() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+/// Host adapter connecting [`crate::watch_together::WatchTogetherController`] to `AppState`.
+pub struct HostWatchTogetherAdapter {
+    state: std::sync::Weak<AppState>,
+    app: Option<AppHandle>,
+}
+
+impl HostWatchTogetherAdapter {
+    pub fn new(state: std::sync::Weak<AppState>, app: Option<AppHandle>) -> Self {
+        Self { state, app }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::watch_together::WatchTogetherHostAdapter for HostWatchTogetherAdapter {
+    async fn snapshot_playback(&self) -> PlaybackState {
+        match self.state.upgrade() {
+            Some(state) => state.compose_playback_state().await,
+            None => PlaybackState::default(),
+        }
+    }
+
+    async fn current_media_identity(
+        &self,
+    ) -> Option<local_rpc::watch_together::WatchTogetherMedia> {
+        let state = self.state.upgrade()?;
+        let snap = state.engine.state().await;
+        let media = snap.media?;
+        let (origin_url, yt_id) = state
+            .overlay
+            .read()
+            .ok()
+            .map(|ov| {
+                (
+                    ov.origin_media_url
+                        .clone()
+                        .or_else(|| ov.canonical_media_url.clone())
+                        .unwrap_or_else(|| media.url.clone()),
+                    ov.active_youtube_id.clone(),
+                )
+            })
+            .unwrap_or_else(|| (media.url.clone(), None));
+        let duration_hint =
+            (snap.duration_sec.is_finite() && snap.duration_sec > 0.0).then_some(snap.duration_sec);
+        watch_together_media_from_open(&media, &origin_url, yt_id.as_deref(), duration_hint)
+    }
+
+    async fn apply_remote_paused(&self, paused: bool) -> Result<(), String> {
+        let Some(state) = self.state.upgrade() else {
+            return Ok(());
+        };
+        state
+            .engine
+            .set_paused(paused)
+            .await
+            .map_err(|e| e.to_string())?;
+        emit_state_and_rpc(self.app.as_ref(), &state).await;
+        Ok(())
+    }
+
+    async fn apply_remote_seek(&self, target_sec: f64) -> Result<(), String> {
+        let Some(state) = self.state.upgrade() else {
+            return Ok(());
+        };
+        state
+            .engine
+            .seek(target_sec.max(0.0), false)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn apply_remote_effective_speed(&self, effective_speed: f64) -> Result<(), String> {
+        let Some(state) = self.state.upgrade() else {
+            return Ok(());
+        };
+        state
+            .engine
+            .set_effective_speed(effective_speed, false, false)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn apply_remote_base_speed(&self, speed: f64) -> Result<(), String> {
+        let Some(state) = self.state.upgrade() else {
+            return Ok(());
+        };
+        let updated = state
+            .engine
+            .apply_modifiers(PartialVideoModifiers {
+                speed: Some(speed),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Ok(mut ov) = state.overlay.write() {
+            ov.modifiers.speed = updated.speed;
+        }
+        emit_state_and_rpc(self.app.as_ref(), &state).await;
+        Ok(())
+    }
+
+    async fn restore_local_effective_speed(&self) -> Result<(), String> {
+        let Some(state) = self.state.upgrade() else {
+            return Ok(());
+        };
+        let (eff, sil, hb) = state
+            .silence_skipper
+            .lock()
+            .map(|sk| {
+                let st = sk.state();
+                (st.effective_speed, st.silence_active, st.hold_boost_active)
+            })
+            .unwrap_or((1.0, false, false));
+        state
+            .engine
+            .set_effective_speed(eff, sil, hb)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn open_remote_media(
+        &self,
+        media: &local_rpc::watch_together::WatchTogetherMedia,
+        start_time_sec: f64,
+    ) -> Result<crate::watch_together::MediaOpenOutcome, String> {
+        use crate::watch_together::MediaOpenOutcome;
+        use local_rpc::watch_together::WatchTogetherMedia;
+
+        let Some(state) = self.state.upgrade() else {
+            return Ok(MediaOpenOutcome::Mismatch {
+                message: "Host shutting down.".to_string(),
+                suggested_file_name: None,
+            });
+        };
+
+        if let Some(current) = self.current_media_identity().await {
+            if current.identity_key() == media.identity_key() {
+                return Ok(MediaOpenOutcome::AlreadyActive);
+            }
+        }
+
+        match media {
+            WatchTogetherMedia::Youtube {
+                url,
+                title,
+                is_live,
+                video_id,
+            } => {
+                open_media_unified(
+                    self.app.as_ref(),
+                    &state,
+                    OpenMediaPayload {
+                        url: url.clone(),
+                        title: title.clone(),
+                        start_time_sec: (!*is_live && start_time_sec > 0.0)
+                            .then_some(start_time_sec),
+                        is_live: *is_live,
+                        source_origin: Some("watch-together".to_string()),
+                        ..Default::default()
+                    },
+                    true,
+                    false,
+                    Some(video_id.clone()),
+                    Vec::new(),
+                )
+                .await?;
+                Ok(MediaOpenOutcome::Opened)
+            }
+            WatchTogetherMedia::StreamUrl {
+                url,
+                title,
+                is_live,
+            } => {
+                open_media_unified(
+                    self.app.as_ref(),
+                    &state,
+                    OpenMediaPayload {
+                        url: url.clone(),
+                        title: title.clone(),
+                        start_time_sec: (!*is_live && start_time_sec > 0.0)
+                            .then_some(start_time_sec),
+                        is_live: *is_live,
+                        source_origin: Some("watch-together".to_string()),
+                        ..Default::default()
+                    },
+                    false,
+                    false,
+                    None,
+                    Vec::new(),
+                )
+                .await?;
+                Ok(MediaOpenOutcome::Opened)
+            }
+            WatchTogetherMedia::Stremio {
+                imdb_id,
+                season,
+                episode,
+                title,
+                info_hash,
+                file_idx,
+            } => {
+                if let (Some(hash), Some(idx)) = (info_hash.as_deref(), *file_idx) {
+                    let local_url = format!("{}/{hash}/{idx}", state.stremio_local.base_url());
+                    if state.stremio_local.fetch_torrent_stats(hash).await.is_ok() {
+                        open_media_unified(
+                            self.app.as_ref(),
+                            &state,
+                            OpenMediaPayload {
+                                url: local_url,
+                                title: title.clone(),
+                                imdb_id: Some(imdb_id.clone()),
+                                season: *season,
+                                episode: *episode,
+                                start_time_sec: (start_time_sec > 0.0).then_some(start_time_sec),
+                                source_origin: Some("stremio-desktop".to_string()),
+                                ..Default::default()
+                            },
+                            false,
+                            false,
+                            None,
+                            Vec::new(),
+                        )
+                        .await?;
+                        return Ok(MediaOpenOutcome::Opened);
+                    }
+                }
+                let display = title.as_deref().unwrap_or(imdb_id.as_str());
+                Ok(MediaOpenOutcome::Mismatch {
+                    message: format!(
+                        "Open \"{display}\" in Stremio to sync with the Watch-Together room."
+                    ),
+                    suggested_file_name: None,
+                })
+            }
+            WatchTogetherMedia::LocalFile { file_name, .. } => Ok(MediaOpenOutcome::Mismatch {
+                message: format!("Open matching local file: {file_name}"),
+                suggested_file_name: Some(file_name.clone()),
+            }),
+        }
+    }
+
+    fn emit_state(&self, state: crate::watch_together::WatchTogetherStateDto) {
+        if let Some(app_handle) = &self.app {
+            let _ = app_handle.emit("floatplay://watch-together", &state);
+        }
+    }
+
+    fn persist_settings(&self, display_name: Option<String>, custom_relay_url: Option<String>) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        if let Ok(mut ov) = state.overlay.write() {
+            ov.watch_together_display_name = display_name;
+            ov.watch_together_relay_url = custom_relay_url;
+        }
+        state.mark_preferences_dirty();
+    }
 }

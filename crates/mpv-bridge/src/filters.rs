@@ -820,6 +820,62 @@ pub fn build_modifier_ops(
         });
     }
 
+    if changed(prev.is_some_and(|p| (p.subtitle.scale - next.subtitle.scale).abs() > f64::EPSILON))
+    {
+        ops.push(MpvOp::SetPropertyF64 {
+            name: "sub-scale".to_string(),
+            value: next.subtitle.scale,
+        });
+    }
+    if changed(prev.is_some_and(|p| (p.subtitle.pos - next.subtitle.pos).abs() > f64::EPSILON)) {
+        ops.push(MpvOp::SetPropertyF64 {
+            name: "sub-pos".to_string(),
+            value: next.subtitle.pos,
+        });
+    }
+    if changed(prev.is_some_and(|p| p.subtitle.color != next.subtitle.color)) {
+        ops.push(MpvOp::SetPropertyString {
+            name: "sub-color".to_string(),
+            value: next.subtitle.color.clone(),
+        });
+    }
+    if changed(prev.is_some_and(|p| {
+        (p.subtitle.outline_size - next.subtitle.outline_size).abs() > f64::EPSILON
+    })) {
+        ops.push(MpvOp::SetPropertyF64 {
+            name: "sub-border-size".to_string(),
+            value: next.subtitle.outline_size,
+        });
+    }
+    if changed(prev.is_some_and(|p| p.subtitle.outline_color != next.subtitle.outline_color)) {
+        ops.push(MpvOp::SetPropertyString {
+            name: "sub-border-color".to_string(),
+            value: next.subtitle.outline_color.clone(),
+        });
+    }
+    if changed(
+        prev.is_some_and(|p| {
+            (p.subtitle.bg_opacity - next.subtitle.bg_opacity).abs() > f64::EPSILON
+        }),
+    ) {
+        ops.push(MpvOp::SetPropertyString {
+            name: "sub-back-color".to_string(),
+            value: next.subtitle.mpv_back_color(),
+        });
+        ops.push(MpvOp::SetPropertyString {
+            name: "sub-border-style".to_string(),
+            value: next.subtitle.mpv_border_style().to_string(),
+        });
+    }
+    if changed(prev.is_some_and(|p| {
+        (p.subtitle.secondary_pos - next.subtitle.secondary_pos).abs() > f64::EPSILON
+    })) {
+        ops.push(MpvOp::SetPropertyF64 {
+            name: "secondary-sub-pos".to_string(),
+            value: next.subtitle.secondary_pos,
+        });
+    }
+
     ops
 }
 
@@ -917,5 +973,76 @@ mod tests {
         assert!(live_low.contains(&("cache-pause-wait", "2.0".to_string())));
         assert!(live_low.contains(&("demuxer-lavf-probesize", "1048576".to_string())));
         assert!(live_low.contains(&("demuxer-lavf-analyzeduration", "2.0".to_string())));
+    }
+
+    #[test]
+    fn subtitle_style_modifier_ops_pip_autoscale_and_eq_presets() {
+        use crate::types::{
+            compute_pip_sub_scale, PartialSubtitleStyleSettings, PartialVideoModifiers,
+            AUDIO_EQ_PRESETS,
+        };
+        let base = VideoModifiers::default();
+        let next = base
+            .merge(&PartialVideoModifiers {
+                subtitle: Some(PartialSubtitleStyleSettings {
+                    scale: Some(1.5),
+                    pos: Some(85.0),
+                    bg_opacity: Some(0.5),
+                    outline_size: Some(2.0),
+                    color: Some("#ffff00".to_string()),
+                    outline_color: Some("invalid".to_string()),
+                    secondary_pos: Some(12.0),
+                    auto_scale_pip: Some(false),
+                }),
+                ..Default::default()
+            })
+            .clamp();
+
+        assert_eq!(next.subtitle.color, "#FFFFFF00");
+        assert_eq!(next.subtitle.outline_color, "#FF000000");
+        assert!(!next.subtitle.auto_scale_pip);
+
+        let ops = build_modifier_ops(Some(&base), &next, None);
+        assert!(ops.contains(&MpvOp::SetPropertyF64 {
+            name: "sub-scale".to_string(),
+            value: 1.5,
+        }));
+        assert!(ops.contains(&MpvOp::SetPropertyF64 {
+            name: "sub-pos".to_string(),
+            value: 85.0,
+        }));
+        assert!(ops.contains(&MpvOp::SetPropertyString {
+            name: "sub-color".to_string(),
+            value: "#FFFFFF00".to_string(),
+        }));
+        assert!(ops.contains(&MpvOp::SetPropertyF64 {
+            name: "sub-border-size".to_string(),
+            value: 2.0,
+        }));
+        assert!(ops.contains(&MpvOp::SetPropertyString {
+            name: "sub-back-color".to_string(),
+            value: "#80000000".to_string(),
+        }));
+        assert!(ops.contains(&MpvOp::SetPropertyString {
+            name: "sub-border-style".to_string(),
+            value: "opaque-box".to_string(),
+        }));
+        assert!(ops.contains(&MpvOp::SetPropertyF64 {
+            name: "secondary-sub-pos".to_string(),
+            value: 12.0,
+        }));
+
+        // PiP auto-scale curve: neutral at >=480px, 1.45x at 180px, respects toggle.
+        assert!((compute_pip_sub_scale(1.0, 720, true) - 1.0).abs() < 1e-6);
+        assert!((compute_pip_sub_scale(1.0, 480, true) - 1.0).abs() < 1e-6);
+        assert!((compute_pip_sub_scale(1.0, 180, true) - 1.45).abs() < 1e-6);
+        assert!((compute_pip_sub_scale(1.0, 180, false) - 1.0).abs() < 1e-6);
+
+        // EQ presets produce valid filter commands.
+        assert_eq!(AUDIO_EQ_PRESETS.len(), 5);
+        for preset in AUDIO_EQ_PRESETS {
+            let cmd = build_eq_filter_command(&preset.bands_db);
+            assert_eq!(cmd[0], "af");
+        }
     }
 }

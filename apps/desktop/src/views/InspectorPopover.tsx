@@ -11,6 +11,7 @@ import {
   KeyRound,
   Keyboard,
   Layers,
+  ListOrdered,
   ListVideo,
   Play,
   RefreshCw,
@@ -23,11 +24,13 @@ import {
   Sparkles,
   Subtitles,
   Tv,
+  Volume2,
   X,
   Zap,
 } from 'lucide-react';
 import {
   ASPECT_RATIO_PRESETS,
+  DEFAULT_SUBTITLE_STYLE_SETTINGS,
   SPEED_MAX,
   SPEED_MIN,
   type BufferPreset,
@@ -44,7 +47,14 @@ import {
   stepDelayMs,
   type InspectorTabId,
 } from '../lib/inspector.ts';
+import { AudioEqSection } from '../components/AudioEqSection.tsx';
+import { ChaptersSection } from '../components/ChaptersSection.tsx';
 import { CollapsibleSection } from '../components/CollapsibleSection.tsx';
+import { ContextProfilesPanel } from '../components/ContextProfilesPanel.tsx';
+import { SleepTimerPanel } from '../components/SleepTimerPanel.tsx';
+import { SubtitleToolsSection } from '../components/SubtitleToolsSection.tsx';
+import { UpNextQueuePanel } from '../components/UpNextQueuePanel.tsx';
+import { WatchTogetherSection } from '../components/WatchTogetherSection.tsx';
 import {
   DEFAULT_KEYBINDS,
   KEYBIND_DEFINITIONS,
@@ -75,7 +85,9 @@ export interface InspectorPopoverProps {
 const TABS: Array<{ id: InspectorTabId; label: string; icon: typeof Zap }> = [
   { id: 'speed', label: 'Speed', icon: Zap },
   { id: 'transform', label: 'Crop', icon: Crop },
+  { id: 'audio', label: 'Audio', icon: Volume2 },
   { id: 'tracks', label: 'Tracks', icon: Subtitles },
+  { id: 'queue', label: 'Queue', icon: ListOrdered },
   { id: 'sync', label: 'Sync', icon: Tv },
   { id: 'overlay', label: 'Overlay', icon: Gamepad2 },
   { id: 'keys', label: 'Keys', icon: Keyboard },
@@ -131,7 +143,7 @@ function normalizeVisibleTab(
   showPlayersTab: boolean,
   stremioConnected: boolean,
 ): InspectorTabId {
-  if (!tab || tab === 'audio' || tab === 'color') {
+  if (!tab || tab === 'color') {
     return 'speed';
   }
   if (tab === 'episodes' && !showEpisodesTab) {
@@ -182,6 +194,8 @@ export function InspectorPopover({
     availableSubtitles,
     availableAudioTracks,
     stremioDesktopIntegration,
+    subtitleSearchResult,
+    subtitleSearchLoading,
     keybinds,
     platformCapabilities,
   } = snapshot;
@@ -946,13 +960,15 @@ export function InspectorPopover({
         role="tablist"
         aria-label="Inspector sections"
         className={`grid gap-1 border-b border-white/10 bg-white/[0.02] p-1.5 ${
-          visibleTabs.length >= 7
-            ? 'grid-cols-4'
-            : visibleTabs.length === 6
-              ? 'grid-cols-6'
-              : visibleTabs.length === 5
-                ? 'grid-cols-5'
-                : 'grid-cols-4'
+          visibleTabs.length >= 9
+            ? 'grid-cols-5'
+            : visibleTabs.length >= 7
+              ? 'grid-cols-4'
+              : visibleTabs.length === 6
+                ? 'grid-cols-6'
+                : visibleTabs.length === 5
+                  ? 'grid-cols-5'
+                  : 'grid-cols-4'
         }`}
       >
         {visibleTabs.map(({ id, label, icon: Icon }) => {
@@ -1468,6 +1484,13 @@ export function InspectorPopover({
                 Higher readahead buffers more video ahead to prevent stalls on slow internet.
               </p>
             </CollapsibleSection>
+
+            <ContextProfilesPanel
+              profilesState={snapshot.contextProfilesState}
+              onSave={(input) => bridge.saveContextProfile(input)}
+              onDelete={(id) => bridge.deleteContextProfile(id)}
+              onApply={(id) => bridge.applyContextProfile(id)}
+            />
           </div>
         )}
 
@@ -1685,6 +1708,17 @@ export function InspectorPopover({
               </div>
             </CollapsibleSection>
           </div>
+        )}
+
+        {/* TAB 2B: AUDIO & EQ */}
+        {activeTab === 'audio' && (
+          <AudioEqSection
+            audio={mods.audio}
+            audioTracks={audioTracks}
+            onPatchModifiers={(patch) => bridge.setModifiers(patch)}
+            onSelectAudioTrack={(trackId) => bridge.selectTrack('audio', trackId)}
+            onToggleMute={() => bridge.toggleMute()}
+          />
         )}
 
         {/* TAB 3: TRACKS & SUBTITLES */}
@@ -2116,6 +2150,57 @@ export function InspectorPopover({
                 </div>
               )}
             </CollapsibleSection>
+
+            <SubtitleToolsSection
+              subtitleStyle={mods.subtitle ?? DEFAULT_SUBTITLE_STYLE_SETTINGS}
+              subTracks={subTracks}
+              availableSubtitles={availableSubtitles}
+              secondarySubId={state.secondarySubId ?? null}
+              searchResult={subtitleSearchResult}
+              searchLoading={subtitleSearchLoading}
+              onPatchModifiers={(patch) => bridge.setModifiers(patch)}
+              onSelectSecondarySubtitle={(trackId) =>
+                bridge.selectSecondarySubtitle(trackId)
+              }
+              onLoadAvailableSecondarySubtitle={(subId) =>
+                bridge.loadAvailableSecondarySubtitle(subId).then(() => undefined)
+              }
+              onSearchDialogue={(query, target) =>
+                bridge.searchSubtitleDialogue(query, target).then(() => undefined)
+              }
+              onJumpToTime={(timeSec) => bridge.seek(timeSec, false)}
+            />
+          </div>
+        )}
+
+        {/* TAB 3B: QUEUE, CHAPTERS & SLEEP TIMER */}
+        {activeTab === 'queue' && (
+          <div className="space-y-2.5">
+            <UpNextQueuePanel
+              queue={snapshot.queueState}
+              defaultOpen={true}
+              onAdd={(payload, options) => bridge.addToQueue(payload, options)}
+              onRemove={(id) => bridge.removeFromQueue(id)}
+              onReorder={(id, toIndex) => bridge.reorderQueueItem(id, toIndex)}
+              onPlayItem={(id) => bridge.playQueueItem(id)}
+              onPlayNext={() => bridge.playNextInQueue()}
+              onClear={(playedOnly) => bridge.clearQueue(playedOnly)}
+              onSetAutoAdvance={(enabled) => bridge.setQueueAutoAdvance(enabled)}
+            />
+            <ChaptersSection
+              chapters={state.chapters}
+              timePosSec={state.timePosSec}
+              durationSec={state.durationSec}
+              onSeekChapter={(chapter) => void bridge.seek(chapter.startSec, false)}
+            />
+            <SleepTimerPanel
+              sleepTimer={snapshot.sleepTimer}
+              onStart={(mode, durationSec, action) =>
+                bridge.startSleepTimer(mode, durationSec ?? undefined, action)
+              }
+              onExtend={(extraSec) => bridge.extendSleepTimer(extraSec)}
+              onCancel={() => bridge.cancelSleepTimer()}
+            />
           </div>
         )}
 
@@ -2610,6 +2695,22 @@ export function InspectorPopover({
                 </p>
               )}
             </CollapsibleSection>
+
+            <WatchTogetherSection
+              state={snapshot.watchTogether}
+              defaultOpen={snapshot.watchTogether.status !== 'disconnected'}
+              onCreateRoom={(input) => bridge.createWatchTogetherRoom(input)}
+              onJoinRoom={(input) => bridge.joinWatchTogetherRoom(input)}
+              onLeaveRoom={() => bridge.leaveWatchTogetherRoom()}
+              onSetControlMode={(mode) => bridge.setWatchTogetherControlMode(mode)}
+              onUpdateSettings={(input) =>
+                bridge.updateWatchTogetherSettings(
+                  input.displayName ?? null,
+                  input.customRelayUrl ?? null,
+                )
+              }
+              onForceResync={() => bridge.forceWatchTogetherResync()}
+            />
           </div>
         )}
 

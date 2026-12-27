@@ -24,14 +24,17 @@ pub use filters::{
     TranslatedHeaders,
 };
 pub use types::{
-    AbLoopState, AudioSettings, BufferPreset, ChapterInfo, ColorSettings, CropRect, CropSetting,
-    DisplayServer, EngineError, EngineEvent, EqBandsDb, FrameStepDirection, GameProcessInfo,
-    GraphicsApi, OpenMediaPayload, PartialAudioSettings, PartialColorSettings,
-    PartialSilenceSkipConfig, PartialVideoModifiers, PitchCorrectionMode, PlatformCapabilities,
+    compute_pip_sub_scale, sanitize_mpv_color, AbLoopState, AudioEqPreset, AudioSettings,
+    BufferPreset, ChapterInfo, ColorSettings, CropRect, CropSetting, DisplayServer, EngineError,
+    EngineEvent, EqBandsDb, FrameStepDirection, GameProcessInfo, GraphicsApi, OpenMediaPayload,
+    PartialAudioSettings, PartialColorSettings, PartialSilenceSkipConfig,
+    PartialSubtitleStyleSettings, PartialVideoModifiers, PitchCorrectionMode, PlatformCapabilities,
     PlatformOs, PlaybackBackend, PlaybackState, ShaderPreset, SilenceSkipConfig, SkipSegment,
     SkipSegmentActionType, SkipSegmentCategory, SkipSegmentSource, SubtitleInput, SubtitleSource,
-    TrackInfo, TrackType, VideoModifiers, WebviewDrmSupport, WindowMode, EQ_BAND_FREQUENCIES_HZ,
-    OPACITY_MAX, OPACITY_MIN, SPEED_MAX, SPEED_MIN, VOLUME_MAX, VOLUME_MIN,
+    SubtitleStyleSettings, TrackInfo, TrackType, VideoModifiers, WebviewDrmSupport, WindowMode,
+    AUDIO_EQ_PRESETS, EQ_BAND_FREQUENCIES_HZ, OPACITY_MAX, OPACITY_MIN, SECONDARY_SUB_POS_DEFAULT,
+    SPEED_MAX, SPEED_MIN, SUB_OUTLINE_SIZE_DEFAULT, SUB_PIP_AUTO_SCALE_THRESHOLD_PX,
+    SUB_POS_DEFAULT, SUB_SCALE_MAX, SUB_SCALE_MIN, VOLUME_MAX, VOLUME_MIN,
 };
 
 /// Returns the crate identifier for workspace wiring checks.

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use local_rpc::{OriginAuthStore, RpcEvent, RpcServerHandle, YtDlpManager};
+use local_rpc::{OriginAuthStore, RpcEvent, RpcServerHandle, ThumbnailMetadata, YtDlpManager};
 use media_intel::{
     canonicalize_resume_url, compute_media_key, detect_system_subtitle_lang,
     normalize_sub_lang_code, AniSkipClient, AudioTrackPreference, Bookmark, CinemetaClient,
@@ -15,9 +15,9 @@ use media_intel::{
     TraktConfig, TraktToken, UserPreferences, WindowBounds, DEFAULT_HOLD_BOOST_MULTIPLIER,
 };
 use mpv_bridge::{
-    AbLoopState, BufferPreset, GameProcessInfo, GraphicsApi as MpvGraphicsApi, MediaEngine,
-    OpenMediaPayload, PlaybackBackend, PlaybackState, SkipSegment, SkipSegmentCategory,
-    SubtitleSource, VideoModifiers, WindowMode,
+    AbLoopState, BufferPreset, ChapterInfo, GameProcessInfo, GraphicsApi as MpvGraphicsApi,
+    MediaEngine, OpenMediaPayload, PartialVideoModifiers, PlaybackBackend, PlaybackState,
+    SkipSegment, SkipSegmentCategory, SubtitleSource, VideoModifiers, WindowMode,
 };
 use overlay_win32::{
     GameCandidate, GameHookBackend, GameHookConfig, GraphicsApi as OverlayGraphicsApi,
@@ -551,6 +551,15 @@ pub struct PendingAddonPlayback {
     pub confirmed_playing: bool,
 }
 
+/// Distinguishes local user playback actions from remote Watch-Together sync commands
+/// to prevent echo loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaybackCommandSource {
+    #[default]
+    Local,
+    Remote,
+}
+
 /// Per-playback session tracking Stremio audio/subtitle restoration state, manual user
 /// overrides, and buffered selections made before async Stremio enrichment finishes.
 #[derive(Debug, Clone, Default)]
@@ -563,18 +572,24 @@ pub struct ActiveTrackSession {
     pub fallback_item_scope_key: Option<String>,
     pub user_overrode_audio: bool,
     pub user_overrode_sub: bool,
+    pub user_overrode_secondary_sub: bool,
     pub user_overrode_sub_delay: bool,
     pub user_overrode_audio_delay: bool,
     pub audio_restored: bool,
     pub sub_restored: bool,
+    pub secondary_sub_restored: bool,
     pub delays_restored: bool,
     pub external_subs_ready: bool,
     pub external_subs_exhausted: bool,
     pub pending_user_audio: Option<AudioTrackPreference>,
     pub pending_user_sub: Option<SubtitleTrackPreference>,
     pub pending_clear_sub: bool,
+    pub pending_user_secondary_sub: Option<SubtitleTrackPreference>,
+    pub pending_clear_secondary_sub: bool,
     pub pending_user_external_sub: Option<ExternalSubtitleRef>,
     pub pending_clear_external_sub: bool,
+    pub pending_user_secondary_external_sub: Option<ExternalSubtitleRef>,
+    pub pending_clear_secondary_external_sub: bool,
     pub pending_user_sub_delay_ms: Option<Option<f64>>,
     pub pending_user_audio_delay_ms: Option<Option<f64>>,
     pub loaded_external_subs: HashMap<u64, ExternalSubtitleRef>,
@@ -613,6 +628,17 @@ pub struct OverlayRuntimeState {
     pub hold_boost_multiplier: f64,
     pub buffer_preset: BufferPreset,
     pub modifiers: VideoModifiers,
+    pub base_global_modifiers: VideoModifiers,
+    pub active_profile_id: Option<String>,
+    pub active_profile_modifiers: Option<PartialVideoModifiers>,
+    pub active_queue_item_id: Option<String>,
+    pub queue_auto_advance: bool,
+    pub preloaded_chapters: Vec<ChapterInfo>,
+    pub thumbnail_metadata: ThumbnailMetadata,
+    pub watch_together_display_name: Option<String>,
+    pub watch_together_relay_url: Option<String>,
+    pub last_window_height_px: u32,
+    pub last_effective_sub_scale: Option<f64>,
     pub global_sub_delay_ms: f64,
     pub global_audio_delay_ms: f64,
     pub loading_media_label: Option<String>,
@@ -658,6 +684,17 @@ impl Default for OverlayRuntimeState {
             hold_boost_multiplier: DEFAULT_HOLD_BOOST_MULTIPLIER,
             buffer_preset: BufferPreset::default(),
             modifiers: VideoModifiers::default(),
+            base_global_modifiers: VideoModifiers::default(),
+            active_profile_id: None,
+            active_profile_modifiers: None,
+            active_queue_item_id: None,
+            queue_auto_advance: true,
+            preloaded_chapters: Vec::new(),
+            thumbnail_metadata: ThumbnailMetadata::none(0),
+            watch_together_display_name: None,
+            watch_together_relay_url: None,
+            last_window_height_px: 0,
+            last_effective_sub_scale: None,
             global_sub_delay_ms: 0.0,
             global_audio_delay_ms: 0.0,
             loading_media_label: None,
@@ -822,6 +859,114 @@ pub struct AppState {
     pub explicit_media_open: AtomicBool,
     pub pending_mpv_close_events: AtomicUsize,
     pub media_open_seq: AtomicU64,
+    pub sleep_timer: Arc<crate::sleep_timer::SleepTimerController>,
+    pub watch_together: Arc<crate::watch_together::WatchTogetherController>,
+    pub watch_together_adapter: Arc<DeferredWatchTogetherAdapter>,
+}
+
+/// Late-bound [`crate::watch_together::WatchTogetherHostAdapter`] allowing `AppState::new` to
+/// construct [`crate::watch_together::WatchTogetherController`] without circular `Arc` setup.
+pub struct DeferredWatchTogetherAdapter {
+    inner: RwLock<Option<Arc<dyn crate::watch_together::WatchTogetherHostAdapter>>>,
+}
+
+impl DeferredWatchTogetherAdapter {
+    pub fn unbound() -> Self {
+        Self {
+            inner: RwLock::new(None),
+        }
+    }
+
+    pub fn bind(&self, adapter: Arc<dyn crate::watch_together::WatchTogetherHostAdapter>) {
+        if let Ok(mut guard) = self.inner.write() {
+            *guard = Some(adapter);
+        }
+    }
+
+    fn current(&self) -> Option<Arc<dyn crate::watch_together::WatchTogetherHostAdapter>> {
+        self.inner.read().ok().and_then(|g| g.clone())
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::watch_together::WatchTogetherHostAdapter for DeferredWatchTogetherAdapter {
+    async fn snapshot_playback(&self) -> PlaybackState {
+        if let Some(a) = self.current() {
+            a.snapshot_playback().await
+        } else {
+            PlaybackState::default()
+        }
+    }
+
+    async fn current_media_identity(
+        &self,
+    ) -> Option<local_rpc::watch_together::WatchTogetherMedia> {
+        match self.current() {
+            Some(a) => a.current_media_identity().await,
+            None => None,
+        }
+    }
+
+    async fn apply_remote_paused(&self, paused: bool) -> Result<(), String> {
+        match self.current() {
+            Some(a) => a.apply_remote_paused(paused).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn apply_remote_seek(&self, target_sec: f64) -> Result<(), String> {
+        match self.current() {
+            Some(a) => a.apply_remote_seek(target_sec).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn apply_remote_effective_speed(&self, effective_speed: f64) -> Result<(), String> {
+        match self.current() {
+            Some(a) => a.apply_remote_effective_speed(effective_speed).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn apply_remote_base_speed(&self, speed: f64) -> Result<(), String> {
+        match self.current() {
+            Some(a) => a.apply_remote_base_speed(speed).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn restore_local_effective_speed(&self) -> Result<(), String> {
+        match self.current() {
+            Some(a) => a.restore_local_effective_speed().await,
+            None => Ok(()),
+        }
+    }
+
+    async fn open_remote_media(
+        &self,
+        media: &local_rpc::watch_together::WatchTogetherMedia,
+        start_time_sec: f64,
+    ) -> Result<crate::watch_together::MediaOpenOutcome, String> {
+        match self.current() {
+            Some(a) => a.open_remote_media(media, start_time_sec).await,
+            None => Ok(crate::watch_together::MediaOpenOutcome::Mismatch {
+                message: "Watch-Together adapter not bound.".to_string(),
+                suggested_file_name: None,
+            }),
+        }
+    }
+
+    fn emit_state(&self, state: crate::watch_together::WatchTogetherStateDto) {
+        if let Some(a) = self.current() {
+            a.emit_state(state);
+        }
+    }
+
+    fn persist_settings(&self, display_name: Option<String>, custom_relay_url: Option<String>) {
+        if let Some(a) = self.current() {
+            a.persist_settings(display_name, custom_relay_url);
+        }
+    }
 }
 
 impl AppState {
@@ -890,6 +1035,14 @@ impl AppState {
 
         let system_sub_lang = detect_system_subtitle_lang();
         let subtitle_cache_dir = app_data_dir.join("subtitle-cache");
+        let sleep_timer = Arc::new(crate::sleep_timer::SleepTimerController::new());
+        let watch_together_adapter = Arc::new(DeferredWatchTogetherAdapter::unbound());
+        let watch_together = Arc::new(crate::watch_together::WatchTogetherController::new(
+            Arc::clone(&watch_together_adapter)
+                as Arc<dyn crate::watch_together::WatchTogetherHostAdapter>,
+            saved_prefs.watch_together_display_name.clone(),
+            saved_prefs.watch_together_relay_url.clone(),
+        ));
 
         let overlay = OverlayRuntimeState {
             window_mode: saved_prefs.window_mode,
@@ -898,6 +1051,11 @@ impl AppState {
             hold_boost_multiplier: saved_prefs.hold_boost_multiplier,
             buffer_preset: saved_prefs.buffer_preset,
             modifiers: saved_prefs.modifiers.clone(),
+            base_global_modifiers: saved_prefs.modifiers.clone(),
+            queue_auto_advance: saved_prefs.queue_auto_advance,
+            watch_together_display_name: saved_prefs.watch_together_display_name.clone(),
+            watch_together_relay_url: saved_prefs.watch_together_relay_url.clone(),
+            last_window_height_px: saved_prefs.window_bounds.map(|b| b.height).unwrap_or(0),
             global_sub_delay_ms: saved_prefs.modifiers.sub_delay_ms,
             global_audio_delay_ms: saved_prefs.modifiers.audio.delay_ms,
             last_non_fullscreen_bounds: saved_prefs.window_bounds,
@@ -961,6 +1119,9 @@ impl AppState {
             explicit_media_open: AtomicBool::new(false),
             pending_mpv_close_events: AtomicUsize::new(0),
             media_open_seq: AtomicU64::new(0),
+            sleep_timer,
+            watch_together,
+            watch_together_adapter,
         })
     }
 
@@ -1060,6 +1221,9 @@ impl AppState {
             if state.error.is_none() {
                 state.error = ov.last_error.clone().or_else(|| ov.fallback_error.clone());
             }
+            if state.chapters.is_empty() && !ov.preloaded_chapters.is_empty() {
+                state.chapters = ov.preloaded_chapters.clone();
+            }
         }
         if let Ok(tracker) = self.segment_tracker.lock() {
             state.skip_segments = tracker.segments().to_vec();
@@ -1081,7 +1245,11 @@ impl AppState {
             .unwrap_or_default();
 
         if let Ok(ov) = self.overlay.read() {
-            let mut modifiers = ov.modifiers.clone();
+            let mut modifiers = if ov.active_profile_id.is_some() {
+                ov.base_global_modifiers.clone()
+            } else {
+                ov.modifiers.clone()
+            };
             if ov.track_session.is_stremio_tracked {
                 modifiers.sub_delay_ms = ov.global_sub_delay_ms;
                 modifiers.audio.delay_ms = ov.global_audio_delay_ms;
@@ -1097,6 +1265,9 @@ impl AppState {
                 buffer_preset: ov.buffer_preset,
                 preferred_sub_lang: ov.preferred_sub_lang.clone(),
                 auto_restore_last_media: ov.auto_restore_last_media,
+                queue_auto_advance: ov.queue_auto_advance,
+                watch_together_display_name: ov.watch_together_display_name.clone(),
+                watch_together_relay_url: ov.watch_together_relay_url.clone(),
             }
         } else {
             UserPreferences {

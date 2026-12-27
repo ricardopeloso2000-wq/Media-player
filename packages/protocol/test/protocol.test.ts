@@ -3,17 +3,21 @@ import assert from 'node:assert/strict';
 
 import {
   BUFFER_PRESETS,
+  DEFAULT_SUBTITLE_STYLE_SETTINGS,
   DISPLAY_SERVERS,
   DEFAULT_VIDEO_MODIFIERS,
   FLOATPLAY_RPC_HTTP_URL,
   FLOATPLAY_RPC_PORT,
   FLOATPLAY_RPC_WS_URL,
   FLOATPLAY_URI_WAKE,
+  FLOATPLAY_WATCH_TOGETHER_PORT,
   PLATFORM_OS_VALUES,
   PLAYBACK_BACKENDS,
   STREMIO_STREAM_PORT,
   WEBVIEW_DRM_SUPPORTS,
   buildPlayUri,
+  buildQueueUri,
+  buildRoomUri,
   buildWakeUri,
   clampVideoModifiers,
   createDefaultVideoModifiers,
@@ -599,6 +603,96 @@ describe('@floatplay/protocol runtime validators', () => {
       }).ok,
       false,
     );
+  });
+
+  it('validates v0.8 subtitle styling, secondarySubId, floatplay://queue, floatplay://room, and queue RPC', () => {
+    assert.equal(FLOATPLAY_WATCH_TOGETHER_PORT, 21471);
+
+    // Defaults & backward compatibility (older VideoModifiers without subtitle still valid)
+    const defaults = createDefaultVideoModifiers();
+    assert.deepEqual(defaults.subtitle, DEFAULT_SUBTITLE_STYLE_SETTINGS);
+    assert.equal(validateVideoModifiers(defaults).ok, true);
+    const { subtitle: _omitted, ...legacyMods } = defaults;
+    assert.equal(validateVideoModifiers(legacyMods).ok, true);
+
+    // Merge & clamp
+    const merged = mergeVideoModifiers(defaults, {
+      subtitle: { scale: 9, pos: -10, bgOpacity: 2, outlineSize: 20, autoScalePip: false },
+    });
+    const clamped = clampVideoModifiers(merged);
+    assert.equal(clamped.subtitle?.scale, 3.0);
+    assert.equal(clamped.subtitle?.pos, 0);
+    assert.equal(clamped.subtitle?.bgOpacity, 1);
+    assert.equal(clamped.subtitle?.outlineSize, 10);
+    assert.equal(clamped.subtitle?.autoScalePip, false);
+
+    // Reject bad color / range
+    assert.equal(
+      validatePartialVideoModifiers({ subtitle: { color: 'not-hex' } }).ok,
+      false,
+    );
+    assert.equal(
+      validatePartialVideoModifiers({ subtitle: { scale: 0.05 } }).ok,
+      false,
+    );
+
+    // secondarySubId validation
+    const st = createInitialPlaybackState();
+    assert.equal(isPlaybackState({ ...st, secondarySubId: 4 }), true);
+    assert.equal(isPlaybackState({ ...st, secondarySubId: null }), true);
+    assert.equal(isPlaybackState({ ...st, secondarySubId: -1 }), false);
+
+    // floatplay://queue round-trip
+    const qUri = buildQueueUri(
+      { url: 'https://www.youtube.com/watch?v=abc123', title: 'Queued Video' },
+      { resolveWithYtdlp: true, playNext: true },
+    );
+    const parsedQ = parseFloatPlayUri(qUri);
+    assert.equal(parsedQ.ok, true);
+    if (parsedQ.ok && parsedQ.value.action === 'queue') {
+      assert.equal(parsedQ.value.payload.title, 'Queued Video');
+      assert.equal(parsedQ.value.resolveWithYtdlp, true);
+      assert.equal(parsedQ.value.playNext, true);
+    }
+
+    // floatplay://room round-trip + shorthand path + ws/wss relay guard
+    const roomUri = buildRoomUri({
+      code: 'k7m-9p2',
+      relay: 'ws://192.168.1.42:21471/wt/ws',
+      token: 'secret123',
+      name: 'Alex',
+    });
+    const parsedRoom = parseFloatPlayUri(roomUri);
+    assert.equal(parsedRoom.ok, true);
+    if (parsedRoom.ok && parsedRoom.value.action === 'room') {
+      assert.equal(parsedRoom.value.code, 'K7M-9P2');
+      assert.equal(parsedRoom.value.relay, 'ws://192.168.1.42:21471/wt/ws');
+      assert.equal(parsedRoom.value.token, 'secret123');
+      assert.equal(parsedRoom.value.name, 'Alex');
+    }
+    const shortRoom = parseFloatPlayUri('floatplay://room/AB12CD?relay=wss://relay.example/wt/ws');
+    assert.equal(shortRoom.ok, true);
+    assert.equal(
+      parseFloatPlayUri('floatplay://room?code=AB12CD&relay=http://evil.example/wt').ok,
+      false,
+    );
+    assert.equal(parseFloatPlayUri('floatplay://room?code=---').ok, false);
+    assert.equal(parseFloatPlayUri('floatplay://room?code=A1B').ok, false);
+    assert.throws(() => buildRoomUri({ code: '---' }));
+    assert.throws(() => buildRoomUri({ code: 'A1B' }));
+
+    // addToQueue & queueChanged RPC validation
+    assert.equal(
+      isRpcRequest({
+        type: 'addToQueue',
+        payload: { url: 'https://example.com/video.mp4' },
+        resolveWithYtdlp: false,
+        playNext: true,
+      }),
+      true,
+    );
+    assert.equal(validateRpcEvent({ type: 'queueChanged', queueLength: 3 }).ok, true);
+    assert.equal(validateRpcEvent({ type: 'queueChanged', queueLength: -1 }).ok, false);
   });
 });
 

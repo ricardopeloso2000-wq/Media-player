@@ -12,13 +12,14 @@ export type InspectorTabId =
   | 'color'
   | 'audio'
   | 'tracks'
+  | 'queue'
   | 'sync'
   | 'overlay'
   | 'keys'
   | 'episodes'
   | 'players';
 
-export type EqPresetId = 'flat' | 'vocal' | 'bass' | 'late_night';
+export type EqPresetId = 'flat' | 'vocal' | 'bass' | 'late_night' | 'cinema';
 
 export interface EqPresetOption {
   id: EqPresetId;
@@ -34,7 +35,7 @@ export const EQ_PRESETS: readonly EqPresetOption[] = [
   },
   {
     id: 'vocal',
-    label: 'Vocal',
+    label: 'Voice Boost',
     bands: [-4, -3, -1, 2, 4, 5, 4, 2, 0, -1],
   },
   {
@@ -46,6 +47,11 @@ export const EQ_PRESETS: readonly EqPresetOption[] = [
     id: 'late_night',
     label: 'Late Night',
     bands: [-6, -4, -1, 2, 4, 4, 3, 1, -2, -4],
+  },
+  {
+    id: 'cinema',
+    label: 'Cinema',
+    bands: [4, 3, 1, 0, -1, 1, 2, 3, 3, 2],
   },
 ];
 

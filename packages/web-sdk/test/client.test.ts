@@ -1267,4 +1267,189 @@ describe('@floatplay/web-sdk FloatPlayClient', () => {
       (err: unknown) => err instanceof FloatPlayError && err.code === 'NOT_CONNECTED',
     );
   });
+
+  it('supports addToQueue over WS, HTTP /v1/queue, floatplay://queue URI fallback, and queueChanged events', async () => {
+    // 1. Rejects file:// payloads immediately.
+    const guardClient = new FloatPlayClient({ fetch: null });
+    await assert.rejects(
+      () => guardClient.addToQueue({ url: 'file:///tmp/secret.mp4' }),
+      (err: unknown) => err instanceof FloatPlayError && err.code === 'INVALID_PAYLOAD',
+    );
+
+    // 2. Disconnected + healthy /v1/health -> POST /v1/queue returning queueLength.
+    const httpCalls: Array<{ url: string; body: unknown }> = [];
+    const httpClient = new FloatPlayClient({
+      token: 'tok-queue',
+      fetch: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/v1/health')) {
+          return new Response(JSON.stringify({ ok: true, idle: false }), { status: 200 });
+        }
+        httpCalls.push({ url, body: JSON.parse(String(init?.body ?? '{}')) });
+        return new Response(JSON.stringify({ ok: true, queueLength: 3 }), { status: 200 });
+      },
+    });
+    const httpRes = await httpClient.addToQueue(
+      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', title: 'Next Video' },
+      { resolveWithYtdlp: true, playNext: true },
+    );
+    assert.deepEqual(httpRes, { ok: true, queueLength: 3 });
+    assert.equal(httpCalls.length, 1);
+    assert.equal(httpCalls[0]!.url, `${FLOATPLAY_RPC_HTTP_URL}/v1/queue`);
+    assert.deepEqual(httpCalls[0]!.body, {
+      payload: { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', title: 'Next Video' },
+      resolveWithYtdlp: true,
+      playNext: true,
+    });
+
+    // 3. Connected WS -> sends addToQueue request and dispatches queueChanged events.
+    let activeWs: MockWebSocket | null = null;
+    const wsClient = new FloatPlayClient({
+      fetch: null,
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        activeWs = ws;
+        const origSend = ws.send.bind(ws);
+        ws.send = (data: string) => {
+          origSend(data);
+          const req = JSON.parse(data) as RpcRequest;
+          if (req.type === 'addToQueue' && req.requestId) {
+            queueMicrotask(() => {
+              ws.simulateServerEvent({ type: 'ack', requestId: req.requestId!, ok: true });
+            });
+          }
+        };
+        queueMicrotask(() => {
+          ws.simulateOpen();
+          queueMicrotask(() => {
+            ws.simulateServerEvent({
+              type: 'ready',
+              version: '0.8.0',
+              rpcPort: FLOATPLAY_RPC_PORT,
+              authenticated: true,
+            });
+          });
+        });
+        return ws;
+      },
+    });
+    await wsClient.connect();
+    const queueLengths: number[] = [];
+    wsClient.on('queueChanged', (ev) => queueLengths.push(ev.queueLength));
+    const wsRes = await wsClient.addToQueue(
+      { url: 'https://cdn.example.com/ep2.mp4', title: 'Episode 2' },
+      { playNext: false },
+    );
+    assert.deepEqual(wsRes, { ok: true });
+    assert.equal(
+      activeWs!.sent.some((r) => r.type === 'addToQueue'),
+      true,
+    );
+    activeWs!.simulateServerEvent({ type: 'queueChanged', queueLength: 4 });
+    assert.deepEqual(queueLengths, [4]);
+    wsClient.disconnect();
+
+    // 4. Unreachable -> triggers floatplay://queue?... URI without duplicate WS addToQueue.
+    const launched: string[] = [];
+    let attempt = 0;
+    let dupAddSent = false;
+    const wakeQueueClient = new FloatPlayClient({
+      fetch: null,
+      wakeRetryIntervalMs: 10,
+      wakeTimeoutMs: 500,
+      launchUri: (uri) => {
+        launched.push(uri);
+      },
+      createWebSocket: (url) => {
+        attempt += 1;
+        const ws = new MockWebSocket(url);
+        const origSend = ws.send.bind(ws);
+        ws.send = (data: string) => {
+          origSend(data);
+          const req = JSON.parse(data) as RpcRequest;
+          if (req.type === 'addToQueue') {
+            dupAddSent = true;
+          }
+        };
+        if (attempt === 1) {
+          queueMicrotask(() => ws.simulateFail('ECONNREFUSED'));
+        } else {
+          queueMicrotask(() => {
+            ws.simulateOpen();
+            queueMicrotask(() => {
+              ws.simulateServerEvent({
+                type: 'ready',
+                version: '0.8.0',
+                rpcPort: FLOATPLAY_RPC_PORT,
+                authenticated: true,
+              });
+            });
+          });
+        }
+        return ws;
+      },
+    });
+    const wakeRes = await wakeQueueClient.addToQueue(
+      { url: 'https://cdn.example.com/later.mp4', title: 'Watch Later' },
+      { playNext: true, resolveWithYtdlp: false },
+    );
+    assert.deepEqual(wakeRes, { ok: true });
+    assert.equal(launched.length, 1);
+    assert.match(launched[0]!, /^floatplay:\/\/queue\?/);
+    const parsedUri = new URL(launched[0]!);
+    assert.equal(parsedUri.searchParams.get('url'), 'https://cdn.example.com/later.mp4');
+    assert.equal(parsedUri.searchParams.get('playNext'), 'true');
+    assert.equal(parsedUri.searchParams.get('resolveWithYtdlp'), 'false');
+    assert.equal(dupAddSent, false);
+    wakeQueueClient.disconnect();
+
+    // 5. Post-launch http-only mode: wakeFallback 'queue' must NOT POST /v1/queue again,
+    // while wakeFallback 'wake' MUST POST /v1/queue once.
+    const makeHttpOnlyWakeClient = (postQueueCalls: string[]) => {
+      let launchedUri: string | null = null;
+      const client = new FloatPlayClient({
+        wakeRetryIntervalMs: 10,
+        wakeTimeoutMs: 500,
+        launchUri: (uri) => {
+          launchedUri = uri;
+        },
+        fetch: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/v1/health')) {
+            return new Response(JSON.stringify({ ok: true, idle: false }), {
+              status: launchedUri ? 200 : 503,
+            });
+          }
+          postQueueCalls.push(url);
+          return new Response(JSON.stringify({ ok: true, queueLength: 5 }), { status: 200 });
+        },
+        createWebSocket: (url) => {
+          const ws = new MockWebSocket(url);
+          queueMicrotask(() => ws.simulateFail('WS blocked'));
+          return ws;
+        },
+      });
+      return { client, getLaunched: () => launchedUri };
+    };
+
+    const queueModePosts: string[] = [];
+    const queueMode = makeHttpOnlyWakeClient(queueModePosts);
+    const queueModeRes = await queueMode.client.addToQueue(
+      { url: 'https://cdn.example.com/no-dup.mp4' },
+      { wakeFallback: 'queue' },
+    );
+    assert.deepEqual(queueModeRes, { ok: true });
+    assert.match(queueMode.getLaunched()!, /^floatplay:\/\/queue\?/);
+    assert.equal(queueModePosts.length, 0);
+
+    const wakeModePosts: string[] = [];
+    const wakeMode = makeHttpOnlyWakeClient(wakeModePosts);
+    const wakeModeRes = await wakeMode.client.addToQueue(
+      { url: 'https://cdn.example.com/via-wake.mp4' },
+      { wakeFallback: 'wake' },
+    );
+    assert.deepEqual(wakeModeRes, { ok: true, queueLength: 5 });
+    assert.match(wakeMode.getLaunched()!, /^floatplay:\/\/wake\?/);
+    assert.deepEqual(wakeModePosts, [`${FLOATPLAY_RPC_HTTP_URL}/v1/queue`]);
+  });
 });

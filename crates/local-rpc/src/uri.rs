@@ -54,6 +54,14 @@ pub enum ParsedFloatPlayUri {
     Open {
         payload: OpenMediaPayload,
     },
+    Queue {
+        payload: OpenMediaPayload,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolve_with_ytdlp: Option<bool>,
+        #[serde(default)]
+        play_next: bool,
+    },
+    Room(crate::watch_together::WatchTogetherInvite),
 }
 
 /// Classification of a CLI / OS file-association argument passed to the desktop executable.
@@ -166,6 +174,30 @@ pub fn build_open_uri(payload: &OpenMediaPayload) -> Result<String, LocalRpcErro
     build_media_action_uri("open", payload)
 }
 
+/// Builds a `floatplay://queue?...` URI encoding an [`OpenMediaPayload`] plus optional queue flags.
+pub fn build_queue_uri(
+    payload: &OpenMediaPayload,
+    resolve_with_ytdlp: Option<bool>,
+    play_next: bool,
+) -> Result<String, LocalRpcError> {
+    let base = build_media_action_uri("queue", payload)?;
+    let mut extras = url::form_urlencoded::Serializer::new(String::new());
+    let mut count = 0usize;
+    if let Some(resolve) = resolve_with_ytdlp {
+        extras.append_pair("resolveWithYtdlp", if resolve { "true" } else { "false" });
+        count += 1;
+    }
+    if play_next {
+        extras.append_pair("playNext", "true");
+        count += 1;
+    }
+    if count == 0 {
+        Ok(base)
+    } else {
+        Ok(format!("{base}&{}", extras.finish()))
+    }
+}
+
 fn build_media_action_uri(
     action: &str,
     payload: &OpenMediaPayload,
@@ -256,7 +288,11 @@ pub fn parse_floatplay_uri(
             origin: params.remove("origin"),
             client: params.remove("client"),
         }),
-        "play" | "open" => {
+        "room" => {
+            let invite = crate::watch_together::parse_room_invite_uri(trimmed)?;
+            Ok(ParsedFloatPlayUri::Room(invite))
+        }
+        "play" | "open" | "queue" => {
             let url_param = params
                 .remove("url")
                 .filter(|u| !u.trim().is_empty())
@@ -369,6 +405,37 @@ pub fn parse_floatplay_uri(
 
             if raw_action == "play" {
                 Ok(ParsedFloatPlayUri::Play { payload })
+            } else if raw_action == "queue" {
+                let resolve_with_ytdlp = match params.remove("resolveWithYtdlp").as_deref() {
+                    None => None,
+                    Some("true") | Some("1") => Some(true),
+                    Some("false") | Some("0") => Some(false),
+                    Some(other) => {
+                        return Err(LocalRpcError::InvalidQueryParam {
+                            name: "resolveWithYtdlp",
+                            reason: format!(
+                                "expected boolean (`true`, `false`, `1`, or `0`), got `{other}`"
+                            ),
+                        });
+                    }
+                };
+                let play_next = match params.remove("playNext").as_deref() {
+                    None | Some("false") | Some("0") => false,
+                    Some("true") | Some("1") => true,
+                    Some(other) => {
+                        return Err(LocalRpcError::InvalidQueryParam {
+                            name: "playNext",
+                            reason: format!(
+                                "expected boolean (`true`, `false`, `1`, or `0`), got `{other}`"
+                            ),
+                        });
+                    }
+                };
+                Ok(ParsedFloatPlayUri::Queue {
+                    payload,
+                    resolve_with_ytdlp,
+                    play_next,
+                })
             } else {
                 Ok(ParsedFloatPlayUri::Open { payload })
             }

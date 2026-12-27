@@ -296,6 +296,10 @@ pub struct MediaTrackPreferenceEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_sub: Option<ExternalSubtitleRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_subtitle: Option<SubtitleTrackPreference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_external_sub: Option<ExternalSubtitleRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_delay_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_delay_ms: Option<f64>,
@@ -310,6 +314,8 @@ impl MediaTrackPreferenceEntry {
         self.audio.is_none()
             && self.subtitle.is_none()
             && self.external_sub.is_none()
+            && self.secondary_subtitle.is_none()
+            && self.secondary_external_sub.is_none()
             && self.sub_delay_ms.is_none()
             && self.audio_delay_ms.is_none()
     }
@@ -330,6 +336,14 @@ impl MediaTrackPreferenceEntry {
                 .and_then(SubtitleTrackPreference::sanitized),
             external_sub: self
                 .external_sub
+                .as_ref()
+                .and_then(ExternalSubtitleRef::sanitized),
+            secondary_subtitle: self
+                .secondary_subtitle
+                .as_ref()
+                .and_then(SubtitleTrackPreference::sanitized),
+            secondary_external_sub: self
+                .secondary_external_sub
                 .as_ref()
                 .and_then(ExternalSubtitleRef::sanitized),
             sub_delay_ms: sanitize_delay_ms(self.sub_delay_ms, SUB_DELAY_MIN_MS, SUB_DELAY_MAX_MS),
@@ -355,6 +369,10 @@ pub struct EffectiveMediaTrackPreferences {
     pub subtitle: Option<SubtitleTrackPreference>,
     /// Exact external subtitle reference from item scope, included only when compatible with `subtitle`.
     pub external_sub: Option<ExternalSubtitleRef>,
+    /// Title-scoped secondary subtitle preference (for dual subtitles).
+    pub secondary_subtitle: Option<SubtitleTrackPreference>,
+    /// Item-scoped exact secondary external subtitle ref, when compatible with `secondary_subtitle`.
+    pub secondary_external_sub: Option<ExternalSubtitleRef>,
     /// Item-scoped subtitle sync delay (only from exact movie or exact episode).
     pub sub_delay_ms: Option<f64>,
     /// Item-scoped audio sync delay (only from exact movie or exact episode).
@@ -579,6 +597,19 @@ pub fn merge_effective_track_prefs(
         })
         .cloned();
 
+    let secondary_subtitle = title_entry
+        .and_then(|e| e.secondary_subtitle.clone())
+        .or_else(|| item_entry.and_then(|e| e.secondary_subtitle.clone()));
+
+    let secondary_external_sub = item_entry
+        .and_then(|e| e.secondary_external_sub.as_ref())
+        .filter(|ext_ref| {
+            secondary_subtitle
+                .as_ref()
+                .is_some_and(|sub_pref| external_sub_ref_compatible_with_pref(ext_ref, sub_pref))
+        })
+        .cloned();
+
     let sub_delay_ms = item_entry.and_then(|e| e.sub_delay_ms);
     let audio_delay_ms = item_entry.and_then(|e| e.audio_delay_ms);
 
@@ -586,6 +617,8 @@ pub fn merge_effective_track_prefs(
         audio,
         subtitle,
         external_sub,
+        secondary_subtitle,
+        secondary_external_sub,
         sub_delay_ms,
         audio_delay_ms,
     }
@@ -1628,6 +1661,8 @@ mod tests {
             audio: AudioTrackPreference::from_lang("ja"),
             subtitle: Some(SubtitleTrackPreference::disabled()),
             external_sub: None,
+            secondary_subtitle: SubtitleTrackPreference::from_lang("ja"),
+            secondary_external_sub: None,
             sub_delay_ms: None,
             audio_delay_ms: None,
             updated_at: "2026-12-24T20:00:00Z".to_string(),
@@ -1640,6 +1675,14 @@ mod tests {
                 url: "https://subs.example/e01-ptbr.srt".to_string(),
                 lang: Some("pt-br".to_string()),
                 label: Some("PT-BR".to_string()),
+                source: Some(SubtitleSource::Stremio),
+                addon_name: None,
+            }),
+            secondary_subtitle: None,
+            secondary_external_sub: Some(ExternalSubtitleRef {
+                url: "https://subs.example/e01-jp.srt".to_string(),
+                lang: Some("ja".to_string()),
+                label: Some("Japanese".to_string()),
                 source: Some(SubtitleSource::Stremio),
                 addon_name: None,
             }),
@@ -1656,10 +1699,18 @@ mod tests {
             SubtitlePreferenceMode::Disabled
         );
         assert!(eff_ep1.external_sub.is_none());
+        assert_eq!(
+            eff_ep1.secondary_subtitle.as_ref().unwrap().lang.as_deref(),
+            Some("ja")
+        );
+        assert_eq!(
+            eff_ep1.secondary_external_sub.as_ref().unwrap().url,
+            "https://subs.example/e01-jp.srt"
+        );
         assert_eq!(eff_ep1.sub_delay_ms, Some(250.0));
         assert_eq!(eff_ep1.audio_delay_ms, Some(-100.0));
 
-        // Advancing to S01E02 (no item entry): inherits series audio/subtitle, zero delays, no E01 external_sub.
+        // Advancing to S01E02 (no item entry): inherits series audio/subtitle/secondary, zero delays, no E01 external_sub.
         let eff_ep2 = merge_effective_track_prefs(Some(&series_entry), None);
         assert_eq!(eff_ep2.audio.as_ref().unwrap().lang.as_deref(), Some("ja"));
         assert_eq!(
@@ -1667,6 +1718,11 @@ mod tests {
             SubtitlePreferenceMode::Disabled
         );
         assert!(eff_ep2.external_sub.is_none());
+        assert_eq!(
+            eff_ep2.secondary_subtitle.as_ref().unwrap().lang.as_deref(),
+            Some("ja")
+        );
+        assert!(eff_ep2.secondary_external_sub.is_none());
         assert!(eff_ep2.sub_delay_ms.is_none());
         assert!(eff_ep2.audio_delay_ms.is_none());
     }

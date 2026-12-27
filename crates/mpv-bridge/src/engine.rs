@@ -445,6 +445,19 @@ pub trait MediaEngine: Send + Sync {
         track_id: Option<u64>,
     ) -> Result<(), EngineError>;
 
+    /// Selects a secondary subtitle track ID (`secondary-sid`) or disables it (`None`).
+    async fn select_secondary_subtitle(&self, _track_id: Option<u64>) -> Result<(), EngineError> {
+        Err(EngineError::Other(
+            "select_secondary_subtitle is not supported by this engine".to_string(),
+        ))
+    }
+
+    /// Updates runtime `sub-scale` (e.g. for PiP auto-scaling) without mutating saved
+    /// `modifiers.subtitle.scale`.
+    async fn set_effective_sub_scale(&self, _scale: f64) -> Result<(), EngineError> {
+        Ok(())
+    }
+
     /// Dynamically attaches an external subtitle track to the active media.
     async fn add_subtitle(&self, subtitle: SubtitleInput) -> Result<(), EngineError>;
 
@@ -914,6 +927,9 @@ impl MediaEngine for LibMpvEngine {
                 debug!(property = track_prop, error = %err, "failed to reset track selection to auto on load");
             }
         }
+        if let Err(err) = self.ctx.set_property_string("secondary-sid", "no") {
+            debug!(error = %err, "failed to reset secondary-sid to no on load");
+        }
         let _ = self.ctx.set_property_flag("pause", false);
 
         self.ctx.command(&["loadfile", &payload.url, "replace"])?;
@@ -938,6 +954,7 @@ impl MediaEngine for LibMpvEngine {
             state.idle = false;
             state.media = Some(payload.clone());
             state.is_live = payload.is_live;
+            state.secondary_sub_id = None;
             state.error = None;
             if !already_loaded {
                 state.time_pos_sec = if payload.is_live {
@@ -1348,6 +1365,13 @@ impl MediaEngine for LibMpvEngine {
                 .state
                 .write()
                 .map_err(|_| EngineError::Other("state lock poisoned".to_string()))?;
+            if track_type == TrackType::Sub
+                && track_id.is_some()
+                && state.secondary_sub_id == track_id
+            {
+                let _ = self.ctx.set_property_string("secondary-sid", "no");
+                state.secondary_sub_id = None;
+            }
             for track in &mut state.tracks {
                 if track.track_type == track_type {
                     track.selected = track_id == Some(track.id);
@@ -1360,6 +1384,57 @@ impl MediaEngine for LibMpvEngine {
         self.emit_event(EngineEvent::StateChanged {
             state: updated_state,
         });
+        Ok(())
+    }
+
+    async fn select_secondary_subtitle(&self, track_id: Option<u64>) -> Result<(), EngineError> {
+        let _guard = self.op_lock.lock().await;
+        if let Some(id) = track_id {
+            let conflicts_primary = self
+                .state
+                .read()
+                .map(|st| {
+                    st.tracks
+                        .iter()
+                        .any(|t| t.track_type == TrackType::Sub && t.selected && t.id == id)
+                })
+                .unwrap_or(false);
+            if conflicts_primary {
+                return Err(EngineError::InvalidArgument(
+                    "secondary subtitle cannot match the active primary subtitle".to_string(),
+                ));
+            }
+            let id_i64 = i64::try_from(id).map_err(|_| {
+                EngineError::InvalidArgument(format!("secondary track id {id} overflows i64"))
+            })?;
+            self.ctx.set_property_i64("secondary-sid", id_i64)?;
+        } else {
+            self.ctx.set_property_string("secondary-sid", "no")?;
+        }
+
+        let updated_state = {
+            let mut state = self
+                .state
+                .write()
+                .map_err(|_| EngineError::Other("state lock poisoned".to_string()))?;
+            state.secondary_sub_id = track_id;
+            state.clone()
+        };
+        self.emit_event(EngineEvent::StateChanged {
+            state: updated_state,
+        });
+        Ok(())
+    }
+
+    async fn set_effective_sub_scale(&self, scale: f64) -> Result<(), EngineError> {
+        if !scale.is_finite() {
+            return Err(EngineError::InvalidArgument(
+                "subtitle scale must be finite".to_string(),
+            ));
+        }
+        let clamped = scale.clamp(crate::types::SUB_SCALE_MIN, crate::types::SUB_SCALE_MAX);
+        let _guard = self.op_lock.lock().await;
+        self.ctx.set_property_f64("sub-scale", clamped)?;
         Ok(())
     }
 
@@ -1475,6 +1550,7 @@ impl MediaEngine for LibMpvEngine {
         for track_prop in ["vid", "aid", "sid"] {
             let _ = self.ctx.set_property_string(track_prop, "auto");
         }
+        let _ = self.ctx.set_property_string("secondary-sid", "no");
         self.ctx.command(&["stop"])?;
 
         let (last_pos, last_url, updated_state) = {
@@ -1500,6 +1576,7 @@ impl MediaEngine for LibMpvEngine {
             state.buffering_percent = None;
             state.eof_reached = false;
             state.tracks.clear();
+            state.secondary_sub_id = None;
             state.chapters.clear();
             state.skip_segments.clear();
             state.error = None;
@@ -1621,8 +1698,20 @@ impl LibMpvEngine {
 
 fn execute_mpv_op(ctx: &MpvContext, op: &MpvOp) -> Result<(), EngineError> {
     match op {
-        MpvOp::SetPropertyString { name, value } => ctx.set_property_string(name, value),
-        MpvOp::SetPropertyF64 { name, value } => ctx.set_property_f64(name, *value),
+        MpvOp::SetPropertyString { name, value } => match ctx.set_property_string(name, value) {
+            Err(EngineError::Mpv { code: -5 | -8, .. }) if name == "sub-border-style" => {
+                debug!(property = %name, "sub-border-style unsupported by this libmpv version");
+                Ok(())
+            }
+            other => other,
+        },
+        MpvOp::SetPropertyF64 { name, value } => match ctx.set_property_f64(name, *value) {
+            Err(EngineError::Mpv { code: -5 | -8, .. }) if name == "secondary-sub-pos" => {
+                debug!(property = %name, "secondary-sub-pos unsupported by this libmpv version");
+                Ok(())
+            }
+            other => other,
+        },
         MpvOp::SetPropertyI64 { name, value } => ctx.set_property_i64(name, *value),
         MpvOp::Command(args) => {
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -3067,6 +3156,10 @@ impl MediaEngine for MockMpvEngine {
                     value: "auto".to_string(),
                 });
             }
+            ops.push(MpvOp::SetPropertyString {
+                name: "secondary-sid".to_string(),
+                value: "no".to_string(),
+            });
             ops.push(MpvOp::Command(vec![
                 "loadfile".to_string(),
                 payload.url.clone(),
@@ -3157,6 +3250,7 @@ impl MediaEngine for MockMpvEngine {
             inner.state.buffering_percent = None;
             inner.state.eof_reached = false;
             inner.state.tracks = tracks.clone();
+            inner.state.secondary_sub_id = None;
             inner.state.chapters.clear();
             inner.state.error = None;
             (tracks, inner.state.clone())
@@ -3493,6 +3587,16 @@ impl MediaEngine for MockMpvEngine {
                     });
                 }
             }
+            if track_type == TrackType::Sub
+                && track_id.is_some()
+                && inner.state.secondary_sub_id == track_id
+            {
+                inner.mpv_ops.push(MpvOp::SetPropertyString {
+                    name: "secondary-sid".to_string(),
+                    value: "no".to_string(),
+                });
+                inner.state.secondary_sub_id = None;
+            }
             for track in &mut inner.state.tracks {
                 if track.track_type == track_type {
                     track.selected = track_id == Some(track.id);
@@ -3505,6 +3609,65 @@ impl MediaEngine for MockMpvEngine {
         let _ = self
             .events_tx
             .send(EngineEvent::StateChanged { state: snapshot });
+        Ok(())
+    }
+
+    async fn select_secondary_subtitle(&self, track_id: Option<u64>) -> Result<(), EngineError> {
+        let _guard = self.op_lock.lock().await;
+        let snapshot = {
+            let mut inner = self
+                .inner
+                .write()
+                .map_err(|_| EngineError::Other("mock lock poisoned".to_string()))?;
+            if let Some(id) = track_id {
+                let conflicts_primary = inner
+                    .state
+                    .tracks
+                    .iter()
+                    .any(|t| t.track_type == TrackType::Sub && t.selected && t.id == id);
+                if conflicts_primary {
+                    return Err(EngineError::InvalidArgument(
+                        "secondary subtitle cannot match the active primary subtitle".to_string(),
+                    ));
+                }
+                if let Ok(id_i64) = i64::try_from(id) {
+                    inner.mpv_ops.push(MpvOp::SetPropertyI64 {
+                        name: "secondary-sid".to_string(),
+                        value: id_i64,
+                    });
+                }
+            } else {
+                inner.mpv_ops.push(MpvOp::SetPropertyString {
+                    name: "secondary-sid".to_string(),
+                    value: "no".to_string(),
+                });
+            }
+            inner.state.secondary_sub_id = track_id;
+            inner.state.clone()
+        };
+
+        let _ = self
+            .events_tx
+            .send(EngineEvent::StateChanged { state: snapshot });
+        Ok(())
+    }
+
+    async fn set_effective_sub_scale(&self, scale: f64) -> Result<(), EngineError> {
+        if !scale.is_finite() {
+            return Err(EngineError::InvalidArgument(
+                "subtitle scale must be finite".to_string(),
+            ));
+        }
+        let clamped = scale.clamp(crate::types::SUB_SCALE_MIN, crate::types::SUB_SCALE_MAX);
+        let _guard = self.op_lock.lock().await;
+        let mut inner = self
+            .inner
+            .write()
+            .map_err(|_| EngineError::Other("mock lock poisoned".to_string()))?;
+        inner.mpv_ops.push(MpvOp::SetPropertyF64 {
+            name: "sub-scale".to_string(),
+            value: clamped,
+        });
         Ok(())
     }
 
@@ -3662,6 +3825,10 @@ impl MediaEngine for MockMpvEngine {
                     value: "auto".to_string(),
                 });
             }
+            inner.mpv_ops.push(MpvOp::SetPropertyString {
+                name: "secondary-sid".to_string(),
+                value: "no".to_string(),
+            });
             let last_pos = inner.state.time_pos_sec;
             let last_url = inner.state.media.as_ref().map(|m| m.url.clone());
             inner.state.idle = true;
@@ -3677,6 +3844,7 @@ impl MediaEngine for MockMpvEngine {
             inner.state.buffering_percent = None;
             inner.state.eof_reached = false;
             inner.state.tracks.clear();
+            inner.state.secondary_sub_id = None;
             inner.state.chapters.clear();
             inner.state.skip_segments.clear();
             inner.state.error = None;
@@ -4079,6 +4247,20 @@ impl MediaEngine for LazyMpvEngine {
         self.ensure_ready()
             .await
             .select_track(track_type, track_id)
+            .await
+    }
+
+    async fn select_secondary_subtitle(&self, track_id: Option<u64>) -> Result<(), EngineError> {
+        self.ensure_ready()
+            .await
+            .select_secondary_subtitle(track_id)
+            .await
+    }
+
+    async fn set_effective_sub_scale(&self, scale: f64) -> Result<(), EngineError> {
+        self.ensure_ready()
+            .await
+            .set_effective_sub_scale(scale)
             .await
     }
 
@@ -4762,5 +4944,78 @@ mod tests {
                 "close_media must reset `{prop}=auto`"
             );
         }
+        assert!(close_ops.iter().any(|op| matches!(
+            op,
+            MpvOp::SetPropertyString { name, value } if name == "secondary-sid" && value == "no"
+        )));
+    }
+
+    #[tokio::test]
+    async fn mock_engine_dual_subtitles_mutual_exclusion_and_sub_scale() {
+        let engine = MockMpvEngine::new();
+        engine
+            .load_media(OpenMediaPayload {
+                url: "https://video.example/dual.mkv".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        engine.set_mock_tracks(vec![
+            TrackInfo {
+                id: 1,
+                track_type: TrackType::Sub,
+                title: Some("English".to_string()),
+                lang: Some("en".to_string()),
+                codec: Some("subrip".to_string()),
+                selected: true,
+                default: Some(true),
+                forced: None,
+                external: Some(false),
+                channels: None,
+                sample_rate_hz: None,
+                width: None,
+                height: None,
+            },
+            TrackInfo {
+                id: 2,
+                track_type: TrackType::Sub,
+                title: Some("Japanese".to_string()),
+                lang: Some("ja".to_string()),
+                codec: Some("subrip".to_string()),
+                selected: false,
+                default: Some(false),
+                forced: None,
+                external: Some(false),
+                channels: None,
+                sample_rate_hz: None,
+                width: None,
+                height: None,
+            },
+        ]);
+
+        // Reject choosing active primary subtitle as secondary.
+        assert!(engine.select_secondary_subtitle(Some(1)).await.is_err());
+
+        // Select distinct secondary subtitle.
+        engine.select_secondary_subtitle(Some(2)).await.unwrap();
+        assert_eq!(engine.state().await.secondary_sub_id, Some(2));
+
+        // Selecting track 2 as primary must automatically clear secondary-sid.
+        engine.clear_history();
+        engine.select_track(TrackType::Sub, Some(2)).await.unwrap();
+        assert_eq!(engine.state().await.secondary_sub_id, None);
+        assert!(engine.mpv_ops_history().iter().any(|op| matches!(
+            op,
+            MpvOp::SetPropertyString { name, value } if name == "secondary-sid" && value == "no"
+        )));
+
+        // Runtime effective sub-scale updates mpv property without mutating saved modifiers.
+        engine.clear_history();
+        engine.set_effective_sub_scale(1.45).await.unwrap();
+        assert!((engine.state().await.modifiers.subtitle.scale - 1.0).abs() < f64::EPSILON);
+        assert!(engine.mpv_ops_history().iter().any(|op| matches!(
+            op,
+            MpvOp::SetPropertyF64 { name, value } if name == "sub-scale" && (*value - 1.45).abs() < 1e-6
+        )));
     }
 }

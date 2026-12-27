@@ -6,6 +6,7 @@ pub mod segments;
 pub mod silence_skipper;
 pub mod stremio;
 pub mod stremio_api;
+pub mod sub_search;
 pub mod subtitles;
 pub mod track_prefs;
 pub mod trakt;
@@ -47,6 +48,11 @@ pub use stremio_api::{
     StremioLocalServerClient, StremioPlayerPreference, StremioSession, StremioTorrentFile,
     StremioTorrentStats, ADDON_META_TIMEOUT, ADDON_QUERY_TIMEOUT, STREMIO_API_BASE_URL,
     STREMIO_LOCAL_BASE_URL,
+};
+pub use sub_search::{
+    clean_subtitle_cue_text, decode_subtitle_bytes_to_utf8, parse_subtitle_cues,
+    search_subtitle_cues, SubtitleCue, SubtitleSearchHit, SubtitleSearchResult,
+    MAX_SUBTITLE_SEARCH_HITS,
 };
 pub use subtitles::{
     compute_hash_for_url_fast, compute_opensubtitles_hash, compute_opensubtitles_hash_file,

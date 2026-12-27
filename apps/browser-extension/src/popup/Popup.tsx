@@ -6,6 +6,7 @@ import {
   sendRuntimeMessageSafe,
 } from '../lib/browserApi.ts';
 import type {
+  AddToQueueResult,
   ControlAction,
   ExtensionRuntimeMessage,
   PopOutResult,
@@ -39,6 +40,7 @@ export function Popup() {
   const [selectedStreamUrl, setSelectedStreamUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [queueBusy, setQueueBusy] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [extensionEnabled, setExtensionEnabled] = useState(true);
@@ -153,6 +155,32 @@ export function Popup() {
       setErrorMsg(err instanceof Error ? err.message : 'Pop-out failed');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleAddToQueue = async () => {
+    setQueueBusy(true);
+    setErrorMsg(null);
+    setStatusNote(null);
+    try {
+      const res = await sendRuntime<AddToQueueResult>({
+        type: 'floatplay:addToQueue',
+        ...(selectedStreamUrl ? { preferredStreamUrl: selectedStreamUrl } : {}),
+      });
+      if (!res.ok) {
+        setErrorMsg(res.error ?? 'Failed to add tab to FloatPlay Queue');
+      } else {
+        setStatusNote(
+          res.queueLength !== undefined
+            ? `Added to FloatPlay Queue (${res.queueLength} item${res.queueLength === 1 ? '' : 's'})`
+            : 'Added to FloatPlay Queue',
+        );
+        await refresh();
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Add to queue failed');
+    } finally {
+      setQueueBusy(false);
     }
   };
 
@@ -345,14 +373,27 @@ export function Popup() {
               )}
             </div>
 
-            <button
-              type="button"
-              className="primary-btn"
-              disabled={busy || !info?.tabUrl}
-              onClick={() => void handlePopOut()}
-            >
-              {busy ? 'Opening FloatPlay...' : 'Pop out Current Tab'}
-            </button>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className="primary-btn"
+                style={{ flex: 1 }}
+                disabled={busy || queueBusy || !info?.tabUrl}
+                onClick={() => void handlePopOut()}
+              >
+                {busy ? 'Opening FloatPlay...' : 'Pop out Current Tab'}
+              </button>
+              <button
+                type="button"
+                className="mini-btn"
+                style={{ flex: 'none', padding: '0 10px', whiteSpace: 'nowrap' }}
+                disabled={busy || queueBusy || !info?.tabUrl}
+                title="Add current tab or selected stream to FloatPlay Up-Next Queue"
+                onClick={() => void handleAddToQueue()}
+              >
+                {queueBusy ? 'Adding...' : '+ Queue'}
+              </button>
+            </div>
           </section>
 
           <section className="card">

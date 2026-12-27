@@ -4,6 +4,7 @@ import {
   OPACITY_MAX,
   OPACITY_MIN,
   buildPlayUri,
+  buildQueueUri,
   buildWakeUri,
   isPlaybackState,
   isSubtitleInput,
@@ -85,6 +86,7 @@ export type FloatPlayEventName =
   | 'speed'
   | 'tracksChanged'
   | 'skipSegments'
+  | 'queueChanged'
   | 'windowModeChanged'
   | 'authRequired'
   | 'authResult'
@@ -194,6 +196,29 @@ export interface OpenMediaOptions {
    * after reconnecting if the player does not already report playing this URL.
    */
   sendOpenAfterPlayUri?: boolean;
+}
+
+export interface AddToQueueOptions {
+  /** Whether `local-rpc` should resolve page URLs (e.g. YouTube) using `yt-dlp` on playback. */
+  resolveWithYtdlp?: boolean;
+  /** When `true`, inserts the item immediately after the currently playing item. */
+  playNext?: boolean;
+  /**
+   * Deep-link wake strategy if the FloatPlay player is not running yet:
+   * - `'queue'` (default): launches `floatplay://queue?...` without interrupting playback.
+   * - `'wake'`: launches `floatplay://wake`, retries WS connection, then sends `addToQueue`.
+   * - `'none'`: disables `floatplay://` fallback and rejects if unreachable.
+   */
+  wakeFallback?: 'queue' | 'wake' | 'none';
+  /** Overrides default wake timeout for this call (ms). */
+  wakeTimeoutMs?: number;
+  /** Overrides the wake retry interval for this call with a fixed delay (ms). */
+  wakeRetryIntervalMs?: number;
+}
+
+export interface AddToQueueResult {
+  ok: boolean;
+  queueLength?: number;
 }
 
 export interface PrefetchOptions {
@@ -746,6 +771,98 @@ export class FloatPlayClient {
     }
   }
 
+  /**
+   * Appends (or inserts as Play Next) media into FloatPlay's persistent Up-Next Queue
+   * without interrupting active playback. Falls back to HTTP `POST /v1/queue` or
+   * `floatplay://queue?...` when the desktop app is unreachable.
+   */
+  async addToQueue(
+    payload: OpenMediaPayload,
+    options: AddToQueueOptions = {},
+  ): Promise<AddToQueueResult> {
+    const validation = validateOpenMediaPayload(payload, { allowFileUrl: this.allowFileUrl });
+    if (!validation.ok) {
+      throw new FloatPlayError('INVALID_PAYLOAD', validation.errors.join('; '));
+    }
+
+    const wakeFallback = options.wakeFallback ?? 'queue';
+
+    if (this.isConnected()) {
+      await this.sendAddToQueue(payload, options);
+      return { ok: true };
+    }
+
+    if (this.connectPromise) {
+      try {
+        await this.connectPromise;
+      } catch (connectErr) {
+        if (wakeFallback === 'none') {
+          throw connectErr;
+        }
+      }
+      if (this.isConnected()) {
+        await this.sendAddToQueue(payload, options);
+        return { ok: true };
+      }
+    }
+
+    if (wakeFallback === 'none') {
+      await this.connect();
+      await this.sendAddToQueue(payload, options);
+      return { ok: true };
+    }
+
+    const probe: HealthProbeResult = this.fetchImpl
+      ? await this.probeHealth(FAST_HEALTH_PROBE_TIMEOUT_MS)
+      : 'unsupported';
+
+    if (probe === 'up' || probe === 'unsupported') {
+      if (this.fetchImpl && probe === 'up') {
+        return this.sendAddToQueueHttp(payload, options);
+      }
+      let connected = false;
+      try {
+        await this.connect({
+          timeoutMs: Math.min(this.connectTimeoutMs, 1500),
+        });
+        connected = this.isConnected();
+      } catch {
+        // Fall through to deep-link wake fallback when WS is unavailable.
+      }
+      if (connected) {
+        await this.sendAddToQueue(payload, options);
+        return { ok: true };
+      }
+    }
+
+    const uri =
+      wakeFallback === 'wake'
+        ? buildWakeUri({
+            ...(this.origin ? { origin: this.origin } : {}),
+            client: this.clientName,
+          })
+        : buildQueueUri(payload, {
+            ...(options.resolveWithYtdlp !== undefined
+              ? { resolveWithYtdlp: options.resolveWithYtdlp }
+              : {}),
+            ...(options.playNext === true ? { playNext: true } : {}),
+          });
+
+    await this.triggerUriLaunch(uri);
+
+    const wakeTimeoutMs = options.wakeTimeoutMs ?? this.wakeTimeoutMs;
+    const retryIntervalMs = options.wakeRetryIntervalMs ?? this.wakeRetryIntervalMs;
+    const connectMode = await this.connectWithRetry(wakeTimeoutMs, retryIntervalMs);
+
+    if (wakeFallback === 'wake') {
+      if (connectMode === 'http-only') {
+        return this.sendAddToQueueHttp(payload, options);
+      }
+      await this.sendAddToQueue(payload, options);
+    }
+    return { ok: true };
+  }
+
   /** Applies a deep-partial `VideoModifiers` patch to the active player. */
   async setModifiers(partial: PartialVideoModifiers): Promise<void> {
     const validation = validatePartialVideoModifiers(partial);
@@ -989,6 +1106,88 @@ export class FloatPlayClient {
     });
   }
 
+  private async sendAddToQueue(
+    payload: OpenMediaPayload,
+    options: AddToQueueOptions,
+  ): Promise<void> {
+    await this.sendAckCommand({
+      type: 'addToQueue',
+      payload,
+      ...(options.resolveWithYtdlp !== undefined
+        ? { resolveWithYtdlp: options.resolveWithYtdlp }
+        : {}),
+      ...(options.playNext !== undefined ? { playNext: options.playNext } : {}),
+    });
+  }
+
+  private async sendAddToQueueHttp(
+    payload: OpenMediaPayload,
+    options: AddToQueueOptions,
+  ): Promise<AddToQueueResult> {
+    const fetchImpl = this.fetchImpl;
+    if (!fetchImpl) {
+      throw new FloatPlayError(
+        'CONNECTION_FAILED',
+        'Cannot fall back to HTTP POST /v1/queue without a fetch implementation',
+      );
+    }
+
+    const controller = typeof AbortController === 'function' ? new AbortController() : undefined;
+    const timer = setTimeout(() => {
+      controller?.abort();
+    }, this.requestTimeoutMs);
+
+    try {
+      const response = await fetchImpl(`${this.httpUrl}/v1/queue`, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(this.token ? { 'X-FloatPlay-Token': this.token } : {}),
+        },
+        body: JSON.stringify({
+          payload,
+          ...(options.resolveWithYtdlp !== undefined
+            ? { resolveWithYtdlp: options.resolveWithYtdlp }
+            : {}),
+          ...(options.playNext !== undefined ? { playNext: options.playNext } : {}),
+        }),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+
+      const json = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        token?: unknown;
+        queueLength?: unknown;
+        code?: string;
+        message?: string;
+      } | null;
+
+      if (!response.ok) {
+        throw new FloatPlayError(
+          json?.code || 'HTTP_ERROR',
+          json?.message || `POST /v1/queue failed with status ${response.status}`,
+        );
+      }
+
+      if (typeof json?.token === 'string' && json.token.trim().length > 0) {
+        this.token = json.token;
+        if (this.persistToken) {
+          writeStoredToken(this.tokenStorageKey, json.token);
+        }
+      }
+
+      return {
+        ok: true,
+        ...(typeof json?.queueLength === 'number' && Number.isFinite(json.queueLength)
+          ? { queueLength: json.queueLength }
+          : {}),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   private async sendOpenMediaHttp(
     payload: OpenMediaPayload,
     resolveWithYtdlp?: boolean,
@@ -1201,6 +1400,7 @@ export class FloatPlayClient {
       | Omit<Extract<RpcRequest, { type: 'setOpacity' }>, 'requestId'>
       | Omit<Extract<RpcRequest, { type: 'selectTrack' }>, 'requestId'>
       | Omit<Extract<RpcRequest, { type: 'addSubtitle' }>, 'requestId'>
+      | Omit<Extract<RpcRequest, { type: 'addToQueue' }>, 'requestId'>
       | Omit<Extract<RpcRequest, { type: 'closeMedia' }>, 'requestId'>,
   ): Promise<void> {
     this.assertConnected();
@@ -1409,6 +1609,10 @@ export class FloatPlayClient {
         this.emit('skipSegments', event);
         return;
       }
+
+      case 'queueChanged':
+        this.emit('queueChanged', event);
+        return;
 
       case 'windowModeChanged': {
         if (this.cachedState) {

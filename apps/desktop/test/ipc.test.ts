@@ -300,8 +300,8 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     // Yield a microtask tick so all parallel calls inside initTauri() have started
     await Promise.resolve();
 
-    // All 17 listeners + initial state/prefs/settings/stremio/subtitle/audio/resume fetches must be dispatched in parallel before any resolve
-    assert.equal(listenedEvents.length, 17);
+    // All 22 listeners + initial state/prefs/settings/stremio/subtitle/audio/resume/v0.8 fetches must be dispatched in parallel before any resolve
+    assert.equal(listenedEvents.length, 22);
     assert.ok(listenedEvents.includes('floatplay://prefs-changed'));
     assert.ok(listenedEvents.includes('floatplay://stremio-auth'));
     assert.ok(listenedEvents.includes('floatplay://stremio-addons'));
@@ -312,6 +312,11 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     assert.ok(listenedEvents.includes('floatplay://open-command-palette'));
     assert.ok(listenedEvents.includes('floatplay://stremio-episode-streams-partial'));
     assert.ok(listenedEvents.includes('floatplay://resumes-changed'));
+    assert.ok(listenedEvents.includes('floatplay://queue-changed'));
+    assert.ok(listenedEvents.includes('floatplay://profiles-changed'));
+    assert.ok(listenedEvents.includes('floatplay://sleep-timer'));
+    assert.ok(listenedEvents.includes('floatplay://thumbnails'));
+    assert.ok(listenedEvents.includes('floatplay://watch-together'));
     assert.deepEqual(invokedCommands, [
       'get_playback_state',
       'get_user_preferences',
@@ -326,6 +331,11 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       'get_available_audio_tracks',
       'get_stremio_desktop_integration',
       'get_recent_resumes',
+      'get_queue',
+      'list_context_profiles',
+      'get_sleep_timer_state',
+      'get_thumbnail_metadata',
+      'get_watch_together_state',
     ]);
     assert.equal(invokedCommands.includes('list_game_processes'), false);
 
@@ -367,6 +377,11 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       'get_available_audio_tracks',
       'get_stremio_desktop_integration',
       'get_recent_resumes',
+      'get_queue',
+      'list_context_profiles',
+      'get_sleep_timer_state',
+      'get_thumbnail_metadata',
+      'get_watch_together_state',
       'list_game_processes',
     ]);
     while (deferredResolvers.length > 0) {
@@ -2777,5 +2792,123 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     assert.equal(bridge.getSnapshot().stremioPlayerFallback, null);
 
     bridge.dispose();
+  });
+
+  it('supports v0.8 dual subtitles, dropped subtitles, dialogue search, queue, profiles, sleep timer, and watch-together rooms', async () => {
+    const tauriCalls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+    const bridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: true,
+    });
+
+    // Dual subtitle mutual exclusion in demo mode
+    const firstSubId =
+      bridge.getSnapshot().state.tracks.find((t) => t.type === 'sub')?.id ?? 1;
+    await bridge.selectSecondarySubtitle(firstSubId);
+    assert.equal(bridge.getSnapshot().state.secondarySubId, firstSubId);
+    assert.equal(
+      bridge.getSnapshot().state.tracks.find((t) => t.id === firstSubId)?.selected,
+      false,
+    );
+
+    // Queue CRUD & reorder
+    await bridge.addToQueue({ url: 'https://example.com/a.mp4', title: 'A' });
+    await bridge.addToQueue(
+      { url: 'https://example.com/b.mp4', title: 'B' },
+      { playNext: true },
+    );
+    assert.deepEqual(
+      bridge.getSnapshot().queueState.items.map((i) => i.payload.title),
+      ['B', 'A'],
+    );
+    const secondId = bridge.getSnapshot().queueState.items[1]!.id;
+    await bridge.reorderQueueItem(secondId, 0);
+    assert.deepEqual(
+      bridge.getSnapshot().queueState.items.map((i) => i.payload.title),
+      ['A', 'B'],
+    );
+    await bridge.removeFromQueue(secondId);
+    assert.equal(bridge.getSnapshot().queueState.items.length, 1);
+    await bridge.setQueueAutoAdvance(false);
+    assert.equal(bridge.getSnapshot().queueState.autoAdvance, false);
+    await bridge.clearQueue(false);
+    assert.equal(bridge.getSnapshot().queueState.items.length, 0);
+
+    // Context profiles CRUD
+    const afterSave = await bridge.saveContextProfile({
+      keyType: 'domain',
+      key: 'youtube.com',
+      name: 'Study Mode',
+      modifiers: { speed: 1.75 },
+    });
+    assert.equal(afterSave.profiles.length, 1);
+    assert.equal(afterSave.activeProfileId, afterSave.profiles[0]!.id);
+    await bridge.deleteContextProfile(afterSave.profiles[0]!.id);
+    assert.equal(bridge.getSnapshot().contextProfilesState.profiles.length, 0);
+
+    // Sleep timer start/extend/cancel
+    await bridge.startSleepTimer('countdown', 900, 'pause');
+    assert.equal(bridge.getSnapshot().sleepTimer.mode, 'countdown');
+    assert.equal(bridge.getSnapshot().sleepTimer.remainingSec, 900);
+    await bridge.extendSleepTimer(300);
+    assert.equal(bridge.getSnapshot().sleepTimer.remainingSec, 1200);
+    await bridge.cancelSleepTimer();
+    assert.equal(bridge.getSnapshot().sleepTimer.mode, 'off');
+
+    // Watch-Together room create/control/leave
+    await bridge.createWatchTogetherRoom({ displayName: 'Alex', controlMode: 'anyone' });
+    assert.equal(bridge.getSnapshot().watchTogether.status, 'connected');
+    assert.equal(bridge.getSnapshot().watchTogether.isHost, true);
+    await bridge.setWatchTogetherControlMode('host_only');
+    assert.equal(bridge.getSnapshot().watchTogether.controlMode, 'host_only');
+    await bridge.leaveWatchTogetherRoom();
+    assert.equal(bridge.getSnapshot().watchTogether.status, 'disconnected');
+
+    bridge.dispose();
+
+    // Tauri forwarding smoke check
+    const tauriBridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: {
+        invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+          tauriCalls.push({ command, args });
+          if (command === 'search_subtitle_dialogue') {
+            return {
+              searchable: true,
+              trackLabel: 'English',
+              totalCues: 100,
+              hits: [{ index: 4, startSec: 12.5, endSec: 15.0, text: 'Hello world' }],
+            } as unknown as T;
+          }
+          if (command === 'join_watch_together_room') {
+            return {
+              ...bridge.getSnapshot().watchTogether,
+              status: 'connected',
+              roomCode: 'AB12CD',
+            } as unknown as T;
+          }
+          return undefined as unknown as T;
+        },
+        listen: async () => () => undefined,
+      },
+    });
+    await tauriBridge.start();
+    await tauriBridge.attachDroppedSubtitleFile('/tmp/movie.pt-br.srt');
+    assert.ok(
+      tauriCalls.some(
+        (c) =>
+          c.command === 'attach_dropped_subtitle_file' &&
+          c.args?.path === '/tmp/movie.pt-br.srt',
+      ),
+    );
+    const searchRes = await tauriBridge.searchSubtitleDialogue('hello', 'primary');
+    assert.equal(searchRes.hits.length, 1);
+    assert.equal(searchRes.hits[0]?.startSec, 12.5);
+    await tauriBridge.joinWatchTogetherRoom({ inviteOrCode: 'AB12CD', displayName: 'Sam' });
+    assert.ok(tauriCalls.some((c) => c.command === 'join_watch_together_room'));
+    tauriBridge.dispose();
   });
 });

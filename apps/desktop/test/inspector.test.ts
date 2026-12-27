@@ -2,6 +2,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  EQ_PRESETS,
+  getEqPresetBands,
   groupStreamsByAddon,
   resolveTargetPlayerEpisode,
   resolveVisibleStremioTabs,
@@ -231,5 +233,12 @@ describe('resolveVisibleStremioTabs', () => {
       resolveVisibleStremioTabs(true, { mediaType: 'series', episodes: [] }),
       { showEpisodesTab: false, showPlayersTab: true },
     );
+  });
+
+  it('includes cinema EQ preset with 10 bands', () => {
+    assert.ok(EQ_PRESETS.some((p) => p.id === 'cinema'));
+    const bands = getEqPresetBands('cinema');
+    assert.equal(bands.length, 10);
+    assert.ok(bands.every((b) => Number.isFinite(b)));
   });
 });

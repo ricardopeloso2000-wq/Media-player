@@ -1,8 +1,12 @@
 pub mod commands;
+pub mod context_profiles;
 pub mod native_messaging;
 pub mod player;
+pub mod queue;
+pub mod sleep_timer;
 pub mod state;
 pub mod stremio_desktop;
+pub mod watch_together;
 pub mod web_player;
 
 use std::path::Path;
@@ -274,6 +278,19 @@ fn create_platform_game_hook() -> Box<dyn GameHookBackend> {
 }
 
 fn flush_on_shutdown(state: &Arc<AppState>) {
+    if let Some(vol) = state.sleep_timer.take_pre_fade_volume() {
+        if let Ok(mut ov) = state.overlay.write() {
+            ov.modifiers.audio.volume = vol;
+            ov.base_global_modifiers.audio.volume = vol;
+        }
+    }
+    state.sleep_timer.cancel_sync();
+    let wt = Arc::clone(&state.watch_together);
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::spawn(async move {
+            wt.shutdown().await;
+        });
+    }
     if let Err(err) = state.save_preferences_now() {
         warn!(error = %err, "failed to flush user preferences on shutdown");
     }
@@ -578,6 +595,13 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             );
             startup_timer.mark("t_app_state_ms");
 
+            app_state.watch_together_adapter.bind(Arc::new(
+                crate::player::HostWatchTogetherAdapter::new(
+                    Arc::downgrade(&app_state),
+                    Some(app.handle().clone()),
+                ),
+            ));
+
             if has_cli_playable || is_wake_launch {
                 app_state.explicit_media_open.store(true, Ordering::SeqCst);
             }
@@ -586,6 +610,15 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             // Spawn localhost RPC server on 127.0.0.1:21470 as early as possible during startup.
             let rpc_state = Arc::clone(&app_state);
             let rpc_app_handle = app.handle().clone();
+            let thumb_extra_dirs: Vec<std::path::PathBuf> = [
+                app.path().resource_dir().ok(),
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(std::path::Path::to_path_buf)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
             tauri::async_runtime::spawn(async move {
                 let bridge = Arc::new(HostRpcBridge::new(
                     Arc::clone(&rpc_state),
@@ -600,6 +633,10 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
                 .await
                 {
                     Ok(handle) => {
+                        handle.thumbnails().configure_search_dirs(
+                            Some(rpc_state.app_data_dir.clone()),
+                            thumb_extra_dirs,
+                        );
                         info!(url = %handle.http_url(), "FloatPlay local RPC server listening");
                         let mut guard = rpc_state.rpc_server.lock().await;
                         *guard = Some(handle);
@@ -866,6 +903,12 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
                                 state.inner(),
                                 Some(*size),
                             );
+                            let state_pip = Arc::clone(state.inner());
+                            let height_px = size.height;
+                            tauri::async_runtime::spawn(async move {
+                                crate::player::sync_pip_subtitle_scale(&state_pip, Some(height_px))
+                                    .await;
+                            });
                         }
                     }
                     WindowEvent::Moved(_) => {
@@ -951,6 +994,34 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             commands::auto_blackbar_crop,
             commands::select_track,
             commands::add_subtitle,
+            commands::select_secondary_subtitle,
+            commands::load_available_secondary_subtitle,
+            commands::attach_dropped_subtitle_file,
+            commands::search_subtitle_dialogue,
+            commands::get_thumbnail_metadata,
+            commands::get_queue,
+            commands::add_to_queue,
+            commands::remove_from_queue,
+            commands::reorder_queue_item,
+            commands::play_queue_item,
+            commands::play_next_in_queue,
+            commands::clear_queue,
+            commands::set_queue_auto_advance,
+            commands::list_context_profiles,
+            commands::save_context_profile,
+            commands::delete_context_profile,
+            commands::apply_context_profile,
+            commands::get_sleep_timer_state,
+            commands::start_sleep_timer,
+            commands::extend_sleep_timer,
+            commands::cancel_sleep_timer,
+            commands::get_watch_together_state,
+            commands::create_watch_together_room,
+            commands::join_watch_together_room,
+            commands::leave_watch_together_room,
+            commands::set_watch_together_control_mode,
+            commands::update_watch_together_settings,
+            commands::force_watch_together_resync,
             commands::get_available_subtitles,
             commands::load_available_subtitle,
             commands::get_available_audio_tracks,
@@ -2972,6 +3043,9 @@ mod tests {
                 buffer_preset: mpv_bridge::BufferPreset::LowInternet,
                 preferred_sub_lang: None,
                 auto_restore_last_media: false,
+                queue_auto_advance: true,
+                watch_together_display_name: None,
+                watch_together_relay_url: None,
             });
             store.save().unwrap();
         }
@@ -3112,6 +3186,7 @@ mod tests {
                     http_headers: Default::default(),
                     chapters: Vec::new(),
                     subtitles: Vec::new(),
+                    storyboard: None,
                     youtube_id: None,
                     title: Some("Twitch Live".to_string()),
                     duration_sec: None,
@@ -5070,6 +5145,7 @@ mod tests {
             http_headers: std::collections::BTreeMap::new(),
             subtitles: Vec::new(),
             chapters: Vec::new(),
+            storyboard: None,
             youtube_id: Some("dQw4w9WgXcQ".to_string()),
             duration_sec: Some(212.0),
             webpage_url: Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string()),
@@ -5763,6 +5839,7 @@ mod tests {
                     http_headers: Default::default(),
                     chapters: Vec::new(),
                     subtitles: Vec::new(),
+                    storyboard: None,
                     youtube_id: None,
                     title: Some("Vimeo Short".to_string()),
                     duration_sec: Some(612.0),
@@ -6351,6 +6428,7 @@ mod tests {
                     http_headers: Default::default(),
                     chapters: Vec::new(),
                     subtitles: Vec::new(),
+                    storyboard: None,
                     youtube_id: Some("dQw4w9WgXcQ".to_string()),
                     title: Some("Multi Audio Video".to_string()),
                     duration_sec: Some(212.0),
@@ -8181,6 +8259,252 @@ mod tests {
         let restored_global = mock.state().await;
         assert!((restored_global.modifiers.sub_delay_ms - 125.0).abs() < f64::EPSILON);
         assert!((restored_global.modifiers.audio.delay_ms - (-75.0)).abs() < f64::EPSILON);
+
+        let _ = std::fs::remove_dir_all(&state.app_data_dir);
+    }
+
+    #[tokio::test]
+    async fn feature1_subtitle_styling_pip_dual_subs_drag_drop_and_dialogue_search() {
+        let mock = Arc::new(MockMpvEngine::new());
+        let state = unique_test_app_state_with_engine(
+            Arc::clone(&mock) as Arc<dyn MediaEngine>,
+            None,
+            None,
+        );
+        sign_in_test_stremio(&state).await;
+
+        // 1. Subtitle styling + PiP auto-scale without mutating saved base scale.
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://debrid.example/dual/ep1.mkv".to_string(),
+                imdb_id: Some("tt8888888".to_string()),
+                season: Some(1),
+                episode: Some(1),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        mock.clear_history();
+        crate::player::apply_modifiers_internal(
+            None,
+            &state,
+            mpv_bridge::PartialVideoModifiers {
+                subtitle: Some(mpv_bridge::PartialSubtitleStyleSettings {
+                    scale: Some(1.0),
+                    pos: Some(92.0),
+                    bg_opacity: Some(0.6),
+                    outline_size: Some(2.5),
+                    color: Some("#ffffaa".to_string()),
+                    secondary_pos: Some(8.0),
+                    auto_scale_pip: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        crate::player::sync_pip_subtitle_scale(&state, Some(180)).await;
+        assert!(
+            (mock.state().await.modifiers.subtitle.scale - 1.0).abs() < f64::EPSILON,
+            "PiP auto-scale must not overwrite base subtitle scale"
+        );
+        assert!(
+            mock.mpv_ops_history().iter().any(|op| matches!(
+                op,
+                mpv_bridge::MpvOp::SetPropertyF64 { name, value }
+                    if name == "sub-scale" && (*value - 1.45).abs() < 1e-3
+            )),
+            "expected 1.45x runtime sub-scale at 180px height"
+        );
+
+        // Disable auto-scale -> reverts to 1.0x even at 180px height.
+        mock.clear_history();
+        crate::player::apply_modifiers_internal(
+            None,
+            &state,
+            mpv_bridge::PartialVideoModifiers {
+                subtitle: Some(mpv_bridge::PartialSubtitleStyleSettings {
+                    auto_scale_pip: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(mock.mpv_ops_history().iter().any(|op| matches!(
+            op,
+            mpv_bridge::MpvOp::SetPropertyF64 { name, value }
+                if name == "sub-scale" && (*value - 1.0).abs() < 1e-3
+        )));
+
+        // 2. Dual subtitles persist across episodes with reordered track IDs.
+        mock.set_mock_tracks(vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("jpn"),
+                Some("Japanese"),
+                Some("aac"),
+                Some(2),
+                true,
+                true,
+            ),
+            test_sub_track(1, Some("eng"), Some("English"), false, true, true),
+            test_sub_track(2, Some("jpn"), Some("Japanese Full"), false, false, false),
+        ]);
+        // Duplicate of active primary must be rejected.
+        assert!(
+            crate::player::select_secondary_subtitle_internal(None, &state, Some(1))
+                .await
+                .is_err()
+        );
+        crate::player::select_secondary_subtitle_internal(None, &state, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(mock.state().await.secondary_sub_id, Some(2));
+
+        // Embedded-only subtitle returns graceful searchable: false notice.
+        let emb_search = crate::player::search_subtitle_dialogue_internal(&state, "hello", None)
+            .await
+            .unwrap();
+        assert!(!emb_search.searchable);
+        assert!(emb_search.reason.is_some());
+
+        // Advance to S01E02 (reordered track IDs) -> secondary Japanese track auto-restores.
+        open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://debrid.example/dual/ep2.mkv".to_string(),
+                imdb_id: Some("tt8888888".to_string()),
+                season: Some(1),
+                episode: Some(2),
+                source_origin: Some("stremio-web".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let ep2_tracks = vec![
+            test_video_track(),
+            test_audio_track(
+                1,
+                Some("jpn"),
+                Some("Japanese"),
+                Some("aac"),
+                Some(2),
+                true,
+                true,
+            ),
+            test_sub_track(1, Some("eng"), Some("English"), false, true, true),
+            test_sub_track(2, Some("fra"), Some("French"), false, false, false),
+            test_sub_track(3, Some("ja"), Some("Japanese Full"), false, false, false),
+        ];
+        mock.set_mock_tracks(ep2_tracks.clone());
+        crate::player::process_engine_event(
+            None,
+            &state,
+            EngineEvent::TracksChanged { tracks: ep2_tracks },
+        )
+        .await;
+        assert_eq!(mock.state().await.secondary_sub_id, Some(3));
+
+        // 3. Drag-and-drop local .srt attachment + dialogue search jump hits.
+        let bad_file = state.app_data_dir.join("notes.txt");
+        std::fs::write(&bad_file, "not a subtitle").unwrap();
+        assert!(crate::player::attach_dropped_subtitle_file_internal(
+            None,
+            &state,
+            &bad_file.to_string_lossy(),
+        )
+        .await
+        .is_err());
+
+        let srt_file = state.app_data_dir.join("episode2.pt-BR.srt");
+        std::fs::write(
+            &srt_file,
+            "1\n00:00:12,500 --> 00:00:15,000\nDiga o meu nome.\n\n2\n00:01:02,000 --> 00:01:05,000\nHeisenberg.\n",
+        )
+        .unwrap();
+        crate::player::attach_dropped_subtitle_file_internal(
+            None,
+            &state,
+            &srt_file.to_string_lossy(),
+        )
+        .await
+        .unwrap();
+
+        let search_res =
+            crate::player::search_subtitle_dialogue_internal(&state, "heisenberg", None)
+                .await
+                .unwrap();
+        assert!(search_res.searchable);
+        assert_eq!(search_res.total_cues, 2);
+        assert_eq!(search_res.hits.len(), 1);
+        assert!((search_res.hits[0].start_sec - 62.0).abs() < 1e-6);
+        assert_eq!(search_res.hits[0].text, "Heisenberg.");
+
+        let _ = std::fs::remove_dir_all(&state.app_data_dir);
+    }
+
+    #[tokio::test]
+    async fn preloaded_chapters_fallback_surfaces_in_state_and_clears_on_close() {
+        let mock = Arc::new(MockMpvEngine::new());
+        let state = unique_test_app_state_with_engine(
+            Arc::clone(&mock) as Arc<dyn MediaEngine>,
+            None,
+            None,
+        );
+        let chapters = vec![
+            mpv_bridge::ChapterInfo {
+                index: 0,
+                title: "Intro".to_string(),
+                start_sec: 0.0,
+                end_sec: Some(60.0),
+            },
+            mpv_bridge::ChapterInfo {
+                index: 1,
+                title: "Main Topic".to_string(),
+                start_sec: 60.0,
+                end_sec: Some(300.0),
+            },
+        ];
+        let opened = crate::player::open_media_unified_impl(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: "https://cdn.example.com/video.mp4".to_string(),
+                ..Default::default()
+            },
+            crate::player::OpenMediaUnifiedOptions {
+                preloaded_chapters: chapters,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened.chapters.len(), 2);
+        assert_eq!(opened.chapters[1].title, "Main Topic");
+
+        crate::player::close_media_internal(None, &state)
+            .await
+            .unwrap();
+        assert!(state.compose_playback_state().await.chapters.is_empty());
 
         let _ = std::fs::remove_dir_all(&state.app_data_dir);
     }

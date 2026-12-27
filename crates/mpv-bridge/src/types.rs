@@ -485,6 +485,226 @@ pub struct PartialAudioSettings {
     pub delay_ms: Option<f64>,
 }
 
+/// Named 10-band equalizer preset matching [`EQ_BAND_FREQUENCIES_HZ`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioEqPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub bands_db: EqBandsDb,
+    pub night_mode: bool,
+}
+
+/// Built-in audio EQ presets shared across desktop UI and tests.
+pub const AUDIO_EQ_PRESETS: &[AudioEqPreset] = &[
+    AudioEqPreset {
+        id: "flat",
+        label: "Flat",
+        bands_db: [0.0; 10],
+        night_mode: false,
+    },
+    AudioEqPreset {
+        id: "voice_boost",
+        label: "Voice Boost",
+        bands_db: [-3.0, -2.0, -1.0, 2.0, 4.5, 5.0, 3.5, 1.0, -1.0, -2.0],
+        night_mode: false,
+    },
+    AudioEqPreset {
+        id: "late_night",
+        label: "Late Night",
+        bands_db: [-4.0, -2.0, 0.0, 1.5, 3.0, 3.5, 2.0, 0.0, -2.0, -3.5],
+        night_mode: true,
+    },
+    AudioEqPreset {
+        id: "bass_boost",
+        label: "Bass Boost",
+        bands_db: [7.0, 6.0, 4.5, 2.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.5],
+        night_mode: false,
+    },
+    AudioEqPreset {
+        id: "cinema",
+        label: "Cinema",
+        bands_db: [4.5, 3.5, 1.5, 0.0, 1.5, 3.0, 2.5, 1.5, 2.5, 3.0],
+        night_mode: false,
+    },
+];
+
+/// Minimum allowed subtitle scale multiplier (`sub-scale`).
+pub const SUB_SCALE_MIN: f64 = 0.3;
+/// Maximum allowed subtitle scale multiplier (`sub-scale`).
+pub const SUB_SCALE_MAX: f64 = 3.0;
+/// Default primary subtitle vertical position (`sub-pos`, `100` = bottom).
+pub const SUB_POS_DEFAULT: f64 = 100.0;
+/// Default secondary subtitle vertical position (`secondary-sub-pos`, `0` = top).
+pub const SECONDARY_SUB_POS_DEFAULT: f64 = 0.0;
+/// Default subtitle outline thickness (`sub-border-size`).
+pub const SUB_OUTLINE_SIZE_DEFAULT: f64 = 3.0;
+/// Window height threshold below which PiP auto-scaling boosts subtitle legibility.
+pub const SUB_PIP_AUTO_SCALE_THRESHOLD_PX: f64 = 480.0;
+
+fn default_sub_scale() -> f64 {
+    1.0
+}
+fn default_sub_pos() -> f64 {
+    SUB_POS_DEFAULT
+}
+fn default_sub_outline_size() -> f64 {
+    SUB_OUTLINE_SIZE_DEFAULT
+}
+fn default_sub_color() -> String {
+    "#FFFFFFFF".to_string()
+}
+fn default_sub_outline_color() -> String {
+    "#FF000000".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+
+/// Validates and normalizes an `#RRGGBB` or `#AARRGGBB` color string for `libmpv`,
+/// returning `fallback` when invalid.
+#[must_use]
+pub fn sanitize_mpv_color(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if (hex.len() == 6 || hex.len() == 8) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        if hex.len() == 6 {
+            format!("#FF{}", hex.to_ascii_uppercase())
+        } else {
+            format!("#{}", hex.to_ascii_uppercase())
+        }
+    } else {
+        fallback.to_string()
+    }
+}
+
+/// Computes the effective runtime `sub-scale` given a user base scale and window height.
+/// Neutral (`base_scale`) at `>= 480px` height; smoothly boosts up to `1.45x` at `320x180` PiP.
+#[must_use]
+pub fn compute_pip_sub_scale(base_scale: f64, window_height_px: u32, auto_scale_pip: bool) -> f64 {
+    let clamped_base = clamp_finite(base_scale, SUB_SCALE_MIN, SUB_SCALE_MAX, 1.0);
+    if !auto_scale_pip || window_height_px == 0 {
+        return clamped_base;
+    }
+    let h = f64::from(window_height_px);
+    if h >= SUB_PIP_AUTO_SCALE_THRESHOLD_PX {
+        return clamped_base;
+    }
+    let t = ((SUB_PIP_AUTO_SCALE_THRESHOLD_PX - h) / 300.0).clamp(0.0, 1.0);
+    let boost = 1.0 + t * 0.45;
+    (clamped_base * boost).clamp(SUB_SCALE_MIN, SUB_SCALE_MAX)
+}
+
+/// Subtitle typography, positioning, background box, dual-sub placement, and PiP auto-scaling.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleStyleSettings {
+    #[serde(default = "default_sub_scale")]
+    pub scale: f64,
+    #[serde(default = "default_sub_pos")]
+    pub pos: f64,
+    #[serde(default)]
+    pub bg_opacity: f64,
+    #[serde(default = "default_sub_outline_size")]
+    pub outline_size: f64,
+    #[serde(default = "default_sub_color")]
+    pub color: String,
+    #[serde(default = "default_sub_outline_color")]
+    pub outline_color: String,
+    #[serde(default)]
+    pub secondary_pos: f64,
+    #[serde(default = "default_true")]
+    pub auto_scale_pip: bool,
+}
+
+impl Default for SubtitleStyleSettings {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            pos: SUB_POS_DEFAULT,
+            bg_opacity: 0.0,
+            outline_size: SUB_OUTLINE_SIZE_DEFAULT,
+            color: default_sub_color(),
+            outline_color: default_sub_outline_color(),
+            secondary_pos: SECONDARY_SUB_POS_DEFAULT,
+            auto_scale_pip: true,
+        }
+    }
+}
+
+impl SubtitleStyleSettings {
+    /// Merges a partial subtitle style patch onto `self`.
+    #[must_use]
+    pub fn merge(&self, patch: &PartialSubtitleStyleSettings) -> Self {
+        Self {
+            scale: patch.scale.unwrap_or(self.scale),
+            pos: patch.pos.unwrap_or(self.pos),
+            bg_opacity: patch.bg_opacity.unwrap_or(self.bg_opacity),
+            outline_size: patch.outline_size.unwrap_or(self.outline_size),
+            color: patch.color.clone().unwrap_or_else(|| self.color.clone()),
+            outline_color: patch
+                .outline_color
+                .clone()
+                .unwrap_or_else(|| self.outline_color.clone()),
+            secondary_pos: patch.secondary_pos.unwrap_or(self.secondary_pos),
+            auto_scale_pip: patch.auto_scale_pip.unwrap_or(self.auto_scale_pip),
+        }
+    }
+
+    /// Clamps numeric fields and sanitizes color strings to safe `libmpv` values.
+    #[must_use]
+    pub fn clamp(&self) -> Self {
+        Self {
+            scale: clamp_finite(self.scale, SUB_SCALE_MIN, SUB_SCALE_MAX, 1.0),
+            pos: clamp_finite(self.pos, 0.0, 150.0, SUB_POS_DEFAULT),
+            bg_opacity: clamp_finite(self.bg_opacity, 0.0, 1.0, 0.0),
+            outline_size: clamp_finite(self.outline_size, 0.0, 10.0, SUB_OUTLINE_SIZE_DEFAULT),
+            color: sanitize_mpv_color(&self.color, "#FFFFFFFF"),
+            outline_color: sanitize_mpv_color(&self.outline_color, "#FF000000"),
+            secondary_pos: clamp_finite(self.secondary_pos, 0.0, 150.0, SECONDARY_SUB_POS_DEFAULT),
+            auto_scale_pip: self.auto_scale_pip,
+        }
+    }
+
+    /// Returns the `libmpv` `sub-back-color` string derived from `bg_opacity`.
+    #[must_use]
+    pub fn mpv_back_color(&self) -> String {
+        let alpha = (clamp_finite(self.bg_opacity, 0.0, 1.0, 0.0) * 255.0).round() as u8;
+        format!("#{alpha:02X}000000")
+    }
+
+    /// Returns the `libmpv` `sub-border-style` string derived from `bg_opacity`.
+    #[must_use]
+    pub fn mpv_border_style(&self) -> &'static str {
+        if clamp_finite(self.bg_opacity, 0.0, 1.0, 0.0) > 0.005 {
+            "opaque-box"
+        } else {
+            "outline-and-shadow"
+        }
+    }
+}
+
+/// Partial update payload for [`SubtitleStyleSettings`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PartialSubtitleStyleSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pos: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_opacity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_pos: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_scale_pip: Option<bool>,
+}
+
 /// Complete real-time video and audio modifier state synchronized with `libmpv`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -508,6 +728,8 @@ pub struct VideoModifiers {
     pub shader_preset: ShaderPreset,
     pub audio: AudioSettings,
     pub sub_delay_ms: f64,
+    #[serde(default)]
+    pub subtitle: SubtitleStyleSettings,
 }
 
 impl Default for VideoModifiers {
@@ -530,6 +752,7 @@ impl Default for VideoModifiers {
             shader_preset: ShaderPreset::None,
             audio: AudioSettings::default(),
             sub_delay_ms: 0.0,
+            subtitle: SubtitleStyleSettings::default(),
         }
     }
 }
@@ -568,6 +791,10 @@ impl VideoModifiers {
                 None => self.audio,
             },
             sub_delay_ms: patch.sub_delay_ms.unwrap_or(self.sub_delay_ms),
+            subtitle: match &patch.subtitle {
+                Some(sub) => self.subtitle.merge(sub),
+                None => self.subtitle.clone(),
+            },
         }
     }
 
@@ -592,6 +819,7 @@ impl VideoModifiers {
             shader_preset: self.shader_preset,
             audio: self.audio.clamp(),
             sub_delay_ms: clamp_finite(self.sub_delay_ms, -60_000.0, 60_000.0, 0.0),
+            subtitle: self.subtitle.clamp(),
         }
     }
 }
@@ -634,6 +862,8 @@ pub struct PartialVideoModifiers {
     pub audio: Option<PartialAudioSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_delay_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<PartialSubtitleStyleSettings>,
 }
 
 /// Media stream track category reported by `libmpv`'s `track-list`.
@@ -809,6 +1039,8 @@ pub struct PlaybackState {
     pub silence_active: bool,
     pub hold_boost_active: bool,
     pub tracks: Vec<TrackInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_sub_id: Option<u64>,
     pub chapters: Vec<ChapterInfo>,
     pub skip_segments: Vec<SkipSegment>,
     pub ab_loop: AbLoopState,
@@ -845,6 +1077,7 @@ impl Default for PlaybackState {
             silence_active: false,
             hold_boost_active: false,
             tracks: Vec::new(),
+            secondary_sub_id: None,
             chapters: Vec::new(),
             skip_segments: Vec::new(),
             ab_loop: AbLoopState::default(),

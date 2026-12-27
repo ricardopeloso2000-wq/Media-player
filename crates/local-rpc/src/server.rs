@@ -29,6 +29,9 @@ use crate::auth::{
 };
 use crate::error::LocalRpcError;
 use crate::proxy::{proxy_stream_handler, StreamProxyRegistry};
+use crate::thumbnails::{
+    get_thumbnail_handler, is_trusted_thumbnail_cors_origin, ThumbnailService,
+};
 use crate::uri::{validate_open_media_payload, FLOATPLAY_RPC_HOST, FLOATPLAY_RPC_PORT};
 use crate::ytdlp::{is_direct_stream_url, PrefetchResult, YtDlpManager, YtDlpMediaInfo};
 
@@ -137,6 +140,16 @@ pub enum RpcRequest {
         #[serde(default)]
         exit_app: bool,
     },
+    #[serde(rename_all = "camelCase")]
+    AddToQueue {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        payload: OpenMediaPayload,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolve_with_ytdlp: Option<bool>,
+        #[serde(default)]
+        play_next: bool,
+    },
 }
 
 /// Outbound WebSocket RPC events matching `@floatplay/protocol` `RpcEvent`.
@@ -202,6 +215,8 @@ pub enum RpcEvent {
     #[serde(rename_all = "camelCase")]
     WindowModeChanged { mode: WindowMode },
     #[serde(rename_all = "camelCase")]
+    QueueChanged { queue_length: usize },
+    #[serde(rename_all = "camelCase")]
     Closed {
         last_time_pos_sec: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -215,6 +230,23 @@ pub enum RpcEvent {
 pub trait PlayerControlBridge: Send + Sync {
     async fn state(&self) -> Result<PlaybackState, LocalRpcError>;
     async fn open_media(&self, payload: OpenMediaPayload) -> Result<(), LocalRpcError>;
+
+    /// Enqueues media onto the host Up-Next queue without interrupting active playback.
+    async fn add_to_queue(
+        &self,
+        _payload: OpenMediaPayload,
+        _resolve_with_ytdlp: Option<bool>,
+        _play_next: bool,
+    ) -> Result<usize, LocalRpcError> {
+        Err(LocalRpcError::InvalidRequest(
+            "queue operations are not supported by this host".to_string(),
+        ))
+    }
+
+    /// Returns the number of unplayed items in the host Up-Next queue.
+    async fn queue_length(&self) -> Result<usize, LocalRpcError> {
+        Ok(0)
+    }
 
     /// Hook invoked when `resolveWithYtdlp` extracted full stream metadata (including optional
     /// separate `audio_url`, `chapters`, and `youtube_id` for SponsorBlock).
@@ -534,12 +566,14 @@ pub struct RpcAppState {
     pub auth_store: OriginAuthStore,
     pub ytdlp: Arc<YtDlpManager>,
     pub stream_proxy: StreamProxyRegistry,
+    pub thumbnails: ThumbnailService,
 }
 
 /// Running RPC server handle exposing the bound loopback address and graceful shutdown.
 pub struct RpcServerHandle {
     addr: SocketAddr,
     stream_proxy: StreamProxyRegistry,
+    thumbnails: ThumbnailService,
     shutdown_tx: Option<watch::Sender<bool>>,
     join_handle: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 }
@@ -555,12 +589,18 @@ impl RpcServerHandle {
         self.stream_proxy.clone()
     }
 
+    /// Returns the shared on-demand scrubber thumbnail service for this RPC server.
+    pub fn thumbnails(&self) -> ThumbnailService {
+        self.thumbnails.clone()
+    }
+
     /// Creates an unbound handle for downstream host unit tests without opening a TCP socket.
     #[doc(hidden)]
     pub fn new_unbound_for_testing(port: u16) -> Self {
         Self {
             addr: SocketAddr::from(([127, 0, 0, 1], port)),
             stream_proxy: StreamProxyRegistry::new(),
+            thumbnails: ThumbnailService::new(),
             shutdown_tx: None,
             join_handle: None,
         }
@@ -618,6 +658,9 @@ pub fn build_rpc_router(state: RpcAppState) -> Router {
                             || parse_and_normalize_origin(origin_str).is_ok()
                     }
                     "/v1/auth/decision" => is_trusted_hud_origin(Some(origin_str)),
+                    p if p.starts_with("/v1/thumbnails/") => {
+                        is_trusted_thumbnail_cors_origin(origin_str)
+                    }
                     _ => cors_auth.is_origin_cors_allowed(origin_str),
                 }
             },
@@ -633,10 +676,12 @@ pub fn build_rpc_router(state: RpcAppState) -> Router {
         .route("/v1/health", get(health_handler))
         .route("/v1/state", get(state_handler))
         .route("/v1/open", post(open_handler))
+        .route("/v1/queue", get(queue_get_handler).post(queue_post_handler))
         .route("/v1/close", post(close_handler))
         .route("/v1/prefetch", post(prefetch_handler))
         .route("/v1/auth/decision", post(auth_decision_handler))
         .route("/v1/proxy/stream/{token}", get(proxy_stream_handler))
+        .route("/v1/thumbnails/{token}", get(get_thumbnail_handler))
         .route("/v1/ws", get(ws_handler))
         .with_state(state)
         .layer(cors)
@@ -652,6 +697,7 @@ pub async fn spawn_rpc_server(
     let listener = TcpListener::bind(config.bind_addr()).await?;
     let addr = listener.local_addr()?;
     let stream_proxy = StreamProxyRegistry::new();
+    let thumbnails = ThumbnailService::new();
     let state = RpcAppState {
         bound_port: addr.port(),
         config,
@@ -659,6 +705,7 @@ pub async fn spawn_rpc_server(
         auth_store,
         ytdlp,
         stream_proxy: stream_proxy.clone(),
+        thumbnails: thumbnails.clone(),
     };
 
     let app = build_rpc_router(state);
@@ -679,6 +726,7 @@ pub async fn spawn_rpc_server(
     Ok(RpcServerHandle {
         addr,
         stream_proxy,
+        thumbnails,
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
     })
@@ -993,6 +1041,155 @@ async fn open_handler(
     Ok(Json(HttpOkResponse {
         ok: true,
         token: issued_token,
+    }))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum HttpQueueBody {
+    Wrapped {
+        payload: OpenMediaPayload,
+        #[serde(default, rename = "resolveWithYtdlp")]
+        resolve_with_ytdlp: Option<bool>,
+        #[serde(default, rename = "playNext")]
+        play_next: bool,
+    },
+    Direct {
+        #[serde(flatten)]
+        payload: OpenMediaPayload,
+        #[serde(default, rename = "resolveWithYtdlp")]
+        resolve_with_ytdlp: Option<bool>,
+        #[serde(default, rename = "playNext")]
+        play_next: bool,
+    },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HttpQueueResponse {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+    queue_length: usize,
+}
+
+async fn queue_get_handler(
+    State(state): State<RpcAppState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+) -> Result<Json<HttpQueueResponse>, ApiError> {
+    let http_origin = extract_origin_header(&headers).map_err(ApiError::from_rpc)?;
+    let token = extract_token(&headers, query.token.as_deref());
+
+    if !(http_origin.is_some() && is_trusted_hud_origin(http_origin)) {
+        match state
+            .auth_store
+            .evaluate_access(http_origin, None, token.as_deref(), None, false)
+            .map_err(ApiError::from_rpc)?
+        {
+            AccessDecision::Allowed { .. } => {}
+            AccessDecision::Denied { origin, reason } => {
+                return Err(ApiError::from_rpc(LocalRpcError::OriginRejected {
+                    origin,
+                    reason,
+                }));
+            }
+            AccessDecision::NeedsApproval { prompt } => {
+                return Err(ApiError::from_rpc(LocalRpcError::OriginPendingApproval {
+                    origin: prompt.origin,
+                    prompt_id: prompt.prompt_id,
+                }));
+            }
+        }
+    }
+
+    let queue_length = state
+        .bridge
+        .queue_length()
+        .await
+        .map_err(ApiError::from_rpc)?;
+    Ok(Json(HttpQueueResponse {
+        ok: true,
+        token: None,
+        queue_length,
+    }))
+}
+
+async fn queue_post_handler(
+    State(state): State<RpcAppState>,
+    headers: HeaderMap,
+    Query(query): Query<OpenQuery>,
+    Json(body): Json<HttpQueueBody>,
+) -> Result<Json<HttpQueueResponse>, ApiError> {
+    let http_origin = extract_origin_header(&headers).map_err(ApiError::from_rpc)?;
+    let token = extract_token(&headers, query.token.as_deref());
+
+    let (payload, resolve_with_ytdlp, play_next) = match body {
+        HttpQueueBody::Wrapped {
+            payload,
+            resolve_with_ytdlp,
+            play_next,
+        }
+        | HttpQueueBody::Direct {
+            payload,
+            resolve_with_ytdlp,
+            play_next,
+        } => (payload, resolve_with_ytdlp, play_next),
+    };
+
+    // Enforce file:// restriction immediately before auth prompt.
+    validate_open_media_payload(&payload, false).map_err(ApiError::from_rpc)?;
+
+    let mut issued_token = None;
+    if !(http_origin.is_some() && is_trusted_hud_origin(http_origin)) {
+        let decision = state
+            .auth_store
+            .evaluate_access(http_origin, None, token.as_deref(), None, true)
+            .map_err(ApiError::from_rpc)?;
+
+        match decision {
+            AccessDecision::Allowed { .. } => {}
+            AccessDecision::Denied { origin, reason } => {
+                return Err(ApiError::from_rpc(LocalRpcError::OriginRejected {
+                    origin,
+                    reason,
+                }));
+            }
+            AccessDecision::NeedsApproval { prompt } => {
+                if query.wait.unwrap_or(false) {
+                    let result = state
+                        .auth_store
+                        .await_prompt_decision(
+                            &prompt.prompt_id,
+                            &prompt.origin,
+                            Some(state.config.prompt_timeout),
+                        )
+                        .await
+                        .map_err(ApiError::from_rpc)?;
+                    if !result.approved {
+                        return Err(ApiError::from_rpc(LocalRpcError::AuthDenied(result.origin)));
+                    }
+                    issued_token = result.token;
+                } else {
+                    return Err(ApiError::from_rpc(LocalRpcError::OriginPendingApproval {
+                        origin: prompt.origin,
+                        prompt_id: prompt.prompt_id,
+                    }));
+                }
+            }
+        }
+    }
+
+    let queue_length = state
+        .bridge
+        .add_to_queue(payload, resolve_with_ytdlp, play_next)
+        .await
+        .map_err(ApiError::from_rpc)?;
+
+    Ok(Json(HttpQueueResponse {
+        ok: true,
+        token: issued_token,
+        queue_length,
     }))
 }
 
@@ -1549,6 +1746,7 @@ fn request_id_of(req: &RpcRequest) -> Option<&str> {
         | RpcRequest::SetOpacity { request_id, .. }
         | RpcRequest::SelectTrack { request_id, .. }
         | RpcRequest::AddSubtitle { request_id, .. }
+        | RpcRequest::AddToQueue { request_id, .. }
         | RpcRequest::CloseMedia { request_id, .. } => request_id.as_deref(),
     }
 }
@@ -1570,6 +1768,19 @@ async fn handle_authenticated_ws_request(
             resolve_with_ytdlp,
         } => {
             dispatch_open_media(state, payload, resolve_with_ytdlp.unwrap_or(false)).await?;
+            send_optional_ack(socket, request_id).await
+        }
+        RpcRequest::AddToQueue {
+            request_id,
+            payload,
+            resolve_with_ytdlp,
+            play_next,
+        } => {
+            validate_open_media_payload(&payload, false)?;
+            let _ = state
+                .bridge
+                .add_to_queue(payload, resolve_with_ytdlp, play_next)
+                .await?;
             send_optional_ack(socket, request_id).await
         }
         RpcRequest::SetPaused { request_id, paused } => {
@@ -1789,6 +2000,43 @@ fn validate_partial_modifiers(patch: &PartialVideoModifiers) -> Result<(), Local
     }
     if let Some(sub_delay) = patch.sub_delay_ms {
         check_range(sub_delay, -60_000.0, 60_000.0, "subDelayMs")?;
+    }
+    if let Some(sub) = &patch.subtitle {
+        if let Some(scale) = sub.scale {
+            check_range(
+                scale,
+                mpv_bridge::SUB_SCALE_MIN,
+                mpv_bridge::SUB_SCALE_MAX,
+                "subtitle.scale",
+            )?;
+        }
+        if let Some(pos) = sub.pos {
+            check_range(pos, 0.0, 150.0, "subtitle.pos")?;
+        }
+        if let Some(bg_opacity) = sub.bg_opacity {
+            check_range(bg_opacity, 0.0, 1.0, "subtitle.bgOpacity")?;
+        }
+        if let Some(outline_size) = sub.outline_size {
+            check_range(outline_size, 0.0, 10.0, "subtitle.outlineSize")?;
+        }
+        if let Some(secondary_pos) = sub.secondary_pos {
+            check_range(secondary_pos, 0.0, 150.0, "subtitle.secondaryPos")?;
+        }
+        for (field, raw) in [
+            ("subtitle.color", sub.color.as_deref()),
+            ("subtitle.outlineColor", sub.outline_color.as_deref()),
+        ] {
+            if let Some(color) = raw {
+                let hex = color.trim().strip_prefix('#').unwrap_or(color.trim());
+                if !((hex.len() == 6 || hex.len() == 8)
+                    && hex.chars().all(|c| c.is_ascii_hexdigit()))
+                {
+                    return Err(LocalRpcError::InvalidRequest(format!(
+                        "{field} must be a valid #RRGGBB or #AARRGGBB hex color"
+                    )));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -2884,6 +3132,7 @@ mod tests {
                     http_headers: BTreeMap::new(),
                     chapters: Vec::new(),
                     subtitles: Vec::new(),
+                    storyboard: None,
                     youtube_id: None,
                     title: Some("Live Channel".to_string()),
                     duration_sec: None,

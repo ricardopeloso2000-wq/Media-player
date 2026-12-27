@@ -76,6 +76,9 @@ if (!fs.existsSync(sdkDistUrl)) {
 const {
   createBackgroundController,
   FLOATPLAY_NATIVE_HOST_NAME,
+  QUEUE_CONTEXT_MENU_DOCUMENT_URL_PATTERNS,
+  QUEUE_CONTEXT_MENU_ID,
+  QUEUE_CONTEXT_MENU_TITLE,
   STREMIO_CONTEXT_MENU_DOCUMENT_URL_PATTERNS,
   STREMIO_CONTEXT_MENU_ID,
   STREMIO_CONTEXT_MENU_TITLE,
@@ -1780,7 +1783,7 @@ describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
     controller.registerListeners();
 
     assert.equal(removeAllCalls, 1);
-    assert.equal(createdMenus.length, 1);
+    assert.equal(createdMenus.length, 2);
     const menu = createdMenus[0]!;
     assert.equal(menu.id, STREMIO_CONTEXT_MENU_ID);
     assert.equal(menu.id, 'floatplay-stremio-popout');
@@ -1794,6 +1797,13 @@ describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
       '*://strem.io/*',
       '*://*.strem.io/*',
     ]);
+
+    const queueMenu = createdMenus[1]!;
+    assert.equal(queueMenu.id, QUEUE_CONTEXT_MENU_ID);
+    assert.equal(queueMenu.id, 'floatplay-add-to-queue');
+    assert.equal(queueMenu.title, QUEUE_CONTEXT_MENU_TITLE);
+    assert.deepEqual(queueMenu.contexts, ['video', 'link', 'page']);
+    assert.deepEqual(queueMenu.documentUrlPatterns, [...QUEUE_CONTEXT_MENU_DOCUMENT_URL_PATTERNS]);
 
     // Seed Stremio metadata and sniffed playback headers for tab 42
     controller.stremioCache.set(42, {
@@ -6377,7 +6387,7 @@ describe('@floatplay/browser-extension YouTube PiP progress sync', () => {
     await flushAsync(40);
     assert.deepEqual(
       contextMenuLog,
-      ['removeAll', 'create', 'removeAll', 'create'],
+      ['removeAll', 'create', 'create', 'removeAll', 'create', 'create'],
       'syncContextMenus must serialize removeAll/create without overlapping',
     );
     assert.equal(injections.filter((i) => i.target.tabId === 1 && i.files?.includes('content/videoDetector.js') && i.target.allFrames).length, 1);
@@ -6819,5 +6829,202 @@ describe('@floatplay/browser-extension YouTube PiP progress sync', () => {
     assert.equal(openedPayloads.at(-1)?.episode, undefined);
     assert.equal(openedPayloads.at(-1)?.title, 'The Matrix');
     assert.equal(openedPayloads.at(-1)?.subtitles, undefined);
+  });
+
+  it('queues links and active tab video via QUEUE_CONTEXT_MENU_ID and handleAddToQueue without pausing or altering activeSession', async () => {
+    let onClickedListener:
+      | ((info: chrome.contextMenus.OnClickData, tab?: chrome.tabs.Tab) => void)
+      | undefined;
+    const sentTabMessages: unknown[] = [];
+    const queuedCalls: Array<{
+      payload: OpenMediaPayload;
+      options: { resolveWithYtdlp?: boolean; playNext?: boolean; wakeFallback?: string } | undefined;
+    }> = [];
+
+    const base = createMockChromeApi({
+      tabUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      tabTitle: 'Active YT Tab',
+    });
+
+    const chromeApi: ChromeApiSubset = {
+      ...base.chromeApi,
+      tabs: {
+        ...base.chromeApi.tabs,
+        query: async () => [
+          {
+            id: 77,
+            active: true,
+            url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+            title: 'Active YT Tab',
+          } as chrome.tabs.Tab,
+        ],
+        sendMessage: (async (_tabId: number, message: unknown) => {
+          sentTabMessages.push(message);
+          const msg = message as { type?: string };
+          if (msg.type === 'floatplay:getVideoState') {
+            return {
+              hasVideo: true,
+              currentTime: 35,
+              duration: 212,
+              paused: false,
+              subtitles: [],
+            };
+          }
+          if (msg.type === 'floatplay:captureContextVideo') {
+            return {
+              ok: true,
+              videoSrc: 'https://cdn.example.com/clip.mp4',
+              isLive: false,
+              pageTitle: 'Captured Clip',
+            };
+          }
+          return { ok: true };
+        }) as unknown as ChromeApiSubset['tabs']['sendMessage'],
+      },
+      contextMenus: {
+        create: (_props: chrome.contextMenus.CreateProperties, cb?: () => void) => {
+          cb?.();
+          return 'id';
+        },
+        removeAll: (cb?: () => void) => {
+          cb?.();
+        },
+        onClicked: {
+          addListener: (fn: (info: chrome.contextMenus.OnClickData, tab?: chrome.tabs.Tab) => void) => {
+            onClickedListener = fn;
+          },
+        } as unknown as NonNullable<ChromeApiSubset['contextMenus']>['onClicked'],
+      },
+    };
+
+    const rpc = createMockBackgroundRpc({ available: true });
+    rpc.rpcClient.addToQueue = async (payload, options) => {
+      queuedCalls.push({ payload, options });
+      return { ok: true, queueLength: queuedCalls.length };
+    };
+
+    const controller = createBackgroundController({
+      chromeApi,
+      rpcClient: rpc.rpcClient,
+    });
+    controller.registerListeners();
+
+    // 1. Popup handleAddToQueue uses active tab without pausing or setting activeSession.
+    const popupRes = await controller.handleAddToQueue({
+      type: 'floatplay:addToQueue',
+      playNext: true,
+    });
+    assert.equal(popupRes.ok, true);
+    assert.equal(popupRes.queueLength, 1);
+    assert.equal(controller.getActiveSession(), null);
+    assert.equal(
+      sentTabMessages.some((m) => (m as { type?: string }).type === 'floatplay:pauseVideo'),
+      false,
+    );
+    assert.equal(queuedCalls[0]!.payload.url, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    assert.equal(queuedCalls[0]!.options?.playNext, true);
+    assert.equal(queuedCalls[0]!.options?.resolveWithYtdlp, true);
+    assert.equal(queuedCalls[0]!.options?.wakeFallback, 'queue');
+
+    // 2. Right-clicking a YouTube link on an unrelated page queues the link URL, NOT tab.url.
+    onClickedListener?.(
+      {
+        menuItemId: QUEUE_CONTEXT_MENU_ID,
+        editable: false,
+        pageUrl: 'https://news.ycombinator.com/',
+        linkUrl: 'https://www.youtube.com/watch?v=9bZkp7q19f0',
+      },
+      {
+        id: 88,
+        url: 'https://news.ycombinator.com/',
+        title: 'HN',
+      } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(queuedCalls.length, 2);
+    assert.equal(queuedCalls[1]!.payload.url, 'https://www.youtube.com/watch?v=9bZkp7q19f0');
+    assert.equal(queuedCalls[1]!.options?.resolveWithYtdlp, true);
+
+    // 3. Right-clicking a direct .mp4 link queues it with resolveWithYtdlp: false.
+    onClickedListener?.(
+      {
+        menuItemId: QUEUE_CONTEXT_MENU_ID,
+        editable: false,
+        pageUrl: 'https://example.org/videos',
+        linkUrl: 'https://cdn.example.org/movie.mp4',
+      },
+      {
+        id: 89,
+        url: 'https://example.org/videos',
+        title: 'Videos',
+      } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(queuedCalls.length, 3);
+    assert.equal(queuedCalls[2]!.payload.url, 'https://cdn.example.org/movie.mp4');
+    assert.equal(queuedCalls[2]!.options?.resolveWithYtdlp, false);
+
+    // 4. Right-clicking a <video> on any HTTP(S) page captures src without pausing or touching activeSession.
+    onClickedListener?.(
+      {
+        menuItemId: QUEUE_CONTEXT_MENU_ID,
+        editable: false,
+        mediaType: 'video',
+        pageUrl: 'https://example.org/watch',
+      },
+      {
+        id: 90,
+        url: 'https://example.org/watch',
+        title: 'Watch Page',
+      } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(queuedCalls.length, 4);
+    assert.equal(queuedCalls[3]!.payload.url, 'https://cdn.example.com/clip.mp4');
+    assert.equal(controller.getActiveSession(), null);
+    assert.equal(
+      sentTabMessages.some((m) => (m as { type?: string }).type === 'floatplay:pauseVideo'),
+      false,
+    );
+
+    // 5. Right-clicking a non-player Stremio link (#/detail/...) must NOT queue cached active episode.
+    controller.stremioCache.set(91, {
+      stremio: {
+        isStremioWeb: true,
+        route: 'player',
+        mediaType: 'series',
+        imdbId: 'tt0944947',
+        season: 1,
+        episode: 1,
+        title: 'Cached Active Episode',
+        streamUrl: 'https://cdn.debrid.example/cached-ep1.mkv',
+        subtitles: [],
+      },
+      payload: {
+        url: 'https://cdn.debrid.example/cached-ep1.mkv',
+        imdbId: 'tt0944947',
+        season: 1,
+        episode: 1,
+        title: 'Cached Active Episode',
+        sourceOrigin: 'stremio-web',
+      },
+      updatedAt: Date.now(),
+    });
+    const beforeCount = queuedCalls.length;
+    onClickedListener?.(
+      {
+        menuItemId: QUEUE_CONTEXT_MENU_ID,
+        editable: false,
+        pageUrl: 'https://web.stremio.com/#/discover',
+        linkUrl: 'https://web.stremio.com/#/detail/series/tt0903747',
+      },
+      {
+        id: 91,
+        url: 'https://web.stremio.com/#/discover',
+        title: 'Stremio Discover',
+      } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(queuedCalls.length, beforeCount);
   });
 });

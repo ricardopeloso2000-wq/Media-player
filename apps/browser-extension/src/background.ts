@@ -19,6 +19,7 @@ import {
 } from './lib/browserApi.ts';
 import type {
   ActiveTabVideoState,
+  AddToQueueResult,
   ContextVideoCaptureResponse,
   ControlAction,
   ExtensionRuntimeMessage,
@@ -82,6 +83,7 @@ export interface BackgroundRpcClient {
   probeHealthInfo?: FloatPlayClient['probeHealthInfo'];
   prefetch?: FloatPlayClient['prefetch'];
   open(payload: OpenMediaPayload, options?: OpenMediaOptions): Promise<void>;
+  addToQueue?: FloatPlayClient['addToQueue'];
   getState(): Promise<PlaybackState>;
   getCachedState(): PlaybackState | null;
   setModifiers: FloatPlayClient['setModifiers'];
@@ -228,6 +230,13 @@ export const STREMIO_CONTEXT_MENU_DOCUMENT_URL_PATTERNS = [
   '*://*.strem.io/*',
 ] as const;
 
+export const QUEUE_CONTEXT_MENU_ID = 'floatplay-add-to-queue';
+export const QUEUE_CONTEXT_MENU_TITLE = 'Add to FloatPlay Queue';
+export const QUEUE_CONTEXT_MENU_DOCUMENT_URL_PATTERNS = [
+  'http://*/*',
+  'https://*/*',
+] as const;
+
 function resolveExtensionOrigin(chromeApi?: ChromeApiSubset): string {
   try {
     if (chromeApi?.runtime?.getURL) {
@@ -316,18 +325,28 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       }
       created = true;
       try {
-        const menuProps: chrome.contextMenus.CreateProperties = {
-          id: STREMIO_CONTEXT_MENU_ID,
-          title: STREMIO_CONTEXT_MENU_TITLE,
-          contexts: ['video', 'page', 'link'],
-          documentUrlPatterns: [...STREMIO_CONTEXT_MENU_DOCUMENT_URL_PATTERNS],
-        };
-        if (isFirefoxRuntime()) {
-          menus.create(menuProps);
-        } else {
-          menus.create(menuProps, () => {
-            void (chromeApi.runtime as { lastError?: unknown }).lastError;
-          });
+        const menuEntries: chrome.contextMenus.CreateProperties[] = [
+          {
+            id: STREMIO_CONTEXT_MENU_ID,
+            title: STREMIO_CONTEXT_MENU_TITLE,
+            contexts: ['video', 'page', 'link'],
+            documentUrlPatterns: [...STREMIO_CONTEXT_MENU_DOCUMENT_URL_PATTERNS],
+          },
+          {
+            id: QUEUE_CONTEXT_MENU_ID,
+            title: QUEUE_CONTEXT_MENU_TITLE,
+            contexts: ['video', 'link', 'page'],
+            documentUrlPatterns: [...QUEUE_CONTEXT_MENU_DOCUMENT_URL_PATTERNS],
+          },
+        ];
+        for (const menuProps of menuEntries) {
+          if (isFirefoxRuntime()) {
+            menus.create(menuProps);
+          } else {
+            menus.create(menuProps, () => {
+              void (chromeApi.runtime as { lastError?: unknown }).lastError;
+            });
+          }
         }
       } catch {
         // Ignore context menu registration errors in restricted contexts.
@@ -1824,6 +1843,100 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     return resultPromise;
   };
 
+  const handleAddToQueue = async (
+    msg: Extract<ExtensionRuntimeMessage, { type: 'floatplay:addToQueue' }>,
+    senderTab?: chrome.tabs.Tab,
+  ): Promise<AddToQueueResult> => {
+    const warmTask = rpcClient.isConnected()
+      ? Promise.resolve(true)
+      : warmPromise
+        ? warmPromise
+        : senderTab === undefined
+          ? warmRpcConnection()
+          : Promise.resolve(false);
+
+    const tab = senderTab ?? (await getActiveTab());
+    const tabId = tab?.id;
+    if (tabId === undefined && !msg.payload?.url && !msg.pageUrl && !msg.videoSrc) {
+      return { ok: false, error: 'No active browser tab found to queue' };
+    }
+
+    const pageUrl = msg.pageUrl ?? tab?.url;
+    const pageTitle = msg.pageTitle ?? tab?.title;
+
+    let videoSrc = msg.videoSrc;
+    let isLive = msg.isLive;
+    let subtitles = msg.subtitles;
+
+    // Never pause the browser tab or alter activeSession when queueing.
+    if (senderTab === undefined && tabId !== undefined && !msg.payload?.url) {
+      const shouldQueryStremio = !pageUrl || isStremioWebUrl(pageUrl);
+      const [videoState] = await Promise.all([
+        queryTabVideoState(tabId),
+        shouldQueryStremio ? queryStremioMedia(tabId, msg.startTimeSec) : Promise.resolve(null),
+      ]);
+      if (videoState?.hasVideo) {
+        videoSrc = videoSrc ?? videoState.src;
+        isLive = isLive ?? videoState.isLive;
+        subtitles = subtitles ?? videoState.subtitles;
+      }
+    } else if (
+      tabId !== undefined &&
+      !msg.payload?.url &&
+      pageUrl &&
+      isStremioWebUrl(pageUrl)
+    ) {
+      await queryStremioMedia(tabId, msg.startTimeSec);
+    }
+
+    const resolved = resolvePopOutPayload({
+      tabId: tabId ?? -1,
+      pageUrl,
+      pageTitle,
+      videoSrc,
+      startTimeSec: msg.startTimeSec,
+      isLive,
+      subtitles,
+      preferredStreamUrl: msg.preferredStreamUrl,
+      explicitPayload: msg.payload,
+      resolveWithYtdlp: msg.resolveWithYtdlp,
+      ringBuffer,
+      stremioState: tabId !== undefined ? stremioCache.get(tabId) : undefined,
+    });
+
+    if (!resolved) {
+      return {
+        ok: false,
+        error: 'No playable stream or HTTP(S) page URL found to add to queue',
+      };
+    }
+
+    if (typeof rpcClient.addToQueue !== 'function') {
+      return {
+        ok: false,
+        error: 'FloatPlay RPC client does not support queueing yet',
+      };
+    }
+
+    try {
+      await warmTask;
+      const result = await rpcClient.addToQueue(resolved.payload, {
+        resolveWithYtdlp: resolved.resolveWithYtdlp,
+        ...(msg.playNext !== undefined ? { playNext: msg.playNext } : {}),
+        wakeFallback: 'queue',
+      });
+      return {
+        ok: true,
+        queuedUrl: resolved.payload.url,
+        ...(result.queueLength !== undefined ? { queueLength: result.queueLength } : {}),
+        resolveWithYtdlp: resolved.resolveWithYtdlp,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to add media to FloatPlay queue';
+      return { ok: false, error: message };
+    }
+  };
+
   const handleControl = async (
     action: ControlAction,
   ): Promise<{ ok: boolean; error?: string }> => {
@@ -2329,6 +2442,10 @@ export function createBackgroundController(options: BackgroundControllerOptions)
             void handlePopOut(message, sender.tab, sender.frameId).then(sendResponse);
             return true;
 
+          case 'floatplay:addToQueue':
+            void handleAddToQueue(message, sender.tab).then(sendResponse);
+            return true;
+
           case 'floatplay:setExtensionEnabled':
             void setExtensionEnabled(Boolean(message.enabled)).then(sendResponse);
             return true;
@@ -2443,13 +2560,16 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     syncContextMenus();
 
     chromeApi.contextMenus?.onClicked.addListener((info, tab) => {
+      const isStremioMenu = info.menuItemId === STREMIO_CONTEXT_MENU_ID;
+      const isQueueMenu = info.menuItemId === QUEUE_CONTEXT_MENU_ID;
       if (
-        info.menuItemId !== STREMIO_CONTEXT_MENU_ID ||
+        (!isStremioMenu && !isQueueMenu) ||
         !extensionEnabled ||
         typeof tab?.id !== 'number' ||
         tab.id < 0 ||
         !tab.url ||
-        !isStremioWebUrl(tab.url)
+        (isStremioMenu && !isStremioWebUrl(tab.url)) ||
+        (isQueueMenu && !/^https?:\/\//i.test(tab.url))
       ) {
         return;
       }
@@ -2457,6 +2577,113 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       void (async () => {
         const tabId = tab.id!;
         const tabUrl = tab.url!;
+
+        const resolveStremioLinkPayload = async (
+          linkUrl: string,
+          startTimeSec?: number,
+        ): Promise<{ linkPayload?: OpenMediaPayload; linkStreamUrl?: string }> => {
+          if (linkUrl.includes('#/player/')) {
+            await queryStremioMedia(tabId, startTimeSec);
+            const parsedLink = parseStremioWebHash(linkUrl);
+            const cachedStremio = stremioCache.get(tabId)?.stremio;
+            const sameCatalogItem =
+              !parsedLink.imdbId ||
+              !cachedStremio?.imdbId ||
+              parsedLink.imdbId.toLowerCase() === cachedStremio.imdbId.toLowerCase();
+            const isMovieLink = parsedLink.mediaType === 'movie';
+            const mergedHash = {
+              ...parsedLink,
+              imdbId: parsedLink.imdbId ?? cachedStremio?.imdbId,
+              season: isMovieLink
+                ? undefined
+                : parsedLink.season ?? (sameCatalogItem ? cachedStremio?.season : undefined),
+              episode: isMovieLink
+                ? undefined
+                : parsedLink.episode ?? (sameCatalogItem ? cachedStremio?.episode : undefined),
+              title: parsedLink.title ?? (sameCatalogItem ? cachedStremio?.title : undefined),
+              subtitles:
+                parsedLink.subtitles.length > 0
+                  ? parsedLink.subtitles
+                  : sameCatalogItem
+                    ? cachedStremio?.subtitles ?? []
+                    : [],
+            };
+            const linkPayload = buildStremioOpenMediaPayload({ hashState: mergedHash }) ?? undefined;
+            return { linkPayload, linkStreamUrl: linkPayload?.url };
+          }
+          if (/^https?:\/\//i.test(linkUrl) && !isStremioWebUrl(linkUrl)) {
+            return { linkStreamUrl: linkUrl };
+          }
+          return {};
+        };
+
+        if (isQueueMenu) {
+          const linkUrl =
+            typeof info.linkUrl === 'string' && /^https?:\/\//i.test(info.linkUrl.trim())
+              ? info.linkUrl.trim()
+              : undefined;
+
+          if (linkUrl) {
+            if (isStremioWebUrl(linkUrl)) {
+              const { linkPayload, linkStreamUrl } = await resolveStremioLinkPayload(linkUrl);
+              if (!linkPayload && !linkStreamUrl) {
+                return;
+              }
+              await handleAddToQueue(
+                {
+                  type: 'floatplay:addToQueue',
+                  pageUrl: linkUrl,
+                  ...(linkStreamUrl ? { videoSrc: linkStreamUrl } : {}),
+                  ...(linkPayload ? { payload: linkPayload } : {}),
+                },
+                tab,
+              );
+              return;
+            }
+            const directMedia = classifyStreamUrl(linkUrl, undefined, 'media') !== null;
+            await handleAddToQueue(
+              {
+                type: 'floatplay:addToQueue',
+                pageUrl: linkUrl,
+                ...(directMedia ? { preferredStreamUrl: linkUrl } : {}),
+                resolveWithYtdlp: !directMedia,
+              },
+              tab,
+            );
+            return;
+          }
+
+          let captured: ContextVideoCaptureResponse | null = null;
+          try {
+            const res = await chromeApi.tabs.sendMessage(tabId, {
+              type: 'floatplay:captureContextVideo',
+            } satisfies TabInboundMessage);
+            if (res && typeof res === 'object' && 'ok' in res) {
+              captured = res as ContextVideoCaptureResponse;
+            }
+          } catch {
+            // Content script may be unavailable; fall back to tab URL/sniffed headers.
+          }
+
+          const fallbackSrc =
+            info.srcUrl && /^https?:\/\//i.test(info.srcUrl) ? info.srcUrl : undefined;
+          const videoSrc = captured?.ok ? captured.videoSrc ?? fallbackSrc : fallbackSrc;
+          const isLive = captured?.ok ? Boolean(captured.isLive) : false;
+          const pageTitle =
+            (captured?.ok && captured.pageTitle ? captured.pageTitle : undefined) ?? tab.title;
+          await handleAddToQueue(
+            {
+              type: 'floatplay:addToQueue',
+              pageUrl: tabUrl,
+              ...(pageTitle ? { pageTitle } : {}),
+              ...(videoSrc ? { videoSrc } : {}),
+              ...(isLive ? { isLive: true } : {}),
+            },
+            tab,
+          );
+          return;
+        }
+
         let captured: ContextVideoCaptureResponse | null = null;
         try {
           const res = await chromeApi.tabs.sendMessage(tabId, {
@@ -2487,37 +2714,9 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         let linkPayload: OpenMediaPayload | undefined;
         let linkStreamUrl: string | undefined;
         if (typeof info.linkUrl === 'string' && info.linkUrl.trim()) {
-          if (info.linkUrl.includes('#/player/')) {
-            await queryStremioMedia(tabId, startTimeSec);
-            const parsedLink = parseStremioWebHash(info.linkUrl);
-            const cachedStremio = stremioCache.get(tabId)?.stremio;
-            const sameCatalogItem =
-              !parsedLink.imdbId ||
-              !cachedStremio?.imdbId ||
-              parsedLink.imdbId.toLowerCase() === cachedStremio.imdbId.toLowerCase();
-            const isMovieLink = parsedLink.mediaType === 'movie';
-            const mergedHash = {
-              ...parsedLink,
-              imdbId: parsedLink.imdbId ?? cachedStremio?.imdbId,
-              season: isMovieLink
-                ? undefined
-                : parsedLink.season ?? (sameCatalogItem ? cachedStremio?.season : undefined),
-              episode: isMovieLink
-                ? undefined
-                : parsedLink.episode ?? (sameCatalogItem ? cachedStremio?.episode : undefined),
-              title: parsedLink.title ?? (sameCatalogItem ? cachedStremio?.title : undefined),
-              subtitles:
-                parsedLink.subtitles.length > 0
-                  ? parsedLink.subtitles
-                  : sameCatalogItem
-                    ? cachedStremio?.subtitles ?? []
-                    : [],
-            };
-            linkPayload = buildStremioOpenMediaPayload({ hashState: mergedHash }) ?? undefined;
-            linkStreamUrl = linkPayload?.url;
-          } else if (/^https?:\/\//i.test(info.linkUrl) && !isStremioWebUrl(info.linkUrl)) {
-            linkStreamUrl = info.linkUrl;
-          }
+          const resolvedLink = await resolveStremioLinkPayload(info.linkUrl, startTimeSec);
+          linkPayload = resolvedLink.linkPayload;
+          linkStreamUrl = resolvedLink.linkStreamUrl;
         }
 
         const effectiveVideoSrc = linkStreamUrl ?? videoSrc;
@@ -2578,6 +2777,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     ensureActiveTabScripts,
     handleGetTabInfo,
     handlePopOut,
+    handleAddToQueue,
     handleControl,
     handleReturnToTab,
     handlePipHeartbeat,

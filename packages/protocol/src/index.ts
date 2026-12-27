@@ -10,6 +10,9 @@
 // Network, Port, & Limit Constants
 // ---------------------------------------------------------------------------
 
+/** Default dedicated WebSocket relay port used by Watch-Together rooms. */
+export const FLOATPLAY_WATCH_TOGETHER_PORT = 21471 as const;
+
 /** Localhost HTTP/WebSocket RPC port used by `@floatplay/web-sdk` and the MV3 extension. */
 export const FLOATPLAY_RPC_PORT = 21470 as const;
 
@@ -35,7 +38,7 @@ export const FLOATPLAY_URI_PREFIX = `${FLOATPLAY_URI_SCHEME}://` as const;
 export const FLOATPLAY_URI_WAKE = `${FLOATPLAY_URI_PREFIX}wake` as const;
 
 /** Supported `floatplay://` URI action hosts. */
-export const FLOATPLAY_URI_ACTIONS = ['wake', 'play', 'open'] as const;
+export const FLOATPLAY_URI_ACTIONS = ['wake', 'play', 'open', 'queue', 'room'] as const;
 export type FloatPlayUriAction = (typeof FLOATPLAY_URI_ACTIONS)[number];
 
 /** Playback speed bounds supported by `libmpv` scaletempo2/rubberband filters. */
@@ -49,6 +52,14 @@ export const VOLUME_MAX = 300;
 /** Floating overlay opacity bounds (`15%` - `100%`). */
 export const OPACITY_MIN = 0.15;
 export const OPACITY_MAX = 1.0;
+
+/** Subtitle styling bounds matching `mpv-bridge`. */
+export const SUBTITLE_SCALE_MIN = 0.3;
+export const SUBTITLE_SCALE_MAX = 3.0;
+export const SUBTITLE_POS_MIN = 0;
+export const SUBTITLE_POS_MAX = 150;
+export const SUBTITLE_OUTLINE_MIN = 0;
+export const SUBTITLE_OUTLINE_MAX = 10;
 
 /** Center frequencies (Hz) for the 10-band `superequalizer` filter. */
 export const EQ_BAND_FREQUENCIES_HZ = [
@@ -207,6 +218,18 @@ export interface AudioSettings {
   delayMs: number;
 }
 
+/** Subtitle styling, positioning, dual-sub offset, and PiP auto-scale preferences. */
+export interface SubtitleStyleSettings {
+  scale: number; // 0.3 .. 3.0 (mpv sub-scale)
+  pos: number; // 0 .. 150 (mpv sub-pos)
+  bgOpacity: number; // 0.0 .. 1.0 (mpv sub-back-color alpha / opaque box)
+  outlineSize: number; // 0 .. 10 (mpv sub-border-size)
+  color: string; // #RRGGBB or #AARRGGBB (mpv sub-color)
+  outlineColor: string; // #RRGGBB or #AARRGGBB (mpv sub-border-color)
+  secondaryPos: number; // 0 .. 150 (mpv secondary-sub-pos)
+  autoScalePip: boolean; // dynamically scale up subtitles in small PiP windows
+}
+
 /** Full real-time video/audio modifier state synchronized across UI and `mpv-bridge`. */
 export interface VideoModifiers {
   speed: number; // 0.10 .. 8.00
@@ -226,16 +249,18 @@ export interface VideoModifiers {
   shaderPreset: ShaderPreset;
   audio: AudioSettings;
   subDelayMs: number;
+  subtitle?: SubtitleStyleSettings;
 }
 
 /** Deep-partial update payload for mutating a subset of `VideoModifiers`. */
 export type PartialVideoModifiers = Omit<
   Partial<VideoModifiers>,
-  'silenceSkip' | 'color' | 'audio'
+  'silenceSkip' | 'color' | 'audio' | 'subtitle'
 > & {
   silenceSkip?: Partial<SilenceSkipConfig>;
   color?: Partial<ColorSettings>;
   audio?: Partial<AudioSettings>;
+  subtitle?: Partial<SubtitleStyleSettings>;
 };
 
 /** Unified timeline skip segment from SponsorBlock, AniSkip, or MKV chapters. */
@@ -347,6 +372,195 @@ export interface PlaybackState {
   playbackBackend?: PlaybackBackend;
   excludeFromCapture?: boolean;
   screenShareMode?: boolean;
+  secondarySubId?: number | null;
+  error?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Feature DTOs (Subtitles Search, Queue, Profiles, Sleep Timer, Thumbnails, Watch Together)
+// ---------------------------------------------------------------------------
+
+/** Single dialogue hit returned by backend subtitle cue search. */
+export interface SubtitleSearchHit {
+  index: number;
+  startSec: number;
+  endSec: number;
+  text: string;
+  trackId?: number | null;
+  trackLabel?: string | null;
+}
+
+/** Result envelope from `search_subtitle_dialogue`. */
+export interface SubtitleSearchResult {
+  searchable: boolean;
+  reason?: string | null;
+  trackLabel?: string | null;
+  totalCues: number;
+  hits: SubtitleSearchHit[];
+}
+
+/** Persistent Up-Next Queue item. */
+export interface QueueItem {
+  id: string;
+  payload: OpenMediaPayload;
+  addedAt: string;
+  played: boolean;
+  resolveWithYtdlp?: boolean;
+  durationSec?: number | null;
+  thumbnailUrl?: string | null;
+}
+
+/** Synchronized Up-Next Queue snapshot emitted over `floatplay://queue-changed`. */
+export interface QueueStateDto {
+  items: QueueItem[];
+  activeItemId?: string | null;
+  autoAdvance: boolean;
+}
+
+/** Synchronized Context Profiles snapshot emitted over `floatplay://profiles-changed`. */
+export interface ContextProfilesStateDto {
+  profiles: ContextProfile[];
+  activeProfileId?: string | null;
+  currentDomain?: string | null;
+  currentImdbId?: string | null;
+  currentTitle?: string | null;
+  activeProfileDirty: boolean;
+}
+
+/** Input payload for saving/updating a `ContextProfile`. */
+export interface SaveContextProfileInput {
+  id?: string | null;
+  keyType: ContextProfileKeyType;
+  key: string;
+  name: string;
+  modifiers?: PartialVideoModifiers | null;
+  includeCrop?: boolean;
+  autoSkipCategories?: SkipSegmentCategory[] | null;
+  preferredAudioLang?: string | null;
+  preferredSubLang?: string | null;
+}
+
+export type SleepTimerMode = 'off' | 'countdown' | 'end_of_episode';
+export type SleepTimerAction = 'pause' | 'stop' | 'minimize' | 'close_app';
+
+/** Synchronized Sleep Timer snapshot emitted over `floatplay://sleep-timer`. */
+export interface SleepTimerStateDto {
+  mode: SleepTimerMode;
+  action: SleepTimerAction;
+  totalSec?: number | null;
+  remainingSec?: number | null;
+  fadingOut: boolean;
+  fadeProgress: number;
+  targetEpochMs?: number | null;
+  triggered: boolean;
+}
+
+/** Pre-expanded YouTube / mosaic storyboard sprite-sheet specification. */
+export interface StoryboardSpec {
+  tileWidth: number;
+  tileHeight: number;
+  cols: number;
+  rows: number;
+  intervalSec: number;
+  frameCount: number;
+  sheetUrls: string[];
+}
+
+export type ThumbnailSourceKind = 'none' | 'storyboard' | 'on_demand';
+
+/** Thumbnail preview metadata emitted over `floatplay://thumbnails`. */
+export interface ThumbnailMetadata {
+  kind: ThumbnailSourceKind;
+  mediaSeq: number;
+  storyboard?: StoryboardSpec | null;
+  endpointUrl?: string | null;
+  bucketSec?: number | null;
+  width?: number | null;
+  height?: number | null;
+}
+
+export type WatchTogetherControlMode = 'anyone' | 'host_only';
+export type WatchTogetherConnectionStatus =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'error';
+export type WatchTogetherSyncCorrection =
+  | 'none'
+  | 'nudge_up'
+  | 'nudge_down'
+  | 'hard_seek';
+
+export interface WatchTogetherParticipant {
+  peerId: string;
+  displayName: string;
+  isHost: boolean;
+  buffering: boolean;
+  mediaReady: boolean;
+  rttMs?: number | null;
+}
+
+export interface WatchTogetherMedia {
+  kind: 'stremio' | 'youtube' | 'streamUrl' | 'localFile';
+  imdbId?: string;
+  season?: number | null;
+  episode?: number | null;
+  videoId?: string;
+  url?: string;
+  title?: string | null;
+  fileName?: string;
+  durationSec?: number | null;
+  fileSizeBytes?: number | null;
+  isLive?: boolean;
+}
+
+export interface WatchTogetherActionToast {
+  id: string;
+  kind: string;
+  actorName: string;
+  message: string;
+  positionSec?: number | null;
+  timestampMs: number;
+}
+
+export interface WatchTogetherMediaMismatch {
+  media: WatchTogetherMedia;
+  expectedLabel: string;
+  message: string;
+  suggestedFileName?: string | null;
+}
+
+/** Synchronized Watch-Together snapshot emitted over `floatplay://watch-together`. */
+export interface WatchTogetherStateDto {
+  status: WatchTogetherConnectionStatus;
+  roomCode?: string | null;
+  displayRoomCode?: string | null;
+  inviteUri?: string | null;
+  relayUrl?: string | null;
+  peerId?: string | null;
+  isHost: boolean;
+  usingBuiltinRelay: boolean;
+  lanExposed: boolean;
+  detectedLanIp?: string | null;
+  displayName: string;
+  customRelayUrl?: string | null;
+  controlMode: WatchTogetherControlMode;
+  requireToken: boolean;
+  joinToken?: string | null;
+  participants: WatchTogetherParticipant[];
+  bufferingPeers: string[];
+  roomPaused: boolean;
+  userPaused: boolean;
+  roomSpeed: number;
+  roomPositionSec: number;
+  driftMs: number;
+  syncCorrection: WatchTogetherSyncCorrection;
+  media?: WatchTogetherMedia | null;
+  mediaMismatch?: WatchTogetherMediaMismatch | null;
+  lastToast?: WatchTogetherActionToast | null;
+  reconnectAttempt: number;
+  rttMs?: number | null;
   error?: string | null;
 }
 
@@ -429,6 +643,13 @@ export type RpcRequest =
       subtitle: SubtitleInput;
     }
   | {
+      type: 'addToQueue';
+      requestId?: string;
+      payload: OpenMediaPayload;
+      resolveWithYtdlp?: boolean;
+      playNext?: boolean;
+    }
+  | {
       type: 'closeMedia';
       requestId?: string;
       exitApp?: boolean;
@@ -499,6 +720,10 @@ export type RpcEvent =
       segments: SkipSegment[];
     }
   | {
+      type: 'queueChanged';
+      queueLength: number;
+    }
+  | {
       type: 'windowModeChanged';
       mode: WindowMode;
     }
@@ -538,6 +763,17 @@ export const DEFAULT_AUDIO_SETTINGS: Readonly<AudioSettings> = Object.freeze({
   delayMs: 0,
 });
 
+export const DEFAULT_SUBTITLE_STYLE_SETTINGS: Readonly<SubtitleStyleSettings> = Object.freeze({
+  scale: 1.0,
+  pos: 100.0,
+  bgOpacity: 0.0,
+  outlineSize: 3.0,
+  color: '#FFFFFFFF',
+  outlineColor: '#FF000000',
+  secondaryPos: 0.0,
+  autoScalePip: true,
+});
+
 export const DEFAULT_VIDEO_MODIFIERS: Readonly<VideoModifiers> = Object.freeze({
   speed: 1.0,
   pitchCorrection: 'scaletempo2',
@@ -555,6 +791,7 @@ export const DEFAULT_VIDEO_MODIFIERS: Readonly<VideoModifiers> = Object.freeze({
   shaderPreset: 'none',
   audio: DEFAULT_AUDIO_SETTINGS,
   subDelayMs: 0,
+  subtitle: DEFAULT_SUBTITLE_STYLE_SETTINGS,
 });
 
 /** Creates a fresh mutable deep copy of `DEFAULT_VIDEO_MODIFIERS`. */
@@ -567,6 +804,7 @@ export function createDefaultVideoModifiers(): VideoModifiers {
       ...DEFAULT_AUDIO_SETTINGS,
       eqBandsDb: [...DEFAULT_EQ_BANDS_DB] as EqBandsDb,
     },
+    subtitle: { ...DEFAULT_SUBTITLE_STYLE_SETTINGS },
   };
 }
 
@@ -597,6 +835,7 @@ export function createInitialPlaybackState(): PlaybackState {
     playbackBackend: 'mpv',
     excludeFromCapture: false,
     screenShareMode: false,
+    secondarySubId: null,
     error: null,
   };
 }
@@ -606,6 +845,7 @@ export function mergeVideoModifiers(
   base: VideoModifiers,
   patch: PartialVideoModifiers,
 ): VideoModifiers {
+  const baseSubtitle = base.subtitle ?? DEFAULT_SUBTITLE_STYLE_SETTINGS;
   return {
     ...base,
     ...patch,
@@ -625,6 +865,9 @@ export function mergeVideoModifiers(
           ...base.audio,
           eqBandsDb: [...base.audio.eqBandsDb] as EqBandsDb,
         },
+    subtitle: patch.subtitle
+      ? { ...baseSubtitle, ...patch.subtitle }
+      : { ...baseSubtitle },
   };
 }
 
@@ -633,6 +876,7 @@ export function clampVideoModifiers(modifiers: VideoModifiers): VideoModifiers {
   const clamp = (value: number, min: number, max: number): number =>
     Math.min(max, Math.max(min, value));
   const normalizeDeg = (deg: number): number => ((deg % 360) + 360) % 360;
+  const sub = modifiers.subtitle ?? DEFAULT_SUBTITLE_STYLE_SETTINGS;
 
   return {
     ...modifiers,
@@ -662,6 +906,14 @@ export function clampVideoModifiers(modifiers: VideoModifiers): VideoModifiers {
       delayMs: clamp(modifiers.audio.delayMs, -10000, 10000),
     },
     subDelayMs: clamp(modifiers.subDelayMs, -60000, 60000),
+    subtitle: {
+      ...sub,
+      scale: clamp(sub.scale, SUBTITLE_SCALE_MIN, SUBTITLE_SCALE_MAX),
+      pos: clamp(sub.pos, SUBTITLE_POS_MIN, SUBTITLE_POS_MAX),
+      bgOpacity: clamp(sub.bgOpacity, 0, 1),
+      outlineSize: clamp(sub.outlineSize, SUBTITLE_OUTLINE_MIN, SUBTITLE_OUTLINE_MAX),
+      secondaryPos: clamp(sub.secondaryPos, SUBTITLE_POS_MIN, SUBTITLE_POS_MAX),
+    },
   };
 }
 
@@ -678,28 +930,31 @@ export type ParsedFloatPlayUri =
   | {
       action: 'play' | 'open';
       payload: OpenMediaPayload;
+    }
+  | {
+      action: 'queue';
+      payload: OpenMediaPayload;
+      resolveWithYtdlp?: boolean;
+      playNext?: boolean;
+    }
+  | {
+      action: 'room';
+      code: string;
+      relay?: string;
+      token?: string;
+      name?: string;
     };
 
-/** Builds a `floatplay://wake` URI with optional caller metadata. */
-export function buildWakeUri(options?: { origin?: string; client?: string }): string {
-  const params = new URLSearchParams();
-  if (options?.origin) {
-    params.set('origin', options.origin);
+function isValidWsRelayUrl(candidate: string): boolean {
+  try {
+    const parsed = new URL(candidate);
+    return parsed.protocol === 'ws:' || parsed.protocol === 'wss:';
+  } catch {
+    return false;
   }
-  if (options?.client) {
-    params.set('client', options.client);
-  }
-  const query = params.toString();
-  return query ? `${FLOATPLAY_URI_WAKE}?${query}` : FLOATPLAY_URI_WAKE;
 }
 
-/** Builds a `floatplay://play?...` URI encoding an `OpenMediaPayload`. */
-export function buildPlayUri(payload: OpenMediaPayload): string {
-  const validation = validateOpenMediaPayload(payload);
-  if (!validation.ok) {
-    throw new Error(`Invalid OpenMediaPayload for floatplay:// URI: ${validation.errors.join('; ')}`);
-  }
-
+function encodeOpenMediaParams(payload: OpenMediaPayload): URLSearchParams {
   const params = new URLSearchParams();
   params.set('url', payload.url);
   if (payload.title !== undefined) {
@@ -732,8 +987,83 @@ export function buildPlayUri(payload: OpenMediaPayload): string {
   if (payload.subtitles && payload.subtitles.length > 0) {
     params.set('subtitles', JSON.stringify(payload.subtitles));
   }
+  return params;
+}
 
-  return `${FLOATPLAY_URI_PREFIX}play?${params.toString()}`;
+/** Builds a `floatplay://wake` URI with optional caller metadata. */
+export function buildWakeUri(options?: { origin?: string; client?: string }): string {
+  const params = new URLSearchParams();
+  if (options?.origin) {
+    params.set('origin', options.origin);
+  }
+  if (options?.client) {
+    params.set('client', options.client);
+  }
+  const query = params.toString();
+  return query ? `${FLOATPLAY_URI_WAKE}?${query}` : FLOATPLAY_URI_WAKE;
+}
+
+/** Builds a `floatplay://play?...` URI encoding an `OpenMediaPayload`. */
+export function buildPlayUri(payload: OpenMediaPayload): string {
+  const validation = validateOpenMediaPayload(payload);
+  if (!validation.ok) {
+    throw new Error(`Invalid OpenMediaPayload for floatplay:// URI: ${validation.errors.join('; ')}`);
+  }
+
+  return `${FLOATPLAY_URI_PREFIX}play?${encodeOpenMediaParams(payload).toString()}`;
+}
+
+/** Builds a `floatplay://queue?...` URI encoding an `OpenMediaPayload` and queue options. */
+export function buildQueueUri(
+  payload: OpenMediaPayload,
+  options?: { resolveWithYtdlp?: boolean; playNext?: boolean },
+): string {
+  const validation = validateOpenMediaPayload(payload);
+  if (!validation.ok) {
+    throw new Error(`Invalid OpenMediaPayload for floatplay://queue URI: ${validation.errors.join('; ')}`);
+  }
+  const params = encodeOpenMediaParams(payload);
+  if (options?.resolveWithYtdlp !== undefined) {
+    params.set('resolveWithYtdlp', options.resolveWithYtdlp ? 'true' : 'false');
+  }
+  if (options?.playNext === true) {
+    params.set('playNext', 'true');
+  }
+  return `${FLOATPLAY_URI_PREFIX}queue?${params.toString()}`;
+}
+
+function isValidNormalizedRoomCode(raw: string): boolean {
+  const normalized = raw.replace(/-/g, '').trim().toUpperCase();
+  return /^[A-Z0-9]{4,16}$/.test(normalized);
+}
+
+/** Builds a `floatplay://room?...` invite URI for Watch-Together rooms. */
+export function buildRoomUri(params: {
+  code: string;
+  relay?: string;
+  token?: string;
+  name?: string;
+}): string {
+  const code = params.code.trim().toUpperCase();
+  if (!isValidNormalizedRoomCode(code)) {
+    throw new Error('Watch-Together room code must be 4-16 alphanumeric characters');
+  }
+  const search = new URLSearchParams();
+  search.set('code', code);
+  if (params.relay !== undefined && params.relay.trim().length > 0) {
+    const relay = params.relay.trim();
+    if (!isValidWsRelayUrl(relay)) {
+      throw new Error('Watch-Together relay URL must use ws:// or wss://');
+    }
+    search.set('relay', relay);
+  }
+  if (params.token !== undefined && params.token.trim().length > 0) {
+    search.set('token', params.token.trim());
+  }
+  if (params.name !== undefined && params.name.trim().length > 0) {
+    search.set('name', params.name.trim());
+  }
+  return `${FLOATPLAY_URI_PREFIX}room?${search.toString()}`;
 }
 
 /** Parses and validates a `floatplay://` deep-link URI. */
@@ -770,7 +1100,31 @@ export function parseFloatPlayUri(
     };
   }
 
-  if (rawAction !== 'play' && rawAction !== 'open') {
+  if (rawAction === 'room') {
+    const pathCode = parsed.pathname.replace(/^\/+/, '').split('/')[0]?.trim() ?? '';
+    const rawCode = (parsed.searchParams.get('code') ?? pathCode).trim().toUpperCase();
+    if (!isValidNormalizedRoomCode(rawCode)) {
+      return fail(['Room URI requires a valid "code" parameter or path segment']);
+    }
+    const relay = parsed.searchParams.get('relay')?.trim() || undefined;
+    if (relay !== undefined && !isValidWsRelayUrl(relay)) {
+      return fail(['Room URI "relay" must use ws:// or wss://']);
+    }
+    const token = parsed.searchParams.get('token')?.trim() || undefined;
+    const name = parsed.searchParams.get('name')?.trim() || undefined;
+    return {
+      ok: true,
+      value: {
+        action: 'room',
+        code: rawCode,
+        ...(relay !== undefined ? { relay } : {}),
+        ...(token !== undefined ? { token } : {}),
+        ...(name !== undefined ? { name } : {}),
+      },
+    };
+  }
+
+  if (rawAction !== 'play' && rawAction !== 'open' && rawAction !== 'queue') {
     return fail([`Unsupported floatplay:// action "${rawAction}"`]);
   }
 
@@ -851,6 +1205,40 @@ export function parseFloatPlayUri(
   const validated = validateOpenMediaPayload(candidate, options);
   if (!validated.ok) {
     return validated;
+  }
+
+  if (rawAction === 'queue') {
+    let resolveWithYtdlp: boolean | undefined;
+    const resolveRaw = parsed.searchParams.get('resolveWithYtdlp');
+    if (resolveRaw !== null) {
+      if (resolveRaw === 'true' || resolveRaw === '1') {
+        resolveWithYtdlp = true;
+      } else if (resolveRaw === 'false' || resolveRaw === '0') {
+        resolveWithYtdlp = false;
+      } else {
+        return fail(['Query parameter "resolveWithYtdlp" must be a boolean']);
+      }
+    }
+    let playNext: boolean | undefined;
+    const playNextRaw = parsed.searchParams.get('playNext');
+    if (playNextRaw !== null) {
+      if (playNextRaw === 'true' || playNextRaw === '1') {
+        playNext = true;
+      } else if (playNextRaw === 'false' || playNextRaw === '0') {
+        playNext = false;
+      } else {
+        return fail(['Query parameter "playNext" must be a boolean']);
+      }
+    }
+    return {
+      ok: true,
+      value: {
+        action: 'queue',
+        payload: validated.value,
+        ...(resolveWithYtdlp !== undefined ? { resolveWithYtdlp } : {}),
+        ...(playNext !== undefined ? { playNext } : {}),
+      },
+    };
   }
 
   return {
@@ -1073,6 +1461,60 @@ function validateAudioFields(
   }
 }
 
+function isHexColor(value: unknown): value is string {
+  return typeof value === 'string' && /^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(value);
+}
+
+function validateSubtitleStyleFields(
+  subtitle: unknown,
+  errors: string[],
+): void {
+  if (!isRecord(subtitle)) {
+    errors.push('subtitle must be an object');
+    return;
+  }
+  if (
+    subtitle.scale !== undefined &&
+    !isFiniteInRange(subtitle.scale, SUBTITLE_SCALE_MIN, SUBTITLE_SCALE_MAX)
+  ) {
+    errors.push(`subtitle.scale must be between ${SUBTITLE_SCALE_MIN} and ${SUBTITLE_SCALE_MAX}`);
+  }
+  if (
+    subtitle.pos !== undefined &&
+    !isFiniteInRange(subtitle.pos, SUBTITLE_POS_MIN, SUBTITLE_POS_MAX)
+  ) {
+    errors.push(`subtitle.pos must be between ${SUBTITLE_POS_MIN} and ${SUBTITLE_POS_MAX}`);
+  }
+  if (subtitle.bgOpacity !== undefined && !isFiniteInRange(subtitle.bgOpacity, 0, 1)) {
+    errors.push('subtitle.bgOpacity must be between 0 and 1');
+  }
+  if (
+    subtitle.outlineSize !== undefined &&
+    !isFiniteInRange(subtitle.outlineSize, SUBTITLE_OUTLINE_MIN, SUBTITLE_OUTLINE_MAX)
+  ) {
+    errors.push(
+      `subtitle.outlineSize must be between ${SUBTITLE_OUTLINE_MIN} and ${SUBTITLE_OUTLINE_MAX}`,
+    );
+  }
+  if (subtitle.color !== undefined && !isHexColor(subtitle.color)) {
+    errors.push('subtitle.color must be a #RRGGBB or #AARRGGBB hex color');
+  }
+  if (subtitle.outlineColor !== undefined && !isHexColor(subtitle.outlineColor)) {
+    errors.push('subtitle.outlineColor must be a #RRGGBB or #AARRGGBB hex color');
+  }
+  if (
+    subtitle.secondaryPos !== undefined &&
+    !isFiniteInRange(subtitle.secondaryPos, SUBTITLE_POS_MIN, SUBTITLE_POS_MAX)
+  ) {
+    errors.push(
+      `subtitle.secondaryPos must be between ${SUBTITLE_POS_MIN} and ${SUBTITLE_POS_MAX}`,
+    );
+  }
+  if (subtitle.autoScalePip !== undefined && typeof subtitle.autoScalePip !== 'boolean') {
+    errors.push('subtitle.autoScalePip must be a boolean');
+  }
+}
+
 function validateModifiersCore(
   value: unknown,
   partial: boolean,
@@ -1179,6 +1621,10 @@ function validateModifiersCore(
     if (!partial) errors.push('subDelayMs is required');
   } else if (!isFiniteInRange(value.subDelayMs, -60000, 60000)) {
     errors.push('subDelayMs must be between -60000 and 60000');
+  }
+
+  if (value.subtitle !== undefined) {
+    validateSubtitleStyleFields(value.subtitle, errors);
   }
 }
 
@@ -1498,6 +1944,13 @@ export function isPlaybackState(value: unknown): value is PlaybackState {
   if (value.screenShareMode !== undefined && typeof value.screenShareMode !== 'boolean') {
     return false;
   }
+  if (
+    value.secondarySubId !== undefined &&
+    value.secondarySubId !== null &&
+    (!Number.isInteger(value.secondarySubId) || (value.secondarySubId as number) < 0)
+  ) {
+    return false;
+  }
   if (value.error !== undefined && value.error !== null && typeof value.error !== 'string') {
     return false;
   }
@@ -1541,6 +1994,18 @@ export function validateRpcRequest(
       if (!payloadRes.ok) return payloadRes;
       if (value.resolveWithYtdlp !== undefined && typeof value.resolveWithYtdlp !== 'boolean') {
         return fail(['openMedia.resolveWithYtdlp must be a boolean']);
+      }
+      return { ok: true, value: value as unknown as RpcRequest };
+    }
+
+    case 'addToQueue': {
+      const payloadRes = validateOpenMediaPayload(value.payload, options);
+      if (!payloadRes.ok) return payloadRes;
+      if (value.resolveWithYtdlp !== undefined && typeof value.resolveWithYtdlp !== 'boolean') {
+        return fail(['addToQueue.resolveWithYtdlp must be a boolean']);
+      }
+      if (value.playNext !== undefined && typeof value.playNext !== 'boolean') {
+        return fail(['addToQueue.playNext must be a boolean']);
       }
       return { ok: true, value: value as unknown as RpcRequest };
     }
@@ -1706,6 +2171,12 @@ export function validateRpcEvent(value: unknown): ValidationResult<RpcEvent> {
     case 'skipSegments':
       if (!Array.isArray(value.segments) || !value.segments.every(isSkipSegment)) {
         return fail(['skipSegments.segments must be an array of SkipSegment']);
+      }
+      return { ok: true, value: value as unknown as RpcEvent };
+
+    case 'queueChanged':
+      if (!Number.isInteger(value.queueLength) || (value.queueLength as number) < 0) {
+        return fail(['queueChanged.queueLength must be a non-negative integer']);
       }
       return { ok: true, value: value as unknown as RpcEvent };
 

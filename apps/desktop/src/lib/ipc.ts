@@ -16,19 +16,29 @@ import type {
   Bookmark,
   BufferPreset,
   ContextProfile,
+  ContextProfilesStateDto,
   GameProcessInfo,
   OpenMediaPayload,
   PartialVideoModifiers,
   PlatformCapabilities,
   PlaybackBackend,
   PlaybackState,
+  QueueStateDto,
   RpcEvent,
   RpcRequest,
+  SaveContextProfileInput,
   SkipSegment,
   SkipSegmentCategory,
+  SleepTimerAction,
+  SleepTimerMode,
+  SleepTimerStateDto,
   SubtitleInput,
+  SubtitleSearchResult,
+  ThumbnailMetadata,
   TrackType,
   VideoModifiers,
+  WatchTogetherControlMode,
+  WatchTogetherStateDto,
   WindowMode,
 } from '@floatplay/protocol';
 import {
@@ -344,8 +354,93 @@ export interface DesktopBridgeSnapshot {
   stremioContext: StremioSeriesContext | null;
   stremioPlayerFallback: StremioPlayerFallback | null;
   contextProfiles: ContextProfile[];
+  queueState: QueueStateDto;
+  contextProfilesState: ContextProfilesStateDto;
+  sleepTimer: SleepTimerStateDto;
+  thumbnailMetadata: ThumbnailMetadata;
+  watchTogether: WatchTogetherStateDto;
+  subtitleSearchResult: SubtitleSearchResult | null;
+  subtitleSearchLoading: boolean;
   keybinds: Record<KeybindActionId, string>;
   platformCapabilities: PlatformCapabilities;
+}
+
+export function createDefaultQueueState(): QueueStateDto {
+  return {
+    items: [],
+    activeItemId: null,
+    autoAdvance: true,
+  };
+}
+
+export function createDefaultContextProfilesState(): ContextProfilesStateDto {
+  return {
+    profiles: [],
+    activeProfileId: null,
+    currentDomain: null,
+    currentImdbId: null,
+    currentTitle: null,
+    activeProfileDirty: false,
+  };
+}
+
+export function createDefaultSleepTimerState(): SleepTimerStateDto {
+  return {
+    mode: 'off',
+    action: 'pause',
+    totalSec: null,
+    remainingSec: null,
+    fadingOut: false,
+    fadeProgress: 0,
+    targetEpochMs: null,
+    triggered: false,
+  };
+}
+
+export function createDefaultThumbnailMetadata(): ThumbnailMetadata {
+  return {
+    kind: 'none',
+    mediaSeq: 0,
+    storyboard: null,
+    endpointUrl: null,
+    bucketSec: 5,
+    width: null,
+    height: null,
+  };
+}
+
+export function createDefaultWatchTogetherState(): WatchTogetherStateDto {
+  return {
+    status: 'disconnected',
+    roomCode: null,
+    displayRoomCode: null,
+    inviteUri: null,
+    relayUrl: null,
+    peerId: null,
+    isHost: false,
+    usingBuiltinRelay: false,
+    lanExposed: false,
+    detectedLanIp: null,
+    displayName: 'Guest',
+    customRelayUrl: null,
+    controlMode: 'anyone',
+    requireToken: true,
+    joinToken: null,
+    participants: [],
+    bufferingPeers: [],
+    roomPaused: true,
+    userPaused: true,
+    roomSpeed: 1.0,
+    roomPositionSec: 0,
+    driftMs: 0,
+    syncCorrection: 'none',
+    media: null,
+    mediaMismatch: null,
+    lastToast: null,
+    reconnectAttempt: 0,
+    rttMs: null,
+    error: null,
+  };
 }
 
 export function createDefaultPlatformCapabilities(): PlatformCapabilities {
@@ -432,7 +527,9 @@ export function isTauriRuntime(): boolean {
 const VALID_INSPECTOR_TABS: readonly InspectorTabId[] = [
   'speed',
   'transform',
+  'audio',
   'tracks',
+  'queue',
   'sync',
   'overlay',
   'keys',
@@ -1034,7 +1131,12 @@ type BridgeHydrationDomain =
   | 'subtitles'
   | 'audioTracks'
   | 'stremioDesktop'
-  | 'recentResumes';
+  | 'recentResumes'
+  | 'queue'
+  | 'profiles'
+  | 'sleepTimer'
+  | 'thumbnails'
+  | 'watchTogether';
 
 function createInitialHydrationDirtyMap(): Record<BridgeHydrationDomain, boolean> {
   return {
@@ -1052,6 +1154,11 @@ function createInitialHydrationDirtyMap(): Record<BridgeHydrationDomain, boolean
     audioTracks: false,
     stremioDesktop: false,
     recentResumes: false,
+    queue: false,
+    profiles: false,
+    sleepTimer: false,
+    thumbnails: false,
+    watchTogether: false,
   };
 }
 
@@ -1133,6 +1240,13 @@ export class FloatPlayDesktopBridge {
       stremioContext: null,
       stremioPlayerFallback: null,
       contextProfiles: [],
+      queueState: createDefaultQueueState(),
+      contextProfilesState: createDefaultContextProfilesState(),
+      sleepTimer: createDefaultSleepTimerState(),
+      thumbnailMetadata: createDefaultThumbnailMetadata(),
+      watchTogether: createDefaultWatchTogetherState(),
+      subtitleSearchResult: null,
+      subtitleSearchLoading: false,
       keybinds: { ...DEFAULT_KEYBINDS },
       platformCapabilities: createDefaultPlatformCapabilities(),
     };
@@ -1203,6 +1317,14 @@ export class FloatPlayDesktopBridge {
               stremioAddons: msg.snapshot.stremioAddons,
               stremioContext: msg.snapshot.stremioContext,
               stremioPlayerFallback: msg.snapshot.stremioPlayerFallback,
+              contextProfiles: msg.snapshot.contextProfiles ?? this.snapshot.contextProfiles,
+              queueState: msg.snapshot.queueState ?? this.snapshot.queueState,
+              contextProfilesState:
+                msg.snapshot.contextProfilesState ?? this.snapshot.contextProfilesState,
+              sleepTimer: msg.snapshot.sleepTimer ?? this.snapshot.sleepTimer,
+              thumbnailMetadata:
+                msg.snapshot.thumbnailMetadata ?? this.snapshot.thumbnailMetadata,
+              watchTogether: msg.snapshot.watchTogether ?? this.snapshot.watchTogether,
             };
             this.emit(false);
           }
@@ -1389,6 +1511,21 @@ export class FloatPlayDesktopBridge {
       }
       if (next.stremioDesktopIntegration !== prev.stremioDesktopIntegration) {
         this.liveDirty.stremioDesktop = true;
+      }
+      if (next.queueState !== prev.queueState) {
+        this.liveDirty.queue = true;
+      }
+      if (next.contextProfilesState !== prev.contextProfilesState) {
+        this.liveDirty.profiles = true;
+      }
+      if (next.sleepTimer !== prev.sleepTimer) {
+        this.liveDirty.sleepTimer = true;
+      }
+      if (next.thumbnailMetadata !== prev.thumbnailMetadata) {
+        this.liveDirty.thumbnails = true;
+      }
+      if (next.watchTogether !== prev.watchTogether) {
+        this.liveDirty.watchTogether = true;
       }
     }
 
@@ -1692,6 +1829,62 @@ export class FloatPlayDesktopBridge {
               { touchDomains: ['recentResumes'] },
             );
           }),
+          listen<QueueStateDto>('floatplay://queue-changed', (ev) => {
+            if (!ev.payload) return;
+            this.updateSnapshot(
+              (prev) => ({
+                ...prev,
+                queueState: ev.payload,
+              }),
+              false,
+              { touchDomains: ['queue'] },
+            );
+          }),
+          listen<ContextProfilesStateDto>('floatplay://profiles-changed', (ev) => {
+            if (!ev.payload) return;
+            this.updateSnapshot(
+              (prev) => ({
+                ...prev,
+                contextProfilesState: ev.payload,
+                contextProfiles: ev.payload.profiles,
+              }),
+              false,
+              { touchDomains: ['profiles'] },
+            );
+          }),
+          listen<SleepTimerStateDto>('floatplay://sleep-timer', (ev) => {
+            if (!ev.payload) return;
+            this.updateSnapshot(
+              (prev) => ({
+                ...prev,
+                sleepTimer: ev.payload,
+              }),
+              false,
+              { touchDomains: ['sleepTimer'] },
+            );
+          }),
+          listen<ThumbnailMetadata>('floatplay://thumbnails', (ev) => {
+            if (!ev.payload) return;
+            this.updateSnapshot(
+              (prev) => ({
+                ...prev,
+                thumbnailMetadata: ev.payload,
+              }),
+              false,
+              { touchDomains: ['thumbnails'] },
+            );
+          }),
+          listen<WatchTogetherStateDto>('floatplay://watch-together', (ev) => {
+            if (!ev.payload) return;
+            this.updateSnapshot(
+              (prev) => ({
+                ...prev,
+                watchTogether: ev.payload,
+              }),
+              false,
+              { touchDomains: ['watchTogether'] },
+            );
+          }),
         ]),
         this.invokeTauri<PlaybackState>('get_playback_state').then((initial) => {
           if (!canApplyInit() || !initial) return;
@@ -1874,6 +2067,74 @@ export class FloatPlayDesktopBridge {
                 this.liveDirty.recentResumes
                   ? prev
                   : { ...prev, mode: 'tauri', recentResumes },
+              false,
+              { fromInitHydration: true },
+            );
+          },
+        ),
+        this.invokeTauri<QueueStateDto>('get_queue').then((queueState) => {
+          if (!canApplyInit() || !queueState) return;
+          this.updateSnapshot(
+            (prev) =>
+              this.liveDirty.queue
+                ? prev
+                : { ...prev, mode: 'tauri', queueState },
+            false,
+            { fromInitHydration: true },
+          );
+        }),
+        this.invokeTauri<ContextProfilesStateDto>('list_context_profiles').then(
+          (contextProfilesState) => {
+            if (!canApplyInit() || !contextProfilesState) return;
+            this.updateSnapshot(
+              (prev) =>
+                this.liveDirty.profiles
+                  ? prev
+                  : {
+                      ...prev,
+                      mode: 'tauri',
+                      contextProfilesState,
+                      contextProfiles: contextProfilesState.profiles,
+                    },
+              false,
+              { fromInitHydration: true },
+            );
+          },
+        ),
+        this.invokeTauri<SleepTimerStateDto>('get_sleep_timer_state').then(
+          (sleepTimer) => {
+            if (!canApplyInit() || !sleepTimer) return;
+            this.updateSnapshot(
+              (prev) =>
+                this.liveDirty.sleepTimer
+                  ? prev
+                  : { ...prev, mode: 'tauri', sleepTimer },
+              false,
+              { fromInitHydration: true },
+            );
+          },
+        ),
+        this.invokeTauri<ThumbnailMetadata>('get_thumbnail_metadata').then(
+          (thumbnailMetadata) => {
+            if (!canApplyInit() || !thumbnailMetadata) return;
+            this.updateSnapshot(
+              (prev) =>
+                this.liveDirty.thumbnails
+                  ? prev
+                  : { ...prev, mode: 'tauri', thumbnailMetadata },
+              false,
+              { fromInitHydration: true },
+            );
+          },
+        ),
+        this.invokeTauri<WatchTogetherStateDto>('get_watch_together_state').then(
+          (watchTogether) => {
+            if (!canApplyInit() || !watchTogether) return;
+            this.updateSnapshot(
+              (prev) =>
+                this.liveDirty.watchTogether
+                  ? prev
+                  : { ...prev, mode: 'tauri', watchTogether },
               false,
               { fromInitHydration: true },
             );
@@ -2221,6 +2482,9 @@ export class FloatPlayDesktopBridge {
       stremioPlayerFallback: null,
       availableSubtitles: [],
       availableAudioTracks: [],
+      subtitleSearchResult: null,
+      subtitleSearchLoading: false,
+      thumbnailMetadata: createDefaultThumbnailMetadata(),
       state: {
         ...prev.state,
         idle: true,
@@ -2232,6 +2496,7 @@ export class FloatPlayDesktopBridge {
         bufferedSec: 0,
         paused: true,
         timePosSec: 0,
+        secondarySubId: null,
       },
     }));
   }
@@ -4610,6 +4875,641 @@ export class FloatPlayDesktopBridge {
         playbackBackend: 'mpv',
       },
     }));
+  }
+
+  // -------------------------------------------------------------------------
+  // Feature 1: Dual Subtitles, Drag-Drop Local Subtitles, & Dialogue Search
+  // -------------------------------------------------------------------------
+
+  async selectSecondarySubtitle(trackId: number | null): Promise<void> {
+    if (this.isTauriActive()) {
+      await this.invokeTauriStrict('select_secondary_subtitle', { trackId });
+    }
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      state: {
+        ...prev.state,
+        secondarySubId: trackId,
+        // Keep primary/secondary mutually exclusive when selecting the same ID
+        tracks:
+          trackId !== null
+            ? prev.state.tracks.map((tr) =>
+                tr.type === 'sub' && tr.id === trackId && tr.selected
+                  ? { ...tr, selected: false }
+                  : tr,
+              )
+            : prev.state.tracks,
+      },
+    }));
+  }
+
+  async loadAvailableSecondarySubtitle(subId: string): Promise<PlaybackState> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<PlaybackState>(
+        'load_available_secondary_subtitle',
+        { subId },
+      );
+      this.updateSnapshot((prev) => ({ ...prev, state: next }));
+      return next;
+    }
+
+    const entry = this.snapshot.availableSubtitles.find((s) => s.id === subId);
+    if (!entry) {
+      throw new Error(`Subtitle not found: ${subId}`);
+    }
+    let nextId = entry.loadedTrackId ?? null;
+    this.updateSnapshot((prev) => {
+      let tracks = prev.state.tracks;
+      if (nextId === null) {
+        nextId = prev.state.tracks.reduce((max, t) => Math.max(max, t.id), 0) + 1;
+        tracks = [
+          ...tracks,
+          {
+            id: nextId,
+            type: 'sub',
+            title: entry.label,
+            lang: entry.lang,
+            external: true,
+            selected: false,
+          },
+        ];
+      }
+      return {
+        ...prev,
+        availableSubtitles: prev.availableSubtitles.map((s) =>
+          s.id === subId ? { ...s, loadedTrackId: nextId } : s,
+        ),
+        state: {
+          ...prev.state,
+          tracks,
+          secondarySubId: nextId,
+        },
+      };
+    });
+    return this.snapshot.state;
+  }
+
+  async attachDroppedSubtitleFile(path: string): Promise<void> {
+    const trimmed = path.trim();
+    if (!trimmed) {
+      throw new Error('Subtitle path cannot be empty');
+    }
+    if (this.isTauriActive()) {
+      await this.invokeTauriStrict('attach_dropped_subtitle_file', { path: trimmed });
+      return;
+    }
+    const baseName = trimmed.replace(/\\/g, '/').split('/').pop() ?? trimmed;
+    await this.addSubtitle({
+      url: `https://local-preview.invalid/${encodeURIComponent(baseName)}`,
+      lang: 'und',
+      label: baseName,
+      source: 'local',
+    });
+  }
+
+  async searchSubtitleDialogue(
+    query: string,
+    target: 'primary' | 'secondary' = 'primary',
+  ): Promise<SubtitleSearchResult> {
+    const trimmed = query.trim();
+    this.updateSnapshot((prev) => ({ ...prev, subtitleSearchLoading: true }));
+    try {
+      if (this.isTauriActive()) {
+        const result = await this.invokeTauriStrict<SubtitleSearchResult>(
+          'search_subtitle_dialogue',
+          { query: trimmed, target },
+        );
+        this.updateSnapshot((prev) => ({
+          ...prev,
+          subtitleSearchResult: result,
+          subtitleSearchLoading: false,
+        }));
+        return result;
+      }
+      const demoResult: SubtitleSearchResult = {
+        searchable: false,
+        reason: 'Dialogue search is available when running inside FloatPlay Desktop.',
+        trackLabel: null,
+        totalCues: 0,
+        hits: [],
+      };
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        subtitleSearchResult: demoResult,
+        subtitleSearchLoading: false,
+      }));
+      return demoResult;
+    } catch (err) {
+      const errorResult: SubtitleSearchResult = {
+        searchable: false,
+        reason: err instanceof Error ? err.message : String(err),
+        trackLabel: null,
+        totalCues: 0,
+        hits: [],
+      };
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        subtitleSearchResult: errorResult,
+        subtitleSearchLoading: false,
+      }));
+      return errorResult;
+    }
+  }
+
+  clearSubtitleSearch(): void {
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      subtitleSearchResult: null,
+      subtitleSearchLoading: false,
+    }));
+  }
+
+  // -------------------------------------------------------------------------
+  // Feature 2: Up-Next Queue, Context Profiles, & Sleep Timer
+  // -------------------------------------------------------------------------
+
+  async addToQueue(
+    payload: OpenMediaPayload,
+    options?: {
+      resolveWithYtdlp?: boolean;
+      playNext?: boolean;
+      durationSec?: number;
+      thumbnailUrl?: string;
+    },
+  ): Promise<QueueStateDto> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<QueueStateDto>('add_to_queue', {
+        payload,
+        resolveWithYtdlp: options?.resolveWithYtdlp,
+        playNext: options?.playNext,
+        durationSec: options?.durationSec,
+        thumbnailUrl: options?.thumbnailUrl,
+      });
+      this.updateSnapshot((prev) => ({ ...prev, queueState: next }));
+      return next;
+    }
+    const item = {
+      id: `demo-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      payload,
+      addedAt: new Date().toISOString(),
+      played: false,
+      resolveWithYtdlp: Boolean(options?.resolveWithYtdlp),
+      durationSec: options?.durationSec ?? null,
+      thumbnailUrl: options?.thumbnailUrl ?? null,
+    };
+    this.updateSnapshot((prev) => {
+      const items = [...prev.queueState.items];
+      if (options?.playNext) {
+        const firstUnplayed = items.findIndex((entry) => !entry.played);
+        if (firstUnplayed >= 0) {
+          items.splice(firstUnplayed, 0, item);
+        } else {
+          items.unshift(item);
+        }
+      } else {
+        items.push(item);
+      }
+      return {
+        ...prev,
+        queueState: { ...prev.queueState, items },
+      };
+    });
+    return this.snapshot.queueState;
+  }
+
+  async removeFromQueue(id: string): Promise<QueueStateDto> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<QueueStateDto>('remove_from_queue', { id });
+      this.updateSnapshot((prev) => ({ ...prev, queueState: next }));
+      return next;
+    }
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      queueState: {
+        ...prev.queueState,
+        items: prev.queueState.items.filter((item) => item.id !== id),
+        activeItemId:
+          prev.queueState.activeItemId === id ? null : prev.queueState.activeItemId,
+      },
+    }));
+    return this.snapshot.queueState;
+  }
+
+  async reorderQueueItem(id: string, toIndex: number): Promise<QueueStateDto> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<QueueStateDto>('reorder_queue_item', {
+        id,
+        toIndex,
+      });
+      this.updateSnapshot((prev) => ({ ...prev, queueState: next }));
+      return next;
+    }
+    this.updateSnapshot((prev) => {
+      const items = [...prev.queueState.items];
+      const fromIndex = items.findIndex((item) => item.id === id);
+      if (fromIndex === -1) return prev;
+      const [moved] = items.splice(fromIndex, 1);
+      const clamped = Math.max(0, Math.min(items.length, toIndex));
+      items.splice(clamped, 0, moved!);
+      return {
+        ...prev,
+        queueState: { ...prev.queueState, items },
+      };
+    });
+    return this.snapshot.queueState;
+  }
+
+  async playQueueItem(id: string): Promise<PlaybackState | null> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<PlaybackState>('play_queue_item', { id });
+      this.updateSnapshot((prev) => ({ ...prev, state: next }));
+      return next;
+    }
+    const target = this.snapshot.queueState.items.find((item) => item.id === id);
+    if (!target) return null;
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      queueState: {
+        ...prev.queueState,
+        activeItemId: id,
+        items: prev.queueState.items.map((item) =>
+          item.id === id ? { ...item, played: true } : item,
+        ),
+      },
+    }));
+    await this.openMedia(target.payload, Boolean(target.resolveWithYtdlp));
+    return this.snapshot.state;
+  }
+
+  async playNextInQueue(): Promise<PlaybackState | null> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<PlaybackState | null>('play_next_in_queue');
+      if (next) {
+        this.updateSnapshot((prev) => ({ ...prev, state: next }));
+      }
+      return next;
+    }
+    const nextItem = this.snapshot.queueState.items.find((item) => !item.played);
+    if (!nextItem) return null;
+    return this.playQueueItem(nextItem.id);
+  }
+
+  async clearQueue(playedOnly = false): Promise<QueueStateDto> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<QueueStateDto>('clear_queue', { playedOnly });
+      this.updateSnapshot((prev) => ({ ...prev, queueState: next }));
+      return next;
+    }
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      queueState: {
+        ...prev.queueState,
+        items: playedOnly
+          ? prev.queueState.items.filter(
+              (item) => !item.played || item.id === prev.queueState.activeItemId,
+            )
+          : [],
+        activeItemId: playedOnly ? prev.queueState.activeItemId : null,
+      },
+    }));
+    return this.snapshot.queueState;
+  }
+
+  async setQueueAutoAdvance(enabled: boolean): Promise<QueueStateDto> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<QueueStateDto>('set_queue_auto_advance', {
+        enabled,
+      });
+      this.updateSnapshot((prev) => ({ ...prev, queueState: next }));
+      return next;
+    }
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      queueState: { ...prev.queueState, autoAdvance: enabled },
+    }));
+    return this.snapshot.queueState;
+  }
+
+  async saveContextProfile(
+    input: SaveContextProfileInput,
+  ): Promise<ContextProfilesStateDto> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<ContextProfilesStateDto>(
+        'save_context_profile',
+        { input },
+      );
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        contextProfilesState: next,
+        contextProfiles: next.profiles,
+      }));
+      return next;
+    }
+    const id = input.id ?? `demo-prof-${Date.now()}`;
+    const saved: ContextProfile = {
+      id,
+      keyType: input.keyType,
+      key: input.key,
+      name: input.name,
+      modifiers: input.modifiers ?? { speed: this.snapshot.state.modifiers.speed },
+      ...(input.autoSkipCategories ? { autoSkipCategories: input.autoSkipCategories } : {}),
+      ...(input.preferredAudioLang ? { preferredAudioLang: input.preferredAudioLang } : {}),
+      ...(input.preferredSubLang ? { preferredSubLang: input.preferredSubLang } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    this.updateSnapshot((prev) => {
+      const rest = prev.contextProfilesState.profiles.filter((p) => p.id !== id);
+      const profiles = [saved, ...rest];
+      return {
+        ...prev,
+        contextProfiles: profiles,
+        contextProfilesState: {
+          ...prev.contextProfilesState,
+          profiles,
+          activeProfileId: id,
+          activeProfileDirty: false,
+        },
+      };
+    });
+    return this.snapshot.contextProfilesState;
+  }
+
+  async deleteContextProfile(id: string): Promise<ContextProfilesStateDto> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<ContextProfilesStateDto>(
+        'delete_context_profile',
+        { id },
+      );
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        contextProfilesState: next,
+        contextProfiles: next.profiles,
+      }));
+      return next;
+    }
+    this.updateSnapshot((prev) => {
+      const profiles = prev.contextProfilesState.profiles.filter((p) => p.id !== id);
+      return {
+        ...prev,
+        contextProfiles: profiles,
+        contextProfilesState: {
+          ...prev.contextProfilesState,
+          profiles,
+          activeProfileId:
+            prev.contextProfilesState.activeProfileId === id
+              ? null
+              : prev.contextProfilesState.activeProfileId,
+          activeProfileDirty: false,
+        },
+      };
+    });
+    return this.snapshot.contextProfilesState;
+  }
+
+  async applyContextProfile(id: string | null): Promise<ContextProfilesStateDto> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<ContextProfilesStateDto>(
+        'apply_context_profile',
+        { id },
+      );
+      this.updateSnapshot((prev) => ({
+        ...prev,
+        contextProfilesState: next,
+        contextProfiles: next.profiles,
+      }));
+      return next;
+    }
+    const target = id
+      ? this.snapshot.contextProfilesState.profiles.find((p) => p.id === id)
+      : undefined;
+    if (target) {
+      await this.setModifiers(target.modifiers);
+    }
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      contextProfilesState: {
+        ...prev.contextProfilesState,
+        activeProfileId: id,
+        activeProfileDirty: false,
+      },
+    }));
+    return this.snapshot.contextProfilesState;
+  }
+
+  async startSleepTimer(
+    mode: SleepTimerMode,
+    durationSec?: number,
+    action: SleepTimerAction = 'pause',
+  ): Promise<SleepTimerStateDto> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<SleepTimerStateDto>('start_sleep_timer', {
+        mode,
+        durationSec,
+        action,
+      });
+      this.updateSnapshot((prev) => ({ ...prev, sleepTimer: next }));
+      return next;
+    }
+    const total = mode === 'countdown' ? (durationSec ?? 1800) : null;
+    const next: SleepTimerStateDto = {
+      mode,
+      action,
+      totalSec: total,
+      remainingSec: total,
+      fadingOut: false,
+      fadeProgress: 0,
+      targetEpochMs: total !== null ? Date.now() + total * 1000 : null,
+      triggered: false,
+    };
+    this.updateSnapshot((prev) => ({ ...prev, sleepTimer: next }));
+    return next;
+  }
+
+  async extendSleepTimer(extraSec: number): Promise<SleepTimerStateDto> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<SleepTimerStateDto>('extend_sleep_timer', {
+        extraSec,
+      });
+      this.updateSnapshot((prev) => ({ ...prev, sleepTimer: next }));
+      return next;
+    }
+    this.updateSnapshot((prev) => {
+      const nextRem = (prev.sleepTimer.remainingSec ?? 0) + extraSec;
+      const nextTotal = Math.max(prev.sleepTimer.totalSec ?? 0, nextRem);
+      return {
+        ...prev,
+        sleepTimer: {
+          ...prev.sleepTimer,
+          mode: 'countdown',
+          totalSec: nextTotal,
+          remainingSec: nextRem,
+          fadingOut: false,
+          fadeProgress: 0,
+          targetEpochMs: Date.now() + nextRem * 1000,
+          triggered: false,
+        },
+      };
+    });
+    return this.snapshot.sleepTimer;
+  }
+
+  async cancelSleepTimer(): Promise<SleepTimerStateDto> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<SleepTimerStateDto>('cancel_sleep_timer');
+      this.updateSnapshot((prev) => ({ ...prev, sleepTimer: next }));
+      return next;
+    }
+    const next = createDefaultSleepTimerState();
+    this.updateSnapshot((prev) => ({ ...prev, sleepTimer: next }));
+    return next;
+  }
+
+  // -------------------------------------------------------------------------
+  // Feature 4: Watch-Together Room
+  // -------------------------------------------------------------------------
+
+  async createWatchTogetherRoom(options?: {
+    displayName?: string;
+    exposeLan?: boolean;
+    advertiseHost?: string;
+    requireToken?: boolean;
+    customRelayUrl?: string;
+    controlMode?: WatchTogetherControlMode;
+  }): Promise<WatchTogetherStateDto> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<WatchTogetherStateDto>(
+        'create_watch_together_room',
+        { options: options ?? {} },
+      );
+      this.updateSnapshot((prev) => ({ ...prev, watchTogether: next }));
+      return next;
+    }
+    const demo: WatchTogetherStateDto = {
+      ...createDefaultWatchTogetherState(),
+      status: 'connected',
+      roomCode: 'DEMO42',
+      displayRoomCode: 'DEM-O42',
+      inviteUri: 'floatplay://room?code=DEMO42&relay=ws%3A%2F%2F127.0.0.1%3A21471%2Fwt%2Fws',
+      relayUrl: options?.customRelayUrl || 'ws://127.0.0.1:21471/wt/ws',
+      peerId: 'demo-host',
+      isHost: true,
+      usingBuiltinRelay: !options?.customRelayUrl,
+      lanExposed: Boolean(options?.exposeLan),
+      displayName: options?.displayName || 'You',
+      customRelayUrl: options?.customRelayUrl ?? null,
+      controlMode: options?.controlMode ?? 'anyone',
+      requireToken: options?.requireToken ?? true,
+      participants: [
+        {
+          peerId: 'demo-host',
+          displayName: options?.displayName || 'You',
+          isHost: true,
+          rttMs: 1,
+          buffering: false,
+          mediaReady: true,
+        },
+      ],
+    };
+    this.updateSnapshot((prev) => ({ ...prev, watchTogether: demo }));
+    return demo;
+  }
+
+  async joinWatchTogetherRoom(options: {
+    inviteOrCode: string;
+    displayName?: string;
+    relayUrl?: string;
+    token?: string;
+  }): Promise<WatchTogetherStateDto> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<WatchTogetherStateDto>(
+        'join_watch_together_room',
+        { options },
+      );
+      this.updateSnapshot((prev) => ({ ...prev, watchTogether: next }));
+      return next;
+    }
+    const rawCode = options.inviteOrCode.trim().slice(0, 8).toUpperCase();
+    const demo: WatchTogetherStateDto = {
+      ...createDefaultWatchTogetherState(),
+      status: 'connected',
+      roomCode: rawCode,
+      displayRoomCode: rawCode,
+      peerId: 'demo-guest',
+      displayName: options.displayName || 'Guest',
+      relayUrl: options.relayUrl || 'ws://127.0.0.1:21471/wt/ws',
+      participants: [
+        {
+          peerId: 'demo-guest',
+          displayName: options.displayName || 'Guest',
+          isHost: false,
+          rttMs: 18,
+          buffering: false,
+          mediaReady: true,
+        },
+      ],
+    };
+    this.updateSnapshot((prev) => ({ ...prev, watchTogether: demo }));
+    return demo;
+  }
+
+  async leaveWatchTogetherRoom(): Promise<WatchTogetherStateDto> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<WatchTogetherStateDto>(
+        'leave_watch_together_room',
+      );
+      this.updateSnapshot((prev) => ({ ...prev, watchTogether: next }));
+      return next;
+    }
+    const next = createDefaultWatchTogetherState();
+    this.updateSnapshot((prev) => ({ ...prev, watchTogether: next }));
+    return next;
+  }
+
+  async setWatchTogetherControlMode(
+    controlMode: WatchTogetherControlMode,
+  ): Promise<WatchTogetherStateDto> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<WatchTogetherStateDto>(
+        'set_watch_together_control_mode',
+        { controlMode },
+      );
+      this.updateSnapshot((prev) => ({ ...prev, watchTogether: next }));
+      return next;
+    }
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      watchTogether: { ...prev.watchTogether, controlMode },
+    }));
+    return this.snapshot.watchTogether;
+  }
+
+  async updateWatchTogetherSettings(
+    displayName?: string | null,
+    customRelayUrl?: string | null,
+  ): Promise<WatchTogetherStateDto> {
+    if (this.isTauriActive()) {
+      const next = await this.invokeTauriStrict<WatchTogetherStateDto>(
+        'update_watch_together_settings',
+        { displayName, customRelayUrl },
+      );
+      this.updateSnapshot((prev) => ({ ...prev, watchTogether: next }));
+      return next;
+    }
+    this.updateSnapshot((prev) => ({
+      ...prev,
+      watchTogether: {
+        ...prev.watchTogether,
+        displayName: displayName ?? prev.watchTogether.displayName,
+        customRelayUrl: customRelayUrl ?? prev.watchTogether.customRelayUrl,
+      },
+    }));
+    return this.snapshot.watchTogether;
+  }
+
+  async forceWatchTogetherResync(): Promise<void> {
+    if (this.isTauriActive()) {
+      await this.invokeTauriStrict('force_watch_together_resync');
+    }
   }
 }
 

@@ -9,6 +9,7 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  Moon,
   Pause,
   Pin,
   PinOff,
@@ -29,9 +30,21 @@ import {
   VOLUME_MIN,
   type SkipSegment,
 } from '@floatplay/protocol';
+import { DropZoneOverlay } from '../components/DropZoneOverlay.tsx';
 import { EdgeGestureZone } from '../components/EdgeGestureZone.tsx';
+import { SleepTimerHudBadge } from '../components/SleepTimerPanel.tsx';
+import { ThumbnailPreview } from '../components/ThumbnailPreview.tsx';
 import { TimelineScrubber } from '../components/TimelineScrubber.tsx';
 import { VolumeSlider } from '../components/VolumeSlider.tsx';
+import { WatchTogetherPill } from '../components/WatchTogetherPill.tsx';
+import {
+  classifyDroppedFiles,
+  deriveDropMediaTitle,
+  extractFileName,
+  localPathToFileUrl,
+  resolveDropZone,
+  type DragDropTargetZone,
+} from '../lib/dragDrop.ts';
 import {
   matchesKeyCombo,
   shouldHandlePlayPauseInGlobalKeydown,
@@ -45,7 +58,7 @@ const CommandPalette = lazy(() =>
 import { buildDefaultCommandList } from '../lib/commands.ts';
 import type { WheelGestureAction } from '../lib/gestures.ts';
 import { IDLE_HIDE_TIMEOUT_MS, shouldKeepHudVisible } from '../lib/hudState.ts';
-import { type InspectorTabId } from '../lib/inspector.ts';
+import { stepDelayMs, type InspectorTabId } from '../lib/inspector.ts';
 import {
   findNextStremioEpisode,
   isTauriRuntime,
@@ -53,6 +66,7 @@ import {
   type FloatPlayDesktopBridge,
   type ResumeEntryDto,
 } from '../lib/ipc.ts';
+import { countUpcomingQueueItems } from '../lib/queueProfiles.ts';
 import {
   formatEpisodeTag,
   formatResumeProgress,
@@ -95,6 +109,10 @@ export function PlayerOverlay({
     stremioPlayerFallback,
     skipPrefs,
     recentResumes,
+    queueState,
+    contextProfilesState,
+    sleepTimer,
+    watchTogether,
     keybinds,
     platformCapabilities,
   } = snapshot;
@@ -112,6 +130,12 @@ export function PlayerOverlay({
       stremioContext.episodes.length > 0,
   );
   const activePlayerFallback = stremioAuth.connected ? stremioPlayerFallback : null;
+  const unplayedQueueCount = useMemo(
+    () => countUpcomingQueueItems(queueState.items, queueState.activeItemId),
+    [queueState.items, queueState.activeItemId],
+  );
+  const sleepTimerActive = sleepTimer.mode !== 'off';
+  const watchTogetherConnected = watchTogether.status !== 'disconnected';
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteMounted, setPaletteMounted] = useState(false);
@@ -128,11 +152,57 @@ export function PlayerOverlay({
   const [nextEpisodeCountdownSec, setNextEpisodeCountdownSec] = useState<number | null>(null);
   const [failedNextThumbKey, setFailedNextThumbKey] = useState<string | null>(null);
   const [olderResumesOpen, setOlderResumesOpen] = useState(false);
+  const [dropOverlay, setDropOverlay] = useState<{
+    visible: boolean;
+    subtitleCount: number;
+    mediaCount: number;
+    activeZone: DragDropTargetZone;
+  }>({ visible: false, subtitleCount: 0, mediaCount: 0, activeZone: 'play' });
+  const [noticeToast, setNoticeToast] = useState<string | null>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dragFilesRef = useRef<{ subtitles: string[]; media: string[] }>({
+    subtitles: [],
+    media: [],
+  });
+  const dropZoneRef = useRef<DragDropTargetZone>('play');
+  const stateIdleRef = useRef(state.idle);
+  stateIdleRef.current = state.idle;
   const autoTriggeredEpisodeKeyRef = useRef<string | null>(null);
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastNonFullscreenModeRef = useRef<'overlay' | 'standard'>(
     state.windowMode === 'standard' ? 'standard' : 'overlay',
   );
+
+  const showNoticeToast = useCallback((message: string) => {
+    setNoticeToast(message);
+    if (noticeTimerRef.current) {
+      clearTimeout(noticeTimerRef.current);
+    }
+    noticeTimerRef.current = setTimeout(() => {
+      setNoticeToast(null);
+      noticeTimerRef.current = null;
+    }, 3500);
+  }, []);
+
+  const lastWtToastIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const toast = watchTogether.lastToast;
+    if (!toast || toast.id === lastWtToastIdRef.current) {
+      return;
+    }
+    lastWtToastIdRef.current = toast.id;
+    if (toast.message.trim()) {
+      showNoticeToast(toast.message);
+    }
+  }, [watchTogether.lastToast, showNoticeToast]);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) {
+        clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (state.windowMode === 'overlay' || state.windowMode === 'standard') {
@@ -200,7 +270,11 @@ export function PlayerOverlay({
   const { manualSkipSegment, manualSkipLabel, showNextEpisodeCard } = promptDecision;
   const showManualSkipPill = manualSkipSegment !== null && manualSkipLabel !== null;
   const showNextEpisodePrompt = Boolean(showNextEpisodeCard && nextStremioEpisode);
-  const autoPlayNextEnabled = skipPrefs.autoPlayNextEpisode;
+  const autoPlayNextEnabled =
+    skipPrefs.autoPlayNextEpisode &&
+    sleepTimer.mode !== 'end_of_episode' &&
+    !(queueState.autoAdvance && unplayedQueueCount > 0) &&
+    !watchTogetherConnected;
   const countdownPaused = state.paused && !state.eofReached;
 
   useEffect(() => {
@@ -359,6 +433,200 @@ export function PlayerOverlay({
     };
   }, [registerActivity]);
 
+  // Tauri v2 native drag-and-drop listener for local subtitles (.srt/.ass/.ssa/.vtt) & videos (play/queue).
+  useEffect(() => {
+    if (!inTauri) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+
+    const handleDropPaths = async (paths: readonly string[], zone: DragDropTargetZone) => {
+      const classified = classifyDroppedFiles(paths);
+      if (classified.subtitles.length === 0 && classified.media.length === 0) {
+        if (classified.unknown.length > 0) {
+          showNoticeToast('Unsupported file type dropped');
+        }
+        return;
+      }
+
+      if (classified.media.length > 0) {
+        const shouldQueueAll = !stateIdleRef.current && zone === 'queue';
+        if (shouldQueueAll) {
+          let queued = 0;
+          let lastError: string | null = null;
+          for (const filePath of classified.media) {
+            try {
+              await bridge.addToQueue(
+                {
+                  url: localPathToFileUrl(filePath),
+                  title: deriveDropMediaTitle(filePath),
+                  sourceOrigin: 'local-drop',
+                },
+                { resolveWithYtdlp: false },
+              );
+              queued += 1;
+            } catch (err) {
+              lastError = err instanceof Error ? err.message : String(err);
+            }
+          }
+          if (queued > 0) {
+            showNoticeToast(
+              lastError
+                ? `Queued ${queued}/${classified.media.length} video${queued === 1 ? '' : 's'}: ${lastError}`
+                : `Queued ${queued} video${queued === 1 ? '' : 's'}`,
+            );
+          } else if (lastError) {
+            showNoticeToast(`Queue error: ${lastError}`);
+          }
+        } else {
+          const [first, ...rest] = classified.media;
+          let openedFirst = false;
+          let lastError: string | null = null;
+          if (first) {
+            try {
+              await bridge.openMedia(
+                {
+                  url: localPathToFileUrl(first),
+                  title: deriveDropMediaTitle(first),
+                  sourceOrigin: 'local-drop',
+                },
+                false,
+              );
+              openedFirst = true;
+            } catch (err) {
+              lastError = err instanceof Error ? err.message : String(err);
+            }
+          }
+          let queued = 0;
+          for (const filePath of rest) {
+            try {
+              await bridge.addToQueue(
+                {
+                  url: localPathToFileUrl(filePath),
+                  title: deriveDropMediaTitle(filePath),
+                  sourceOrigin: 'local-drop',
+                },
+                { resolveWithYtdlp: false },
+              );
+              queued += 1;
+            } catch (err) {
+              lastError = err instanceof Error ? err.message : String(err);
+            }
+          }
+          if (openedFirst && queued > 0) {
+            showNoticeToast(`Playing ${extractFileName(first!)} · queued ${queued} more`);
+          } else if (openedFirst && !lastError) {
+            showNoticeToast(`Opened ${extractFileName(first!)}`);
+          } else if (openedFirst && lastError) {
+            showNoticeToast(`Playing ${extractFileName(first!)} · queue error: ${lastError}`);
+          } else if (queued > 0) {
+            showNoticeToast(
+              `Queued ${queued} video${queued === 1 ? '' : 's'}${lastError ? `: ${lastError}` : ''}`,
+            );
+          } else if (lastError) {
+            showNoticeToast(`Open error: ${lastError}`);
+          }
+        }
+      }
+
+      if (classified.subtitles.length > 0) {
+        if (stateIdleRef.current && classified.media.length === 0) {
+          showNoticeToast('Load a video first to attach subtitles');
+          return;
+        }
+        let attached = 0;
+        let lastError: string | null = null;
+        for (const subPath of classified.subtitles) {
+          try {
+            await bridge.attachDroppedSubtitleFile(subPath);
+            attached += 1;
+          } catch (err) {
+            lastError = err instanceof Error ? err.message : String(err);
+          }
+        }
+        if (attached > 0) {
+          showNoticeToast(
+            attached === 1
+              ? `Attached subtitle: ${extractFileName(classified.subtitles[0]!)}`
+              : `Attached ${attached} subtitles`,
+          );
+        } else if (lastError) {
+          showNoticeToast(`Subtitle error: ${lastError}`);
+        }
+      }
+    };
+
+    void import('@tauri-apps/api/webview')
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent((event) => {
+          if (cancelled) return;
+          const payload = event.payload;
+          const dpr = window.devicePixelRatio || 1;
+          if (payload.type === 'enter') {
+            const classified = classifyDroppedFiles(payload.paths);
+            dragFilesRef.current = {
+              subtitles: classified.subtitles,
+              media: classified.media,
+            };
+            const zone = resolveDropZone({
+              mediaIdle: stateIdleRef.current,
+              hasMediaFiles: classified.media.length > 0,
+              cursorY: payload.position.y / dpr,
+              containerHeight: window.innerHeight,
+            });
+            dropZoneRef.current = zone;
+            setDropOverlay({
+              visible: true,
+              subtitleCount: classified.subtitles.length,
+              mediaCount: classified.media.length,
+              activeZone: zone,
+            });
+          } else if (payload.type === 'over') {
+            const zone = resolveDropZone({
+              mediaIdle: stateIdleRef.current,
+              hasMediaFiles: dragFilesRef.current.media.length > 0,
+              cursorY: payload.position.y / dpr,
+              containerHeight: window.innerHeight,
+            });
+            if (zone !== dropZoneRef.current) {
+              dropZoneRef.current = zone;
+              setDropOverlay((prev) => (prev.visible ? { ...prev, activeZone: zone } : prev));
+            }
+          } else if (payload.type === 'drop') {
+            const zone = dropZoneRef.current;
+            dragFilesRef.current = { subtitles: [], media: [] };
+            setDropOverlay({
+              visible: false,
+              subtitleCount: 0,
+              mediaCount: 0,
+              activeZone: 'play',
+            });
+            void handleDropPaths(payload.paths, zone);
+          } else {
+            dragFilesRef.current = { subtitles: [], media: [] };
+            setDropOverlay({
+              visible: false,
+              subtitleCount: 0,
+              mediaCount: 0,
+              activeZone: 'play',
+            });
+          }
+        }),
+      )
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [bridge, inTauri, showNoticeToast]);
+
   const hudVisible = shouldKeepHudVisible({
     idleMedia: state.idle,
     pointerActive,
@@ -370,6 +638,7 @@ export function PlayerOverlay({
     hasApprovalToast: authPrompt !== null,
     hasUndoToast: undoSkipToast !== null,
     hasPlayerFallbackToast: activePlayerFallback !== null,
+    hasSleepFadeToast: sleepTimer.fadingOut,
   });
   const isIdleScreen = state.idle && !state.loading;
   const showBottomBar = hudVisible && !isIdleScreen;
@@ -500,11 +769,62 @@ export function PlayerOverlay({
             await bridge.attachToGame(pid);
           },
           detachFromGame: () => bridge.detachFromGame(),
+          toggleNightMode: () =>
+            bridge.setModifiers({ audio: { nightMode: !mods.audio.nightMode } }),
+          setEqPreset: (_presetId, bands) =>
+            bridge.setModifiers({ audio: { eqBandsDb: bands } }),
+          adjustAudioDelay: (deltaMs) =>
+            bridge.setModifiers({
+              audio: { delayMs: stepDelayMs(mods.audio.delayMs, deltaMs, -10000, 10000) },
+            }),
+          togglePipSubAutoScale: () =>
+            bridge.setModifiers({
+              subtitle: { autoScalePip: !(mods.subtitle?.autoScalePip ?? true) },
+            }),
+          clearSecondarySubtitle: () => bridge.selectSecondarySubtitle(null),
+          openInspectorTab: (tab) => {
+            onOpenInspectorTab?.(tab);
+            return bridge.toggleInspector(true, tab);
+          },
+          playNextInQueue: () => bridge.playNextInQueue().then(() => undefined),
+          clearQueue: () => bridge.clearQueue(false).then(() => undefined),
+          startSleepTimer: (mode, durationSec) =>
+            bridge.startSleepTimer(mode, durationSec).then(() => undefined),
+          cancelSleepTimer: () => bridge.cancelSleepTimer().then(() => undefined),
+          applyProfile: (profileId) =>
+            bridge.applyContextProfile(profileId).then(() => undefined),
+          createWatchTogetherRoom: () =>
+            bridge.createWatchTogetherRoom().then(() => {
+              onOpenInspectorTab?.('sync');
+              return bridge.toggleInspector(true, 'sync');
+            }),
+          leaveWatchTogetherRoom: () =>
+            bridge.leaveWatchTogetherRoom().then(() => undefined),
         },
         state,
         games,
+        {
+          queueCount: unplayedQueueCount,
+          sleepTimerActive,
+          watchTogetherConnected,
+          profiles: contextProfilesState.profiles,
+          activeProfileId: contextProfilesState.activeProfileId,
+        },
       ),
-    [bridge, state, games, alwaysOnTop, mods, openGamePicker],
+    [
+      bridge,
+      state,
+      games,
+      alwaysOnTop,
+      mods,
+      openGamePicker,
+      onOpenInspectorTab,
+      unplayedQueueCount,
+      sleepTimerActive,
+      watchTogetherConnected,
+      contextProfilesState.profiles,
+      contextProfilesState.activeProfileId,
+    ],
   );
 
   // Global hotkeys inside Overlay
@@ -993,6 +1313,22 @@ export function PlayerOverlay({
                   </div>
                 </div>
               )}
+
+              <div className="mt-2 flex shrink-0 items-center justify-between gap-2 border-t border-white/8 pt-1.5 text-[10px] text-zinc-500 [@media(max-height:240px)]:hidden">
+                <span className="truncate">Drop video or .srt/.ass/.vtt</span>
+                {unplayedQueueCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onOpenInspectorTab?.('queue');
+                      void bridge.toggleInspector(true, 'queue');
+                    }}
+                    className="shrink-0 font-medium text-cyan-300 hover:text-cyan-200"
+                  >
+                    Up Next: {unplayedQueueCount}
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -1040,6 +1376,21 @@ export function PlayerOverlay({
                 {state.media.title}
               </div>
             )}
+            <WatchTogetherPill
+              state={watchTogether}
+              onClick={() => {
+                onOpenInspectorTab?.('sync');
+                void bridge.toggleInspector(true, 'sync');
+              }}
+            />
+            <SleepTimerHudBadge
+              sleepTimer={sleepTimer}
+              onCancel={() => bridge.cancelSleepTimer()}
+              onOpenPanel={() => {
+                onOpenInspectorTab?.('queue');
+                void bridge.toggleInspector(true, 'queue');
+              }}
+            />
             {state.attachedGame && (
               <div
                 data-hud-control="true"
@@ -1211,6 +1562,8 @@ export function PlayerOverlay({
           activePlayerFallback ||
           authPrompt ||
           undoSkipToast ||
+          sleepTimer.fadingOut ||
+          noticeToast ||
           showManualSkipPill ||
           showNextEpisodePrompt) && (
           <div
@@ -1224,13 +1577,48 @@ export function PlayerOverlay({
               visibleStateError ||
               activePlayerFallback ||
               authPrompt ||
-              undoSkipToast) && (
+              undoSkipToast ||
+              sleepTimer.fadingOut ||
+              noticeToast) && (
               <div
                 data-hud-control="true"
                 onPointerEnter={() => setHoveringControls(true)}
                 onPointerLeave={() => setHoveringControls(false)}
                 className="flex max-w-full flex-col items-end gap-1.5"
               >
+                {noticeToast && (
+                  <div className="pointer-events-auto flex max-w-xs items-center gap-2 rounded-full border border-cyan-400/30 bg-zinc-950/92 px-3 py-1 text-[11px] text-zinc-100 shadow-2xl backdrop-blur-xl">
+                    <span className="truncate">{noticeToast}</span>
+                    <button
+                      type="button"
+                      aria-label="Dismiss notification"
+                      onClick={() => setNoticeToast(null)}
+                      className="rounded-full p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                )}
+
+                {sleepTimer.fadingOut && (
+                  <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-amber-400/45 bg-zinc-950/94 px-3 py-1 text-xs text-amber-100 shadow-2xl backdrop-blur-xl">
+                    <Moon className="h-3.5 w-3.5 animate-pulse text-amber-300" />
+                    <span className="text-[11px] font-medium">
+                      Sleep timer fading out…
+                      {sleepTimer.remainingSec != null
+                        ? ` ${Math.max(0, Math.ceil(sleepTimer.remainingSec))}s`
+                        : ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void bridge.cancelSleepTimer()}
+                      className="rounded-full bg-amber-400/20 px-2 py-0.5 text-[10px] font-semibold text-amber-100 hover:bg-amber-400/30"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+
                 {(nextEpisodeError || visibleStateError) && (
                   <div className="pointer-events-auto flex max-w-sm items-start gap-2 rounded-2xl border border-rose-400/35 bg-zinc-950/92 px-3 py-2 text-xs text-rose-100 shadow-2xl backdrop-blur-xl">
                     <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
@@ -1541,6 +1929,26 @@ export function PlayerOverlay({
                 onSkipSegmentClick={(seg: SkipSegment) =>
                   void bridge.triggerSkipSegment(seg)
                 }
+                renderHoverPreview={(hoverInfo, trackWidthPx) => (
+                  <ThumbnailPreview
+                    thumbnailMetadata={{
+                      kind: snapshot.thumbnailMetadata.kind,
+                      mediaSeq: snapshot.thumbnailMetadata.mediaSeq,
+                      storyboard: snapshot.thumbnailMetadata.storyboard ?? undefined,
+                      endpointUrl: snapshot.thumbnailMetadata.endpointUrl ?? undefined,
+                      bucketSec: snapshot.thumbnailMetadata.bucketSec ?? undefined,
+                      width: snapshot.thumbnailMetadata.width ?? undefined,
+                      height: snapshot.thumbnailMetadata.height ?? undefined,
+                    }}
+                    timeSec={hoverInfo.timeSec}
+                    durationSec={state.durationSec}
+                    ratio01={hoverInfo.percent / 100}
+                    trackWidthPx={trackWidthPx}
+                    formattedTime={hoverInfo.formattedTime}
+                    chapter={hoverInfo.chapter}
+                    segment={hoverInfo.segment}
+                  />
+                )}
               />
             </div>
 
@@ -1814,9 +2222,29 @@ export function PlayerOverlay({
             onSubmitOpenUrl={(url) =>
               bridge.openMedia({ url, sourceOrigin: 'command-palette' }, true)
             }
+            onSubmitJoinRoom={(inviteOrCode) => {
+              onOpenInspectorTab?.('sync');
+              void bridge.toggleInspector(true, 'sync');
+              return bridge
+                .joinWatchTogetherRoom({ inviteOrCode })
+                .then(() => undefined)
+                .catch((err) => {
+                  showNoticeToast(
+                    `Room error: ${err instanceof Error ? err.message : String(err)}`,
+                  );
+                });
+            }}
           />
         </Suspense>
       )}
+
+      <DropZoneOverlay
+        visible={dropOverlay.visible}
+        subtitleCount={dropOverlay.subtitleCount}
+        mediaCount={dropOverlay.mediaCount}
+        mediaIdle={state.idle}
+        activeZone={dropOverlay.activeZone}
+      />
     </div>
   );
 }

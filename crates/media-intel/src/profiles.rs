@@ -37,6 +37,12 @@ pub const MAX_RESUME_ENTRIES: usize = 50;
 /// Default number of newest-first resume entries surfaced in the Play Again list.
 pub const DEFAULT_RECENT_RESUMES_LIMIT: usize = 5;
 
+/// Maximum number of queued playback items retained in `floatplay_store.json`.
+pub const MAX_QUEUE_ITEMS: usize = 200;
+
+/// Maximum length in Unicode scalar values for persisted Watch-Together display names.
+pub const MAX_WATCH_TOGETHER_DISPLAY_NAME_CHARS: usize = 48;
+
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -154,6 +160,12 @@ pub struct UserPreferences {
     pub preferred_sub_lang: Option<String>,
     #[serde(default)]
     pub auto_restore_last_media: bool,
+    #[serde(default = "default_true")]
+    pub queue_auto_advance: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_together_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_together_relay_url: Option<String>,
 }
 
 impl Default for UserPreferences {
@@ -169,6 +181,9 @@ impl Default for UserPreferences {
             buffer_preset: BufferPreset::Balanced,
             preferred_sub_lang: None,
             auto_restore_last_media: false,
+            queue_auto_advance: true,
+            watch_together_display_name: None,
+            watch_together_relay_url: None,
         }
     }
 }
@@ -180,6 +195,35 @@ fn normalize_preferred_sub_lang(raw: &str) -> Option<String> {
     } else {
         Some(norm)
     }
+}
+
+fn normalize_watch_together_display_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_WATCH_TOGETHER_DISPLAY_NAME_CHARS)
+        .collect();
+    let final_trimmed = clean.trim();
+    (!final_trimmed.is_empty()).then(|| final_trimmed.to_string())
+}
+
+fn normalize_watch_together_relay_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "ws" | "wss") {
+        return None;
+    }
+    if parsed.host_str().is_none_or(|h| h.trim().is_empty()) {
+        return None;
+    }
+    Some(parsed.to_string())
 }
 
 impl UserPreferences {
@@ -225,6 +269,15 @@ impl UserPreferences {
                 .as_deref()
                 .and_then(normalize_preferred_sub_lang),
             auto_restore_last_media: self.auto_restore_last_media,
+            queue_auto_advance: self.queue_auto_advance,
+            watch_together_display_name: self
+                .watch_together_display_name
+                .as_deref()
+                .and_then(normalize_watch_together_display_name),
+            watch_together_relay_url: self
+                .watch_together_relay_url
+                .as_deref()
+                .and_then(normalize_watch_together_relay_url),
         }
     }
 }
@@ -295,6 +348,12 @@ pub struct QueueItem {
     pub added_at: String,
     #[serde(default)]
     pub played: bool,
+    #[serde(default)]
+    pub resolve_with_ytdlp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
 }
 
 /// Persistent local playback resume entry for instant reopen-at-timestamp.
@@ -407,6 +466,7 @@ impl ProfileStore {
         let data: StoreSnapshot = serde_json::from_slice(&bytes)?;
         let mut store = Self { path, data };
         store.prune_ephemeral_resumes();
+        store.prune_ephemeral_queue_items();
         store.sanitize_media_track_prefs();
         Ok(store)
     }
@@ -422,6 +482,7 @@ impl ProfileStore {
                 let data: StoreSnapshot = serde_json::from_slice(&bytes)?;
                 let mut store = Self { path, data };
                 store.prune_ephemeral_resumes();
+                store.prune_ephemeral_queue_items();
                 store.sanitize_media_track_prefs();
                 Ok(store)
             }
@@ -527,6 +588,10 @@ impl ProfileStore {
         &self.data.profiles
     }
 
+    pub fn get_profile_by_id(&self, id: &str) -> Option<&ContextProfile> {
+        self.data.profiles.iter().find(|p| p.id == id)
+    }
+
     // -----------------------------------------------------------------------
     // Bookmarks
     // -----------------------------------------------------------------------
@@ -572,17 +637,158 @@ impl ProfileStore {
         self.data.queue.push(item);
     }
 
+    /// Sanitizes, canonicalizes, deduplicates unplayed URLs, optionally inserts right after
+    /// `after_id` (or ahead of the first unplayed item) when `play_next` is `true`, and enforces
+    /// [`MAX_QUEUE_ITEMS`]. Rejects empty or ephemeral stream URLs.
+    pub fn enqueue_with_position(
+        &mut self,
+        mut item: QueueItem,
+        play_next: bool,
+        after_id: Option<&str>,
+    ) -> Option<&QueueItem> {
+        let raw_url = item.payload.url.trim();
+        if raw_url.is_empty() || is_ephemeral_stream_url(raw_url) {
+            return None;
+        }
+        let canonical_url = canonicalize_resume_url(raw_url);
+        if canonical_url.trim().is_empty() || is_ephemeral_stream_url(&canonical_url) {
+            return None;
+        }
+        item.payload.url = canonical_url.clone();
+        item.duration_sec = item.duration_sec.filter(|d| d.is_finite() && *d > 0.0);
+        item.thumbnail_url = item.thumbnail_url.and_then(|u| {
+            let trimmed = u.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        });
+        if item.id.trim().is_empty() {
+            item.id = generate_id("q");
+        }
+        if item.added_at.trim().is_empty() {
+            item.added_at = now_rfc3339();
+        }
+
+        // Deduplicate against an existing unplayed item with the same canonical URL.
+        let target_id = if let Some(existing_idx) = self.data.queue.iter().position(|q| {
+            !q.played
+                && canonicalize_resume_url(q.payload.url.trim())
+                    .eq_ignore_ascii_case(&canonical_url)
+        }) {
+            let existing = &mut self.data.queue[existing_idx];
+            if existing.payload.title.is_none() {
+                existing.payload.title = item.payload.title;
+            }
+            if existing.payload.imdb_id.is_none() {
+                existing.payload.imdb_id = item.payload.imdb_id;
+            }
+            if existing.payload.season.is_none() {
+                existing.payload.season = item.payload.season;
+            }
+            if existing.payload.episode.is_none() {
+                existing.payload.episode = item.payload.episode;
+            }
+            if existing.payload.source_origin.is_none() {
+                existing.payload.source_origin = item.payload.source_origin;
+            }
+            if existing.payload.headers.is_none() {
+                existing.payload.headers = item.payload.headers;
+            }
+            if existing.payload.subtitles.is_none() {
+                existing.payload.subtitles = item.payload.subtitles;
+            }
+            if existing.duration_sec.is_none() {
+                existing.duration_sec = item.duration_sec;
+            }
+            if existing.thumbnail_url.is_none() {
+                existing.thumbnail_url = item.thumbnail_url;
+            }
+            existing.resolve_with_ytdlp |= item.resolve_with_ytdlp;
+            let id = existing.id.clone();
+
+            if play_next {
+                let insert_idx = compute_play_next_insert_index(&self.data.queue, after_id);
+                let moved = self.data.queue.remove(existing_idx);
+                let adjusted_idx = if existing_idx < insert_idx {
+                    insert_idx.saturating_sub(1)
+                } else {
+                    insert_idx
+                }
+                .min(self.data.queue.len());
+                self.data.queue.insert(adjusted_idx, moved);
+            }
+            id
+        } else {
+            let id = item.id.clone();
+            if play_next {
+                let insert_idx = compute_play_next_insert_index(&self.data.queue, after_id)
+                    .min(self.data.queue.len());
+                self.data.queue.insert(insert_idx, item);
+            } else {
+                self.data.queue.push(item);
+            }
+            id
+        };
+
+        // Enforce MAX_QUEUE_ITEMS: evict oldest played items first (never evict active/new).
+        while self.data.queue.len() > MAX_QUEUE_ITEMS {
+            let evict_played = self
+                .data
+                .queue
+                .iter()
+                .position(|q| q.played && q.id != target_id && after_id != Some(q.id.as_str()));
+            let evict_idx = evict_played.or_else(|| {
+                self.data
+                    .queue
+                    .iter()
+                    .position(|q| q.id != target_id && after_id != Some(q.id.as_str()))
+            });
+            if let Some(idx) = evict_idx {
+                self.data.queue.remove(idx);
+            } else {
+                break;
+            }
+        }
+
+        self.data.queue.iter().find(|q| q.id == target_id)
+    }
+
+    pub fn get_queue_item(&self, id: &str) -> Option<&QueueItem> {
+        self.data.queue.iter().find(|i| i.id == id)
+    }
+
     pub fn next_unplayed(&self) -> Option<&QueueItem> {
         self.data.queue.iter().find(|item| !item.played)
     }
 
     pub fn mark_played(&mut self, id: &str) -> bool {
+        self.set_queue_item_played(id, true)
+    }
+
+    pub fn set_queue_item_played(&mut self, id: &str, played: bool) -> bool {
         if let Some(item) = self.data.queue.iter_mut().find(|i| i.id == id) {
-            item.played = true;
+            item.played = played;
             true
         } else {
             false
         }
+    }
+
+    /// Moves the queue item matching `id` to `to_index` (clamped to queue bounds).
+    /// Returns `true` when the item existed and moved to a new position.
+    pub fn reorder_queue_item(&mut self, id: &str, to_index: usize) -> bool {
+        let Some(from_index) = self.data.queue.iter().position(|i| i.id == id) else {
+            return false;
+        };
+        let target = to_index.min(self.data.queue.len().saturating_sub(1));
+        if from_index == target {
+            return false;
+        }
+        let item = self.data.queue.remove(from_index);
+        self.data.queue.insert(target, item);
+        true
     }
 
     pub fn pop_next(&mut self) -> Option<QueueItem> {
@@ -596,6 +802,24 @@ impl ProfileStore {
     pub fn remove_queue_item(&mut self, id: &str) -> bool {
         let before = self.data.queue.len();
         self.data.queue.retain(|i| i.id != id);
+        self.data.queue.len() != before
+    }
+
+    /// Removes played queue items (optionally retaining `keep_id`), returning how many were removed.
+    pub fn clear_played_queue_items(&mut self, keep_id: Option<&str>) -> usize {
+        let before = self.data.queue.len();
+        self.data
+            .queue
+            .retain(|i| !i.played || keep_id == Some(i.id.as_str()));
+        before - self.data.queue.len()
+    }
+
+    /// Removes queued items whose URL is empty or an ephemeral stream link.
+    pub fn prune_ephemeral_queue_items(&mut self) -> bool {
+        let before = self.data.queue.len();
+        self.data.queue.retain(|q| {
+            !q.payload.url.trim().is_empty() && !is_ephemeral_stream_url(&q.payload.url)
+        });
         self.data.queue.len() != before
     }
 
@@ -887,6 +1111,8 @@ impl ProfileStore {
                     p.audio != next.audio
                         || p.subtitle != next.subtitle
                         || p.external_sub != next.external_sub
+                        || p.secondary_subtitle != next.secondary_subtitle
+                        || p.secondary_external_sub != next.secondary_external_sub
                         || p.sub_delay_ms != next.sub_delay_ms
                         || p.audio_delay_ms != next.audio_delay_ms
                 });
@@ -1198,6 +1424,15 @@ pub fn normalize_profile_key(key_type: ContextProfileKeyType, key: &str) -> Stri
     }
 }
 
+fn compute_play_next_insert_index(queue: &[QueueItem], after_id: Option<&str>) -> usize {
+    if let Some(id) = after_id {
+        if let Some(idx) = queue.iter().position(|q| q.id == id) {
+            return idx + 1;
+        }
+    }
+    queue.iter().position(|q| !q.played).unwrap_or(queue.len())
+}
+
 fn compare_resume_updated_desc(a: &str, b: &str) -> std::cmp::Ordering {
     let ta = chrono::DateTime::parse_from_rfc3339(a).ok();
     let tb = chrono::DateTime::parse_from_rfc3339(b).ok();
@@ -1450,6 +1685,9 @@ mod tests {
             },
             added_at: "2026-11-30T10:00:00Z".to_string(),
             played: false,
+            resolve_with_ytdlp: false,
+            duration_sec: None,
+            thumbnail_url: None,
         });
 
         // 4. Resume entry
@@ -1762,6 +2000,9 @@ mod tests {
             buffer_preset: BufferPreset::LowInternet,
             preferred_sub_lang: Some("pt-br".to_string()),
             auto_restore_last_media: true,
+            queue_auto_advance: false,
+            watch_together_display_name: Some("Alex".to_string()),
+            watch_together_relay_url: Some("wss://relay.example.com/wt/ws".to_string()),
         };
         custom.modifiers.color.brightness = 8.0;
         custom.modifiers.audio.volume = 65.0;
@@ -1828,6 +2069,9 @@ mod tests {
             buffer_preset: BufferPreset::LowInternet,
             preferred_sub_lang: Some("pt-BR".to_string()),
             auto_restore_last_media: true,
+            queue_auto_advance: false,
+            watch_together_display_name: Some("  Alex\nViewer  ".to_string()),
+            watch_together_relay_url: Some("http://not-websocket.example/wt".to_string()),
         };
         dirty.modifiers.color.contrast = 20.0;
         dirty.modifiers.audio.volume = 65.0;
@@ -2352,5 +2596,219 @@ mod tests {
             reloaded.media_track_prefs().len(),
             MAX_MEDIA_TRACK_PREF_ENTRIES
         );
+    }
+
+    #[test]
+    fn queue_helpers_dedup_play_next_reorder_evict_and_prune_ephemeral() {
+        let temp = TempDirGuard::new("queue_helpers");
+        let store_path = store_path_in_app_data(&temp.path);
+
+        // Legacy v1 queue JSON without new optional fields loads cleanly.
+        std::fs::write(
+            &store_path,
+            r#"{
+              "version": 1,
+              "queue": [
+                {
+                  "id": "legacy_ok",
+                  "payload": { "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "title": "Legacy YT" },
+                  "addedAt": "2026-12-01T00:00:00Z",
+                  "played": false
+                },
+                {
+                  "id": "legacy_ephemeral",
+                  "payload": { "url": "https://rr1---sn.googlevideo.com/videoplayback?itag=22" },
+                  "addedAt": "2026-12-01T00:01:00Z",
+                  "played": false
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let mut store = ProfileStore::load_or_init(&store_path).unwrap();
+        assert_eq!(store.queue().len(), 1);
+        assert_eq!(store.queue()[0].id, "legacy_ok");
+        assert!(!store.queue()[0].resolve_with_ytdlp);
+        assert!(store.queue()[0].duration_sec.is_none());
+        assert!(store.queue()[0].thumbnail_url.is_none());
+        assert!(store.preferences().queue_auto_advance);
+
+        // Ephemeral and empty URLs are rejected.
+        assert!(store
+            .enqueue_with_position(
+                QueueItem {
+                    id: String::new(),
+                    payload: OpenMediaPayload {
+                        url: "http://127.0.0.1:21470/v1/proxy/stream/tok".to_string(),
+                        ..Default::default()
+                    },
+                    added_at: String::new(),
+                    played: false,
+                    resolve_with_ytdlp: false,
+                    duration_sec: None,
+                    thumbnail_url: None,
+                },
+                false,
+                None,
+            )
+            .is_none());
+
+        // Deduplicating YouTube short URL merges metadata and respects play_next.
+        let merged = store
+            .enqueue_with_position(
+                QueueItem {
+                    id: "dup_ignored".to_string(),
+                    payload: OpenMediaPayload {
+                        url: "https://youtu.be/dQw4w9WgXcQ?t=42".to_string(),
+                        title: Some("Other Title".to_string()),
+                        ..Default::default()
+                    },
+                    added_at: String::new(),
+                    played: false,
+                    resolve_with_ytdlp: true,
+                    duration_sec: Some(212.0),
+                    thumbnail_url: Some("https://img.youtube.com/vi/dQw4w9WgXcQ/0.jpg".to_string()),
+                },
+                false,
+                None,
+            )
+            .unwrap()
+            .clone();
+        assert_eq!(store.queue().len(), 1);
+        assert_eq!(merged.id, "legacy_ok");
+        assert!(merged.resolve_with_ytdlp);
+        assert_eq!(merged.duration_sec, Some(212.0));
+        assert_eq!(
+            merged.thumbnail_url.as_deref(),
+            Some("https://img.youtube.com/vi/dQw4w9WgXcQ/0.jpg")
+        );
+        assert_eq!(merged.payload.title.as_deref(), Some("Legacy YT"));
+
+        // Mark legacy_ok played and insert two items, then play_next inserts right after legacy_ok.
+        assert!(store.set_queue_item_played("legacy_ok", true));
+        let q_b = store
+            .enqueue_with_position(
+                QueueItem {
+                    id: "q_b".to_string(),
+                    payload: OpenMediaPayload {
+                        url: "https://example.com/b.mp4".to_string(),
+                        ..Default::default()
+                    },
+                    added_at: String::new(),
+                    played: false,
+                    resolve_with_ytdlp: false,
+                    duration_sec: Some(f64::NAN),
+                    thumbnail_url: Some("javascript:alert(1)".to_string()),
+                },
+                false,
+                Some("legacy_ok"),
+            )
+            .unwrap()
+            .clone();
+        assert!(q_b.duration_sec.is_none());
+        assert!(q_b.thumbnail_url.is_none());
+
+        store
+            .enqueue_with_position(
+                QueueItem {
+                    id: "q_next".to_string(),
+                    payload: OpenMediaPayload {
+                        url: "https://example.com/next.mp4".to_string(),
+                        ..Default::default()
+                    },
+                    added_at: String::new(),
+                    played: false,
+                    resolve_with_ytdlp: false,
+                    duration_sec: None,
+                    thumbnail_url: None,
+                },
+                true,
+                Some("legacy_ok"),
+            )
+            .unwrap();
+        let ids: Vec<&str> = store.queue().iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["legacy_ok", "q_next", "q_b"]);
+
+        // Reorder by id moves item cleanly and returns false for no-op or missing id.
+        assert!(store.reorder_queue_item("q_b", 0));
+        assert!(!store.reorder_queue_item("q_b", 0));
+        assert!(!store.reorder_queue_item("missing", 1));
+        let ids: Vec<&str> = store.queue().iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["q_b", "legacy_ok", "q_next"]);
+
+        // clear_played_queue_items honors keep_id.
+        assert_eq!(store.clear_played_queue_items(Some("legacy_ok")), 0);
+        assert_eq!(store.clear_played_queue_items(None), 1);
+        assert!(store.get_queue_item("legacy_ok").is_none());
+        assert_eq!(store.queue().len(), 2);
+
+        // Enforce MAX_QUEUE_ITEMS eviction cap.
+        for i in 0..(MAX_QUEUE_ITEMS + 10) {
+            store.enqueue_with_position(
+                QueueItem {
+                    id: format!("cap_{i}"),
+                    payload: OpenMediaPayload {
+                        url: format!("https://example.com/v_{i}.mp4"),
+                        ..Default::default()
+                    },
+                    added_at: String::new(),
+                    played: false,
+                    resolve_with_ytdlp: false,
+                    duration_sec: None,
+                    thumbnail_url: None,
+                },
+                false,
+                None,
+            );
+        }
+        assert_eq!(store.queue().len(), MAX_QUEUE_ITEMS);
+        assert!(store.get_queue_item("cap_209").is_some());
+    }
+
+    #[test]
+    fn user_preferences_watch_together_sanitization_and_profile_lookup() {
+        let dirty = UserPreferences {
+            queue_auto_advance: false,
+            watch_together_display_name: Some("  Alex\t\n".repeat(12)),
+            watch_together_relay_url: Some("wss://relay.example.com:8443/wt/ws".to_string()),
+            ..Default::default()
+        };
+        let clean = dirty.sanitized_for_restore();
+        assert!(!clean.queue_auto_advance);
+        let name = clean.watch_together_display_name.unwrap();
+        assert!(name.chars().count() <= MAX_WATCH_TOGETHER_DISPLAY_NAME_CHARS);
+        assert!(!name.contains('\n') && !name.contains('\t'));
+        assert_eq!(
+            clean.watch_together_relay_url.as_deref(),
+            Some("wss://relay.example.com:8443/wt/ws")
+        );
+
+        let invalid_relay = UserPreferences {
+            watch_together_display_name: Some("   ".to_string()),
+            watch_together_relay_url: Some("http://example.com/wt".to_string()),
+            ..Default::default()
+        }
+        .sanitized_for_restore();
+        assert!(invalid_relay.watch_together_display_name.is_none());
+        assert!(invalid_relay.watch_together_relay_url.is_none());
+
+        let mut store = ProfileStore::new("/tmp/unused_profile_lookup.json");
+        store.upsert_profile(ContextProfile {
+            id: "prof_1".to_string(),
+            key_type: ContextProfileKeyType::Imdb,
+            key: "tt1234567".to_string(),
+            name: "Show Profile".to_string(),
+            modifiers: PartialVideoModifiers::default(),
+            auto_skip_categories: None,
+            preferred_audio_lang: None,
+            preferred_sub_lang: None,
+            updated_at: String::new(),
+        });
+        assert_eq!(
+            store.get_profile_by_id("prof_1").map(|p| p.name.as_str()),
+            Some("Show Profile")
+        );
+        assert!(store.get_profile_by_id("missing").is_none());
     }
 }

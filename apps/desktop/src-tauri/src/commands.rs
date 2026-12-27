@@ -8,8 +8,8 @@ use media_intel::{
     compute_hash_for_url_fast, extract_youtube_video_id, fetch_subtitles_from_addons, generate_id,
     normalize_sub_lang_code, parse_release_info, parse_stremio_local_url, rank_subtitles,
     stremio_addons_cache_path, Bookmark, OpenSubtitlesSearchQuery, ResumeEntry,
-    StremioSubtitleQuery, TraktDevicePollOutcome, DEFAULT_RECENT_RESUMES_LIMIT, MAX_RESUME_ENTRIES,
-    STREMIO_STREAM_PORT,
+    StremioSubtitleQuery, SubtitleSearchResult, TraktDevicePollOutcome,
+    DEFAULT_RECENT_RESUMES_LIMIT, MAX_RESUME_ENTRIES, STREMIO_STREAM_PORT,
 };
 use mpv_bridge::{
     AbLoopState, BufferPreset, FrameStepDirection, GameProcessInfo, OpenMediaPayload,
@@ -23,16 +23,19 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 use crate::player::{
     add_subtitle_prepared, apply_always_on_top, apply_buffer_preset, apply_game_click_through,
     apply_hold_boost_multiplier, apply_modifiers_internal, apply_opacity, apply_skip_preferences,
-    apply_window_mode, close_media_internal, collect_enabled_subtitle_addon_bases,
-    detach_game_overlay_internal, emit_bookmarks_changed, emit_prefs_changed, emit_resumes_changed,
-    emit_state_and_rpc, emit_stremio_addons, emit_stremio_auth, emit_stremio_context,
-    emit_stremio_player_fallback, fetch_episode_streams_with_media_type, flush_active_resume_async,
-    load_available_audio_track_internal, load_available_subtitle_internal,
-    normalize_stremio_addon_id, open_media_unified, open_media_unified_with_options,
-    play_next_stremio_episode_internal, play_stremio_addon_stream_with_media_type,
-    play_stremio_local_episode_internal, refresh_stremio_context_for_active_media,
-    reset_modifiers_internal, resolve_user_addons, select_track_internal, session_to_auth_dto,
-    set_preferred_sub_lang_internal, spawn_game_overlay_watcher, sync_inspector_window,
+    apply_window_mode, attach_dropped_subtitle_file_internal, close_media_internal,
+    collect_enabled_subtitle_addon_bases, detach_game_overlay_internal, emit_bookmarks_changed,
+    emit_prefs_changed, emit_resumes_changed, emit_state_and_rpc, emit_stremio_addons,
+    emit_stremio_auth, emit_stremio_context, emit_stremio_player_fallback,
+    fetch_episode_streams_with_media_type, flush_active_resume_async,
+    load_available_audio_track_internal, load_available_secondary_subtitle_internal,
+    load_available_subtitle_internal, normalize_stremio_addon_id, open_media_unified,
+    open_media_unified_with_options, play_next_stremio_episode_internal,
+    play_stremio_addon_stream_with_media_type, play_stremio_local_episode_internal,
+    refresh_stremio_context_for_active_media, reset_modifiers_internal, resolve_user_addons,
+    search_subtitle_dialogue_internal, select_secondary_subtitle_internal, select_track_internal,
+    session_to_auth_dto, set_preferred_sub_lang_internal, spawn_game_overlay_watcher,
+    sync_inspector_window,
 };
 use crate::state::{
     candidate_to_game_info, is_ephemeral_stream_url, AppState, AvailableAudioTrackDto,
@@ -114,6 +117,13 @@ pub async fn set_paused(
         .set_paused(paused)
         .await
         .map_err(|e| e.to_string())?;
+    if state.watch_together.is_active() {
+        let pos = state.engine.state().await.time_pos_sec;
+        state
+            .watch_together
+            .on_local_pause_changed(paused, pos)
+            .await;
+    }
     emit_state_and_rpc(Some(&app), &state).await;
     Ok(())
 }
@@ -130,6 +140,10 @@ pub async fn toggle_pause(app: AppHandle, state: State<'_, Arc<AppState>>) -> Re
         .toggle_pause()
         .await
         .map_err(|e| e.to_string())?;
+    if state.watch_together.is_active() {
+        let pos = state.engine.state().await.time_pos_sec;
+        state.watch_together.on_local_pause_changed(next, pos).await;
+    }
     emit_state_and_rpc(Some(&app), &state).await;
     Ok(next)
 }
@@ -145,11 +159,28 @@ pub async fn seek_media(
         dispatch_web_player_command(&app, WebPlayerCommand::Seek { time_sec, relative });
         return Ok(());
     }
+    let prev = if state.watch_together.is_active() {
+        Some(state.engine.state().await)
+    } else {
+        None
+    };
     state
         .engine
         .seek(time_sec, relative)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Some(prev_snap) = prev {
+        let target = if relative {
+            (prev_snap.time_pos_sec + time_sec).max(0.0)
+        } else {
+            time_sec.max(0.0)
+        };
+        state
+            .watch_together
+            .on_local_seek(target, prev_snap.paused)
+            .await;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -324,6 +355,42 @@ pub async fn add_subtitle(
     subtitle: SubtitleInput,
 ) -> Result<(), String> {
     add_subtitle_prepared(Some(&app), &state, subtitle).await
+}
+
+#[tauri::command]
+pub async fn select_secondary_subtitle(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    track_id: Option<u64>,
+) -> Result<(), String> {
+    select_secondary_subtitle_internal(Some(&app), &state, track_id).await
+}
+
+#[tauri::command]
+pub async fn load_available_secondary_subtitle(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    sub_id: String,
+) -> Result<PlaybackState, String> {
+    load_available_secondary_subtitle_internal(Some(&app), &state, &sub_id).await
+}
+
+#[tauri::command]
+pub async fn attach_dropped_subtitle_file(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<(), String> {
+    attach_dropped_subtitle_file_internal(Some(&app), &state, &path).await
+}
+
+#[tauri::command]
+pub async fn search_subtitle_dialogue(
+    state: State<'_, Arc<AppState>>,
+    query: String,
+    target: Option<String>,
+) -> Result<SubtitleSearchResult, String> {
+    search_subtitle_dialogue_internal(&state, &query, target.as_deref()).await
 }
 
 #[tauri::command]
@@ -1990,4 +2057,242 @@ pub async fn set_auto_restore_last_media(
     enabled: bool,
 ) -> Result<UserPreferencesDto, String> {
     set_auto_restore_last_media_internal(Some(&app), &state, enabled).await
+}
+
+// ---------------------------------------------------------------------------
+// Feature 3: Scrubber Hover Thumbnails Metadata
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_thumbnail_metadata(
+    state: State<'_, Arc<AppState>>,
+) -> Result<local_rpc::ThumbnailMetadata, String> {
+    Ok(state
+        .overlay
+        .read()
+        .map(|ov| ov.thumbnail_metadata.clone())
+        .unwrap_or_else(|_| local_rpc::ThumbnailMetadata::none(0)))
+}
+
+// ---------------------------------------------------------------------------
+// Feature 2: Up-Next Queue, Smart Context Profiles & Sleep Timer
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_queue(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::queue::QueueStateDto, String> {
+    Ok(crate::queue::get_queue_state(&state).await)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn add_to_queue(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    payload: OpenMediaPayload,
+    resolve_with_ytdlp: Option<bool>,
+    play_next: Option<bool>,
+    duration_sec: Option<f64>,
+    thumbnail_url: Option<String>,
+) -> Result<crate::queue::QueueStateDto, String> {
+    crate::queue::enqueue_item(
+        Some(&app),
+        &state,
+        payload,
+        resolve_with_ytdlp,
+        play_next.unwrap_or(false),
+        duration_sec,
+        thumbnail_url,
+        true,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn remove_from_queue(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<crate::queue::QueueStateDto, String> {
+    crate::queue::remove_item(Some(&app), &state, &id).await
+}
+
+#[tauri::command]
+pub async fn reorder_queue_item(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    to_index: usize,
+) -> Result<crate::queue::QueueStateDto, String> {
+    crate::queue::reorder_item(Some(&app), &state, &id, to_index).await
+}
+
+#[tauri::command]
+pub async fn play_queue_item(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<PlaybackState, String> {
+    crate::queue::play_item(Some(&app), &state, &id).await
+}
+
+#[tauri::command]
+pub async fn play_next_in_queue(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<PlaybackState>, String> {
+    crate::queue::play_next(Some(&app), &state).await
+}
+
+#[tauri::command]
+pub async fn clear_queue(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    played_only: Option<bool>,
+) -> Result<crate::queue::QueueStateDto, String> {
+    crate::queue::clear(Some(&app), &state, played_only.unwrap_or(false)).await
+}
+
+#[tauri::command]
+pub async fn set_queue_auto_advance(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<crate::queue::QueueStateDto, String> {
+    crate::queue::set_auto_advance(Some(&app), &state, enabled).await
+}
+
+#[tauri::command]
+pub async fn list_context_profiles(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::context_profiles::ContextProfilesStateDto, String> {
+    Ok(crate::context_profiles::list_profiles_state(&state).await)
+}
+
+#[tauri::command]
+pub async fn save_context_profile(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    input: crate::context_profiles::SaveContextProfileInput,
+) -> Result<crate::context_profiles::ContextProfilesStateDto, String> {
+    crate::context_profiles::save_profile(Some(&app), &state, input).await
+}
+
+#[tauri::command]
+pub async fn delete_context_profile(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<crate::context_profiles::ContextProfilesStateDto, String> {
+    crate::context_profiles::delete_profile(Some(&app), &state, &id).await
+}
+
+#[tauri::command]
+pub async fn apply_context_profile(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: Option<String>,
+) -> Result<crate::context_profiles::ContextProfilesStateDto, String> {
+    crate::context_profiles::apply_profile(Some(&app), &state, id.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn get_sleep_timer_state(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::sleep_timer::SleepTimerStateDto, String> {
+    Ok(state.sleep_timer.state_dto())
+}
+
+#[tauri::command]
+pub async fn start_sleep_timer(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    mode: crate::sleep_timer::SleepTimerMode,
+    duration_sec: Option<u64>,
+    action: Option<crate::sleep_timer::SleepTimerAction>,
+) -> Result<crate::sleep_timer::SleepTimerStateDto, String> {
+    state
+        .sleep_timer
+        .start(Some(&app), &state, mode, duration_sec, action)
+        .await
+}
+
+#[tauri::command]
+pub async fn extend_sleep_timer(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    extra_sec: u64,
+) -> Result<crate::sleep_timer::SleepTimerStateDto, String> {
+    state
+        .sleep_timer
+        .extend(Some(&app), &state, extra_sec)
+        .await
+}
+
+#[tauri::command]
+pub async fn cancel_sleep_timer(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::sleep_timer::SleepTimerStateDto, String> {
+    Ok(state.sleep_timer.cancel(Some(&app), &state).await)
+}
+
+// ---------------------------------------------------------------------------
+// Feature 4: Lightweight Watch-Together Room
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_watch_together_state(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::watch_together::WatchTogetherStateDto, String> {
+    Ok(state.watch_together.state().await)
+}
+
+#[tauri::command]
+pub async fn create_watch_together_room(
+    state: State<'_, Arc<AppState>>,
+    options: crate::watch_together::CreateWatchTogetherRoomOptions,
+) -> Result<crate::watch_together::WatchTogetherStateDto, String> {
+    state.watch_together.create_room(options).await
+}
+
+#[tauri::command]
+pub async fn join_watch_together_room(
+    state: State<'_, Arc<AppState>>,
+    options: crate::watch_together::JoinWatchTogetherRoomOptions,
+) -> Result<crate::watch_together::WatchTogetherStateDto, String> {
+    state.watch_together.join_room(options).await
+}
+
+#[tauri::command]
+pub async fn leave_watch_together_room(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::watch_together::WatchTogetherStateDto, String> {
+    Ok(state.watch_together.leave_room().await)
+}
+
+#[tauri::command]
+pub async fn set_watch_together_control_mode(
+    state: State<'_, Arc<AppState>>,
+    control_mode: local_rpc::watch_together::RoomControlMode,
+) -> Result<crate::watch_together::WatchTogetherStateDto, String> {
+    state.watch_together.set_control_mode(control_mode).await
+}
+
+#[tauri::command]
+pub async fn update_watch_together_settings(
+    state: State<'_, Arc<AppState>>,
+    display_name: Option<String>,
+    custom_relay_url: Option<String>,
+) -> Result<crate::watch_together::WatchTogetherStateDto, String> {
+    state
+        .watch_together
+        .update_settings(display_name, custom_relay_url)
+        .await
+}
+
+#[tauri::command]
+pub async fn force_watch_together_resync(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.watch_together.force_resync().await
 }

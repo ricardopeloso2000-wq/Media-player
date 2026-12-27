@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { ChapterInfo, SkipSegment } from '@floatplay/protocol';
 import {
   computeChapterDividers,
@@ -10,6 +10,7 @@ import {
   getSkipCategoryVisual,
   percentToTime,
   timeToPercent,
+  type TimelineHoverInfo,
 } from '../lib/timeline.ts';
 
 export interface TimelineScrubberProps {
@@ -21,6 +22,7 @@ export interface TimelineScrubberProps {
   skipSegments: readonly SkipSegment[];
   onSeek: (timeSec: number) => void;
   onSkipSegmentClick?: (segment: SkipSegment) => void;
+  renderHoverPreview?: (hoverInfo: TimelineHoverInfo, trackWidthPx: number) => ReactNode;
 }
 
 export function TimelineScrubber({
@@ -32,10 +34,25 @@ export function TimelineScrubber({
   skipSegments,
   onSeek,
   onSkipSegmentClick,
+  renderHoverPreview,
 }: TimelineScrubberProps) {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [dragging, setDragging] = useState(false);
   const [hoverRatio, setHoverRatio] = useState<number | null>(null);
+  const [trackWidthPx, setTrackWidthPx] = useState(0);
+
+  useEffect(() => {
+    const el = trackRef.current;
+    if (!el) return;
+    const measure = () => setTrackWidthPx(el.getBoundingClientRect().width);
+    measure();
+    if (typeof ResizeObserver === 'undefined') {
+      return;
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   const isLiveUnbounded = isLive && durationSec <= 0;
   const progressPct = isLiveUnbounded ? 100 : timeToPercent(timePosSec, durationSec);
@@ -63,6 +80,9 @@ export function TimelineScrubber({
     if (!el) return 0;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0) return 0;
+    if (trackWidthPx !== rect.width) {
+      setTrackWidthPx(rect.width);
+    }
     return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
   };
 
@@ -73,10 +93,16 @@ export function TimelineScrubber({
     onSeek(percentToTime(ratio, durationSec));
   };
 
+  const customPreview =
+    hoverInfo && durationSec > 0 && !isLiveUnbounded && renderHoverPreview
+      ? renderHoverPreview(hoverInfo, trackWidthPx)
+      : null;
+
   return (
     <div className="relative flex w-full flex-col justify-center" data-hud-control="true">
-      {/* Hover preview tooltip */}
+      {/* Hover preview tooltip (or rich ThumbnailPreview slot) */}
       {hoverInfo && durationSec > 0 && !isLiveUnbounded && (
+        customPreview ?? (
         <div
           className="pointer-events-none absolute -top-9 z-40 max-w-[calc(100vw-2rem)] whitespace-nowrap"
           style={{
@@ -119,6 +145,7 @@ export function TimelineScrubber({
             })()}
           </div>
         </div>
+        )
       )}
 
       {/* Interactive Scrub Bar */}

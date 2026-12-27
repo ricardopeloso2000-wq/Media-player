@@ -66,6 +66,19 @@ export type ExtensionRuntimeMessage =
       preferredStreamUrl?: string;
     }
   | {
+      type: 'floatplay:addToQueue';
+      payload?: Partial<OpenMediaPayload> & { url?: string };
+      pageUrl?: string;
+      pageTitle?: string;
+      videoSrc?: string;
+      startTimeSec?: number;
+      isLive?: boolean;
+      subtitles?: SubtitleInput[];
+      resolveWithYtdlp?: boolean;
+      preferredStreamUrl?: string;
+      playNext?: boolean;
+    }
+  | {
       type: 'floatplay:stremioState';
       stremio: StremioParsedState;
       payload?: OpenMediaPayload | null;
@@ -142,5 +155,13 @@ export interface PopOutResult {
   ok: boolean;
   error?: string;
   launchedUrl?: string;
+  resolveWithYtdlp?: boolean;
+}
+
+export interface AddToQueueResult {
+  ok: boolean;
+  error?: string;
+  queuedUrl?: string;
+  queueLength?: number;
   resolveWithYtdlp?: boolean;
 }

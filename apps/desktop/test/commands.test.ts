@@ -72,4 +72,65 @@ describe('CommandPalette fuzzy search & registry', () => {
     const blockedHits = filterAndRankCommands(commands, 'ELDENRING');
     assert.ok(blockedHits.some((c) => c.id === 'window.attach.31044' && c.disabled));
   });
+
+  it('includes dynamic chapters, audio EQ presets, subtitles, queue, sleep timer, profiles, and watch-together commands', () => {
+    const state = {
+      ...createDemoPlaybackState(),
+      chapters: [
+        { index: 0, title: 'Cold Open', startSec: 0, endSec: 60 },
+        { index: 1, title: 'Title Card', startSec: 60, endSec: 120 },
+      ],
+      secondarySubId: 5,
+    };
+    const noop = () => undefined;
+    const commands = buildDefaultCommandList(
+      {
+        ...createNoopHandlers(),
+        toggleNightMode: noop,
+        setEqPreset: noop,
+        adjustAudioDelay: noop,
+        togglePipSubAutoScale: noop,
+        clearSecondarySubtitle: noop,
+        openInspectorTab: noop,
+        playNextInQueue: noop,
+        clearQueue: noop,
+        startSleepTimer: noop,
+        cancelSleepTimer: noop,
+        applyProfile: noop,
+        createWatchTogetherRoom: noop,
+        leaveWatchTogetherRoom: noop,
+      },
+      state,
+      [],
+      {
+        queueCount: 2,
+        sleepTimerActive: true,
+        watchTogetherConnected: true,
+        profiles: [
+          {
+            id: 'p1',
+            keyType: 'domain',
+            key: 'youtube.com',
+            name: 'YouTube Study',
+            modifiers: { speed: 1.5 },
+            updatedAt: '2026-12-25T00:00:00Z',
+          },
+        ],
+        activeProfileId: 'p1',
+      },
+    );
+
+    assert.ok(commands.some((c) => c.id === 'chapters.jump.1' && c.category === 'chapters'));
+    assert.ok(commands.some((c) => c.id === 'audio.eq.cinema' && c.category === 'audio'));
+    assert.ok(commands.some((c) => c.id === 'audio.night-mode'));
+    assert.ok(commands.some((c) => c.id === 'subtitles.secondary-off'));
+    assert.ok(commands.some((c) => c.id === 'queue.play-next'));
+    assert.ok(commands.some((c) => c.id === 'queue.clear'));
+    assert.ok(commands.some((c) => c.id === 'queue.sleep.end-of-episode'));
+    assert.ok(commands.some((c) => c.id === 'queue.sleep.cancel'));
+    assert.ok(commands.some((c) => c.id === 'modifiers.profile.p1' && c.active));
+    assert.ok(commands.some((c) => c.id === 'room.create' && c.category === 'room'));
+    assert.ok(commands.some((c) => c.id === 'room.join' && c.promptKind === 'joinRoom'));
+    assert.ok(commands.some((c) => c.id === 'room.leave'));
+  });
 });

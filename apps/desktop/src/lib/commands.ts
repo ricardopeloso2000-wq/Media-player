@@ -1,10 +1,15 @@
 import type {
   AspectRatioPreset,
+  ContextProfile,
+  EqBandsDb,
   GameProcessInfo,
   PlaybackState,
   ShaderPreset,
+  SleepTimerMode,
   WindowMode,
 } from '@floatplay/protocol';
+import { EQ_PRESETS, type EqPresetId } from './inspector.ts';
+import { formatTimestamp } from './timeline.ts';
 
 export type CommandCategory =
   | 'playback'
@@ -12,6 +17,10 @@ export type CommandCategory =
   | 'transform'
   | 'shaders'
   | 'audio'
+  | 'subtitles'
+  | 'chapters'
+  | 'queue'
+  | 'room'
   | 'window';
 
 export interface PaletteCommand {
@@ -23,7 +32,7 @@ export interface PaletteCommand {
   keywords: string[];
   active?: boolean;
   disabled?: boolean;
-  promptKind?: 'openUrl';
+  promptKind?: 'openUrl' | 'joinRoom';
   run: () => void | Promise<void>;
 }
 
@@ -51,6 +60,28 @@ export interface CommandHandlers {
   openGamePicker: () => void | Promise<void>;
   attachToGame: (pid: number) => void | Promise<void>;
   detachFromGame: () => void | Promise<void>;
+  // v0.8 optional hooks
+  toggleNightMode?: () => void | Promise<void>;
+  setEqPreset?: (presetId: EqPresetId, bands: EqBandsDb) => void | Promise<void>;
+  adjustAudioDelay?: (deltaMs: number) => void | Promise<void>;
+  togglePipSubAutoScale?: () => void | Promise<void>;
+  clearSecondarySubtitle?: () => void | Promise<void>;
+  openInspectorTab?: (tab: 'audio' | 'tracks' | 'queue' | 'sync' | 'speed') => void | Promise<void>;
+  playNextInQueue?: () => void | Promise<void>;
+  clearQueue?: () => void | Promise<void>;
+  startSleepTimer?: (mode: SleepTimerMode, durationSec?: number) => void | Promise<void>;
+  cancelSleepTimer?: () => void | Promise<void>;
+  applyProfile?: (profileId: string | null) => void | Promise<void>;
+  createWatchTogetherRoom?: () => void | Promise<void>;
+  leaveWatchTogetherRoom?: () => void | Promise<void>;
+}
+
+export interface CommandExtraContext {
+  queueCount?: number;
+  sleepTimerActive?: boolean;
+  watchTogetherConnected?: boolean;
+  profiles?: readonly ContextProfile[];
+  activeProfileId?: string | null;
 }
 
 /**
@@ -143,6 +174,7 @@ export function buildDefaultCommandList(
   handlers: CommandHandlers,
   state: PlaybackState,
   games: readonly GameProcessInfo[],
+  extra?: CommandExtraContext,
 ): PaletteCommand[] {
   const mods = state.modifiers;
 
@@ -317,6 +349,224 @@ export function buildDefaultCommandList(
       keywords: ['mute', 'volume', 'audio', 'sound'],
       run: () => handlers.toggleMute(),
     },
+    ...(handlers.toggleNightMode
+      ? [
+          {
+            id: 'audio.night-mode',
+            title: mods.audio.nightMode
+              ? 'Disable Night Mode (Loudness)'
+              : 'Enable Night Mode (Loudness)',
+            category: 'audio' as const,
+            active: mods.audio.nightMode,
+            keywords: ['night', 'mode', 'dynaudnorm', 'loudness', 'dialogue', 'audio'],
+            run: () => handlers.toggleNightMode?.(),
+          },
+        ]
+      : []),
+    ...(handlers.setEqPreset
+      ? EQ_PRESETS.map((preset) => ({
+          id: `audio.eq.${preset.id}`,
+          title: `Audio EQ: ${preset.label}`,
+          category: 'audio' as const,
+          keywords: ['eq', 'equalizer', 'audio', preset.id, preset.label.toLowerCase()],
+          run: () => handlers.setEqPreset?.(preset.id, [...preset.bands] as EqBandsDb),
+        }))
+      : []),
+    ...(handlers.adjustAudioDelay
+      ? [
+          {
+            id: 'audio.delay.minus',
+            title: 'Audio Delay -50 ms',
+            subtitle: `Current: ${Math.round(mods.audio.delayMs)} ms`,
+            category: 'audio' as const,
+            keywords: ['audio', 'delay', 'sync', 'offset', 'earlier'],
+            run: () => handlers.adjustAudioDelay?.(-50),
+          },
+          {
+            id: 'audio.delay.plus',
+            title: 'Audio Delay +50 ms',
+            subtitle: `Current: ${Math.round(mods.audio.delayMs)} ms`,
+            category: 'audio' as const,
+            keywords: ['audio', 'delay', 'sync', 'offset', 'later'],
+            run: () => handlers.adjustAudioDelay?.(50),
+          },
+        ]
+      : []),
+
+    // Subtitles
+    ...(handlers.openInspectorTab
+      ? [
+          {
+            id: 'subtitles.search-dialogue',
+            title: 'Search Subtitle Dialogue…',
+            subtitle: 'Find and jump straight to a spoken line',
+            category: 'subtitles' as const,
+            keywords: ['subtitle', 'dialogue', 'search', 'quote', 'find', 'line'],
+            run: () => handlers.openInspectorTab?.('tracks'),
+          },
+        ]
+      : []),
+    ...(handlers.togglePipSubAutoScale
+      ? [
+          {
+            id: 'subtitles.pip-auto-scale',
+            title: (mods.subtitle?.autoScalePip ?? true)
+              ? 'Disable PiP Subtitle Auto-Scale'
+              : 'Enable PiP Subtitle Auto-Scale',
+            category: 'subtitles' as const,
+            active: mods.subtitle?.autoScalePip ?? true,
+            keywords: ['subtitle', 'scale', 'pip', 'small', 'size'],
+            run: () => handlers.togglePipSubAutoScale?.(),
+          },
+        ]
+      : []),
+    ...(handlers.clearSecondarySubtitle && state.secondarySubId != null
+      ? [
+          {
+            id: 'subtitles.secondary-off',
+            title: 'Turn Off Secondary Subtitle',
+            category: 'subtitles' as const,
+            keywords: ['dual', 'secondary', 'subtitle', 'off'],
+            run: () => handlers.clearSecondarySubtitle?.(),
+          },
+        ]
+      : []),
+
+    // Chapters (dynamic jump list — also works at 320x180)
+    ...state.chapters.map((ch) => ({
+      id: `chapters.jump.${ch.index}`,
+      title: `Chapter: ${ch.title || `Chapter ${ch.index + 1}`}`,
+      subtitle: formatTimestamp(ch.startSec),
+      category: 'chapters' as const,
+      active:
+        state.timePosSec >= ch.startSec &&
+        (ch.endSec === undefined || state.timePosSec < ch.endSec),
+      keywords: [
+        'chapter',
+        'jump',
+        formatTimestamp(ch.startSec),
+        (ch.title || '').toLowerCase(),
+      ],
+      run: () => handlers.seekAbsolute(ch.startSec),
+    })),
+
+    // Queue & Sleep Timer
+    ...(handlers.openInspectorTab
+      ? [
+          {
+            id: 'queue.open',
+            title: 'Open Up-Next Queue & Sleep Timer',
+            subtitle:
+              extra?.queueCount && extra.queueCount > 0
+                ? `${extra.queueCount} queued`
+                : 'Manage queue, chapters, and sleep timer',
+            category: 'queue' as const,
+            keywords: ['queue', 'up next', 'playlist', 'sleep', 'timer', 'chapters'],
+            run: () => handlers.openInspectorTab?.('queue'),
+          },
+        ]
+      : []),
+    ...(handlers.playNextInQueue
+      ? [
+          {
+            id: 'queue.play-next',
+            title: 'Play Next Item in Queue',
+            category: 'queue' as const,
+            keywords: ['queue', 'next', 'skip', 'playlist'],
+            run: () => handlers.playNextInQueue?.(),
+          },
+        ]
+      : []),
+    ...(handlers.clearQueue && (extra?.queueCount ?? 0) > 0
+      ? [
+          {
+            id: 'queue.clear',
+            title: 'Clear Up-Next Queue',
+            category: 'queue' as const,
+            keywords: ['queue', 'clear', 'empty'],
+            run: () => handlers.clearQueue?.(),
+          },
+        ]
+      : []),
+    ...(handlers.startSleepTimer
+      ? [
+          ...[15, 30, 45, 60].map((min) => ({
+            id: `queue.sleep.${min}m`,
+            title: `Sleep Timer: ${min} min`,
+            subtitle: '15s smooth fade-out before pausing',
+            category: 'queue' as const,
+            keywords: ['sleep', 'timer', `${min}m`, `${min} min`, 'bedtime', 'fade'],
+            run: () => handlers.startSleepTimer?.('countdown', min * 60),
+          })),
+          {
+            id: 'queue.sleep.end-of-episode',
+            title: 'Sleep Timer: Stop After Current Episode',
+            category: 'queue' as const,
+            keywords: ['sleep', 'stop', 'after', 'episode', 'end'],
+            run: () => handlers.startSleepTimer?.('end_of_episode'),
+          },
+        ]
+      : []),
+    ...(handlers.cancelSleepTimer && extra?.sleepTimerActive
+      ? [
+          {
+            id: 'queue.sleep.cancel',
+            title: 'Cancel Sleep Timer',
+            category: 'queue' as const,
+            active: true,
+            keywords: ['sleep', 'timer', 'cancel', 'stop', 'off'],
+            run: () => handlers.cancelSleepTimer?.(),
+          },
+        ]
+      : []),
+
+    // Saved Context Profiles
+    ...(handlers.applyProfile && extra?.profiles && extra.profiles.length > 0
+      ? extra.profiles.map((prof) => ({
+          id: `modifiers.profile.${prof.id}`,
+          title: `Apply Profile: ${prof.name}`,
+          subtitle: `${prof.keyType}: ${prof.key}`,
+          category: 'modifiers' as const,
+          active: extra.activeProfileId === prof.id,
+          keywords: ['profile', 'preset', prof.name.toLowerCase(), prof.key.toLowerCase()],
+          run: () => handlers.applyProfile?.(prof.id),
+        }))
+      : []),
+
+    // Watch Together
+    ...(handlers.createWatchTogetherRoom
+      ? [
+          {
+            id: 'room.create',
+            title: 'Create Watch-Together Room',
+            subtitle: 'Sync playback with friends over LAN or custom relay',
+            category: 'room' as const,
+            keywords: ['watch', 'together', 'room', 'sync', 'party', 'friends', 'create', 'host'],
+            run: () => handlers.createWatchTogetherRoom?.(),
+          },
+          {
+            id: 'room.join',
+            title: 'Join Watch-Together Room…',
+            subtitle: 'Enter room code or floatplay://room?... invite link',
+            category: 'room' as const,
+            keywords: ['watch', 'together', 'room', 'join', 'invite', 'code'],
+            promptKind: 'joinRoom' as const,
+            run: () => undefined,
+          },
+        ]
+      : []),
+    ...(handlers.leaveWatchTogetherRoom && extra?.watchTogetherConnected
+      ? [
+          {
+            id: 'room.leave',
+            title: 'Leave Watch-Together Room',
+            category: 'room' as const,
+            active: true,
+            keywords: ['watch', 'together', 'room', 'leave', 'disconnect'],
+            run: () => handlers.leaveWatchTogetherRoom?.(),
+          },
+        ]
+      : []),
 
     // Window & Game Attach
     {
