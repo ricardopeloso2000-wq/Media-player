@@ -1507,7 +1507,22 @@ mod tests {
 
         let scheduled = advance_on_eof(None, &state, false).await;
         assert!(scheduled);
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        for _ in 0..120 {
+            let cur = get_queue_state(&state).await;
+            let in_flight = state
+                .overlay
+                .read()
+                .unwrap()
+                .queue_play_in_flight_id
+                .is_some();
+            if cur.active_item_id.as_deref() == Some(id.as_str())
+                && cur.items[0].played
+                && !in_flight
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
 
         let after = get_queue_state(&state).await;
         assert_eq!(after.active_item_id.as_deref(), Some(id.as_str()));
@@ -1623,7 +1638,23 @@ mod tests {
         // Trigger clean EOF via the handler path used by `spawn_engine_event_loop`.
         clear_last_started(&state);
         assert!(advance_on_eof(None, &state, false).await);
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        for _ in 0..120 {
+            let cur = get_queue_state(&state).await;
+            let in_flight = state
+                .overlay
+                .read()
+                .unwrap()
+                .queue_play_in_flight_id
+                .is_some();
+            if cur.active_item_id.as_deref() == Some(id2.as_str())
+                && cur.items[1].played
+                && cur.items[1].last_played_at.is_some()
+                && !in_flight
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
 
         let after_eof = get_queue_state(&state).await;
         assert_eq!(after_eof.items.len(), 2, "finished item stays in history");
@@ -2104,18 +2135,23 @@ mod tests {
         .unwrap();
 
         spawn_queue_item_enrichment(None, &state, q1.items[0].clone());
-        // Wait for first request to populate CinemetaMetaCache before triggering episode 2.
-        for _ in 0..40 {
+        // Wait for first request to populate CinemetaMetaCache and drop InFlightEnrichGuard
+        // before triggering episode 2.
+        for _ in 0..120 {
             let cur = get_queue_state(&state).await;
-            if cur.items[0].payload.title.is_some() {
+            if cur.items[0].payload.title.is_some()
+                && state.queue_enrich_in_flight.lock().unwrap().is_empty()
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         spawn_queue_item_enrichment(None, &state, q2.items[1].clone());
-        for _ in 0..40 {
+        for _ in 0..120 {
             let cur = get_queue_state(&state).await;
-            if cur.items[1].payload.title.is_some() {
+            if cur.items[1].payload.title.is_some()
+                && state.queue_enrich_in_flight.lock().unwrap().is_empty()
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
