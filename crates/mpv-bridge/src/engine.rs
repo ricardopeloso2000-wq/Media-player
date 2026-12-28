@@ -49,7 +49,7 @@ const MPV_ERROR_PROPERTY_NOT_FOUND: i32 = -8;
 
 /// Tracks monotonic pause-intent generations so stale `PropertyChange("pause", true)`
 /// echoes queued while `buffer_hold_active` was set never overwrite `user_paused = false`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct PauseGuard {
     intent_gen: u64,
     pending_unhold: Option<(u64, Instant)>,
@@ -94,7 +94,7 @@ impl PauseGuard {
 
 /// Bounded watchdogs preventing `buffer_hold_active`, `optimistic_seeking`, or a dead
 /// external `--audio-files` stream from pinning playback paused indefinitely.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct HoldWatchdog {
     hold_started_at: Option<Instant>,
     last_progress_at: Option<Instant>,
@@ -120,6 +120,14 @@ impl HoldWatchdog {
         self.best_cache_sec = 0.0;
         self.released_at_cache_sec = 0.0;
         self.forced_release = false;
+    }
+
+    pub(crate) fn restore_from_seek(&mut self, prev: &Self) {
+        self.hold_started_at = prev.hold_started_at;
+        self.last_progress_at = prev.last_progress_at;
+        self.best_cache_sec = prev.best_cache_sec;
+        self.released_at_cache_sec = prev.released_at_cache_sec;
+        self.forced_release = prev.forced_release;
     }
 
     pub(crate) fn clear_hold(&mut self) {
@@ -1394,11 +1402,12 @@ impl MediaEngine for LibMpvEngine {
             None
         };
 
-        let (need_mpv_pause, releasing_hold, prev_state_paused, updated_state) = {
+        let (need_mpv_pause, releasing_hold, prev_buffer_hold, prev_state_paused, updated_state) = {
             let mut tracker = self
                 .buffering_tracker
                 .lock()
                 .map_err(|_| EngineError::Other("buffering tracker lock poisoned".to_string()))?;
+            let prev_buffer_hold = tracker.buffer_hold;
             let mut watchdog = self
                 .hold_watchdog
                 .lock()
@@ -1492,20 +1501,36 @@ impl MediaEngine for LibMpvEngine {
             (
                 need_mpv_pause,
                 releasing_hold,
+                prev_buffer_hold,
                 prev_state_paused,
                 state.clone(),
             )
         };
 
-        if let Ok(mut pause_guard) = self.pause_guard.lock() {
-            pause_guard.on_user_set_pause(paused, releasing_hold, now);
-        }
+        let (prev_pause_guard, applied_intent_gen) =
+            if let Ok(mut pause_guard) = self.pause_guard.lock() {
+                let prev = *pause_guard;
+                let applied_gen = pause_guard.on_user_set_pause(paused, releasing_hold, now);
+                (Some(prev), applied_gen)
+            } else {
+                (None, 0)
+            };
         if let Err(err) = self.ctx.set_property_flag("pause", need_mpv_pause) {
             self.user_paused.store(prev_user_paused, Ordering::Release);
             self.buffer_hold_active
                 .store(was_hold_active, Ordering::Release);
+            if let Ok(mut tracker) = self.buffering_tracker.lock() {
+                tracker.buffer_hold = prev_buffer_hold;
+            }
             if let Ok(mut state) = self.state.write() {
                 state.paused = prev_state_paused;
+            }
+            if let Some(prev) = prev_pause_guard {
+                if let Ok(mut pause_guard) = self.pause_guard.lock() {
+                    if pause_guard.intent_gen == applied_intent_gen {
+                        *pause_guard = prev;
+                    }
+                }
             }
             return Err(err);
         }
@@ -1550,15 +1575,19 @@ impl MediaEngine for LibMpvEngine {
             (outside, next_pos, state.time_pos_sec)
         };
 
+        let mut prev_ready = None;
+        let mut prev_watchdog = None;
         let seq = self.seek_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         if outside_buffer {
             self.optimistic_seeking.store(true, Ordering::Release);
-            if let Ok(mut watchdog) = self.hold_watchdog.lock() {
-                watchdog.reset_for_seek();
-            }
             if let Ok(mut tracker) = self.buffering_tracker.lock() {
+                prev_ready = Some((tracker.audio_ready, tracker.video_ready));
                 tracker.audio_ready = false;
                 tracker.video_ready = false;
+            }
+            if let Ok(mut watchdog) = self.hold_watchdog.lock() {
+                prev_watchdog = Some(*watchdog);
+                watchdog.reset_for_seek();
             }
         } else if let Ok(mut watchdog) = self.hold_watchdog.lock() {
             watchdog.clear_forced_release();
@@ -1572,6 +1601,17 @@ impl MediaEngine for LibMpvEngine {
         {
             if outside_buffer && self.seek_seq.load(Ordering::Acquire) == seq {
                 self.optimistic_seeking.store(false, Ordering::Release);
+                if let Some((audio_ready, video_ready)) = prev_ready {
+                    if let Ok(mut tracker) = self.buffering_tracker.lock() {
+                        tracker.audio_ready = audio_ready;
+                        tracker.video_ready = video_ready;
+                    }
+                }
+                if let Some(watchdog_snapshot) = prev_watchdog {
+                    if let Ok(mut watchdog) = self.hold_watchdog.lock() {
+                        watchdog.restore_from_seek(&watchdog_snapshot);
+                    }
+                }
             }
             return Err(err);
         }

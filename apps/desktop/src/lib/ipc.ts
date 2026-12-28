@@ -1402,10 +1402,6 @@ export class FloatPlayDesktopBridge {
       clearTimeout(this.undoToastTimer);
       this.undoToastTimer = null;
     }
-    if (this.seekFallbackTimer) {
-      clearTimeout(this.seekFallbackTimer);
-      this.seekFallbackTimer = null;
-    }
     if (!toast || this.disposed) {
       return;
     }
