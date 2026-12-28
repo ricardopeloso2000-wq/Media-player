@@ -237,6 +237,121 @@ fn validate_persisted_url(raw: &str, allowed_schemes: &[&str]) -> Option<String>
     Some(parsed.to_string())
 }
 
+fn strip_leading_notification_badge(input: &str) -> &str {
+    let trimmed = input.trim();
+    let Some(rest) = trimmed.strip_prefix('(') else {
+        return trimmed;
+    };
+    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 {
+        return trimmed;
+    }
+    let Some(after_paren) = rest[digit_len..].strip_prefix(')') else {
+        return trimmed;
+    };
+    after_paren.trim_start()
+}
+
+fn strip_prefix_ascii_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input.len() >= prefix.len()
+        && input.is_char_boundary(prefix.len())
+        && input[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&input[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn strip_suffix_ascii_ci<'a>(input: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = input.len().checked_sub(suffix.len())?;
+    if input.is_char_boundary(start) && input[start..].eq_ignore_ascii_case(suffix) {
+        Some(&input[..start])
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when a queue/media title is missing, blank, a raw URL, a bare numeric
+/// Stremio file index (e.g. `"0"`, `"12"`), or a generic site/browser placeholder.
+#[must_use]
+pub fn title_needs_enrichment(title: Option<&str>) -> bool {
+    let Some(raw) = title.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let stripped = strip_leading_notification_badge(raw).trim();
+    if stripped.is_empty() {
+        return true;
+    }
+    let raw_lower = raw.to_ascii_lowercase();
+    let stripped_lower = stripped.to_ascii_lowercase();
+    if [raw_lower.as_str(), stripped_lower.as_str()]
+        .iter()
+        .any(|candidate| {
+            candidate.starts_with("http://")
+                || candidate.starts_with("https://")
+                || candidate.starts_with("file://")
+                || candidate.starts_with("www.")
+        })
+    {
+        return true;
+    }
+    if stripped.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    matches!(
+        stripped_lower.as_str(),
+        "youtube"
+            | "twitch"
+            | "vimeo"
+            | "stremio"
+            | "stremio - freedom to stream"
+            | "freedom to stream"
+            | "untitled"
+            | "watch"
+            | "video"
+            | "new tab"
+            | "loading..."
+            | "loading"
+            | "home"
+    )
+}
+
+/// Cleans leading `(<digits>)` notification badges and known site suffixes/prefixes
+/// from browser tab titles, returning `None` if nothing meaningful remains.
+#[must_use]
+pub fn clean_noisy_tab_title(title: &str) -> Option<String> {
+    let mut current = strip_leading_notification_badge(title).trim();
+    loop {
+        let mut changed = false;
+        if let Some(rest) = strip_prefix_ascii_ci(current, "Stremio - ") {
+            current = rest.trim();
+            changed = true;
+        }
+        for suffix in [" - YouTube", " - Twitch", " - Vimeo", " - Stremio"] {
+            if let Some(rest) = strip_suffix_ascii_ci(current, suffix) {
+                current = rest.trim();
+                changed = true;
+                break;
+            }
+            if current.eq_ignore_ascii_case(suffix.trim_start()) {
+                current = "";
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let cleaned = strip_leading_notification_badge(current).trim();
+    if title_needs_enrichment(Some(cleaned)) {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
 fn sanitize_http_thumbnail_url(raw: &str) -> Option<String> {
     validate_persisted_url(raw, &["http", "https"])
 }
@@ -720,16 +835,32 @@ impl ProfileStore {
                 existing.last_played_at = None;
                 existing.added_at = item.added_at;
             }
-            if existing
+            let existing_title_missing = existing
                 .payload
                 .title
                 .as_deref()
-                .is_none_or(|t| t.trim().is_empty())
+                .is_none_or(|t| t.trim().is_empty());
+            let incoming_title_present = item
+                .payload
+                .title
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty());
+            let incoming_title_non_generic = item
+                .payload
+                .title
+                .as_deref()
+                .is_some_and(|t| !title_needs_enrichment(Some(t)));
+            if (existing_title_missing && incoming_title_present)
+                || (title_needs_enrichment(existing.payload.title.as_deref())
+                    && incoming_title_non_generic)
             {
                 existing.payload.title = item.payload.title;
             }
             if existing.payload.imdb_id.is_none() {
                 existing.payload.imdb_id = item.payload.imdb_id;
+            }
+            if existing.payload.media_type.is_none() {
+                existing.payload.media_type = item.payload.media_type;
             }
             if existing.payload.season.is_none() {
                 existing.payload.season = item.payload.season;
@@ -737,6 +868,7 @@ impl ProfileStore {
             if existing.payload.episode.is_none() {
                 existing.payload.episode = item.payload.episode;
             }
+            existing.payload.is_live |= item.payload.is_live;
             if existing.payload.source_origin.is_none() {
                 existing.payload.source_origin = item.payload.source_origin;
             }
@@ -857,6 +989,52 @@ impl ProfileStore {
         } else {
             false
         }
+    }
+
+    /// Updates a queue item's title, sanitized HTTP(S) thumbnail URL, and/or positive finite
+    /// duration. Returns `true` iff any field actually changed.
+    pub fn update_queue_item_metadata(
+        &mut self,
+        id: &str,
+        title: Option<String>,
+        thumbnail_url: Option<String>,
+        duration_sec: Option<f64>,
+        replace_generic_title: bool,
+    ) -> bool {
+        let Some(item) = self.data.queue.iter_mut().find(|i| i.id == id) else {
+            return false;
+        };
+        let mut changed = false;
+
+        if let Some(raw_title) = title.as_deref() {
+            let trimmed = raw_title.trim();
+            if !title_needs_enrichment(Some(trimmed))
+                && (title_needs_enrichment(item.payload.title.as_deref()) || replace_generic_title)
+                && item.payload.title.as_deref() != Some(trimmed)
+            {
+                item.payload.title = Some(trimmed.to_string());
+                changed = true;
+            }
+        }
+
+        if let Some(clean_thumb) = thumbnail_url
+            .as_deref()
+            .and_then(sanitize_http_thumbnail_url)
+        {
+            if item.thumbnail_url.as_deref() != Some(clean_thumb.as_str()) {
+                item.thumbnail_url = Some(clean_thumb);
+                changed = true;
+            }
+        }
+
+        if let Some(valid_duration) = duration_sec.filter(|d| d.is_finite() && *d > 0.0) {
+            if item.duration_sec != Some(valid_duration) {
+                item.duration_sec = Some(valid_duration);
+                changed = true;
+            }
+        }
+
+        changed
     }
 
     /// Moves the queue item matching `id` to `to_index` (clamped to queue bounds).
@@ -3379,5 +3557,261 @@ mod tests {
         assert!(sanitized.get_queue_item("s_3").is_none());
         assert!(sanitized.get_queue_item("s_7").is_none());
         assert!(sanitized.get_queue_item("s_1").is_none());
+    }
+
+    #[test]
+    fn title_enrichment_helpers_classify_and_clean_noisy_titles() {
+        for needs in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("http://example.com/v.mp4"),
+            Some("HTTPS://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            Some("file:///C:/Movies/clip.mkv"),
+            Some("www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            Some("0"),
+            Some("12"),
+            Some("YouTube"),
+            Some("(3) YouTube"),
+            Some("twitch"),
+            Some("VIMEO"),
+            Some("Stremio"),
+            Some("Stremio - Freedom to Stream"),
+            Some("(1) Freedom to Stream"),
+            Some("Untitled"),
+            Some("Watch"),
+            Some("Video"),
+            Some("New Tab"),
+            Some("Loading..."),
+            Some("loading"),
+            Some("Home"),
+        ] {
+            assert!(
+                title_needs_enrichment(needs),
+                "expected title_needs_enrichment({needs:?}) == true"
+            );
+        }
+
+        for ok in [
+            Some("Breaking Bad S01E01"),
+            Some("2001: A Space Odyssey"),
+            Some("(2024) Dune Part Two"),
+            Some("My Home Tour"),
+            Some("YouTube Clone in Rust"),
+        ] {
+            assert!(
+                !title_needs_enrichment(ok),
+                "expected title_needs_enrichment({ok:?}) == false"
+            );
+        }
+
+        assert_eq!(
+            clean_noisy_tab_title("  (12) Cool Video - YouTube  ").as_deref(),
+            Some("Cool Video")
+        );
+        assert_eq!(
+            clean_noisy_tab_title("Live Stream - twitch").as_deref(),
+            Some("Live Stream")
+        );
+        assert_eq!(
+            clean_noisy_tab_title("Short Film - Vimeo").as_deref(),
+            Some("Short Film")
+        );
+        assert_eq!(
+            clean_noisy_tab_title("Stremio - Breaking Bad - Stremio").as_deref(),
+            Some("Breaking Bad")
+        );
+        assert_eq!(clean_noisy_tab_title("(4) YouTube"), None);
+        assert_eq!(clean_noisy_tab_title("Stremio - Freedom to Stream"), None);
+        assert_eq!(clean_noisy_tab_title(" - YouTube"), None);
+        assert_eq!(
+            clean_noisy_tab_title("Cool Video - YouTube Music").as_deref(),
+            Some("Cool Video - YouTube Music")
+        );
+    }
+
+    #[test]
+    fn update_queue_item_metadata_and_enqueue_merge_enrich_safely() {
+        let temp = TempDirGuard::new("queue_meta_merge");
+        let mut store = ProfileStore::in_app_data(&temp.path);
+
+        let inserted = store
+            .enqueue_with_position(
+                QueueItem {
+                    id: "q_yt".to_string(),
+                    payload: OpenMediaPayload {
+                        url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+                        title: Some("(3) YouTube".to_string()),
+                        ..Default::default()
+                    },
+                    added_at: String::new(),
+                    played: false,
+                    last_played_at: None,
+                    resolve_with_ytdlp: true,
+                    duration_sec: None,
+                    thumbnail_url: None,
+                },
+                false,
+                None,
+            )
+            .unwrap()
+            .clone();
+        assert_eq!(inserted.id, "q_yt");
+
+        // Generic incoming title never replaces an existing generic title, but invalid thumb/duration ignored.
+        assert!(!store.update_queue_item_metadata(
+            "missing",
+            Some("Real Title".to_string()),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg".to_string()),
+            Some(120.0),
+            true,
+        ));
+        assert!(!store.update_queue_item_metadata(
+            "q_yt",
+            Some("Watch".to_string()),
+            Some("data:image/png;base64,abc".to_string()),
+            Some(0.0),
+            true,
+        ));
+        assert!(!store.update_queue_item_metadata(
+            "q_yt",
+            Some("https://example.com/raw".to_string()),
+            Some("ftp://example.com/t.jpg".to_string()),
+            Some(f64::NAN),
+            false,
+        ));
+
+        // Valid title, thumbnail, and duration update cleanly and are idempotent.
+        assert!(store.update_queue_item_metadata(
+            "q_yt",
+            Some("  Rick Astley - Never Gonna Give You Up  ".to_string()),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg".to_string()),
+            Some(212.5),
+            false,
+        ));
+        let updated = store.get_queue_item("q_yt").unwrap();
+        assert_eq!(
+            updated.payload.title.as_deref(),
+            Some("Rick Astley - Never Gonna Give You Up")
+        );
+        assert_eq!(
+            updated.thumbnail_url.as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg")
+        );
+        assert_eq!(updated.duration_sec, Some(212.5));
+        assert!(!store.update_queue_item_metadata(
+            "q_yt",
+            Some("Rick Astley - Never Gonna Give You Up".to_string()),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg".to_string()),
+            Some(212.5),
+            false,
+        ));
+
+        // Non-generic title is preserved when replace_generic_title == false, overwritten when true.
+        assert!(!store.update_queue_item_metadata(
+            "q_yt",
+            Some("Canonical OEmbed Title".to_string()),
+            None,
+            None,
+            false,
+        ));
+        assert!(store.update_queue_item_metadata(
+            "q_yt",
+            Some("Canonical OEmbed Title".to_string()),
+            None,
+            None,
+            true,
+        ));
+        assert_eq!(
+            store
+                .get_queue_item("q_yt")
+                .unwrap()
+                .payload
+                .title
+                .as_deref(),
+            Some("Canonical OEmbed Title")
+        );
+
+        // enqueue_with_position replaces generic/URL title with non-generic title and merges media_type/is_live/thumb/duration.
+        store
+            .enqueue_with_position(
+                QueueItem {
+                    id: "q_ep".to_string(),
+                    payload: OpenMediaPayload {
+                        url: "https://cdn.example.com/stream/ep1".to_string(),
+                        title: Some("0".to_string()),
+                        ..Default::default()
+                    },
+                    added_at: String::new(),
+                    played: false,
+                    last_played_at: None,
+                    resolve_with_ytdlp: false,
+                    duration_sec: Some(-5.0),
+                    thumbnail_url: Some("javascript:alert(1)".to_string()),
+                },
+                false,
+                None,
+            )
+            .unwrap();
+
+        let merged = store
+            .enqueue_with_position(
+                QueueItem {
+                    id: "q_ep_dup".to_string(),
+                    payload: OpenMediaPayload {
+                        url: "https://cdn.example.com/stream/ep1".to_string(),
+                        title: Some("Show S01E01 — Pilot".to_string()),
+                        media_type: Some("series".to_string()),
+                        is_live: true,
+                        ..Default::default()
+                    },
+                    added_at: String::new(),
+                    played: false,
+                    last_played_at: None,
+                    resolve_with_ytdlp: false,
+                    duration_sec: Some(2700.0),
+                    thumbnail_url: Some(
+                        "https://episodes.metahub.space/tt0903747/1/1/w780.jpg".to_string(),
+                    ),
+                },
+                false,
+                None,
+            )
+            .unwrap()
+            .clone();
+        assert_eq!(merged.id, "q_ep");
+        assert_eq!(merged.payload.title.as_deref(), Some("Show S01E01 — Pilot"));
+        assert_eq!(merged.payload.media_type.as_deref(), Some("series"));
+        assert!(merged.payload.is_live);
+        assert_eq!(merged.duration_sec, Some(2700.0));
+        assert_eq!(
+            merged.thumbnail_url.as_deref(),
+            Some("https://episodes.metahub.space/tt0903747/1/1/w780.jpg")
+        );
+
+        // A generic re-enqueue must NOT overwrite a non-generic existing title.
+        let kept = store
+            .enqueue_with_position(
+                QueueItem {
+                    id: "q_ep_dup2".to_string(),
+                    payload: OpenMediaPayload {
+                        url: "https://cdn.example.com/stream/ep1".to_string(),
+                        title: Some("Stremio".to_string()),
+                        ..Default::default()
+                    },
+                    added_at: String::new(),
+                    played: false,
+                    last_played_at: None,
+                    resolve_with_ytdlp: false,
+                    duration_sec: None,
+                    thumbnail_url: None,
+                },
+                false,
+                None,
+            )
+            .unwrap()
+            .clone();
+        assert_eq!(kept.payload.title.as_deref(), Some("Show S01E01 — Pilot"));
+        assert!(kept.payload.is_live);
     }
 }

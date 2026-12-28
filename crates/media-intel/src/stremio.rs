@@ -1505,6 +1505,8 @@ pub struct CinemetaSeriesMeta {
     pub name: String,
     #[serde(default)]
     pub poster: Option<String>,
+    #[serde(default)]
+    pub background: Option<String>,
     #[serde(default, deserialize_with = "deserialize_resilient_episodes")]
     pub videos: Vec<CinemetaEpisode>,
 }
@@ -1527,6 +1529,8 @@ pub struct CinemetaMeta {
     pub imdb_rating: Option<String>,
     #[serde(default)]
     pub poster: Option<String>,
+    #[serde(default)]
+    pub background: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
@@ -2605,6 +2609,48 @@ https://download.real-debrid.com/d/XYZ/Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.At
         let serialized = serde_json::to_string(&meta.videos[0]).unwrap();
         let roundtripped: CinemetaEpisode = serde_json::from_str(&serialized).unwrap();
         assert_eq!(roundtripped, meta.videos[0]);
+    }
+
+    #[test]
+    fn cinemeta_meta_and_series_meta_deserialize_optional_background() {
+        let series_with_bg: CinemetaSeriesMeta = serde_json::from_str(
+            r#"{
+                "id": "tt0903747",
+                "name": "Breaking Bad",
+                "poster": "https://images.metahub.space/poster/medium/tt0903747/img",
+                "background": "https://images.metahub.space/background/medium/tt0903747/img",
+                "videos": []
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            series_with_bg.background.as_deref(),
+            Some("https://images.metahub.space/background/medium/tt0903747/img")
+        );
+
+        let series_without_bg: CinemetaSeriesMeta =
+            serde_json::from_str(r#"{"id":"tt0903747","name":"Breaking Bad"}"#).unwrap();
+        assert_eq!(series_without_bg.background, None);
+
+        let movie_with_bg: CinemetaMeta = serde_json::from_str(
+            r#"{
+                "id": "tt15239678",
+                "type": "movie",
+                "name": "Dune: Part Two",
+                "poster": "https://images.metahub.space/poster/medium/tt15239678/img",
+                "background": "https://images.metahub.space/background/medium/tt15239678/img"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            movie_with_bg.background.as_deref(),
+            Some("https://images.metahub.space/background/medium/tt15239678/img")
+        );
+
+        let movie_without_bg: CinemetaMeta =
+            serde_json::from_str(r#"{"id":"tt15239678","type":"movie","name":"Dune: Part Two"}"#)
+                .unwrap();
+        assert_eq!(movie_without_bg.background, None);
     }
 
     #[test]
