@@ -613,6 +613,8 @@ export type RpcRequest =
       payload: OpenMediaPayload;
       resolveWithYtdlp?: boolean;
       playNext?: boolean;
+      thumbnailUrl?: string;
+      durationSec?: number;
     }
   | {
       type: 'closeMedia';
@@ -901,6 +903,8 @@ export type ParsedFloatPlayUri =
       payload: OpenMediaPayload;
       resolveWithYtdlp?: boolean;
       playNext?: boolean;
+      thumbnailUrl?: string;
+      durationSec?: number;
     }
   | {
       action: 'room';
@@ -911,12 +915,40 @@ export type ParsedFloatPlayUri =
     };
 
 const MAX_WS_RELAY_URL_LENGTH = 2048;
+const MAX_THUMBNAIL_URL_LENGTH = 2048;
 const MAX_ROOM_TOKEN_LENGTH = 256;
 const MAX_ROOM_DISPLAY_NAME_CHARS = 32;
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_GLOBAL_RE = /[\u0000-\u001f\u007f]/g;
+
+/** Returns `true` when `candidate` is a safe `http://` or `https://` thumbnail URL (`<= 2048` chars). */
+export function isValidHttpThumbnailUrl(candidate: unknown): candidate is string {
+  if (
+    typeof candidate !== 'string' ||
+    candidate.length === 0 ||
+    candidate.length > MAX_THUMBNAIL_URL_LENGTH ||
+    candidate.trim() !== candidate ||
+    CONTROL_CHAR_RE.test(candidate) ||
+    !/^https?:\/\//i.test(candidate) ||
+    candidate.includes('#')
+  ) {
+    return false;
+  }
+  try {
+    const parsed = new URL(candidate);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      parsed.hostname.length > 0 &&
+      parsed.username === '' &&
+      parsed.password === '' &&
+      parsed.hash === ''
+    );
+  } catch {
+    return false;
+  }
+}
 
 function isValidWsRelayUrl(candidate: string): boolean {
   if (
@@ -1027,7 +1059,12 @@ export function buildPlayUri(payload: OpenMediaPayload): string {
 /** Builds a `floatplay://queue?...` URI encoding an `OpenMediaPayload` and queue options. */
 export function buildQueueUri(
   payload: OpenMediaPayload,
-  options?: { resolveWithYtdlp?: boolean; playNext?: boolean },
+  options?: {
+    resolveWithYtdlp?: boolean;
+    playNext?: boolean;
+    thumbnailUrl?: string;
+    durationSec?: number;
+  },
 ): string {
   const validation = validateOpenMediaPayload(payload);
   if (!validation.ok) {
@@ -1039,6 +1076,22 @@ export function buildQueueUri(
   }
   if (options?.playNext === true) {
     params.set('playNext', 'true');
+  }
+  if (options?.thumbnailUrl !== undefined) {
+    if (!isValidHttpThumbnailUrl(options.thumbnailUrl)) {
+      throw new Error(
+        `Invalid thumbnailUrl for floatplay://queue URI: must be an http:// or https:// URL <= ${MAX_THUMBNAIL_URL_LENGTH} characters without credentials, fragments, or control characters`,
+      );
+    }
+    params.set('thumbnailUrl', options.thumbnailUrl);
+  }
+  if (options?.durationSec !== undefined) {
+    if (!isFiniteNumber(options.durationSec) || options.durationSec <= 0) {
+      throw new Error(
+        'Invalid durationSec for floatplay://queue URI: must be a finite number > 0',
+      );
+    }
+    params.set('durationSec', String(options.durationSec));
   }
   return `${FLOATPLAY_URI_PREFIX}queue?${params.toString()}`;
 }
@@ -1296,6 +1349,32 @@ export function parseFloatPlayUri(
         return fail(['Query parameter "playNext" must be a boolean']);
       }
     }
+    let thumbnailUrl: string | undefined;
+    const rawThumbnailUrl = parsed.searchParams.get('thumbnailUrl');
+    if (rawThumbnailUrl !== null) {
+      if (CONTROL_CHAR_RE.test(rawThumbnailUrl)) {
+        return fail([
+          `Query parameter "thumbnailUrl" must be an http:// or https:// URL <= ${MAX_THUMBNAIL_URL_LENGTH} characters without credentials, fragments, or control characters`,
+        ]);
+      }
+      const trimmedThumbnailUrl = rawThumbnailUrl.trim();
+      if (!isValidHttpThumbnailUrl(trimmedThumbnailUrl)) {
+        return fail([
+          `Query parameter "thumbnailUrl" must be an http:// or https:// URL <= ${MAX_THUMBNAIL_URL_LENGTH} characters without credentials, fragments, or control characters`,
+        ]);
+      }
+      thumbnailUrl = trimmedThumbnailUrl;
+    }
+    let durationSec: number | undefined;
+    const durationRaw = parsed.searchParams.get('durationSec');
+    if (durationRaw !== null) {
+      const trimmedDuration = durationRaw.trim();
+      const num = trimmedDuration.length > 0 ? Number(trimmedDuration) : Number.NaN;
+      if (!Number.isFinite(num) || num <= 0) {
+        return fail(['Query parameter "durationSec" must be a finite number > 0']);
+      }
+      durationSec = num;
+    }
     return {
       ok: true,
       value: {
@@ -1303,6 +1382,8 @@ export function parseFloatPlayUri(
         payload: validated.value,
         ...(resolveWithYtdlp !== undefined ? { resolveWithYtdlp } : {}),
         ...(playNext !== undefined ? { playNext } : {}),
+        ...(thumbnailUrl !== undefined ? { thumbnailUrl } : {}),
+        ...(durationSec !== undefined ? { durationSec } : {}),
       },
     };
   }
@@ -2080,6 +2161,17 @@ export function validateRpcRequest(
       }
       if (value.playNext !== undefined && typeof value.playNext !== 'boolean') {
         return fail(['addToQueue.playNext must be a boolean']);
+      }
+      if (value.thumbnailUrl !== undefined && !isValidHttpThumbnailUrl(value.thumbnailUrl)) {
+        return fail([
+          `addToQueue.thumbnailUrl must be an http:// or https:// URL <= ${MAX_THUMBNAIL_URL_LENGTH} characters without credentials, fragments, or control characters`,
+        ]);
+      }
+      if (
+        value.durationSec !== undefined &&
+        (!isFiniteNumber(value.durationSec) || value.durationSec <= 0)
+      ) {
+        return fail(['addToQueue.durationSec must be a finite number > 0']);
       }
       return { ok: true, value: value as unknown as RpcRequest };
     }

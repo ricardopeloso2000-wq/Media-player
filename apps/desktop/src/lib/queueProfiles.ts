@@ -1,3 +1,4 @@
+import { isValidHttpThumbnailUrl } from '@floatplay/protocol';
 import type {
   ContextProfile,
   ContextProfileKeyType,
@@ -8,19 +9,209 @@ import type {
 /** Maximum number of total queue + recently played history items retained. */
 export const MAX_QUEUE_ITEMS = 20;
 
-/** Formats a queue item's display label with fallback to hostname/path when untitled. */
+const GENERIC_QUEUE_TITLES = new Set([
+  'youtube',
+  'twitch',
+  'vimeo',
+  'stremio',
+  'stremio - freedom to stream',
+  'freedom to stream',
+  'untitled',
+  'watch',
+  'video',
+  'new tab',
+  'loading...',
+  'loading…',
+  'loading',
+  'home',
+]);
+
+const RAW_URL_TITLE_RE = /^(?:https?:\/\/|file:\/\/|www\.)/i;
+const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const IMDB_TT_ID_RE = /^tt\d+$/i;
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function stripFileExtension(fileName: string): string {
+  const dotIdx = fileName.lastIndexOf('.');
+  return dotIdx > 0 ? fileName.slice(0, dotIdx) : fileName;
+}
+
+function isStremioQueueItem(item: Pick<QueueItem, 'payload'>): boolean {
+  if (item.payload.imdbId?.trim()) {
+    return true;
+  }
+  if (item.payload.sourceOrigin?.toLowerCase().includes('stremio')) {
+    return true;
+  }
+  try {
+    const parsed = new URL(item.payload.url.trim());
+    return (
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
+      parsed.port === '11470'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function parseYouTubeUrlInfo(
+  rawUrl: string,
+): { isYouTubeWatchLike: boolean; videoId: string | null } {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { isYouTubeWatchLike: false, videoId: null };
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    const segments = parsed.pathname.split('/').filter(Boolean);
+
+    if (host === 'youtu.be') {
+      const candidate = segments[0] ?? '';
+      return {
+        isYouTubeWatchLike: true,
+        videoId: YOUTUBE_VIDEO_ID_RE.test(candidate) ? candidate : null,
+      };
+    }
+
+    if (
+      host === 'youtube.com' ||
+      host.endsWith('.youtube.com') ||
+      host === 'youtube-nocookie.com' ||
+      host.endsWith('.youtube-nocookie.com')
+    ) {
+      const first = (segments[0] ?? '').toLowerCase();
+      if (first === 'watch') {
+        const v = parsed.searchParams.get('v')?.trim() ?? '';
+        return {
+          isYouTubeWatchLike: true,
+          videoId: YOUTUBE_VIDEO_ID_RE.test(v) ? v : null,
+        };
+      }
+      if (first === 'shorts' || first === 'embed' || first === 'live') {
+        const candidate = segments[1] ?? '';
+        return {
+          isYouTubeWatchLike: true,
+          videoId: YOUTUBE_VIDEO_ID_RE.test(candidate) ? candidate : null,
+        };
+      }
+    }
+  } catch {
+    // Ignore malformed URLs.
+  }
+  return { isYouTubeWatchLike: false, videoId: null };
+}
+
+function getNormalizedImdbTtId(item: Pick<QueueItem, 'payload'>): string | null {
+  const raw = item.payload.imdbId?.trim();
+  if (!raw || !IMDB_TT_ID_RE.test(raw)) {
+    return null;
+  }
+  return raw.toLowerCase();
+}
+
+function hasValidEpisodeNumbers(
+  payload: QueueItem['payload'],
+): payload is QueueItem['payload'] & { season: number; episode: number } {
+  return (
+    typeof payload.season === 'number' &&
+    Number.isInteger(payload.season) &&
+    payload.season >= 0 &&
+    typeof payload.episode === 'number' &&
+    Number.isInteger(payload.episode) &&
+    payload.episode >= 0
+  );
+}
+
+function isPlaceholderQueueTitle(title: string, item: Pick<QueueItem, 'payload'>): boolean {
+  const normalized = title.trim().toLowerCase();
+  if (!normalized) return true;
+  if (GENERIC_QUEUE_TITLES.has(normalized)) return true;
+  if (RAW_URL_TITLE_RE.test(title.trim())) return true;
+  if (/^\d+$/.test(normalized)) {
+    if (isStremioQueueItem(item)) return true;
+    try {
+      const parsed = new URL(item.payload.url.trim());
+      const lastSeg = parsed.pathname.split('/').filter(Boolean).pop();
+      if (lastSeg === normalized) return true;
+    } catch {
+      // Ignore malformed URLs.
+    }
+  }
+  return false;
+}
+
+/** Derives a deterministic fallback thumbnail URL for a queue item when none is stored or valid. */
+export function deriveFallbackQueueThumbnailUrl(
+  item: Pick<QueueItem, 'thumbnailUrl' | 'payload'>,
+): string | null {
+  if (isValidHttpThumbnailUrl(item.thumbnailUrl)) {
+    return item.thumbnailUrl;
+  }
+  const yt = parseYouTubeUrlInfo(item.payload.url);
+  if (yt.videoId) {
+    return `https://i.ytimg.com/vi/${yt.videoId}/mqdefault.jpg`;
+  }
+  const imdbId = getNormalizedImdbTtId(item);
+  if (imdbId) {
+    if (hasValidEpisodeNumbers(item.payload)) {
+      return `https://episodes.metahub.space/${imdbId}/${item.payload.season}/${item.payload.episode}/w780.jpg`;
+    }
+    return `https://images.metahub.space/background/medium/${imdbId}/img`;
+  }
+  return null;
+}
+
+/** Derives the Metahub series/movie backdrop fallback URL for a Stremio IMDb item. */
+export function deriveStremioBackdropFallbackUrl(
+  item: Pick<QueueItem, 'payload'>,
+): string | null {
+  const imdbId = getNormalizedImdbTtId(item);
+  if (!imdbId) {
+    return null;
+  }
+  return `https://images.metahub.space/background/medium/${imdbId}/img`;
+}
+
+/** Formats a queue item's display label with clean fallbacks when untitled or placeholder-titled. */
 export function formatQueueItemTitle(item: QueueItem): string {
   const title = item.payload.title?.trim();
-  if (title) {
+  if (title && !isPlaceholderQueueTitle(title, item)) {
     return title;
   }
   const url = item.payload.url.trim();
+  const imdbId = item.payload.imdbId?.trim();
+  if (imdbId) {
+    if (hasValidEpisodeNumbers(item.payload)) {
+      const sPad = String(item.payload.season).padStart(2, '0');
+      const ePad = String(item.payload.episode).padStart(2, '0');
+      return `${imdbId} · S${sPad}E${ePad}`;
+    }
+    return imdbId;
+  }
+  const yt = parseYouTubeUrlInfo(url);
+  if (yt.isYouTubeWatchLike) {
+    return yt.videoId ? `YouTube · ${yt.videoId}` : 'YouTube video';
+  }
   try {
     const parsed = new URL(url);
-    const host = parsed.hostname.replace(/^www\./i, '');
     const lastSeg = parsed.pathname.split('/').filter(Boolean).pop();
+    if (parsed.protocol === 'file:') {
+      if (lastSeg) {
+        const decoded = safeDecodeURIComponent(lastSeg);
+        return stripFileExtension(decoded) || decoded;
+      }
+      return 'Local Media';
+    }
+    const host = parsed.hostname.replace(/^www\./i, '');
     if (lastSeg) {
-      const decoded = decodeURIComponent(lastSeg);
+      const decoded = safeDecodeURIComponent(lastSeg);
       return host ? `${decoded} · ${host}` : decoded;
     }
     return host || url;

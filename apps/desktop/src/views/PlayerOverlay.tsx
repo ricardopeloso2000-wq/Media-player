@@ -67,6 +67,7 @@ import {
 } from '../lib/ipc.ts';
 import {
   countUpcomingQueueItems,
+  deriveFallbackQueueThumbnailUrl,
   findNextUnplayedQueueItem,
   formatQueueItemTitle,
 } from '../lib/queueProfiles.ts';
@@ -1933,9 +1934,12 @@ export function PlayerOverlay({
                 {showNextQueuePrompt &&
                   nextQueueItem &&
                   (() => {
-                    const thumbUrl = nextQueueItem.thumbnailUrl ?? null;
+                    const thumbUrl = deriveFallbackQueueThumbnailUrl(nextQueueItem);
+                    const thumbFailKey = thumbUrl
+                      ? `${queuePromptKey}|${thumbUrl}`
+                      : queuePromptKey;
                     const showThumb =
-                      Boolean(thumbUrl) && failedNextQueueThumbKey !== queuePromptKey;
+                      Boolean(thumbUrl) && failedNextQueueThumbKey !== thumbFailKey;
                     const progressPct =
                       autoPlayNextQueueEnabled && nextQueueCountdownSec !== null
                         ? Math.max(
@@ -1952,11 +1956,12 @@ export function PlayerOverlay({
                       <div className="pointer-events-auto w-[296px] max-w-[calc(100vw-1.5rem)] cursor-pointer overflow-hidden rounded-2xl border border-white/15 bg-zinc-950/92 p-2.5 shadow-2xl backdrop-blur-xl sm:w-[352px] sm:p-3">
                         <div className="flex items-start gap-2.5 sm:gap-3">
                           {showThumb && thumbUrl && (
-                            <div className="hidden h-14 w-24 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-zinc-900 sm:block">
+                            <div className="h-9 w-16 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-zinc-900 sm:h-11 sm:w-20">
                               <img
                                 src={thumbUrl}
                                 alt={formatQueueItemTitle(nextQueueItem)}
-                                onError={() => setFailedNextQueueThumbKey(queuePromptKey)}
+                                referrerPolicy="no-referrer"
+                                onError={() => setFailedNextQueueThumbKey(thumbFailKey)}
                                 className="h-full w-full object-cover"
                               />
                             </div>

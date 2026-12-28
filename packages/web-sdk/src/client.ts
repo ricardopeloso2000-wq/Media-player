@@ -9,6 +9,7 @@ import {
   isPlaybackState,
   isSubtitleInput,
   isTrackType,
+  isValidHttpThumbnailUrl,
   isWindowMode,
   validateOpenMediaPayload,
   validatePartialVideoModifiers,
@@ -203,6 +204,10 @@ export interface AddToQueueOptions {
   resolveWithYtdlp?: boolean;
   /** When `true`, inserts the item immediately after the currently playing item. */
   playNext?: boolean;
+  /** Optional `http(s)://` thumbnail URL stored on the queue item. */
+  thumbnailUrl?: string;
+  /** Optional positive duration in seconds stored on the queue item. */
+  durationSec?: number;
   /**
    * Deep-link wake strategy if the FloatPlay player is not running yet:
    * - `'queue'` (default): launches `floatplay://queue?...` without interrupting playback.
@@ -784,6 +789,18 @@ export class FloatPlayClient {
     if (!validation.ok) {
       throw new FloatPlayError('INVALID_PAYLOAD', validation.errors.join('; '));
     }
+    if (options.thumbnailUrl !== undefined && !isValidHttpThumbnailUrl(options.thumbnailUrl)) {
+      throw new FloatPlayError(
+        'INVALID_PAYLOAD',
+        'thumbnailUrl must be an http:// or https:// URL <= 2048 characters without credentials, fragments, or control characters',
+      );
+    }
+    if (
+      options.durationSec !== undefined &&
+      (!Number.isFinite(options.durationSec) || options.durationSec <= 0)
+    ) {
+      throw new FloatPlayError('INVALID_PAYLOAD', 'durationSec must be a finite number > 0');
+    }
 
     const wakeFallback = options.wakeFallback ?? 'queue';
 
@@ -846,6 +863,8 @@ export class FloatPlayClient {
               ? { resolveWithYtdlp: options.resolveWithYtdlp }
               : {}),
             ...(options.playNext === true ? { playNext: true } : {}),
+            ...(options.thumbnailUrl !== undefined ? { thumbnailUrl: options.thumbnailUrl } : {}),
+            ...(options.durationSec !== undefined ? { durationSec: options.durationSec } : {}),
           });
 
     await this.triggerUriLaunch(uri);
@@ -1117,6 +1136,8 @@ export class FloatPlayClient {
         ? { resolveWithYtdlp: options.resolveWithYtdlp }
         : {}),
       ...(options.playNext !== undefined ? { playNext: options.playNext } : {}),
+      ...(options.thumbnailUrl !== undefined ? { thumbnailUrl: options.thumbnailUrl } : {}),
+      ...(options.durationSec !== undefined ? { durationSec: options.durationSec } : {}),
     });
   }
 
@@ -1151,6 +1172,8 @@ export class FloatPlayClient {
             ? { resolveWithYtdlp: options.resolveWithYtdlp }
             : {}),
           ...(options.playNext !== undefined ? { playNext: options.playNext } : {}),
+          ...(options.thumbnailUrl !== undefined ? { thumbnailUrl: options.thumbnailUrl } : {}),
+          ...(options.durationSec !== undefined ? { durationSec: options.durationSec } : {}),
         }),
         ...(controller ? { signal: controller.signal } : {}),
       });

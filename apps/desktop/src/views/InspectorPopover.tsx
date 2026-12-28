@@ -3650,6 +3650,7 @@ export function InspectorPopover({
                                 src={thumbUrl}
                                 alt={ep.title}
                                 loading="lazy"
+                                referrerPolicy="no-referrer"
                                 onError={(e) => {
                                   const img = e.currentTarget;
                                   const posterFallback = stremioContext.imdbId.startsWith('tt')

@@ -36,6 +36,7 @@ import {
   isRpcRequest,
   isSkipSegment,
   isTrackInfo,
+  isValidHttpThumbnailUrl,
   isWatchTogetherMedia,
   isWebviewDrmSupport,
   isWindowMode,
@@ -840,8 +841,141 @@ describe('@floatplay/protocol runtime validators', () => {
       }),
       true,
     );
+    assert.equal(
+      isRpcRequest({
+        type: 'addToQueue',
+        payload: { url: 'https://example.com/video.mp4' },
+        thumbnailUrl: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+        durationSec: 212.5,
+      }),
+      true,
+    );
+    assert.equal(
+      validateRpcRequest({
+        type: 'addToQueue',
+        payload: { url: 'https://example.com/video.mp4' },
+        thumbnailUrl: 'data:image/png;base64,abc',
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateRpcRequest({
+        type: 'addToQueue',
+        payload: { url: 'https://example.com/video.mp4' },
+        thumbnailUrl: `https://example.com/${'a'.repeat(2040)}.jpg`,
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateRpcRequest({
+        type: 'addToQueue',
+        payload: { url: 'https://example.com/video.mp4' },
+        durationSec: 0,
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateRpcRequest({
+        type: 'addToQueue',
+        payload: { url: 'https://example.com/video.mp4' },
+        durationSec: -5,
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateRpcRequest({
+        type: 'addToQueue',
+        payload: { url: 'https://example.com/video.mp4' },
+        durationSec: Number.NaN,
+      }).ok,
+      false,
+    );
     assert.equal(validateRpcEvent({ type: 'queueChanged', queueLength: 3 }).ok, true);
     assert.equal(validateRpcEvent({ type: 'queueChanged', queueLength: -1 }).ok, false);
+  });
+
+  it('validates and round-trips optional thumbnailUrl and durationSec on floatplay://queue URIs', () => {
+    assert.equal(
+      isValidHttpThumbnailUrl('https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg'),
+      true,
+    );
+    assert.equal(isValidHttpThumbnailUrl('http://127.0.0.1:8080/thumb.jpg'), true);
+    assert.equal(isValidHttpThumbnailUrl('data:image/png;base64,abc'), false);
+    assert.equal(isValidHttpThumbnailUrl('javascript:alert(1)'), false);
+    assert.equal(isValidHttpThumbnailUrl('https://user:pass@example.com/a.jpg'), false);
+    assert.equal(isValidHttpThumbnailUrl('https://example.com/a.jpg#frag'), false);
+    assert.equal(isValidHttpThumbnailUrl('https://example.com/a.jpg\n'), false);
+    assert.equal(isValidHttpThumbnailUrl('https://example.com/a.jpg '), false);
+    assert.equal(isValidHttpThumbnailUrl(`https://example.com/${'x'.repeat(2040)}`), false);
+
+    const legacyUri = buildQueueUri({ url: 'https://example.com/v.mp4' });
+    assert.equal(legacyUri.includes('thumbnailUrl='), false);
+    assert.equal(legacyUri.includes('durationSec='), false);
+    const parsedLegacy = parseFloatPlayUri(legacyUri);
+    assert.equal(parsedLegacy.ok, true);
+    if (parsedLegacy.ok && parsedLegacy.value.action === 'queue') {
+      assert.equal('thumbnailUrl' in parsedLegacy.value, false);
+      assert.equal('durationSec' in parsedLegacy.value, false);
+    }
+
+    const uri = buildQueueUri(
+      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', title: 'Track' },
+      {
+        resolveWithYtdlp: true,
+        playNext: true,
+        thumbnailUrl: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+        durationSec: 212.5,
+      },
+    );
+    const parsed = parseFloatPlayUri(uri);
+    assert.equal(parsed.ok, true);
+    if (parsed.ok && parsed.value.action === 'queue') {
+      assert.equal(
+        parsed.value.thumbnailUrl,
+        'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+      );
+      assert.equal(parsed.value.durationSec, 212.5);
+    }
+
+    assert.throws(() =>
+      buildQueueUri(
+        { url: 'https://example.com/v.mp4' },
+        { thumbnailUrl: 'javascript:alert(1)' },
+      ),
+    );
+    assert.throws(() =>
+      buildQueueUri({ url: 'https://example.com/v.mp4' }, { durationSec: 0 }),
+    );
+    assert.equal(
+      parseFloatPlayUri(
+        'floatplay://queue?url=https%3A%2F%2Fexample.com%2Fv.mp4&thumbnailUrl=ftp%3A%2F%2Fexample.com%2Ft.jpg',
+      ).ok,
+      false,
+    );
+    assert.equal(
+      parseFloatPlayUri(
+        'floatplay://queue?url=https%3A%2F%2Fexample.com%2Fv.mp4&thumbnailUrl=https%3A%2F%2Fexample.com%2Ft.jpg%0A',
+      ).ok,
+      false,
+    );
+    assert.equal(
+      parseFloatPlayUri(
+        'floatplay://queue?url=https%3A%2F%2Fexample.com%2Fv.mp4&durationSec=-3',
+      ).ok,
+      false,
+    );
+    assert.equal(
+      parseFloatPlayUri(
+        'floatplay://queue?url=https%3A%2F%2Fexample.com%2Fv.mp4&durationSec=abc',
+      ).ok,
+      false,
+    );
+    assert.equal(
+      parseFloatPlayUri(
+        'floatplay://queue?url=https%3A%2F%2Fexample.com%2Fv.mp4&durationSec=',
+      ).ok,
+      false,
+    );
   });
 
   it('validates and round-trips optional mediaType on OpenMediaPayload', () => {

@@ -5,6 +5,8 @@ import type { ContextProfile, QueueItem } from '@floatplay/protocol';
 import {
   computeMovedIndex,
   countUpcomingQueueItems,
+  deriveFallbackQueueThumbnailUrl,
+  deriveStremioBackdropFallbackUrl,
   findNextUnplayedQueueItem,
   formatDurationCompact,
   formatProfileKeyTypeLabel,
@@ -131,6 +133,182 @@ describe('queueProfiles pure helpers', () => {
     assert.deepEqual(
       recentlyPlayed.map((i) => i.id),
       ['q-new', 'q-old'],
+    );
+  });
+
+  it('ignores generic placeholder titles and formats file, Stremio, and YouTube fallbacks cleanly', () => {
+    const makeItem = (
+      url: string,
+      overrides: Partial<QueueItem['payload']> = {},
+      thumbnailUrl?: string | null,
+    ): QueueItem => ({
+      id: 'q-test',
+      payload: { url, ...overrides },
+      addedAt: '2026-12-27T00:00:00Z',
+      played: false,
+      ...(thumbnailUrl !== undefined ? { thumbnailUrl } : {}),
+    });
+
+    for (const placeholder of [
+      'YouTube',
+      'twitch',
+      'VIMEO',
+      'Stremio',
+      'Stremio - Freedom to Stream',
+      'Freedom to Stream',
+      'Untitled',
+      'watch',
+      'Video',
+      'New Tab',
+      'loading...',
+      'Home',
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      'http://example.com/v.mp4',
+      'file:///C:/Movies/Test.mkv',
+      'www.youtube.com/watch?v=dQw4w9WgXcQ',
+    ]) {
+      assert.equal(
+        formatQueueItemTitle(
+          makeItem('https://www.youtube.com/watch?v=dQw4w9WgXcQ', { title: placeholder }),
+        ),
+        'YouTube · dQw4w9WgXcQ',
+        `expected placeholder "${placeholder}" to be replaced`,
+      );
+    }
+
+    assert.equal(
+      formatQueueItemTitle(makeItem('https://www.youtube.com/shorts/dQw4w9WgXcQ')),
+      'YouTube · dQw4w9WgXcQ',
+    );
+    assert.equal(
+      formatQueueItemTitle(makeItem('https://youtu.be/dQw4w9WgXcQ')),
+      'YouTube · dQw4w9WgXcQ',
+    );
+    assert.equal(
+      formatQueueItemTitle(makeItem('https://www.youtube.com/watch?v=short')),
+      'YouTube video',
+    );
+
+    assert.equal(
+      formatQueueItemTitle(
+        makeItem('http://127.0.0.1:11470/abcdef/0', {
+          title: '0',
+          imdbId: 'tt0903747',
+          season: 1,
+          episode: 2,
+          mediaType: 'series',
+        }),
+      ),
+      'tt0903747 · S01E02',
+    );
+    assert.equal(
+      formatQueueItemTitle(
+        makeItem('http://127.0.0.1:11470/abcdef/0', {
+          title: '0',
+          imdbId: 'tt15239678',
+          mediaType: 'movie',
+        }),
+      ),
+      'tt15239678',
+    );
+    // Bare numeric file index on local Stremio URL without imdbId still ignored.
+    assert.equal(
+      formatQueueItemTitle(makeItem('http://127.0.0.1:11470/abcdef/0', { title: '0' })),
+      '0 · 127.0.0.1',
+    );
+    // Legitimate numeric film title preserved on non-Stremio HTTP URL.
+    assert.equal(
+      formatQueueItemTitle(makeItem('https://cdn.example.com/films/1917.mkv', { title: '1917' })),
+      '1917',
+    );
+
+    assert.equal(
+      formatQueueItemTitle(makeItem('file:///C:/Movies/My%20Film%20%282024%29.mkv')),
+      'My Film (2024)',
+    );
+    assert.equal(
+      formatQueueItemTitle(makeItem('file:///C:/Movies/100%25%20Real.mp4')),
+      '100% Real',
+    );
+    assert.equal(
+      formatQueueItemTitle(makeItem('file:///C:/Movies/bad%ZZname.mkv')),
+      'bad%ZZname',
+    );
+  });
+
+  it('derives deterministic fallback and Stremio backdrop thumbnail URLs safely', () => {
+    assert.equal(
+      deriveFallbackQueueThumbnailUrl({
+        thumbnailUrl: 'https://cdn.example.com/custom.jpg',
+        payload: { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' },
+      }),
+      'https://cdn.example.com/custom.jpg',
+    );
+    // Invalid stored thumbnailUrl falls back to deterministic derivation.
+    assert.equal(
+      deriveFallbackQueueThumbnailUrl({
+        thumbnailUrl: 'data:image/png;base64,abc',
+        payload: { url: 'https://youtu.be/dQw4w9WgXcQ' },
+      }),
+      'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+    );
+    assert.equal(
+      deriveFallbackQueueThumbnailUrl({
+        thumbnailUrl: 'javascript:alert(1)',
+        payload: { url: 'https://www.youtube.com/shorts/dQw4w9WgXcQ' },
+      }),
+      'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+    );
+    assert.equal(
+      deriveFallbackQueueThumbnailUrl({
+        payload: { url: 'https://www.youtube.com/embed/dQw4w9WgXcQ' },
+      }),
+      'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+    );
+    assert.equal(
+      deriveFallbackQueueThumbnailUrl({
+        payload: { url: 'https://www.youtube.com/shorts/feed' },
+      }),
+      null,
+    );
+    assert.equal(
+      deriveFallbackQueueThumbnailUrl({
+        payload: {
+          url: 'http://127.0.0.1:11470/hash/0',
+          imdbId: 'TT0903747',
+          season: 2,
+          episode: 7,
+        },
+      }),
+      'https://episodes.metahub.space/tt0903747/2/7/w780.jpg',
+    );
+    assert.equal(
+      deriveFallbackQueueThumbnailUrl({
+        payload: {
+          url: 'http://127.0.0.1:11470/hash/0',
+          imdbId: 'tt15239678',
+          mediaType: 'movie',
+        },
+      }),
+      'https://images.metahub.space/background/medium/tt15239678/img',
+    );
+    assert.equal(
+      deriveFallbackQueueThumbnailUrl({
+        payload: { url: 'https://cdn.example.com/anime.mkv', imdbId: 'kitsu:12345', season: 1, episode: 5 },
+      }),
+      null,
+    );
+    assert.equal(
+      deriveStremioBackdropFallbackUrl({
+        payload: { url: 'http://127.0.0.1:11470/hash/0', imdbId: 'TT0903747', season: 1, episode: 1 },
+      }),
+      'https://images.metahub.space/background/medium/tt0903747/img',
+    );
+    assert.equal(
+      deriveStremioBackdropFallbackUrl({
+        payload: { url: 'https://cdn.example.com/movie.mkv', imdbId: 'tmdb:603' },
+      }),
+      null,
     );
   });
 });

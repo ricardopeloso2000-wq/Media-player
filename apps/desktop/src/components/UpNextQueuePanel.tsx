@@ -2,6 +2,7 @@ import { useState, type DragEvent, type FormEvent } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Film,
   GripVertical,
   History,
   ListVideo,
@@ -10,19 +11,72 @@ import {
   RotateCcw,
   SkipForward,
   Trash2,
+  Tv,
   X,
 } from 'lucide-react';
-import type { OpenMediaPayload, QueueStateDto } from '@floatplay/protocol';
+import type { OpenMediaPayload, QueueItem, QueueStateDto } from '@floatplay/protocol';
 import { CollapsibleSection } from './CollapsibleSection.tsx';
 import {
   MAX_QUEUE_ITEMS,
   computeMovedIndex,
   countUpcomingQueueItems,
+  deriveFallbackQueueThumbnailUrl,
+  deriveStremioBackdropFallbackUrl,
   formatDurationCompact,
   formatQueueItemTitle,
   isQueueableUrl,
   partitionQueueItems,
 } from '../lib/queueProfiles.ts';
+
+function QueueItemThumbnail({
+  item,
+  failedThumbKeys,
+  onMarkFailed,
+}: {
+  item: QueueItem;
+  failedThumbKeys: Record<string, true>;
+  onMarkFailed: (key: string) => void;
+}) {
+  const primaryUrl = deriveFallbackQueueThumbnailUrl(item);
+  const backdropUrl = deriveStremioBackdropFallbackUrl(item);
+  const primaryKey = primaryUrl ? `${item.id}:${primaryUrl}` : null;
+  const backdropKey =
+    backdropUrl && backdropUrl !== primaryUrl ? `${item.id}:${backdropUrl}` : null;
+
+  let activeUrl: string | null = null;
+  let activeKey: string | null = null;
+  if (primaryUrl && primaryKey && !failedThumbKeys[primaryKey]) {
+    activeUrl = primaryUrl;
+    activeKey = primaryKey;
+  } else if (backdropUrl && backdropKey && !failedThumbKeys[backdropKey]) {
+    activeUrl = backdropUrl;
+    activeKey = backdropKey;
+  }
+
+  const isSeries =
+    item.payload.mediaType === 'series' ||
+    (item.payload.season != null && item.payload.episode != null);
+
+  return (
+    <div className="flex h-8 w-14 shrink-0 items-center justify-center overflow-hidden rounded border border-white/10 bg-black/40">
+      {activeUrl && activeKey ? (
+        <img
+          src={activeUrl}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          referrerPolicy="no-referrer"
+          onError={() => onMarkFailed(activeKey)}
+          className="h-full w-full object-cover"
+        />
+      ) : isSeries ? (
+        <Tv aria-hidden="true" className="h-3.5 w-3.5 text-zinc-500" />
+      ) : (
+        <Film aria-hidden="true" className="h-3.5 w-3.5 text-zinc-500" />
+      )}
+    </div>
+  );
+}
 
 export interface UpNextQueuePanelProps {
   queue: QueueStateDto;
@@ -59,6 +113,11 @@ export function UpNextQueuePanel({
   const [inputError, setInputError] = useState<string | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [failedThumbKeys, setFailedThumbKeys] = useState<Record<string, true>>({});
+
+  const markThumbFailed = (key: string) => {
+    setFailedThumbKeys((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+  };
 
   const { upcoming, recentlyPlayed } = partitionQueueItems(
     queue.items,
@@ -206,6 +265,7 @@ export function UpNextQueuePanel({
             {upcoming.map((item, idx) => {
               const isActive = queue.activeItemId === item.id;
               const isDragOver = dragOverId === item.id && draggingId !== item.id;
+              const title = formatQueueItemTitle(item);
               const durationLabel = formatDurationCompact(item.durationSec);
               const fullIndex = queue.items.findIndex((entry) => entry.id === item.id);
               const upTargetUpcoming = computeMovedIndex(upcoming.length, idx, -1);
@@ -257,32 +317,43 @@ export function UpNextQueuePanel({
                   <button
                     type="button"
                     onClick={() => void onPlayItem(item.id)}
-                    className="min-w-0 flex-1 text-left"
+                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                     title={item.payload.url}
                   >
-                    <div className="flex items-center gap-1">
-                      {isActive && (
-                        <span className="shrink-0 rounded bg-cyan-400/20 px-1 text-[9px] font-semibold uppercase text-cyan-200">
-                          Now
+                    <QueueItemThumbnail
+                      item={item}
+                      failedThumbKeys={failedThumbKeys}
+                      onMarkFailed={markThumbFailed}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1">
+                        {isActive && (
+                          <span className="shrink-0 rounded bg-cyan-400/20 px-1 text-[9px] font-semibold uppercase text-cyan-200">
+                            Now
+                          </span>
+                        )}
+                        <span className="truncate text-[11px] font-medium text-zinc-100 group-hover:text-white">
+                          {title}
                         </span>
-                      )}
-                      <span className="truncate text-[11px] font-medium text-zinc-100 group-hover:text-white">
-                        {formatQueueItemTitle(item)}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5 text-[9.5px] text-zinc-400">
-                      {durationLabel && <span className="font-mono">{durationLabel}</span>}
-                      {item.payload.imdbId && (
-                        <span className="font-mono uppercase">{item.payload.imdbId}</span>
-                      )}
-                      {item.resolveWithYtdlp && <span className="text-cyan-300/80">yt-dlp</span>}
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[9.5px] text-zinc-400">
+                        {durationLabel && <span className="font-mono">{durationLabel}</span>}
+                        {item.payload.imdbId && (
+                          <span className="truncate font-mono uppercase">
+                            {item.payload.imdbId}
+                          </span>
+                        )}
+                        {item.resolveWithYtdlp && (
+                          <span className="shrink-0 text-cyan-300/80">yt-dlp</span>
+                        )}
+                      </div>
                     </div>
                   </button>
 
                   <div className="flex shrink-0 items-center gap-0.5">
                     <button
                       type="button"
-                      aria-label={`Move ${formatQueueItemTitle(item)} up`}
+                      aria-label={`Move ${title} up`}
                       disabled={upTarget === null || upTarget < 0}
                       onClick={() => {
                         if (upTarget !== null && upTarget >= 0) {
@@ -295,7 +366,7 @@ export function UpNextQueuePanel({
                     </button>
                     <button
                       type="button"
-                      aria-label={`Move ${formatQueueItemTitle(item)} down`}
+                      aria-label={`Move ${title} down`}
                       disabled={downTarget === null || downTarget < 0}
                       onClick={() => {
                         if (downTarget !== null && downTarget >= 0) {
@@ -308,7 +379,7 @@ export function UpNextQueuePanel({
                     </button>
                     <button
                       type="button"
-                      aria-label={`Play ${formatQueueItemTitle(item)}`}
+                      aria-label={`Play ${title}`}
                       onClick={() => void onPlayItem(item.id)}
                       className="rounded p-0.5 text-cyan-300 hover:bg-cyan-500/20"
                     >
@@ -316,7 +387,7 @@ export function UpNextQueuePanel({
                     </button>
                     <button
                       type="button"
-                      aria-label={`Remove ${formatQueueItemTitle(item)}`}
+                      aria-label={`Remove ${title}`}
                       onClick={() => void onRemove(item.id)}
                       className="rounded p-0.5 text-zinc-400 hover:bg-rose-500/20 hover:text-rose-300"
                     >
@@ -351,16 +422,23 @@ export function UpNextQueuePanel({
                       type="button"
                       onClick={() => void onPlayItem(item.id)}
                       title={`Replay: ${item.payload.url}`}
-                      className="min-w-0 flex-1 text-left"
+                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                     >
-                      <div className="truncate text-[10.5px] font-medium text-zinc-200 group-hover:text-white">
-                        {title}
-                      </div>
-                      {durationLabel && (
-                        <div className="font-mono text-[9px] text-zinc-500">
-                          {durationLabel}
+                      <QueueItemThumbnail
+                        item={item}
+                        failedThumbKeys={failedThumbKeys}
+                        onMarkFailed={markThumbFailed}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[10.5px] font-medium text-zinc-200 group-hover:text-white">
+                          {title}
                         </div>
-                      )}
+                        {durationLabel && (
+                          <div className="font-mono text-[9px] text-zinc-500">
+                            {durationLabel}
+                          </div>
+                        )}
+                      </div>
                     </button>
                     <button
                       type="button"

@@ -1451,5 +1451,145 @@ describe('@floatplay/web-sdk FloatPlayClient', () => {
     assert.deepEqual(wakeModeRes, { ok: true, queueLength: 5 });
     assert.match(wakeMode.getLaunched()!, /^floatplay:\/\/wake\?/);
     assert.deepEqual(wakeModePosts, [`${FLOATPLAY_RPC_HTTP_URL}/v1/queue`]);
+
+    // 6. Forwards optional thumbnailUrl and durationSec over HTTP, WS, and floatplay://queue,
+    //    omitting them when undefined, and rejects invalid values.
+    await assert.rejects(
+      () =>
+        guardClient.addToQueue(
+          { url: 'https://example.com/v.mp4' },
+          { thumbnailUrl: 'javascript:alert(1)' },
+        ),
+      (err: unknown) => err instanceof FloatPlayError && err.code === 'INVALID_PAYLOAD',
+    );
+    await assert.rejects(
+      () =>
+        guardClient.addToQueue(
+          { url: 'https://example.com/v.mp4' },
+          { durationSec: 0 },
+        ),
+      (err: unknown) => err instanceof FloatPlayError && err.code === 'INVALID_PAYLOAD',
+    );
+
+    const metaHttpBody: unknown[] = [];
+    const metaHttpClient = new FloatPlayClient({
+      fetch: async (input, init) => {
+        if (String(input).endsWith('/v1/health')) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        metaHttpBody.push(JSON.parse(String(init?.body ?? '{}')));
+        return new Response(JSON.stringify({ ok: true, queueLength: 1 }), { status: 200 });
+      },
+    });
+    await metaHttpClient.addToQueue(
+      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', title: 'Track' },
+      {
+        thumbnailUrl: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+        durationSec: 212.5,
+      },
+    );
+    assert.deepEqual(metaHttpBody[0], {
+      payload: { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', title: 'Track' },
+      thumbnailUrl: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+      durationSec: 212.5,
+    });
+    assert.equal('thumbnailUrl' in (httpCalls[0]!.body as Record<string, unknown>), false);
+    assert.equal('durationSec' in (httpCalls[0]!.body as Record<string, unknown>), false);
+
+    let metaWs: MockWebSocket | null = null;
+    const metaWsClient = new FloatPlayClient({
+      fetch: null,
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url);
+        metaWs = ws;
+        const origSend = ws.send.bind(ws);
+        ws.send = (data: string) => {
+          origSend(data);
+          const req = JSON.parse(data) as RpcRequest;
+          if (req.type === 'addToQueue' && req.requestId) {
+            queueMicrotask(() => {
+              ws.simulateServerEvent({ type: 'ack', requestId: req.requestId!, ok: true });
+            });
+          }
+        };
+        queueMicrotask(() => {
+          ws.simulateOpen();
+          queueMicrotask(() => {
+            ws.simulateServerEvent({
+              type: 'ready',
+              version: '0.8.0',
+              rpcPort: FLOATPLAY_RPC_PORT,
+              authenticated: true,
+            });
+          });
+        });
+        return ws;
+      },
+    });
+    await metaWsClient.connect();
+    await metaWsClient.addToQueue(
+      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' },
+      {
+        playNext: true,
+        thumbnailUrl: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+        durationSec: 212,
+      },
+    );
+    const metaAddReq = metaWs!.sent.find((r) => r.type === 'addToQueue');
+    assert.equal(metaAddReq?.type, 'addToQueue');
+    if (metaAddReq?.type === 'addToQueue') {
+      assert.equal(
+        metaAddReq.thumbnailUrl,
+        'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+      );
+      assert.equal(metaAddReq.durationSec, 212);
+      assert.equal(metaAddReq.playNext, true);
+    }
+    metaWsClient.disconnect();
+
+    const metaLaunched: string[] = [];
+    let metaAttempt = 0;
+    const metaUriClient = new FloatPlayClient({
+      fetch: null,
+      wakeRetryIntervalMs: 10,
+      wakeTimeoutMs: 500,
+      launchUri: (uri) => {
+        metaLaunched.push(uri);
+      },
+      createWebSocket: (url) => {
+        metaAttempt += 1;
+        const ws = new MockWebSocket(url);
+        if (metaAttempt === 1) {
+          queueMicrotask(() => ws.simulateFail('ECONNREFUSED'));
+        } else {
+          queueMicrotask(() => {
+            ws.simulateOpen();
+            queueMicrotask(() => {
+              ws.simulateServerEvent({
+                type: 'ready',
+                version: '0.8.0',
+                rpcPort: FLOATPLAY_RPC_PORT,
+                authenticated: true,
+              });
+            });
+          });
+        }
+        return ws;
+      },
+    });
+    await metaUriClient.addToQueue(
+      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' },
+      {
+        thumbnailUrl: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+        durationSec: 212,
+      },
+    );
+    const parsedMetaUri = new URL(metaLaunched[0]!);
+    assert.equal(
+      parsedMetaUri.searchParams.get('thumbnailUrl'),
+      'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+    );
+    assert.equal(parsedMetaUri.searchParams.get('durationSec'), '212');
+    metaUriClient.disconnect();
   });
 });
