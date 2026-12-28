@@ -38,7 +38,7 @@ pub const MAX_RESUME_ENTRIES: usize = 50;
 pub const DEFAULT_RECENT_RESUMES_LIMIT: usize = 5;
 
 /// Maximum number of queued playback items retained in `floatplay_store.json`.
-pub const MAX_QUEUE_ITEMS: usize = 200;
+pub const MAX_QUEUE_ITEMS: usize = 20;
 
 /// Maximum length in Unicode scalar values for persisted Watch-Together display names.
 pub const MAX_WATCH_TOGETHER_DISPLAY_NAME_CHARS: usize = 48;
@@ -367,6 +367,8 @@ pub struct QueueItem {
     pub added_at: String,
     #[serde(default)]
     pub played: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_played_at: Option<String>,
     #[serde(default)]
     pub resolve_with_ytdlp: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -653,9 +655,11 @@ impl ProfileStore {
         let _ = self.enqueue_with_position(item, false, None);
     }
 
-    /// Sanitizes, canonicalizes, deduplicates unplayed URLs, optionally inserts right after
-    /// `after_id` (or ahead of the first unplayed item) when `play_next` is `true`, and enforces
-    /// [`MAX_QUEUE_ITEMS`]. Rejects empty or ephemeral stream URLs.
+    /// Sanitizes, canonicalizes, deduplicates URLs (promoting an inactive played item back to
+    /// unplayed instead of duplicating slots), optionally inserts right after `after_id`
+    /// (or ahead of the first unplayed item) when `play_next` is `true`, and enforces
+    /// [`MAX_QUEUE_ITEMS`] by evicting oldest-played items first. Rejects empty or ephemeral
+    /// stream URLs.
     pub fn enqueue_with_position(
         &mut self,
         mut item: QueueItem,
@@ -676,6 +680,16 @@ impl ProfileStore {
             .thumbnail_url
             .as_deref()
             .and_then(sanitize_http_thumbnail_url);
+        if item.played {
+            item.last_played_at = item
+                .last_played_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        } else {
+            item.last_played_at = None;
+        }
         if item.id.trim().is_empty() {
             item.id = generate_id("q");
         }
@@ -683,12 +697,35 @@ impl ProfileStore {
             item.added_at = now_rfc3339();
         }
 
-        // Deduplicate against an existing unplayed item with the exact canonical URL.
-        let target_id = if let Some(existing_idx) = self.data.queue.iter().position(|q| {
+        // Deduplicate against an existing unplayed item first; otherwise promote an inactive
+        // played item with the exact canonical URL instead of consuming two of MAX_QUEUE_ITEMS.
+        let unplayed_idx = self.data.queue.iter().position(|q| {
             !q.played && canonicalize_resume_url(q.payload.url.trim()) == canonical_url
-        }) {
+        });
+        let played_match_idx = if unplayed_idx.is_none() {
+            self.data.queue.iter().position(|q| {
+                q.played
+                    && after_id != Some(q.id.as_str())
+                    && canonicalize_resume_url(q.payload.url.trim()) == canonical_url
+            })
+        } else {
+            None
+        };
+
+        let target_id = if let Some(existing_idx) = unplayed_idx.or(played_match_idx) {
+            let promoted_from_played = played_match_idx.is_some();
             let existing = &mut self.data.queue[existing_idx];
-            if existing.payload.title.is_none() {
+            if promoted_from_played {
+                existing.played = false;
+                existing.last_played_at = None;
+                existing.added_at = item.added_at;
+            }
+            if existing
+                .payload
+                .title
+                .as_deref()
+                .is_none_or(|t| t.trim().is_empty())
+            {
                 existing.payload.title = item.payload.title;
             }
             if existing.payload.imdb_id.is_none() {
@@ -728,6 +765,9 @@ impl ProfileStore {
                 }
                 .min(self.data.queue.len());
                 self.data.queue.insert(adjusted_idx, moved);
+            } else if promoted_from_played {
+                let moved = self.data.queue.remove(existing_idx);
+                self.data.queue.push(moved);
             }
             id
         } else {
@@ -744,18 +784,9 @@ impl ProfileStore {
 
         // Enforce MAX_QUEUE_ITEMS: evict oldest played items first (never evict active/new).
         while self.data.queue.len() > MAX_QUEUE_ITEMS {
-            let evict_played = self
-                .data
-                .queue
-                .iter()
-                .position(|q| q.played && q.id != target_id && after_id != Some(q.id.as_str()));
-            let evict_idx = evict_played.or_else(|| {
-                self.data
-                    .queue
-                    .iter()
-                    .position(|q| q.id != target_id && after_id != Some(q.id.as_str()))
-            });
-            if let Some(idx) = evict_idx {
+            if let Some(idx) =
+                find_queue_eviction_index(&self.data.queue, Some(target_id.as_str()), after_id)
+            {
                 self.data.queue.remove(idx);
             } else {
                 break;
@@ -780,6 +811,48 @@ impl ProfileStore {
     pub fn set_queue_item_played(&mut self, id: &str, played: bool) -> bool {
         if let Some(item) = self.data.queue.iter_mut().find(|i| i.id == id) {
             item.played = played;
+            item.last_played_at = if played { Some(now_rfc3339()) } else { None };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Restores a queue item's prior `(played, last_played_at)` state (e.g., rollback on load failure).
+    pub fn restore_queue_item_played_state(
+        &mut self,
+        id: &str,
+        played: bool,
+        last_played_at: Option<String>,
+    ) -> bool {
+        if let Some(item) = self.data.queue.iter_mut().find(|i| i.id == id) {
+            item.played = played;
+            item.last_played_at = if played {
+                last_played_at
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates a queue item's display title (e.g., after yt-dlp resolves the real title).
+    pub fn update_queue_item_title(&mut self, id: &str, title: String) -> bool {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(item) = self.data.queue.iter_mut().find(|i| i.id == id) {
+            if item.payload.title.as_deref() == Some(trimmed) {
+                return false;
+            }
+            item.payload.title = Some(trimmed.to_string());
             true
         } else {
             false
@@ -799,14 +872,6 @@ impl ProfileStore {
         let item = self.data.queue.remove(from_index);
         self.data.queue.insert(target, item);
         true
-    }
-
-    pub fn pop_next(&mut self) -> Option<QueueItem> {
-        if let Some(pos) = self.data.queue.iter().position(|i| !i.played) {
-            Some(self.data.queue.remove(pos))
-        } else {
-            None
-        }
     }
 
     pub fn remove_queue_item(&mut self, id: &str) -> bool {
@@ -833,8 +898,8 @@ impl ProfileStore {
         self.data.queue.len() != before
     }
 
-    /// Prunes ephemeral queue entries, sanitizes `duration_sec` / `thumbnail_url` on existing
-    /// items, and enforces [`MAX_QUEUE_ITEMS`] (evicting oldest played items first).
+    /// Prunes ephemeral queue entries, sanitizes `duration_sec` / `thumbnail_url` / `last_played_at`
+    /// on existing items, and enforces [`MAX_QUEUE_ITEMS`] (evicting oldest played items first).
     pub fn sanitize_queue_items(&mut self) {
         self.prune_ephemeral_queue_items();
         for item in &mut self.data.queue {
@@ -843,10 +908,22 @@ impl ProfileStore {
                 .thumbnail_url
                 .as_deref()
                 .and_then(sanitize_http_thumbnail_url);
+            item.last_played_at = if item.played {
+                item.last_played_at
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            };
         }
         while self.data.queue.len() > MAX_QUEUE_ITEMS {
-            let evict_idx = self.data.queue.iter().position(|q| q.played).unwrap_or(0);
-            self.data.queue.remove(evict_idx);
+            if let Some(evict_idx) = find_queue_eviction_index(&self.data.queue, None, None) {
+                self.data.queue.remove(evict_idx);
+            } else {
+                break;
+            }
         }
     }
 
@@ -1460,6 +1537,55 @@ fn compute_play_next_insert_index(queue: &[QueueItem], after_id: Option<&str>) -
     queue.iter().position(|q| !q.played).unwrap_or(queue.len())
 }
 
+fn compare_timestamp_asc(a: &str, b: &str) -> std::cmp::Ordering {
+    let ta = chrono::DateTime::parse_from_rfc3339(a).ok();
+    let tb = chrono::DateTime::parse_from_rfc3339(b).ok();
+    match (ta, tb) {
+        (Some(ta_dt), Some(tb_dt)) => ta_dt.cmp(&tb_dt),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (None, None) => a.cmp(b),
+    }
+}
+
+fn find_queue_eviction_index(
+    queue: &[QueueItem],
+    target_id: Option<&str>,
+    after_id: Option<&str>,
+) -> Option<usize> {
+    let is_protected =
+        |q: &QueueItem| target_id == Some(q.id.as_str()) || after_id == Some(q.id.as_str());
+    let oldest_played = queue
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| q.played && !is_protected(q))
+        .min_by(|(idx_a, a), (idx_b, b)| {
+            let ts_a = a
+                .last_played_at
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(a.added_at.as_str());
+            let ts_b = b
+                .last_played_at
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(b.added_at.as_str());
+            compare_timestamp_asc(ts_a, ts_b).then_with(|| idx_a.cmp(idx_b))
+        })
+        .map(|(idx, _)| idx);
+
+    oldest_played.or_else(|| {
+        queue
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| !is_protected(q))
+            .min_by(|(idx_a, a), (idx_b, b)| {
+                compare_timestamp_asc(&a.added_at, &b.added_at).then_with(|| idx_a.cmp(idx_b))
+            })
+            .map(|(idx, _)| idx)
+    })
+}
+
 fn compare_resume_updated_desc(a: &str, b: &str) -> std::cmp::Ordering {
     let ta = chrono::DateTime::parse_from_rfc3339(a).ok();
     let tb = chrono::DateTime::parse_from_rfc3339(b).ok();
@@ -1712,6 +1838,7 @@ mod tests {
             },
             added_at: "2026-11-30T10:00:00Z".to_string(),
             played: false,
+            last_played_at: None,
             resolve_with_ytdlp: false,
             duration_sec: None,
             thumbnail_url: None,
@@ -2672,6 +2799,7 @@ mod tests {
                     },
                     added_at: String::new(),
                     played: false,
+                    last_played_at: None,
                     resolve_with_ytdlp: false,
                     duration_sec: None,
                     thumbnail_url: None,
@@ -2693,6 +2821,7 @@ mod tests {
                     },
                     added_at: String::new(),
                     played: false,
+                    last_played_at: None,
                     resolve_with_ytdlp: true,
                     duration_sec: Some(212.0),
                     thumbnail_url: Some("https://img.youtube.com/vi/dQw4w9WgXcQ/0.jpg".to_string()),
@@ -2724,6 +2853,7 @@ mod tests {
                     },
                     added_at: String::new(),
                     played: false,
+                    last_played_at: None,
                     resolve_with_ytdlp: false,
                     duration_sec: Some(f64::NAN),
                     thumbnail_url: Some("javascript:alert(1)".to_string()),
@@ -2746,6 +2876,7 @@ mod tests {
                     },
                     added_at: String::new(),
                     played: false,
+                    last_played_at: None,
                     resolve_with_ytdlp: false,
                     duration_sec: None,
                     thumbnail_url: None,
@@ -2781,6 +2912,7 @@ mod tests {
                     },
                     added_at: String::new(),
                     played: false,
+                    last_played_at: None,
                     resolve_with_ytdlp: false,
                     duration_sec: None,
                     thumbnail_url: None,
@@ -2790,7 +2922,9 @@ mod tests {
             );
         }
         assert_eq!(store.queue().len(), MAX_QUEUE_ITEMS);
-        assert!(store.get_queue_item("cap_209").is_some());
+        assert!(store
+            .get_queue_item(&format!("cap_{}", MAX_QUEUE_ITEMS + 9))
+            .is_some());
     }
 
     #[test]
@@ -2879,6 +3013,7 @@ mod tests {
                     },
                     added_at: String::new(),
                     played: false,
+                    last_played_at: None,
                     resolve_with_ytdlp: true,
                     duration_sec: None,
                     thumbnail_url: Some("https://user:pass@img.example/a.jpg".to_string()),
@@ -2897,6 +3032,7 @@ mod tests {
                     },
                     added_at: String::new(),
                     played: false,
+                    last_played_at: None,
                     resolve_with_ytdlp: true,
                     duration_sec: None,
                     thumbnail_url: Some("https://img.example/a.jpg#frag".to_string()),
@@ -2921,6 +3057,7 @@ mod tests {
                     },
                     added_at: String::new(),
                     played: false,
+                    last_played_at: None,
                     resolve_with_ytdlp: false,
                     duration_sec: None,
                     thumbnail_url: Some("https://img.example/a.jpg\r\n".to_string()),
@@ -2944,6 +3081,7 @@ mod tests {
                     },
                     added_at: String::new(),
                     played: false,
+                    last_played_at: None,
                     resolve_with_ytdlp: false,
                     duration_sec: None,
                     thumbnail_url: Some(long_thumb),
@@ -2967,6 +3105,7 @@ mod tests {
                     },
                     added_at: String::new(),
                     played: false,
+                    last_played_at: None,
                     resolve_with_ytdlp: false,
                     duration_sec: None,
                     thumbnail_url: Some("HTTPS://img.example/ok.jpg".to_string()),
@@ -2994,6 +3133,7 @@ mod tests {
                 },
                 added_at: String::new(),
                 played: false,
+                last_played_at: None,
                 resolve_with_ytdlp: false,
                 duration_sec: Some(-5.0),
                 thumbnail_url: Some("javascript:alert(1)".to_string()),
@@ -3030,5 +3170,214 @@ mod tests {
             .queue()
             .iter()
             .all(|item| item.duration_sec.is_none() && item.thumbnail_url.is_none()));
+    }
+
+    #[test]
+    fn queue_keeps_played_history_caps_at_20_evicts_oldest_played_and_promotes_requeued() {
+        assert_eq!(MAX_QUEUE_ITEMS, 20);
+        let temp = TempDirGuard::new("queue_history_20");
+        let store_path = store_path_in_app_data(&temp.path);
+        let mut store = ProfileStore::new(&store_path);
+
+        for i in 0..MAX_QUEUE_ITEMS {
+            store
+                .enqueue_with_position(
+                    QueueItem {
+                        id: format!("q_{i}"),
+                        payload: OpenMediaPayload {
+                            url: format!("https://example.com/vid-{i}.mp4"),
+                            title: Some(format!("Video {i}")),
+                            ..Default::default()
+                        },
+                        added_at: format!("2026-12-01T00:{i:02}:00Z"),
+                        played: false,
+                        last_played_at: None,
+                        resolve_with_ytdlp: false,
+                        duration_sec: None,
+                        thumbnail_url: None,
+                    },
+                    false,
+                    None,
+                )
+                .unwrap();
+        }
+        assert_eq!(store.queue().len(), 20);
+
+        // Mark three items played with explicit out-of-order timestamps:
+        // q_0 (T0 - active/protected), q_5 (T1 - oldest evictable), q_2 (T2 - newer).
+        assert!(store.restore_queue_item_played_state(
+            "q_0",
+            true,
+            Some("2026-12-02T00:00:00Z".to_string())
+        ));
+        assert!(store.restore_queue_item_played_state(
+            "q_5",
+            true,
+            Some("2026-12-02T01:00:00Z".to_string())
+        ));
+        assert!(store.restore_queue_item_played_state(
+            "q_2",
+            true,
+            Some("2026-12-02T02:00:00Z".to_string())
+        ));
+
+        // Adding item 21 must protect active q_0 and evict q_5 (oldest evictable played item).
+        store
+            .enqueue_with_position(
+                QueueItem {
+                    id: "q_20".to_string(),
+                    payload: OpenMediaPayload {
+                        url: "https://example.com/vid-20.mp4".to_string(),
+                        title: None,
+                        ..Default::default()
+                    },
+                    added_at: "2026-12-02T03:00:00Z".to_string(),
+                    played: false,
+                    last_played_at: None,
+                    resolve_with_ytdlp: true,
+                    duration_sec: None,
+                    thumbnail_url: None,
+                },
+                false,
+                Some("q_0"),
+            )
+            .unwrap();
+        assert_eq!(store.queue().len(), 20);
+        assert!(
+            store.get_queue_item("q_0").is_some(),
+            "active item protected"
+        );
+        assert!(
+            store.get_queue_item("q_5").is_none(),
+            "oldest played evicted"
+        );
+        assert!(
+            store.get_queue_item("q_2").is_some(),
+            "newer played retained"
+        );
+
+        // Re-queueing inactive played q_2 promotes it instead of duplicating slots.
+        let promoted = store
+            .enqueue_with_position(
+                QueueItem {
+                    id: "q_2_dup".to_string(),
+                    payload: OpenMediaPayload {
+                        url: "https://example.com/vid-2.mp4".to_string(),
+                        title: Some("Video 2 Updated".to_string()),
+                        ..Default::default()
+                    },
+                    added_at: "2026-12-02T04:00:00Z".to_string(),
+                    played: false,
+                    last_played_at: None,
+                    resolve_with_ytdlp: false,
+                    duration_sec: Some(90.0),
+                    thumbnail_url: None,
+                },
+                true,
+                Some("q_0"),
+            )
+            .unwrap()
+            .clone();
+        assert_eq!(store.queue().len(), 20);
+        assert_eq!(promoted.id, "q_2");
+        assert!(!promoted.played);
+        assert!(promoted.last_played_at.is_none());
+        assert_eq!(promoted.duration_sec, Some(90.0));
+        assert_eq!(store.queue()[1].id, "q_2");
+
+        // Re-queueing the currently active played item q_0 must NOT unplay q_0.
+        let requeued_active = store
+            .enqueue_with_position(
+                QueueItem {
+                    id: "q_0_again".to_string(),
+                    payload: OpenMediaPayload {
+                        url: "https://example.com/vid-0.mp4".to_string(),
+                        title: Some("Video 0 Again".to_string()),
+                        ..Default::default()
+                    },
+                    added_at: "2026-12-02T05:00:00Z".to_string(),
+                    played: false,
+                    last_played_at: None,
+                    resolve_with_ytdlp: false,
+                    duration_sec: None,
+                    thumbnail_url: None,
+                },
+                false,
+                Some("q_0"),
+            )
+            .unwrap()
+            .clone();
+        assert_eq!(requeued_active.id, "q_0_again");
+        assert!(store.get_queue_item("q_0").unwrap().played);
+        assert_eq!(store.queue().len(), 20);
+
+        // update_queue_item_title enriches missing title and skips empty/unchanged values.
+        assert!(!store.update_queue_item_title("q_20", "   ".to_string()));
+        assert!(store.update_queue_item_title("q_20", "  Resolved Title  ".to_string()));
+        assert!(!store.update_queue_item_title("q_20", "Resolved Title".to_string()));
+        assert_eq!(
+            store
+                .get_queue_item("q_20")
+                .unwrap()
+                .payload
+                .title
+                .as_deref(),
+            Some("Resolved Title")
+        );
+
+        // set_queue_item_played sets last_played_at, rollback restores prior state, and save/load preserves both.
+        assert!(store.set_queue_item_played("q_20", true));
+        let played_ts = store
+            .get_queue_item("q_20")
+            .unwrap()
+            .last_played_at
+            .clone()
+            .expect("last_played_at set");
+        store.save().unwrap();
+        let mut reloaded = ProfileStore::load_or_init(&store_path).unwrap();
+        assert_eq!(reloaded.queue().len(), 20);
+        assert!(reloaded.get_queue_item("q_20").unwrap().played);
+        assert_eq!(
+            reloaded
+                .get_queue_item("q_20")
+                .unwrap()
+                .last_played_at
+                .as_deref(),
+            Some(played_ts.as_str())
+        );
+        assert!(reloaded.restore_queue_item_played_state("q_20", false, None));
+        assert!(!reloaded.get_queue_item("q_20").unwrap().played);
+        assert!(reloaded
+            .get_queue_item("q_20")
+            .unwrap()
+            .last_played_at
+            .is_none());
+
+        // sanitize_queue_items also enforces oldest-played eviction by last_played_at.
+        let mut disk_items = Vec::new();
+        for i in 0..23 {
+            disk_items.push(serde_json::json!({
+                "id": format!("s_{i}"),
+                "payload": { "url": format!("https://example.com/s_{i}.mp4") },
+                "addedAt": format!("2026-12-01T00:{i:02}:00Z"),
+                "played": i == 1 || i == 3 || i == 7,
+                "lastPlayedAt": match i {
+                    1 => Some("2026-12-02T03:00:00Z"),
+                    3 => Some("2026-12-02T01:00:00Z"),
+                    7 => Some("2026-12-02T02:00:00Z"),
+                    _ => None,
+                },
+            }));
+        }
+        std::fs::write(
+            &store_path,
+            serde_json::to_vec(&serde_json::json!({ "version": 1, "queue": disk_items })).unwrap(),
+        )
+        .unwrap();
+        let sanitized = ProfileStore::load_or_init(&store_path).unwrap();
+        assert_eq!(sanitized.queue().len(), 20);
+        assert!(sanitized.get_queue_item("s_3").is_none());
+        assert!(sanitized.get_queue_item("s_7").is_none());
+        assert!(sanitized.get_queue_item("s_1").is_none());
     }
 }

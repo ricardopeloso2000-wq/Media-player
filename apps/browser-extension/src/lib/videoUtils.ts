@@ -201,16 +201,24 @@ export function isLiveVideoElement(
 }
 
 /** Extracts the cleanest media title for YouTube, Twitch, or generic pages. */
-export function extractBestPageTitle(doc: LiveDocumentLike, hostname: string): string {
+export function extractBestPageTitle(
+  doc: LiveDocumentLike,
+  hostname: string,
+  pathname?: string,
+): string {
   const host = hostname.toLowerCase();
 
   if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
-    const ytTitle = doc
-      .querySelector?.('h1.ytd-watch-metadata yt-formatted-string, ytd-watch-metadata h1')
-      ?.textContent
-      ?.trim();
-    if (ytTitle) {
-      return ytTitle;
+    const allowWatchMetadata =
+      !pathname || pathname === '/watch' || pathname.startsWith('/watch/') || pathname.startsWith('/shorts/') || pathname.startsWith('/live/');
+    if (allowWatchMetadata) {
+      const ytTitle = doc
+        .querySelector?.('h1.ytd-watch-metadata yt-formatted-string, ytd-watch-metadata h1')
+        ?.textContent
+        ?.trim();
+      if (ytTitle) {
+        return ytTitle;
+      }
     }
     const docTitle = doc.title?.replace(/\s*-\s*YouTube$/i, '').trim();
     if (docTitle && docTitle.toLowerCase() !== 'youtube') {
@@ -243,9 +251,108 @@ export function extractBestPageTitle(doc: LiveDocumentLike, hostname: string): s
     }
   }
 
+  // Prefer live document.title over meta[property="og:title"], which stays stale on SPAs.
+  const docTitle = doc.title?.trim();
+  if (docTitle) {
+    return docTitle;
+  }
   const ogTitle = doc
     .querySelector?.('meta[property="og:title"]')
     ?.getAttribute?.('content')
     ?.trim();
-  return ogTitle || doc.title?.trim() || hostname;
+  return ogTitle || hostname;
+}
+
+export interface LinkElementLike {
+  href?: string;
+  title?: string;
+  textContent?: string | null;
+  getAttribute?: (name: string) => string | null;
+  closest?: (selector: string) => LinkContainerLike | null;
+}
+
+export interface LinkContainerLike {
+  querySelector?: (selector: string) => {
+    textContent?: string | null;
+    getAttribute?: (name: string) => string | null;
+  } | null;
+}
+
+const PURE_DURATION_RE = /^\d{1,2}(?::\d{2}){1,2}$/;
+
+function cleanCandidateLinkTitle(raw: string | null | undefined, linkUrl?: string): string | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const collapsed = raw.replace(/\s+/g, ' ').trim();
+  if (!collapsed || collapsed.length > 240) {
+    return undefined;
+  }
+  if (PURE_DURATION_RE.test(collapsed)) {
+    return undefined;
+  }
+  if (/^https?:\/\//i.test(collapsed)) {
+    return undefined;
+  }
+  if (linkUrl && collapsed === linkUrl.trim()) {
+    return undefined;
+  }
+  return collapsed;
+}
+
+const LINK_CARD_CONTAINER_SELECTOR = [
+  'ytd-rich-item-renderer',
+  'ytd-video-renderer',
+  'ytd-compact-video-renderer',
+  'ytd-grid-video-renderer',
+  'ytd-playlist-video-renderer',
+  'ytd-reel-item-renderer',
+  'yt-lockup-view-model',
+].join(', ');
+
+const LINK_CARD_TITLE_SELECTOR = [
+  '#video-title',
+  '#video-title-link',
+  '.yt-lockup-metadata-view-model__title',
+  'a.yt-lockup-metadata-view-model__title',
+  '[data-a-target="preview-card-title-link"]',
+].join(', ');
+
+/**
+ * Extracts a clean display title for a right-clicked `<a href>` element, checking nearby
+ * video-card title elements (e.g. YouTube's `#video-title`) before anchor attributes/text.
+ */
+export function extractTitleFromLinkElement(
+  anchor: LinkElementLike | null | undefined,
+  linkUrl?: string,
+): string | undefined {
+  if (!anchor) {
+    return undefined;
+  }
+  const directTitle = cleanCandidateLinkTitle(
+    anchor.getAttribute?.('title') ?? anchor.title,
+    linkUrl,
+  );
+  if (directTitle) {
+    return directTitle;
+  }
+
+  const card = anchor.closest?.(LINK_CARD_CONTAINER_SELECTOR);
+  if (card?.querySelector) {
+    const cardTitleEl = card.querySelector(LINK_CARD_TITLE_SELECTOR);
+    const cardTitle = cleanCandidateLinkTitle(
+      cardTitleEl?.getAttribute?.('title') ?? cardTitleEl?.textContent,
+      linkUrl,
+    );
+    if (cardTitle) {
+      return cardTitle;
+    }
+  }
+
+  const ariaTitle = cleanCandidateLinkTitle(anchor.getAttribute?.('aria-label'), linkUrl);
+  if (ariaTitle) {
+    return ariaTitle;
+  }
+
+  return cleanCandidateLinkTitle(anchor.textContent, linkUrl);
 }

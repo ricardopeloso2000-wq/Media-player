@@ -20,6 +20,7 @@ import {
 import {
   extractBestPageTitle,
   extractDirectVideoSrc,
+  extractTitleFromLinkElement,
   extractVideoTrackSubtitles,
   isLiveVideoElement,
 } from '../lib/videoUtils.ts';
@@ -772,7 +773,10 @@ function initStremioWebAdapter(): void {
     return findLargestVisibleVideo();
   };
 
-  const captureVideoStateAndPause = (video: HTMLVideoElement): ContextVideoCaptureResponse => {
+  const captureVideoState = (
+    video: HTMLVideoElement,
+    preservePlayback = false,
+  ): ContextVideoCaptureResponse => {
     const isLive = isLiveVideoElement(video, window.location.href, document, window);
     const currentTimeSec =
       !isLive && Number.isFinite(video.currentTime) && video.currentTime >= 0
@@ -783,14 +787,16 @@ function initStremioWebAdapter(): void {
         ? video.duration
         : undefined;
     const videoSrc = extractVideoSrcSafe(video);
-    const pageTitle = extractBestPageTitle(document, window.location.hostname);
+    const pageTitle = extractBestPageTitle(document, window.location.hostname, window.location.pathname);
 
-    if (!video.paused && typeof video.pause === 'function') {
-      video.pause();
+    if (!preservePlayback) {
+      if (!video.paused && typeof video.pause === 'function') {
+        video.pause();
+      }
+      lastContextVideo = video;
+      window.__floatplayLastContextVideo = video;
+      window.__floatplayLastPoppedVideo = video;
     }
-    lastContextVideo = video;
-    window.__floatplayLastContextVideo = video;
-    window.__floatplayLastPoppedVideo = video;
 
     return {
       ok: true,
@@ -801,6 +807,9 @@ function initStremioWebAdapter(): void {
       pageTitle,
     };
   };
+
+  const captureVideoStateAndPause = (video: HTMLVideoElement): ContextVideoCaptureResponse =>
+    captureVideoState(video, false);
 
   const isEventInsideMenu = (event: {
     target?: EventTarget | null;
@@ -1024,12 +1033,37 @@ function initStremioWebAdapter(): void {
     true,
   );
 
+  let lastContextLink: { href: string; title?: string } | null = null;
+
   // Capture phase: track the right-clicked/active <video> before Stremio handlers run.
   document.addEventListener(
     'contextmenu',
     (event) => {
       if (!extensionEnabled || isEventInsideMenu(event)) {
         return;
+      }
+      lastContextLink = null;
+      const anchor =
+        event.target && typeof (event.target as Element).closest === 'function'
+          ? (event.target as Element).closest('a[href]')
+          : null;
+      if (anchor) {
+        const rawHref =
+          anchor.getAttribute?.('href') ?? (anchor as HTMLAnchorElement).href ?? '';
+        if (rawHref) {
+          try {
+            const resolvedHref = new URL(rawHref, window.location.href).href;
+            if (/^https?:\/\//i.test(resolvedHref)) {
+              const linkTitle = extractTitleFromLinkElement(anchor, resolvedHref);
+              lastContextLink = {
+                href: resolvedHref,
+                ...(linkTitle ? { title: linkTitle } : {}),
+              };
+            }
+          } catch {
+            // Ignore invalid anchor URLs.
+          }
+        }
       }
       dismissContextMenu();
       const hitVideo = findVideoAtContextEvent(event);
@@ -1110,15 +1144,43 @@ function initStremioWebAdapter(): void {
         if (!extensionEnabled) {
           return false;
         }
+        const preservePlayback = Boolean(message.preservePlayback);
+        const requestedLinkUrl = message.linkUrl?.trim();
+        let matchedLinkTitle: string | undefined;
+        if (requestedLinkUrl && lastContextLink) {
+          try {
+            const reqHref = new URL(requestedLinkUrl, window.location.href).href;
+            if (lastContextLink.href === reqHref && lastContextLink.title) {
+              matchedLinkTitle = lastContextLink.title;
+            }
+          } catch {
+            if (lastContextLink.href === requestedLinkUrl && lastContextLink.title) {
+              matchedLinkTitle = lastContextLink.title;
+            }
+          }
+        }
+        if (preservePlayback && requestedLinkUrl) {
+          sendResponse({
+            ok: true,
+            ...(matchedLinkTitle ? { linkTitle: matchedLinkTitle } : {}),
+          } satisfies ContextVideoCaptureResponse);
+          return false;
+        }
         dismissContextMenu();
         const targetVideo = resolveActiveContextVideo();
         if (!targetVideo) {
-          sendResponse({ ok: false } satisfies ContextVideoCaptureResponse);
+          sendResponse({
+            ok: false,
+            ...(matchedLinkTitle ? { linkTitle: matchedLinkTitle } : {}),
+          } satisfies ContextVideoCaptureResponse);
           return false;
         }
-        const response = captureVideoStateAndPause(targetVideo);
+        const response = captureVideoState(targetVideo, preservePlayback);
         reportToBackground();
-        sendResponse(response);
+        sendResponse({
+          ...response,
+          ...(matchedLinkTitle ? { linkTitle: matchedLinkTitle } : {}),
+        });
         return false;
       }
       return false;

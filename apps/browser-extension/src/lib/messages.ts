@@ -110,6 +110,7 @@ export interface ContextVideoCaptureResponse {
   durationSec?: number;
   isLive?: boolean;
   pageTitle?: string;
+  linkTitle?: string;
 }
 
 export type TabInboundMessage =
@@ -136,6 +137,8 @@ export type TabInboundMessage =
     }
   | {
       type: 'floatplay:captureContextVideo';
+      preservePlayback?: boolean;
+      linkUrl?: string;
     }
   | {
       type: 'floatplay:setExtensionEnabled';

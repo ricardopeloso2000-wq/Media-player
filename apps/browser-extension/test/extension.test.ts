@@ -29,6 +29,7 @@ import { resolvePopOutPayload } from '../src/lib/popoutResolver.ts';
 import {
   disableNativePictureInPicture,
   extractBestPageTitle,
+  extractTitleFromLinkElement,
   isEligibleVideoSize,
   isLiveVideoElement,
   isYouTubeLiveBadgeActive,
@@ -7051,5 +7052,553 @@ describe('@floatplay/browser-extension YouTube PiP progress sync', () => {
     );
     await new Promise((r) => setTimeout(r, 25));
     assert.equal(queuedCalls.length, beforeCount);
+  });
+
+  it('isolates queued video titles across link context menus, Popup SPA navigation, Stremio tabs, and preserves playback on capture', async () => {
+    // 1. Generic SPA prefers live document.title over stale SSR og:title.
+    const spaDoc = {
+      title: 'Second Video Title',
+      querySelector: (sel: string) =>
+        sel === 'meta[property="og:title"]'
+          ? { getAttribute: () => 'First SSR Video Title' }
+          : null,
+    };
+    assert.equal(extractBestPageTitle(spaDoc, 'videos.example.com'), 'Second Video Title');
+    assert.equal(
+      extractBestPageTitle(
+        {
+          title: '   ',
+          querySelector: (sel: string) =>
+            sel === 'meta[property="og:title"]'
+              ? { getAttribute: () => 'Fallback OG Title' }
+              : null,
+        },
+        'videos.example.com',
+      ),
+      'Fallback OG Title',
+    );
+
+    // 2. YouTube non-watch pathname ignores stale hidden h1.ytd-watch-metadata.
+    const ytHomeDoc = {
+      title: 'YouTube',
+      querySelector: (sel: string) =>
+        sel.includes('ytd-watch-metadata')
+          ? { textContent: 'Old Popped Out Video' }
+          : null,
+    };
+    assert.equal(extractBestPageTitle(ytHomeDoc, 'www.youtube.com', '/'), 'YouTube');
+    assert.equal(
+      extractBestPageTitle(ytHomeDoc, 'www.youtube.com', '/watch'),
+      'Old Popped Out Video',
+    );
+
+    // 3. extractTitleFromLinkElement reads nearby card #video-title, prefers title over aria-label, skips pure durations.
+    assert.equal(
+      extractTitleFromLinkElement(
+        {
+          href: 'https://www.youtube.com/watch?v=9bZkp7q19f0',
+          title: '',
+          textContent: '10:24',
+          getAttribute: () => null,
+          closest: (sel: string) =>
+            sel.includes('ytd-rich-item-renderer')
+              ? {
+                  querySelector: (inner: string) =>
+                    inner.includes('#video-title')
+                      ? { getAttribute: () => 'Card Video Title', textContent: 'Card Video Title' }
+                      : null,
+                }
+              : null,
+        },
+        'https://www.youtube.com/watch?v=9bZkp7q19f0',
+      ),
+      'Card Video Title',
+    );
+    assert.equal(
+      extractTitleFromLinkElement({
+        title: 'Clean Anchor Title',
+        getAttribute: (name: string) =>
+          name === 'title'
+            ? 'Clean Anchor Title'
+            : name === 'aria-label'
+              ? 'Clean Anchor Title by Channel 3 days ago 12 minutes'
+              : null,
+        textContent: '12:34',
+      }),
+      'Clean Anchor Title',
+    );
+    assert.equal(
+      extractTitleFromLinkElement({
+        textContent: '12:34',
+        getAttribute: () => null,
+      }),
+      undefined,
+    );
+
+    // 4. resolvePopOutPayload never leaks Stremio metadata onto unrelated non-Stremio URLs.
+    const emptyRing = new TabStreamRingBuffer(5);
+    const leakedStremioState = {
+      stremio: {
+        isStremioWeb: true,
+        route: 'player' as const,
+        mediaType: 'series' as const,
+        imdbId: 'tt0944947',
+        season: 1,
+        episode: 4,
+        title: 'Game of Thrones S01E04',
+        streamUrl: 'https://cdn.debrid.example/got-s01e04.mkv',
+        subtitles: [],
+      },
+      payload: {
+        url: 'https://cdn.debrid.example/got-s01e04.mkv',
+        imdbId: 'tt0944947',
+        season: 1,
+        episode: 4,
+        title: 'Game of Thrones S01E04',
+        sourceOrigin: 'stremio-web',
+      },
+      updatedAt: Date.now(),
+    };
+    const ytResolved = resolvePopOutPayload({
+      tabId: 12,
+      pageUrl: 'https://www.youtube.com/watch?v=9bZkp7q19f0',
+      ringBuffer: emptyRing,
+      stremioState: leakedStremioState,
+    });
+    assert.equal(ytResolved?.payload.url, 'https://www.youtube.com/watch?v=9bZkp7q19f0');
+    assert.equal(ytResolved?.payload.title, undefined);
+    assert.equal(ytResolved?.payload.imdbId, undefined);
+    assert.equal(ytResolved?.payload.season, undefined);
+    assert.equal(ytResolved?.payload.episode, undefined);
+
+    const directPrefResolved = resolvePopOutPayload({
+      tabId: 12,
+      pageUrl: 'https://example.org/videos',
+      preferredStreamUrl: 'https://cdn.example.org/other.mp4',
+      ringBuffer: emptyRing,
+      stremioState: leakedStremioState,
+    });
+    assert.equal(directPrefResolved?.payload.url, 'https://cdn.example.org/other.mp4');
+    assert.equal(directPrefResolved?.payload.title, undefined);
+    assert.equal(directPrefResolved?.payload.imdbId, undefined);
+
+    // 5. background.ts context menu & Popup queue title isolation.
+    let onClickedListener:
+      | ((info: chrome.contextMenus.OnClickData, tab?: chrome.tabs.Tab) => void)
+      | undefined;
+    const sentTabMessages: Array<{ tabId: number; message: unknown }> = [];
+    const queuedCalls: Array<{
+      payload: OpenMediaPayload;
+      options: { resolveWithYtdlp?: boolean; playNext?: boolean; wakeFallback?: string } | undefined;
+    }> = [];
+    let mockLinkTitle: string | undefined;
+    let mockVideoStateTitle: string | undefined = 'Fresh SPA Video B';
+
+    const base = createMockChromeApi({
+      tabUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      tabTitle: 'First Popped Out Video',
+    });
+
+    const chromeApi: ChromeApiSubset = {
+      ...base.chromeApi,
+      tabs: {
+        ...base.chromeApi.tabs,
+        query: async () => [
+          {
+            id: 50,
+            active: true,
+            url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+            title: 'Stale Tab Title A',
+          } as chrome.tabs.Tab,
+        ],
+        sendMessage: (async (tabId: number, message: unknown) => {
+          sentTabMessages.push({ tabId, message });
+          const msg = message as { type?: string; preservePlayback?: boolean; linkUrl?: string };
+          if (msg.type === 'floatplay:getVideoState') {
+            return {
+              hasVideo: true,
+              currentTime: 10,
+              duration: 200,
+              paused: false,
+              title: mockVideoStateTitle,
+              subtitles: [],
+            };
+          }
+          if (msg.type === 'floatplay:captureContextVideo') {
+            if (msg.linkUrl) {
+              return {
+                ok: true,
+                ...(mockLinkTitle ? { linkTitle: mockLinkTitle } : {}),
+              };
+            }
+            return {
+              ok: true,
+              videoSrc: 'https://cdn.example.com/current.mp4',
+              isLive: false,
+              pageTitle: 'Current Page Video',
+            };
+          }
+          return { ok: true };
+        }) as unknown as ChromeApiSubset['tabs']['sendMessage'],
+      },
+      contextMenus: {
+        create: (_props: chrome.contextMenus.CreateProperties, cb?: () => void) => {
+          cb?.();
+          return 'id';
+        },
+        removeAll: (cb?: () => void) => {
+          cb?.();
+        },
+        onClicked: {
+          addListener: (fn: (info: chrome.contextMenus.OnClickData, tab?: chrome.tabs.Tab) => void) => {
+            onClickedListener = fn;
+          },
+        } as unknown as NonNullable<ChromeApiSubset['contextMenus']>['onClicked'],
+      },
+    };
+
+    const rpc = createMockBackgroundRpc({ available: true });
+    rpc.rpcClient.addToQueue = async (payload, options) => {
+      queuedCalls.push({ payload, options });
+      return { ok: true, queueLength: queuedCalls.length };
+    };
+
+    const controller = createBackgroundController({
+      chromeApi,
+      rpcClient: rpc.rpcClient,
+    });
+    controller.registerListeners();
+
+    // 5a. Popup + Queue prefers fresh videoState.title over stale tab.title.
+    const popupRes = await controller.handleAddToQueue({ type: 'floatplay:addToQueue' });
+    assert.equal(popupRes.ok, true);
+    assert.equal(queuedCalls[0]!.payload.title, 'Fresh SPA Video B');
+
+    // 5b. Right-clicking a link without extracted linkTitle leaves payload.title undefined (never tab.title!).
+    mockLinkTitle = undefined;
+    onClickedListener?.(
+      {
+        menuItemId: QUEUE_CONTEXT_MENU_ID,
+        editable: false,
+        pageUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        linkUrl: 'https://www.youtube.com/watch?v=9bZkp7q19f0',
+      },
+      {
+        id: 50,
+        url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        title: 'First Popped Out Video',
+      } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(queuedCalls.length, 2);
+    assert.equal(queuedCalls[1]!.payload.url, 'https://www.youtube.com/watch?v=9bZkp7q19f0');
+    assert.equal(queuedCalls[1]!.payload.title, undefined);
+    const linkCaptureMsg = sentTabMessages.find(
+      (m) => (m.message as { linkUrl?: string }).linkUrl === 'https://www.youtube.com/watch?v=9bZkp7q19f0',
+    )?.message as { preservePlayback?: boolean } | undefined;
+    assert.equal(linkCaptureMsg?.preservePlayback, true);
+
+    // 5c. Right-clicking a link WITH extracted linkTitle uses linkTitle (not tab.title).
+    mockLinkTitle = 'Actual Linked Video';
+    onClickedListener?.(
+      {
+        menuItemId: QUEUE_CONTEXT_MENU_ID,
+        editable: false,
+        pageUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        linkUrl: 'https://www.youtube.com/watch?v=kJQP7kiw5Fk',
+      },
+      {
+        id: 50,
+        url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        title: 'First Popped Out Video',
+      } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(queuedCalls.length, 3);
+    assert.equal(queuedCalls[2]!.payload.title, 'Actual Linked Video');
+
+    // 5d. Right-clicking a video/page sends preservePlayback: true.
+    onClickedListener?.(
+      {
+        menuItemId: QUEUE_CONTEXT_MENU_ID,
+        editable: false,
+        mediaType: 'video',
+        pageUrl: 'https://example.org/watch',
+      },
+      {
+        id: 55,
+        url: 'https://example.org/watch',
+        title: 'Watch Page',
+      } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(queuedCalls.length, 4);
+    const videoCaptureMsg = sentTabMessages.find((m) => m.tabId === 55)?.message as
+      | { type?: string; preservePlayback?: boolean }
+      | undefined;
+    assert.equal(videoCaptureMsg?.type, 'floatplay:captureContextVideo');
+    assert.equal(videoCaptureMsg?.preservePlayback, true);
+
+    // 5e. Right-clicking an external link on a Stremio tab does NOT leak stremioCache title/imdbId.
+    controller.stremioCache.set(60, leakedStremioState);
+    controller.ringBuffer.record(
+      60,
+      classifyStreamUrl('https://cdn.example.com/active-tab-stream.m3u8')!,
+      { Referer: 'https://web.stremio.com/' },
+      100,
+    );
+    mockLinkTitle = undefined;
+    onClickedListener?.(
+      {
+        menuItemId: QUEUE_CONTEXT_MENU_ID,
+        editable: false,
+        pageUrl: 'https://web.stremio.com/#/player/abc',
+        linkUrl: 'https://other.example.com/watch/999',
+      },
+      {
+        id: 60,
+        url: 'https://web.stremio.com/#/player/abc',
+        title: 'Game of Thrones S01E04',
+      } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(queuedCalls.length, 5);
+    assert.equal(queuedCalls[4]!.payload.url, 'https://other.example.com/watch/999');
+    assert.equal(queuedCalls[4]!.payload.title, undefined);
+    assert.equal(queuedCalls[4]!.payload.imdbId, undefined);
+
+    // 5f. Stremio #/player/... link WITHOUT imdbId must NOT inherit cachedStremio.title.
+    const noImdbSeg = Buffer.from(
+      JSON.stringify({ url: 'https://cdn.debrid.example/mystery.mkv' }),
+      'utf8',
+    ).toString('base64url');
+    onClickedListener?.(
+      {
+        menuItemId: QUEUE_CONTEXT_MENU_ID,
+        editable: false,
+        pageUrl: 'https://web.stremio.com/#/detail/series/tt0944947',
+        linkUrl: `https://web.stremio.com/#/player/${noImdbSeg}`,
+      },
+      {
+        id: 60,
+        url: 'https://web.stremio.com/#/detail/series/tt0944947',
+        title: 'Game of Thrones S01E04',
+      } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(queuedCalls.length, 6);
+    assert.equal(queuedCalls[5]!.payload.url, 'https://cdn.debrid.example/mystery.mkv');
+    assert.equal(queuedCalls[5]!.payload.title, undefined);
+
+    // 5g. handleAddToQueue with explicit pageUrl != tab.url and no pageTitle never borrows tab.title or ringBuffer.
+    mockVideoStateTitle = 'Should Not Leak';
+    const crossRes = await controller.handleAddToQueue(
+      {
+        type: 'floatplay:addToQueue',
+        pageUrl: 'https://another.example.com/video',
+      },
+      {
+        id: 60,
+        url: 'https://web.stremio.com/#/player/abc',
+        title: 'Game of Thrones S01E04',
+      } as chrome.tabs.Tab,
+    );
+    assert.equal(crossRes.ok, true);
+    assert.equal(queuedCalls[6]!.payload.url, 'https://another.example.com/video');
+    assert.equal(queuedCalls[6]!.payload.title, undefined);
+  });
+
+  it('videoDetector preservePlayback capture neither pauses video nor overwrites __floatplayLastPoppedVideo and captures right-clicked link titles', async () => {
+    const docListeners = new Map<string, Array<(e: unknown) => void>>();
+    const runtimeMessageListeners: Array<
+      (msg: unknown, sender: unknown, sendResponse: (res?: unknown) => void) => boolean
+    > = [];
+    const origGlobalDoc = (globalThis as { document?: unknown }).document;
+    const origGlobalWin = (globalThis as { window?: unknown }).window;
+    const origGlobalChrome = (globalThis as { chrome?: unknown }).chrome;
+    const origGlobalElem = (globalThis as { Element?: unknown }).Element;
+    const origGlobalVideo = (globalThis as { HTMLVideoElement?: unknown }).HTMLVideoElement;
+    const origGlobalMO = (globalThis as { MutationObserver?: unknown }).MutationObserver;
+
+    class MockMutationObserver {
+      observe() {}
+      disconnect() {}
+    }
+
+    class MockElement {
+      closest?: (sel: string) => MockElement | null;
+      getAttribute(_name: string): string | null {
+        return null;
+      }
+      setAttribute(_name: string, _value: string) {}
+      hasAttribute(_name: string) {
+        return false;
+      }
+      textContent?: string | null;
+      href?: string;
+    }
+    class MockVideo extends MockElement {
+      isConnected = true;
+      paused = false;
+      ended = false;
+      readyState = 4;
+      currentTime = 12;
+      duration = 120;
+      currentSrc = 'https://cdn.example.com/live-playing.mp4';
+      style: Record<string, string> = {};
+      ownerDocument = { URL: 'https://www.youtube.com/watch?v=firstVideo11' };
+      pause() {
+        this.paused = true;
+      }
+      querySelectorAll() {
+        return [];
+      }
+      getBoundingClientRect() {
+        return { top: 0, left: 0, right: 640, bottom: 360, width: 640, height: 360 };
+      }
+    }
+
+    const firstPoppedVideo = new MockVideo();
+    const playingVideo = new MockVideo();
+    const mockLink = new MockElement();
+    mockLink.href = 'https://www.youtube.com/watch?v=secondVid22';
+    mockLink.getAttribute = (name: string) =>
+      name === 'href' ? '/watch?v=secondVid22' : null;
+    mockLink.closest = (sel: string) => {
+      if (sel === 'a[href]') return mockLink;
+      if (sel.includes('ytd-rich-item-renderer')) {
+        return {
+          querySelector: (inner: string) =>
+            inner.includes('#video-title')
+              ? { getAttribute: () => 'Second Card Title', textContent: 'Second Card Title' }
+              : null,
+        } as unknown as MockElement;
+      }
+      return null;
+    };
+
+    const mockWindow: Record<string, unknown> = {
+      location: {
+        href: 'https://www.youtube.com/watch?v=firstVideo11',
+        hostname: 'www.youtube.com',
+        pathname: '/watch',
+      },
+      innerWidth: 1280,
+      innerHeight: 720,
+      __floatplayLastPoppedVideo: firstPoppedVideo,
+      addEventListener: () => {},
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    };
+
+    const mockDocument: Record<string, unknown> = {
+      title: 'First Video - YouTube',
+      URL: 'https://www.youtube.com/watch?v=firstVideo11',
+      documentElement: null,
+      head: null,
+      body: { appendChild: () => {} },
+      createElement: () => ({
+        style: {},
+        setAttribute: () => {},
+        appendChild: () => {},
+        append: () => {},
+        addEventListener: () => {},
+        attachShadow: () => ({ append: () => {} }),
+        dataset: {},
+        offsetWidth: 100,
+      }),
+      createElementNS: () => ({
+        setAttribute: () => {},
+        append: () => {},
+      }),
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => (sel === 'video' ? [playingVideo] : []),
+      addEventListener: (name: string, fn: (e: unknown) => void) => {
+        const list = docListeners.get(name) ?? [];
+        list.push(fn);
+        docListeners.set(name, list);
+      },
+    };
+
+    (globalThis as { Element?: unknown }).Element = MockElement;
+    (globalThis as { HTMLVideoElement?: unknown }).HTMLVideoElement = MockVideo;
+    (globalThis as { MutationObserver?: unknown }).MutationObserver = MockMutationObserver;
+    (globalThis as { window?: unknown }).window = mockWindow;
+    (globalThis as { document?: unknown }).document = mockDocument;
+    (globalThis as { chrome?: unknown }).chrome = {
+      runtime: {
+        onMessage: {
+          addListener: (
+            fn: (msg: unknown, sender: unknown, sendResponse: (res?: unknown) => void) => boolean,
+          ) => {
+            runtimeMessageListeners.push(fn);
+          },
+        },
+      },
+    };
+
+    try {
+      await import(`../src/content/videoDetector.ts?queuePreserve=${Date.now()}`);
+      const onMessage = runtimeMessageListeners[0]!;
+      assert.ok(onMessage);
+
+      // Right-click a card link, then request preservePlayback capture for that link.
+      for (const fn of docListeners.get('contextmenu') ?? []) {
+        fn({ target: mockLink, clientX: 100, clientY: 100 });
+      }
+      let linkRes: Record<string, unknown> | undefined;
+      onMessage(
+        {
+          type: 'floatplay:captureContextVideo',
+          preservePlayback: true,
+          linkUrl: 'https://www.youtube.com/watch?v=secondVid22',
+        },
+        {},
+        (res) => {
+          linkRes = res as Record<string, unknown>;
+        },
+      );
+      assert.deepEqual(linkRes, { ok: true, linkTitle: 'Second Card Title' });
+      assert.equal(playingVideo.paused, false);
+      assert.equal(mockWindow.__floatplayLastPoppedVideo, firstPoppedVideo);
+
+      // Preserve-playback capture without linkUrl must not pause or overwrite lastPoppedVideo.
+      let pageRes: Record<string, unknown> | undefined;
+      onMessage(
+        { type: 'floatplay:captureContextVideo', preservePlayback: true },
+        {},
+        (res) => {
+          pageRes = res as Record<string, unknown>;
+        },
+      );
+      assert.equal(pageRes?.ok, true);
+      assert.equal(pageRes?.pageTitle, 'First Video');
+      assert.equal(playingVideo.paused, false);
+      assert.equal(mockWindow.__floatplayLastPoppedVideo, firstPoppedVideo);
+
+      // Non-preserve capture for a different linkUrl does not leak the old link title.
+      for (const fn of docListeners.get('contextmenu') ?? []) {
+        fn({ target: playingVideo, clientX: 200, clientY: 200 });
+      }
+      let clearedLinkRes: Record<string, unknown> | undefined;
+      onMessage(
+        {
+          type: 'floatplay:captureContextVideo',
+          preservePlayback: true,
+          linkUrl: 'https://www.youtube.com/watch?v=secondVid22',
+        },
+        {},
+        (res) => {
+          clearedLinkRes = res as Record<string, unknown>;
+        },
+      );
+      assert.deepEqual(clearedLinkRes, { ok: true });
+    } finally {
+      (globalThis as { document?: unknown }).document = origGlobalDoc;
+      (globalThis as { window?: unknown }).window = origGlobalWin;
+      (globalThis as { chrome?: unknown }).chrome = origGlobalChrome;
+      (globalThis as { Element?: unknown }).Element = origGlobalElem;
+      (globalThis as { HTMLVideoElement?: unknown }).HTMLVideoElement = origGlobalVideo;
+      (globalThis as { MutationObserver?: unknown }).MutationObserver = origGlobalMO;
+    }
   });
 });

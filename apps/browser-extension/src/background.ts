@@ -1843,6 +1843,17 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     return resultPromise;
   };
 
+  const urlsReferToSamePage = (first?: string, second?: string): boolean => {
+    if (!first || !second) {
+      return false;
+    }
+    try {
+      return new URL(first).href === new URL(second).href;
+    } catch {
+      return first.trim() === second.trim();
+    }
+  };
+
   const handleAddToQueue = async (
     msg: Extract<ExtensionRuntimeMessage, { type: 'floatplay:addToQueue' }>,
     senderTab?: chrome.tabs.Tab,
@@ -1862,14 +1873,15 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     }
 
     const pageUrl = msg.pageUrl ?? tab?.url;
-    const pageTitle = msg.pageTitle ?? tab?.title;
+    const isSamePage = !msg.pageUrl || !tab?.url || urlsReferToSamePage(msg.pageUrl, tab.url);
 
     let videoSrc = msg.videoSrc;
     let isLive = msg.isLive;
     let subtitles = msg.subtitles;
+    let freshVideoTitle: string | undefined;
 
-    // Never pause the browser tab or alter activeSession when queueing.
-    if (senderTab === undefined && tabId !== undefined && !msg.payload?.url) {
+    // Never pause the browser tab, alter activeSession, or borrow another page's title/state when queueing.
+    if (senderTab === undefined && tabId !== undefined && !msg.payload?.url && isSamePage) {
       const shouldQueryStremio = !pageUrl || isStremioWebUrl(pageUrl);
       const [videoState] = await Promise.all([
         queryTabVideoState(tabId),
@@ -1880,17 +1892,25 @@ export function createBackgroundController(options: BackgroundControllerOptions)
         isLive = isLive ?? videoState.isLive;
         subtitles = subtitles ?? videoState.subtitles;
       }
+      freshVideoTitle = videoState?.title?.trim() || undefined;
     } else if (
       tabId !== undefined &&
       !msg.payload?.url &&
+      isSamePage &&
       pageUrl &&
       isStremioWebUrl(pageUrl)
     ) {
       await queryStremioMedia(tabId, msg.startTimeSec);
     }
 
+    const pageTitle = isSamePage
+      ? (senderTab === undefined
+          ? (freshVideoTitle ?? msg.pageTitle?.trim() ?? tab?.title)
+          : (msg.pageTitle?.trim() ?? tab?.title))
+      : (msg.pageTitle?.trim() || undefined);
+
     const resolved = resolvePopOutPayload({
-      tabId: tabId ?? -1,
+      tabId: isSamePage && tabId !== undefined ? tabId : -1,
       pageUrl,
       pageTitle,
       videoSrc,
@@ -1901,7 +1921,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       explicitPayload: msg.payload,
       resolveWithYtdlp: msg.resolveWithYtdlp,
       ringBuffer,
-      stremioState: tabId !== undefined ? stremioCache.get(tabId) : undefined,
+      stremioState: isSamePage && tabId !== undefined ? stremioCache.get(tabId) : undefined,
     });
 
     if (!resolved) {
@@ -2600,7 +2620,9 @@ export function createBackgroundController(options: BackgroundControllerOptions)
               episode: isMovieLink
                 ? undefined
                 : parsedLink.episode ?? (sameCatalogItem ? cachedStremio?.episode : undefined),
-              title: parsedLink.title ?? (sameCatalogItem ? cachedStremio?.title : undefined),
+              title:
+                parsedLink.title ??
+                (parsedLink.imdbId && sameCatalogItem ? cachedStremio?.title : undefined),
               subtitles:
                 parsedLink.subtitles.length > 0
                   ? parsedLink.subtitles
@@ -2624,6 +2646,23 @@ export function createBackgroundController(options: BackgroundControllerOptions)
               : undefined;
 
           if (linkUrl) {
+            let linkTitle: string | undefined;
+            try {
+              const res = await chromeApi.tabs.sendMessage(tabId, {
+                type: 'floatplay:captureContextVideo',
+                preservePlayback: true,
+                linkUrl,
+              } satisfies TabInboundMessage);
+              if (res && typeof res === 'object' && 'linkTitle' in res) {
+                const candidate = (res as ContextVideoCaptureResponse).linkTitle?.trim();
+                if (candidate) {
+                  linkTitle = candidate;
+                }
+              }
+            } catch {
+              // Content script may be unavailable; leave pageTitle omitted so backend resolves it.
+            }
+
             if (isStremioWebUrl(linkUrl)) {
               const { linkPayload, linkStreamUrl } = await resolveStremioLinkPayload(linkUrl);
               if (!linkPayload && !linkStreamUrl) {
@@ -2633,6 +2672,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
                 {
                   type: 'floatplay:addToQueue',
                   pageUrl: linkUrl,
+                  ...(linkTitle ? { pageTitle: linkTitle } : {}),
                   ...(linkStreamUrl ? { videoSrc: linkStreamUrl } : {}),
                   ...(linkPayload ? { payload: linkPayload } : {}),
                 },
@@ -2645,6 +2685,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
               {
                 type: 'floatplay:addToQueue',
                 pageUrl: linkUrl,
+                ...(linkTitle ? { pageTitle: linkTitle } : {}),
                 ...(directMedia ? { preferredStreamUrl: linkUrl } : {}),
                 resolveWithYtdlp: !directMedia,
               },
@@ -2657,6 +2698,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
           try {
             const res = await chromeApi.tabs.sendMessage(tabId, {
               type: 'floatplay:captureContextVideo',
+              preservePlayback: true,
             } satisfies TabInboundMessage);
             if (res && typeof res === 'object' && 'ok' in res) {
               captured = res as ContextVideoCaptureResponse;

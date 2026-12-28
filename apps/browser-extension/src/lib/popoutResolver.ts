@@ -102,8 +102,9 @@ export function resolvePopOutPayload(input: PopOutResolveInput): ResolvedPopOutM
 
   const isStremio =
     explicitPayload?.sourceOrigin === 'stremio-web' ||
-    (pageUrl ? isStremioWebUrl(pageUrl) : false) ||
-    Boolean(stremioState?.stremio.isStremioWeb);
+    (pageUrl ? isStremioWebUrl(pageUrl) : Boolean(stremioState?.stremio.isStremioWeb));
+  // Never leak the active tab's Stremio metadata onto unrelated non-Stremio links.
+  const effectiveStremioState = isStremio ? stremioState : undefined;
 
   // 1. User explicitly selected a sniffed stream URL (e.g. from Popup stream list).
   if (preferredStreamUrl && /^https?:\/\//i.test(preferredStreamUrl)) {
@@ -117,18 +118,20 @@ export function resolvePopOutPayload(input: PopOutResolveInput): ResolvedPopOutM
       explicitPayload?.sourceOrigin ?? (isStremio ? 'stremio-web' : deriveSourceOrigin(pageUrl));
 
     const explicitImdbId = explicitPayload?.imdbId?.trim() || undefined;
-    const cachedImdbId = stremioState?.stremio.imdbId?.trim() || undefined;
+    const cachedImdbId = effectiveStremioState?.stremio.imdbId?.trim() || undefined;
     const canFallbackToStremio =
       !explicitImdbId ||
       !cachedImdbId ||
       explicitImdbId.toLowerCase() === cachedImdbId.toLowerCase();
     const canFallbackEpisode =
-      canFallbackToStremio && stremioState?.stremio.mediaType !== 'movie';
+      canFallbackToStremio && effectiveStremioState?.stremio.mediaType !== 'movie';
     const imdbId = explicitImdbId ?? cachedImdbId;
     const season =
-      explicitPayload?.season ?? (canFallbackEpisode ? stremioState?.stremio.season : undefined);
+      explicitPayload?.season ??
+      (canFallbackEpisode ? effectiveStremioState?.stremio.season : undefined);
     const episode =
-      explicitPayload?.episode ?? (canFallbackEpisode ? stremioState?.stremio.episode : undefined);
+      explicitPayload?.episode ??
+      (canFallbackEpisode ? effectiveStremioState?.stremio.episode : undefined);
 
     return {
       payload: applyLiveSemantics(
@@ -153,7 +156,9 @@ export function resolvePopOutPayload(input: PopOutResolveInput): ResolvedPopOutM
 
   // 2. Stremio Web rich adapter metadata + sniffed stream/headers fallback.
   if (isStremio) {
-    const basePayload = explicitPayload?.url ? explicitPayload : stremioState?.payload ?? undefined;
+    const basePayload = explicitPayload?.url
+      ? explicitPayload
+      : effectiveStremioState?.payload ?? undefined;
     const bestStream = ringBuffer.getBestStream(tabId, basePayload?.url ?? videoSrc);
     const resolvedUrl =
       (basePayload?.url && /^https?:\/\//i.test(basePayload.url) ? basePayload.url : undefined) ??
@@ -167,26 +172,28 @@ export function resolvePopOutPayload(input: PopOutResolveInput): ResolvedPopOutM
         ...(basePayload?.headers ?? {}),
       };
       const baseImdbId = basePayload?.imdbId?.trim() || undefined;
-      const cachedImdbId = stremioState?.stremio.imdbId?.trim() || undefined;
+      const cachedImdbId = effectiveStremioState?.stremio.imdbId?.trim() || undefined;
       const canFallbackToStremio =
         !baseImdbId ||
         !cachedImdbId ||
         baseImdbId.toLowerCase() === cachedImdbId.toLowerCase();
       const canFallbackEpisode =
-        canFallbackToStremio && stremioState?.stremio.mediaType !== 'movie';
+        canFallbackToStremio && effectiveStremioState?.stremio.mediaType !== 'movie';
       const mergedSubs = mergeSubtitles(
         basePayload?.subtitles ??
-          (canFallbackToStremio ? stremioState?.stremio.subtitles : undefined),
+          (canFallbackToStremio ? effectiveStremioState?.stremio.subtitles : undefined),
         subtitles,
       );
       const imdbId = baseImdbId ?? cachedImdbId;
       const season =
-        basePayload?.season ?? (canFallbackEpisode ? stremioState?.stremio.season : undefined);
+        basePayload?.season ??
+        (canFallbackEpisode ? effectiveStremioState?.stremio.season : undefined);
       const episode =
-        basePayload?.episode ?? (canFallbackEpisode ? stremioState?.stremio.episode : undefined);
+        basePayload?.episode ??
+        (canFallbackEpisode ? effectiveStremioState?.stremio.episode : undefined);
       const title =
         basePayload?.title ??
-        (canFallbackToStremio ? stremioState?.stremio.title : undefined) ??
+        (canFallbackToStremio ? effectiveStremioState?.stremio.title : undefined) ??
         pageTitle;
       const finalStart =
         startTimeSec !== undefined && startTimeSec >= 0

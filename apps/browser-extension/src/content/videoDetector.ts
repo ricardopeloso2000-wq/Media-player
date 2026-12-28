@@ -15,6 +15,7 @@ import {
   disableNativePictureInPicture,
   extractBestPageTitle,
   extractDirectVideoSrc,
+  extractTitleFromLinkElement,
   extractVideoTrackSubtitles,
   isEligibleVideoSize,
   isLiveVideoElement,
@@ -33,7 +34,7 @@ declare global {
 }
 
 function getBestPageTitle(): string {
-  return extractBestPageTitle(document, window.location.hostname);
+  return extractBestPageTitle(document, window.location.hostname, window.location.pathname);
 }
 
 function detectIsLiveVideo(video: HTMLVideoElement): boolean {
@@ -509,6 +510,7 @@ function initVideoDetector(): void {
   let hoveredVideo: HTMLVideoElement | null = null;
   let lastPoppedVideo: HTMLVideoElement | null = null;
   let lastContextVideo: HTMLVideoElement | null = null;
+  let lastContextLink: { href: string; title?: string } | null = null;
   let hideTimer: ReturnType<typeof setTimeout> | null = null;
   let rafScheduled = false;
   let pointerInsidePill = false;
@@ -1176,8 +1178,47 @@ function initVideoDetector(): void {
       if (!extensionEnabled) {
         return;
       }
+      lastContextLink = null;
       if (window.__floatplayContextMenuOpen) {
         pill.host.style.display = 'none';
+      }
+      let anchor: Element | null = null;
+      if (e.target instanceof Element && typeof e.target.closest === 'function') {
+        anchor = e.target.closest('a[href]');
+      }
+      if (
+        !anchor &&
+        Number.isFinite(e.clientX) &&
+        Number.isFinite(e.clientY) &&
+        typeof document.elementsFromPoint === 'function'
+      ) {
+        for (const el of document.elementsFromPoint(e.clientX, e.clientY)) {
+          if (typeof el.closest === 'function') {
+            const closestAnchor = el.closest('a[href]');
+            if (closestAnchor) {
+              anchor = closestAnchor;
+              break;
+            }
+          }
+        }
+      }
+      if (anchor) {
+        const rawHref =
+          anchor.getAttribute?.('href') ?? (anchor as HTMLAnchorElement).href ?? '';
+        if (rawHref) {
+          try {
+            const resolvedHref = new URL(rawHref, window.location.href).href;
+            if (/^https?:\/\//i.test(resolvedHref)) {
+              const linkTitle = extractTitleFromLinkElement(anchor, resolvedHref);
+              lastContextLink = {
+                href: resolvedHref,
+                ...(linkTitle ? { title: linkTitle } : {}),
+              };
+            }
+          } catch {
+            // Ignore invalid anchor URLs.
+          }
+        }
       }
       scanVideos();
       let hit: HTMLVideoElement | null = null;
@@ -1393,11 +1434,36 @@ function initVideoDetector(): void {
           if (!extensionEnabled || window.__floatplayStremioAdapterInstalled) {
             return false;
           }
+          const preservePlayback = Boolean(message.preservePlayback);
+          const requestedLinkUrl = message.linkUrl?.trim();
+          let matchedLinkTitle: string | undefined;
+          if (requestedLinkUrl && lastContextLink) {
+            try {
+              const reqHref = new URL(requestedLinkUrl, window.location.href).href;
+              if (lastContextLink.href === reqHref && lastContextLink.title) {
+                matchedLinkTitle = lastContextLink.title;
+              }
+            } catch {
+              if (lastContextLink.href === requestedLinkUrl && lastContextLink.title) {
+                matchedLinkTitle = lastContextLink.title;
+              }
+            }
+          }
+          if (preservePlayback && requestedLinkUrl) {
+            sendResponse({
+              ok: true,
+              ...(matchedLinkTitle ? { linkTitle: matchedLinkTitle } : {}),
+            } satisfies ContextVideoCaptureResponse);
+            return false;
+          }
           scanVideos();
           const target = findPrimaryVideo();
           if (!target) {
             if (window.top === undefined || window === window.top) {
-              sendResponse({ ok: false } satisfies ContextVideoCaptureResponse);
+              sendResponse({
+                ok: false,
+                ...(matchedLinkTitle ? { linkTitle: matchedLinkTitle } : {}),
+              } satisfies ContextVideoCaptureResponse);
             }
             return false;
           }
@@ -1411,11 +1477,13 @@ function initVideoDetector(): void {
               ? target.duration
               : undefined;
           const directSrc = extractDirectVideoSrc(target);
-          if (!target.paused) {
-            target.pause();
+          if (!preservePlayback) {
+            if (!target.paused) {
+              target.pause();
+            }
+            lastPoppedVideo = target;
+            window.__floatplayLastPoppedVideo = target;
           }
-          lastPoppedVideo = target;
-          window.__floatplayLastPoppedVideo = target;
           const captured: ContextVideoCaptureResponse = {
             ok: true,
             ...(directSrc ? { videoSrc: directSrc } : {}),
@@ -1423,6 +1491,7 @@ function initVideoDetector(): void {
             ...(durationSec !== undefined ? { durationSec } : {}),
             isLive,
             pageTitle: getBestPageTitle(),
+            ...(matchedLinkTitle ? { linkTitle: matchedLinkTitle } : {}),
           };
           sendResponse(captured);
           return false;
