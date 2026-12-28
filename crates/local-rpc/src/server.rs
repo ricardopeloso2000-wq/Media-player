@@ -29,9 +29,6 @@ use crate::auth::{
 };
 use crate::error::LocalRpcError;
 use crate::proxy::{proxy_stream_handler, StreamProxyRegistry};
-use crate::thumbnails::{
-    get_thumbnail_handler, is_trusted_thumbnail_cors_origin, ThumbnailService,
-};
 use crate::uri::{validate_open_media_payload, FLOATPLAY_RPC_HOST, FLOATPLAY_RPC_PORT};
 use crate::ytdlp::{is_direct_stream_url, PrefetchResult, YtDlpManager, YtDlpMediaInfo};
 
@@ -567,14 +564,12 @@ pub struct RpcAppState {
     pub auth_store: OriginAuthStore,
     pub ytdlp: Arc<YtDlpManager>,
     pub stream_proxy: StreamProxyRegistry,
-    pub thumbnails: ThumbnailService,
 }
 
 /// Running RPC server handle exposing the bound loopback address and graceful shutdown.
 pub struct RpcServerHandle {
     addr: SocketAddr,
     stream_proxy: StreamProxyRegistry,
-    thumbnails: ThumbnailService,
     shutdown_tx: Option<watch::Sender<bool>>,
     join_handle: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 }
@@ -590,18 +585,12 @@ impl RpcServerHandle {
         self.stream_proxy.clone()
     }
 
-    /// Returns the shared on-demand scrubber thumbnail service for this RPC server.
-    pub fn thumbnails(&self) -> ThumbnailService {
-        self.thumbnails.clone()
-    }
-
     /// Creates an unbound handle for downstream host unit tests without opening a TCP socket.
     #[doc(hidden)]
     pub fn new_unbound_for_testing(port: u16) -> Self {
         Self {
             addr: SocketAddr::from(([127, 0, 0, 1], port)),
             stream_proxy: StreamProxyRegistry::new(),
-            thumbnails: ThumbnailService::new(),
             shutdown_tx: None,
             join_handle: None,
         }
@@ -624,7 +613,6 @@ impl RpcServerHandle {
 
     /// Signals the Axum server to stop accepting new connections and shut down gracefully.
     pub fn shutdown(&mut self) {
-        self.thumbnails.clear_active_media();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
@@ -660,9 +648,6 @@ pub fn build_rpc_router(state: RpcAppState) -> Router {
                             || parse_and_normalize_origin(origin_str).is_ok()
                     }
                     "/v1/auth/decision" => is_trusted_hud_origin(Some(origin_str)),
-                    p if p.starts_with("/v1/thumbnails/") => {
-                        is_trusted_thumbnail_cors_origin(origin_str)
-                    }
                     _ => cors_auth.is_origin_cors_allowed(origin_str),
                 }
             },
@@ -683,7 +668,6 @@ pub fn build_rpc_router(state: RpcAppState) -> Router {
         .route("/v1/prefetch", post(prefetch_handler))
         .route("/v1/auth/decision", post(auth_decision_handler))
         .route("/v1/proxy/stream/{token}", get(proxy_stream_handler))
-        .route("/v1/thumbnails/{token}", get(get_thumbnail_handler))
         .route("/v1/ws", get(ws_handler))
         .with_state(state)
         .layer(cors)
@@ -699,7 +683,6 @@ pub async fn spawn_rpc_server(
     let listener = TcpListener::bind(config.bind_addr()).await?;
     let addr = listener.local_addr()?;
     let stream_proxy = StreamProxyRegistry::new();
-    let thumbnails = ThumbnailService::new();
     let state = RpcAppState {
         bound_port: addr.port(),
         config,
@@ -707,7 +690,6 @@ pub async fn spawn_rpc_server(
         auth_store,
         ytdlp,
         stream_proxy: stream_proxy.clone(),
-        thumbnails: thumbnails.clone(),
     };
 
     let app = build_rpc_router(state);
@@ -728,7 +710,6 @@ pub async fn spawn_rpc_server(
     Ok(RpcServerHandle {
         addr,
         stream_proxy,
-        thumbnails,
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
     })
@@ -3134,7 +3115,6 @@ mod tests {
                     http_headers: BTreeMap::new(),
                     chapters: Vec::new(),
                     subtitles: Vec::new(),
-                    storyboard: None,
                     youtube_id: None,
                     title: Some("Live Channel".to_string()),
                     duration_sec: None,

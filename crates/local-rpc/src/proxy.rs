@@ -35,8 +35,9 @@ pub const PROXY_MAX_ENTRIES: usize = 64;
 /// Tightly bounded channel buffer (`<= 1 MiB` in flight) so upstream pulls pause promptly
 /// once `libmpv` hits its configured `demuxer-readahead-secs` limit.
 const PROXY_CHANNEL_CAPACITY: usize = 1;
-/// Timeout per individual upstream chunk request.
-const CHUNK_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// Idle read / header timeout per upstream chunk request (never includes time spent waiting on
+/// downstream backpressure while playback is paused or buffered full).
+const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(20);
 /// Maximum retries per chunk on transient transport or 5xx upstream errors.
 const MAX_CHUNK_RETRIES: usize = 2;
 
@@ -84,6 +85,7 @@ pub struct ProxiedStreamEntry {
 struct StreamProxyInner {
     entries: RwLock<HashMap<String, ProxiedStreamEntry>>,
     http_client: reqwest::Client,
+    chunk_read_timeout: RwLock<Duration>,
 }
 
 /// Thread-safe registry of opaque proxy stream tokens paired with a shared IPv4 `reqwest::Client`.
@@ -141,8 +143,24 @@ impl StreamProxyRegistry {
             inner: Arc::new(StreamProxyInner {
                 entries: RwLock::new(HashMap::new()),
                 http_client: build_proxy_http_client(),
+                chunk_read_timeout: RwLock::new(CHUNK_READ_TIMEOUT),
             }),
         }
+    }
+
+    #[cfg(test)]
+    fn set_chunk_read_timeout(&self, timeout: Duration) {
+        if let Ok(mut guard) = self.inner.chunk_read_timeout.write() {
+            *guard = timeout;
+        }
+    }
+
+    fn chunk_read_timeout(&self) -> Duration {
+        self.inner
+            .chunk_read_timeout
+            .read()
+            .map(|d| *d)
+            .unwrap_or(CHUNK_READ_TIMEOUT)
     }
 
     /// Registers an upstream URL and its headers, returning an opaque random token.
@@ -274,7 +292,45 @@ pub fn parse_http_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedContentRange {
+    start: u64,
+    end: u64,
+    total: Option<u64>,
+}
+
+fn parse_content_range_header(header_val: &str) -> Option<ParsedContentRange> {
+    let trimmed = header_val.trim();
+    let prefix = trimmed.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("bytes ") {
+        return None;
+    }
+    let spec = trimmed[6..].trim();
+    let (range_part, total_part) = spec.split_once('/')?;
+    let total_str = total_part.trim();
+    let total = if total_str == "*" {
+        None
+    } else {
+        Some(total_str.parse::<u64>().ok().filter(|&n| n > 0)?)
+    };
+    let (start_str, end_str) = range_part.trim().split_once('-')?;
+    let start: u64 = start_str.trim().parse().ok()?;
+    let end: u64 = end_str.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    if let Some(t) = total {
+        if end >= t {
+            return None;
+        }
+    }
+    Some(ParsedContentRange { start, end, total })
+}
+
 fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    if let Some(parsed) = parse_content_range_header(header_val) {
+        return parsed.total;
+    }
     let (_, total_part) = header_val.trim().rsplit_once('/')?;
     let total_str = total_part.trim();
     if total_str == "*" {
@@ -283,19 +339,110 @@ fn parse_content_range_total(header_val: &str) -> Option<u64> {
     total_str.parse::<u64>().ok().filter(|&n| n > 0)
 }
 
+#[derive(Debug, Clone)]
+enum ChunkFetchError {
+    UpstreamStatus {
+        status: reqwest::StatusCode,
+        message: String,
+    },
+    BadRangeResponse(String),
+    Transport(String),
+}
+
+impl ChunkFetchError {
+    fn message(&self) -> &str {
+        match self {
+            Self::UpstreamStatus { message, .. }
+            | Self::BadRangeResponse(message)
+            | Self::Transport(message) => message,
+        }
+    }
+
+    fn into_response(self, total_len: Option<u64>) -> Response {
+        match self {
+            Self::UpstreamStatus { status, .. } if status == reqwest::StatusCode::FORBIDDEN => {
+                StatusCode::FORBIDDEN.into_response()
+            }
+            Self::UpstreamStatus { status, .. } if status == reqwest::StatusCode::GONE => {
+                StatusCode::GONE.into_response()
+            }
+            Self::UpstreamStatus { status, .. }
+                if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE =>
+            {
+                range_not_satisfiable_response(total_len)
+            }
+            Self::UpstreamStatus { .. } | Self::BadRangeResponse(_) | Self::Transport(_) => {
+                StatusCode::BAD_GATEWAY.into_response()
+            }
+        }
+    }
+}
+
+fn range_not_satisfiable_response(total_len: Option<u64>) -> Response {
+    let mut builder = Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE);
+    if let Some(total) = total_len.filter(|&l| l > 0) {
+        if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total}")) {
+            builder = builder.header(header::CONTENT_RANGE, val);
+        }
+    }
+    builder
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response())
+}
+
+fn validate_chunk_response(
+    resp: &reqwest::Response,
+    range_start: u64,
+) -> Result<(), ChunkFetchError> {
+    let status = resp.status();
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let Some(cr_raw) = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return Err(ChunkFetchError::BadRangeResponse(
+                "upstream HTTP 206 missing Content-Range header".to_string(),
+            ));
+        };
+        let Some(cr) = parse_content_range_header(cr_raw) else {
+            return Err(ChunkFetchError::BadRangeResponse(format!(
+                "upstream HTTP 206 invalid Content-Range header: {cr_raw}"
+            )));
+        };
+        if cr.start != range_start {
+            return Err(ChunkFetchError::BadRangeResponse(format!(
+                "upstream HTTP 206 Content-Range start {} does not match requested offset {range_start}",
+                cr.start
+            )));
+        }
+        return Ok(());
+    }
+
+    if status == reqwest::StatusCode::OK {
+        if range_start > 0 {
+            return Err(ChunkFetchError::BadRangeResponse(format!(
+                "upstream ignored Range header and returned HTTP 200 for offset {range_start}"
+            )));
+        }
+        return Ok(());
+    }
+
+    Err(ChunkFetchError::BadRangeResponse(format!(
+        "unexpected upstream HTTP {status} for range request at offset {range_start}"
+    )))
+}
+
 fn build_upstream_chunk_request(
     client: &reqwest::Client,
     entry: &ProxiedStreamEntry,
     range_start: u64,
     range_end: u64,
 ) -> reqwest::RequestBuilder {
-    let mut req = client
-        .get(&entry.upstream_url)
-        .timeout(CHUNK_REQUEST_TIMEOUT)
-        .header(
-            reqwest::header::RANGE,
-            format!("bytes={range_start}-{range_end}"),
-        );
+    let mut req = client.get(&entry.upstream_url).header(
+        reqwest::header::RANGE,
+        format!("bytes={range_start}-{range_end}"),
+    );
 
     for (k, v) in &entry.headers {
         let lower = k.trim().to_ascii_lowercase();
@@ -321,25 +468,40 @@ async fn fetch_upstream_chunk_with_retries(
     entry: &ProxiedStreamEntry,
     range_start: u64,
     range_end: u64,
-) -> Result<reqwest::Response, String> {
-    let mut last_err = String::new();
+    read_timeout: Duration,
+) -> Result<reqwest::Response, ChunkFetchError> {
+    let mut last_err = ChunkFetchError::Transport("upstream request not attempted".to_string());
     for attempt in 0..=MAX_CHUNK_RETRIES {
-        match build_upstream_chunk_request(client, entry, range_start, range_end)
-            .send()
-            .await
-        {
-            Ok(resp) => {
+        let send_res = tokio::time::timeout(
+            read_timeout,
+            build_upstream_chunk_request(client, entry, range_start, range_end).send(),
+        )
+        .await;
+        match send_res {
+            Ok(Ok(resp)) => {
                 let status = resp.status();
                 if status.is_success() {
+                    validate_chunk_response(&resp, range_start)?;
                     return Ok(resp);
                 }
-                last_err = format!("upstream HTTP {status}");
+                last_err = ChunkFetchError::UpstreamStatus {
+                    status,
+                    message: format!("upstream HTTP {status}"),
+                };
                 if !status.is_server_error() || attempt == MAX_CHUNK_RETRIES {
                     return Err(last_err);
                 }
             }
-            Err(err) => {
-                last_err = format!("upstream transport error: {err}");
+            Ok(Err(err)) => {
+                last_err = ChunkFetchError::Transport(format!("upstream transport error: {err}"));
+                if attempt == MAX_CHUNK_RETRIES {
+                    return Err(last_err);
+                }
+            }
+            Err(_) => {
+                last_err = ChunkFetchError::Transport(format!(
+                    "upstream response headers timed out after {read_timeout:?}"
+                ));
                 if attempt == MAX_CHUNK_RETRIES {
                     return Err(last_err);
                 }
@@ -349,6 +511,62 @@ async fn fetch_upstream_chunk_with_retries(
         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
     }
     Err(last_err)
+}
+
+enum DrainOutcome {
+    Closed,
+    Eof,
+    Error(String),
+}
+
+async fn drain_chunk_response(
+    mut resp: reqwest::Response,
+    tx: &mpsc::Sender<Result<Bytes, io::Error>>,
+    offset: &mut u64,
+    end: u64,
+    chunk_read_timeout: Duration,
+) -> (u64, DrainOutcome) {
+    let mut got_bytes: u64 = 0;
+    while *offset <= end {
+        // Wait for downstream capacity FIRST without ticking the upstream idle read timer,
+        // so pausing playback or filling mpv's readahead buffer never times out the request.
+        let permit = match tx.reserve().await {
+            Ok(p) => p,
+            Err(_) => return (got_bytes, DrainOutcome::Closed),
+        };
+
+        let mut next_chunk = loop {
+            let chunk_res = tokio::select! {
+                biased;
+                () = tx.closed() => return (got_bytes, DrainOutcome::Closed),
+                res = tokio::time::timeout(chunk_read_timeout, resp.chunk()) => res,
+            };
+            match chunk_res {
+                Ok(Ok(Some(chunk))) if chunk.is_empty() => continue,
+                Ok(Ok(Some(chunk))) => break chunk,
+                Ok(Ok(None)) => return (got_bytes, DrainOutcome::Eof),
+                Ok(Err(err)) => return (got_bytes, DrainOutcome::Error(err.to_string())),
+                Err(_) => {
+                    return (
+                        got_bytes,
+                        DrainOutcome::Error(format!(
+                            "upstream chunk read timed out after {chunk_read_timeout:?}"
+                        )),
+                    );
+                }
+            }
+        };
+
+        let remaining = (end - *offset + 1) as usize;
+        if next_chunk.len() > remaining {
+            next_chunk = next_chunk.slice(..remaining);
+        }
+        let n = next_chunk.len() as u64;
+        permit.send(Ok(next_chunk));
+        *offset += n;
+        got_bytes += n;
+    }
+    (got_bytes, DrainOutcome::Eof)
 }
 
 struct MpscByteStream {
@@ -380,7 +598,8 @@ pub async fn proxy_stream_handler(
         .map(str::to_string);
 
     let client = state.stream_proxy.http_client().clone();
-    let mut probe_resp_to_reuse: Option<reqwest::Response> = None;
+    let chunk_read_timeout = state.stream_proxy.chunk_read_timeout();
+    let mut initial_resp: Option<reqwest::Response> = None;
 
     let (total_len, content_type) = if let Some(len) = entry.content_length.filter(|&l| l > 0) {
         (
@@ -396,11 +615,19 @@ pub async fn proxy_stream_handler(
         } else {
             FIRST_CHUNK_BYTES - 1
         };
-        let resp = match fetch_upstream_chunk_with_retries(&client, &entry, 0, probe_end).await {
+        let resp = match fetch_upstream_chunk_with_retries(
+            &client,
+            &entry,
+            0,
+            probe_end,
+            chunk_read_timeout,
+        )
+        .await
+        {
             Ok(r) => r,
             Err(err) => {
-                warn!(token = %token, error = %err, "stream proxy metadata probe failed");
-                return StatusCode::BAD_GATEWAY.into_response();
+                warn!(token = %token, error = %err.message(), "stream proxy metadata probe failed");
+                return err.into_response(None);
             }
         };
 
@@ -438,7 +665,7 @@ pub async fn proxy_stream_handler(
             .update_metadata(&token, Some(len), Some(resolved_ct.clone()));
 
         if method == Method::GET {
-            probe_resp_to_reuse = Some(resp);
+            initial_resp = Some(resp);
         }
         (len, resolved_ct)
     };
@@ -446,15 +673,7 @@ pub async fn proxy_stream_handler(
     let (start, end, is_partial) = if let Some(ref range_header) = raw_range {
         match parse_http_byte_range(range_header, total_len) {
             Some((s, e)) => (s, e, true),
-            None => {
-                let mut builder = Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE);
-                if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
-                    builder = builder.header(header::CONTENT_RANGE, val);
-                }
-                return builder
-                    .body(Body::empty())
-                    .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
-            }
+            None => return range_not_satisfiable_response(Some(total_len)),
         }
     } else {
         (0, total_len - 1, false)
@@ -462,7 +681,36 @@ pub async fn proxy_stream_handler(
 
     // Only reuse the 0-based probe response when the requested range also starts at byte 0.
     if start != 0 {
-        probe_resp_to_reuse = None;
+        initial_resp = None;
+    }
+
+    // For GET requests, confirm the first upstream chunk's HTTP status and Content-Range BEFORE
+    // sending 206/200 headers downstream so 403/410/416/5xx/bad-range surface explicitly.
+    if method == Method::GET && initial_resp.is_none() {
+        let first_chunk_end = start.saturating_add(FIRST_CHUNK_BYTES - 1).min(end);
+        match fetch_upstream_chunk_with_retries(
+            &client,
+            &entry,
+            start,
+            first_chunk_end,
+            chunk_read_timeout,
+        )
+        .await
+        {
+            Ok(resp) => {
+                initial_resp = Some(resp);
+            }
+            Err(err) => {
+                warn!(
+                    token = %token,
+                    start,
+                    first_chunk_end,
+                    error = %err.message(),
+                    "stream proxy initial chunk fetch failed"
+                );
+                return err.into_response(Some(total_len));
+            }
+        }
     }
 
     let response_len = end - start + 1;
@@ -504,37 +752,29 @@ pub async fn proxy_stream_handler(
         let mut is_first_req = true;
         let mut consecutive_empty_or_err: usize = 0;
 
-        if let Some(mut resp) = probe_resp_to_reuse {
-            let mut drained_any = false;
-            while offset <= end {
-                if tx.is_closed() {
-                    return;
-                }
-                match resp.chunk().await {
-                    Ok(Some(mut chunk)) => {
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                        let remaining = (end - offset + 1) as usize;
-                        if chunk.len() > remaining {
-                            chunk = chunk.slice(..remaining);
-                        }
-                        let n = chunk.len() as u64;
-                        if tx.send(Ok(chunk)).await.is_err() {
-                            return;
-                        }
-                        offset += n;
-                        drained_any = true;
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        debug!(token = %token_for_log, error = %err, "probe chunk read ended early; resuming via range");
-                        break;
-                    }
-                }
+        if let Some(resp) = initial_resp {
+            let (got_bytes, outcome) =
+                drain_chunk_response(resp, &tx, &mut offset, end, chunk_read_timeout).await;
+            if matches!(outcome, DrainOutcome::Closed) {
+                return;
             }
-            if drained_any {
+            if got_bytes > 0 {
                 is_first_req = false;
+                if let DrainOutcome::Error(err) = outcome {
+                    debug!(
+                        token = %token_for_log,
+                        offset,
+                        error = %err,
+                        "initial chunk read ended early; resuming via range"
+                    );
+                }
+            } else if let DrainOutcome::Error(err) = outcome {
+                debug!(
+                    token = %token_for_log,
+                    offset,
+                    error = %err,
+                    "initial chunk yielded no bytes; retrying via range"
+                );
             }
         }
 
@@ -550,52 +790,40 @@ pub async fn proxy_stream_handler(
             };
             let chunk_end = offset.saturating_add(chunk_size - 1).min(end);
 
-            let mut resp =
-                match fetch_upstream_chunk_with_retries(&client, &entry, offset, chunk_end).await {
-                    Ok(r) => r,
-                    Err(err) => {
-                        warn!(
-                            token = %token_for_log,
-                            offset,
-                            chunk_end,
-                            error = %err,
-                            "stream proxy chunk request failed"
-                        );
-                        let _ = tx.send(Err(io::Error::other(err))).await;
-                        return;
-                    }
-                };
-
-            let mut got_bytes: u64 = 0;
-            let mut read_error: Option<String> = None;
-
-            while offset <= end {
-                if tx.is_closed() {
+            let resp = match fetch_upstream_chunk_with_retries(
+                &client,
+                &entry,
+                offset,
+                chunk_end,
+                chunk_read_timeout,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    warn!(
+                        token = %token_for_log,
+                        offset,
+                        chunk_end,
+                        error = %err.message(),
+                        "stream proxy chunk request failed"
+                    );
+                    let _ = tx
+                        .send(Err(io::Error::other(err.message().to_string())))
+                        .await;
                     return;
                 }
-                match resp.chunk().await {
-                    Ok(Some(mut chunk)) => {
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                        let remaining = (end - offset + 1) as usize;
-                        if chunk.len() > remaining {
-                            chunk = chunk.slice(..remaining);
-                        }
-                        let n = chunk.len() as u64;
-                        if tx.send(Ok(chunk)).await.is_err() {
-                            return;
-                        }
-                        offset += n;
-                        got_bytes += n;
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        read_error = Some(err.to_string());
-                        break;
-                    }
-                }
+            };
+
+            let (got_bytes, outcome) =
+                drain_chunk_response(resp, &tx, &mut offset, end, chunk_read_timeout).await;
+            if matches!(outcome, DrainOutcome::Closed) {
+                return;
             }
+            let read_error = match outcome {
+                DrainOutcome::Error(err) => Some(err),
+                DrainOutcome::Eof | DrainOutcome::Closed => None,
+            };
 
             if got_bytes > 0 {
                 consecutive_empty_or_err = 0;
@@ -901,6 +1129,392 @@ mod tests {
         assert_eq!(
             proxy.get(&no_clen_tok).and_then(|e| e.content_length),
             Some(total_size as u64)
+        );
+
+        rpc.stop().await;
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_surfaces_upstream_403_416_503_before_emitting_206() {
+        let upstream_router = Router::new()
+            .route(
+                "/s403",
+                get(|| async { (StatusCode::FORBIDDEN, "expired signature") }),
+            )
+            .route(
+                "/s416",
+                get(|| async {
+                    Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header(header::CONTENT_RANGE, "bytes */500")
+                        .body(Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/s503",
+                get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "overloaded") }),
+            );
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_router).await;
+        });
+
+        let auth_store = OriginAuthStore::in_memory(AuthConfig::default());
+        let engine = Arc::new(MockMpvEngine::new());
+        let bridge = Arc::new(EngineBridgeAdapter::new(engine));
+        let ytdlp = Arc::new(YtDlpManager::system_only());
+        let rpc = spawn_rpc_server(RpcServerConfig::for_testing(), bridge, auth_store, ytdlp)
+            .await
+            .unwrap();
+        let proxy = rpc.stream_proxy();
+        let client = reqwest::Client::new();
+
+        for (path, expected) in [
+            ("/s403", reqwest::StatusCode::FORBIDDEN),
+            ("/s416", reqwest::StatusCode::RANGE_NOT_SATISFIABLE),
+            ("/s503", reqwest::StatusCode::BAD_GATEWAY),
+        ] {
+            let tok = proxy.register(
+                format!("http://{upstream_addr}{path}?clen=1000000&mime=video%2Fmp4"),
+                BTreeMap::new(),
+            );
+            let resp = client
+                .get(proxy.stream_url(&rpc.http_url(), &tok))
+                .header(header::RANGE, "bytes=200000-")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected, "unexpected status for {path}");
+        }
+
+        rpc.stop().await;
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_200_ok_on_nonzero_range_and_mismatched_content_range_start() {
+        let total_size = 1_000_000usize;
+        let payload = Arc::new(vec![0xABu8; total_size]);
+        let p_200 = Arc::clone(&payload);
+        let p_bad_cr = Arc::clone(&payload);
+
+        let upstream_router = Router::new()
+            .route(
+                "/ignores-range",
+                get(move || {
+                    let data = Arc::clone(&p_200);
+                    async move {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "video/mp4")
+                            .header(header::CONTENT_LENGTH, data.len().to_string())
+                            .body(Body::from((*data).clone()))
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/wrong-start",
+                get(move || {
+                    let data = Arc::clone(&p_bad_cr);
+                    async move {
+                        let slice = data[..512].to_vec();
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::CONTENT_TYPE, "video/mp4")
+                            .header(header::CONTENT_LENGTH, slice.len().to_string())
+                            .header(header::CONTENT_RANGE, format!("bytes 0-511/{total_size}"))
+                            .body(Body::from(slice))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_router).await;
+        });
+
+        let auth_store = OriginAuthStore::in_memory(AuthConfig::default());
+        let engine = Arc::new(MockMpvEngine::new());
+        let bridge = Arc::new(EngineBridgeAdapter::new(engine));
+        let ytdlp = Arc::new(YtDlpManager::system_only());
+        let rpc = spawn_rpc_server(RpcServerConfig::for_testing(), bridge, auth_store, ytdlp)
+            .await
+            .unwrap();
+        let proxy = rpc.stream_proxy();
+        let client = reqwest::Client::new();
+
+        let tok_200 = proxy.register(
+            format!("http://{upstream_addr}/ignores-range?clen={total_size}"),
+            BTreeMap::new(),
+        );
+        let r_200 = client
+            .get(proxy.stream_url(&rpc.http_url(), &tok_200))
+            .header(header::RANGE, "bytes=100000-200000")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_200.status(), reqwest::StatusCode::BAD_GATEWAY);
+
+        // offset == 0 with 200 OK is still accepted cleanly.
+        let r_zero = client
+            .get(proxy.stream_url(&rpc.http_url(), &tok_200))
+            .header(header::RANGE, "bytes=0-1023")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_zero.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r_zero.bytes().await.unwrap().len(), 1024);
+
+        let tok_bad_cr = proxy.register(
+            format!("http://{upstream_addr}/wrong-start?clen={total_size}"),
+            BTreeMap::new(),
+        );
+        let r_bad_cr = client
+            .get(proxy.stream_url(&rpc.http_url(), &tok_bad_cr))
+            .header(header::RANGE, "bytes=100000-200000")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad_cr.status(), reqwest::StatusCode::BAD_GATEWAY);
+
+        // Missing Content-Range on 206 is rejected via unit test too.
+        assert_eq!(
+            parse_content_range_header("bytes 100-199/500"),
+            Some(ParsedContentRange {
+                start: 100,
+                end: 199,
+                total: Some(500),
+            })
+        );
+        assert_eq!(parse_content_range_header("bytes 200-100/500"), None);
+        assert_eq!(parse_content_range_header("bytes 0-500/500"), None);
+        assert_eq!(parse_content_range_header("items 0-10/500"), None);
+
+        rpc.stop().await;
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_handles_simultaneous_video_audio_seeks_and_rapid_abort_reseek() {
+        let total_size = 2 * 1024 * 1024usize;
+        let video_data = Arc::new((0..total_size).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let audio_data = Arc::new(
+            (0..total_size)
+                .map(|i| ((i * 7) % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let v_clone = Arc::clone(&video_data);
+        let a_clone = Arc::clone(&audio_data);
+        let seen_video_ua = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_audio_ua = Arc::new(Mutex::new(Vec::<String>::new()));
+        let v_ua = Arc::clone(&seen_video_ua);
+        let a_ua = Arc::clone(&seen_audio_ua);
+
+        let serve = |data: Arc<Vec<u8>>, uas: Arc<Mutex<Vec<String>>>, mime: &'static str| {
+            move |headers: HeaderMap| {
+                let data = Arc::clone(&data);
+                let uas = Arc::clone(&uas);
+                async move {
+                    if let Some(ua) = headers
+                        .get(header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        if let Ok(mut g) = uas.lock() {
+                            g.push(ua.to_string());
+                        }
+                    }
+                    let total = data.len() as u64;
+                    let range_str = headers
+                        .get(header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let (s, e) = parse_http_byte_range(range_str, total).unwrap();
+                    let slice = data[s as usize..=e as usize].to_vec();
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_TYPE, mime)
+                        .header(header::CONTENT_LENGTH, slice.len().to_string())
+                        .header(header::CONTENT_RANGE, format!("bytes {s}-{e}/{total}"))
+                        .body(Body::from(slice))
+                        .unwrap()
+                }
+            }
+        };
+
+        let upstream_router = Router::new()
+            .route("/video", get(serve(v_clone, v_ua, "video/webm")))
+            .route("/audio", get(serve(a_clone, a_ua, "audio/webm")));
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_router).await;
+        });
+
+        let auth_store = OriginAuthStore::in_memory(AuthConfig::default());
+        let engine = Arc::new(MockMpvEngine::new());
+        let bridge = Arc::new(EngineBridgeAdapter::new(engine));
+        let ytdlp = Arc::new(YtDlpManager::system_only());
+        let rpc = spawn_rpc_server(RpcServerConfig::for_testing(), bridge, auth_store, ytdlp)
+            .await
+            .unwrap();
+        let proxy = rpc.stream_proxy();
+
+        let mut vh = BTreeMap::new();
+        vh.insert("User-Agent".to_string(), "VideoUA/1.0".to_string());
+        let mut ah = BTreeMap::new();
+        ah.insert("User-Agent".to_string(), "AudioUA/2.0".to_string());
+
+        let v_tok = proxy.register(
+            format!("http://{upstream_addr}/video?clen={total_size}"),
+            vh,
+        );
+        let a_tok = proxy.register(
+            format!("http://{upstream_addr}/audio?clen={total_size}"),
+            ah,
+        );
+        let v_url = proxy.stream_url(&rpc.http_url(), &v_tok);
+        let a_url = proxy.stream_url(&rpc.http_url(), &a_tok);
+
+        let client = reqwest::Client::new();
+        // Rapid abort/re-seek burst across both video and audio streams.
+        for i in 0..10u64 {
+            let start = (i * 150_000) as usize;
+            let end = start + 700_000;
+            let (vr, ar) = tokio::join!(
+                client
+                    .get(&v_url)
+                    .header(header::RANGE, format!("bytes={start}-{end}"))
+                    .send(),
+                client
+                    .get(&a_url)
+                    .header(header::RANGE, format!("bytes={start}-{end}"))
+                    .send(),
+            );
+            let mut vr = vr.unwrap();
+            let mut ar = ar.unwrap();
+            assert_eq!(vr.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+            assert_eq!(ar.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+            if i < 9 {
+                // Drop mid-stream before draining to simulate rapid seek cancellation.
+                let _ = vr.chunk().await;
+                let _ = ar.chunk().await;
+                drop(vr);
+                drop(ar);
+            } else {
+                assert_eq!(vr.bytes().await.unwrap().as_ref(), &video_data[start..=end]);
+                assert_eq!(ar.bytes().await.unwrap().as_ref(), &audio_data[start..=end]);
+            }
+        }
+
+        assert!(seen_video_ua
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|u| u == "VideoUA/1.0"));
+        assert!(seen_audio_ua
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|u| u == "AudioUA/2.0"));
+
+        rpc.stop().await;
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_survives_downstream_pause_longer_than_chunk_read_timeout() {
+        let total_size = 512 * 1024usize;
+        let payload = Arc::new((0..total_size).map(|i| (i % 199) as u8).collect::<Vec<_>>());
+        let p_clone = Arc::clone(&payload);
+        let upstream_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let req_count = Arc::clone(&upstream_requests);
+
+        let upstream_router = Router::new().route(
+            "/videoplayback",
+            get(move |headers: HeaderMap| {
+                let data = Arc::clone(&p_clone);
+                let count = Arc::clone(&req_count);
+                async move {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let total = data.len() as u64;
+                    let range_str = headers
+                        .get(header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let (s, e) = parse_http_byte_range(range_str, total).unwrap();
+                    let full = data[s as usize..=e as usize].to_vec();
+                    let full_len = full.len();
+                    let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
+                    tokio::spawn(async move {
+                        for chunk in full.chunks(64 * 1024) {
+                            if tx.send(Ok(Bytes::copy_from_slice(chunk))).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_TYPE, "video/webm")
+                        .header(header::CONTENT_LENGTH, full_len.to_string())
+                        .header(header::CONTENT_RANGE, format!("bytes {s}-{e}/{total}"))
+                        .body(Body::from_stream(MpscByteStream { rx }))
+                        .unwrap()
+                }
+            }),
+        );
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_router).await;
+        });
+
+        let auth_store = OriginAuthStore::in_memory(AuthConfig::default());
+        let engine = Arc::new(MockMpvEngine::new());
+        let bridge = Arc::new(EngineBridgeAdapter::new(engine));
+        let ytdlp = Arc::new(YtDlpManager::system_only());
+        let rpc = spawn_rpc_server(RpcServerConfig::for_testing(), bridge, auth_store, ytdlp)
+            .await
+            .unwrap();
+        let proxy = rpc.stream_proxy();
+        proxy.set_chunk_read_timeout(Duration::from_millis(120));
+
+        let tok = proxy.register(
+            format!("http://{upstream_addr}/videoplayback?clen={total_size}"),
+            BTreeMap::new(),
+        );
+        let client = reqwest::Client::new();
+        let mut resp = client
+            .get(proxy.stream_url(&rpc.http_url(), &tok))
+            .header(header::RANGE, "bytes=0-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+
+        let mut received = Vec::with_capacity(total_size);
+        let first = resp.chunk().await.unwrap().unwrap();
+        received.extend_from_slice(&first);
+
+        // Pause reading for 3x the chunk_read_timeout; stream must finish cleanly in a single
+        // upstream request without timing out while blocked on downstream backpressure.
+        tokio::time::sleep(Duration::from_millis(380)).await;
+
+        while let Some(chunk) = resp.chunk().await.unwrap() {
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received, *payload);
+        assert_eq!(
+            upstream_requests.load(std::sync::atomic::Ordering::SeqCst),
+            1
         );
 
         rpc.stop().await;

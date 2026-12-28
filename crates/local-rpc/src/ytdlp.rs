@@ -347,19 +347,8 @@ pub struct YtDlpAudioTrack {
     pub codec: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate_bps: Option<u64>,
-}
-
-/// Pre-expanded YouTube storyboard sprite-sheet metadata for instant hover preview cropping.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StoryboardSpec {
-    pub tile_width: u32,
-    pub tile_height: u32,
-    pub cols: u32,
-    pub rows: u32,
-    pub interval_sec: f64,
-    pub frame_count: u32,
-    pub sheet_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub http_headers: BTreeMap<String, String>,
 }
 
 /// Extracted stream URLs, headers, chapters, subtitles, and metadata from `yt-dlp --dump-single-json`.
@@ -389,8 +378,6 @@ pub struct YtDlpMediaInfo {
     pub extractor_key: Option<String>,
     #[serde(default)]
     pub is_live: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub storyboard: Option<StoryboardSpec>,
 }
 
 impl YtDlpMediaInfo {
@@ -1093,19 +1080,15 @@ impl YtDlpManager {
             .await?;
 
         if !info.is_live && info.subtitles.is_empty() {
-            let (fallback_subs, fallback_storyboard) = self
-                .fetch_innertube_captions_and_storyboard(
+            let fallback_subs = self
+                .fetch_innertube_captions(
                     video_id,
                     InnerTubeClientProfile::android(),
                     visitor_id.as_deref(),
-                    info.duration_sec,
                 )
                 .await;
             if !fallback_subs.is_empty() {
                 info.subtitles = fallback_subs;
-            }
-            if info.storyboard.is_none() && fallback_storyboard.is_some() {
-                info.storyboard = fallback_storyboard;
             }
         }
 
@@ -1229,33 +1212,27 @@ impl YtDlpManager {
         parse_innertube_player_response(video_id, raw, profile.user_agent)
     }
 
-    /// Bounded (2.5s) caption + storyboard InnerTube probe used when the primary player client
+    /// Bounded (2.5s) caption InnerTube probe used when the primary player client
     /// returns playable streams without `captionTracks`. Never fails video playback.
-    async fn fetch_innertube_captions_and_storyboard(
+    async fn fetch_innertube_captions(
         &self,
         video_id: &str,
         profile: InnerTubeClientProfile,
         visitor_id: Option<&str>,
-        duration_sec: Option<f64>,
-    ) -> (Vec<SubtitleInput>, Option<StoryboardSpec>) {
+    ) -> Vec<SubtitleInput> {
         match self
             .send_innertube_player_request(video_id, profile, visitor_id)
             .await
         {
-            Ok(raw) => {
-                let subs = parse_innertube_captions(raw.captions);
-                let storyboard =
-                    parse_innertube_storyboards(raw.storyboards.as_ref(), duration_sec);
-                (subs, storyboard)
-            }
+            Ok(raw) => parse_innertube_captions(raw.captions),
             Err(err) => {
                 tracing::debug!(
                     video_id = %video_id,
                     client = profile.client_name,
                     error = %err,
-                    "InnerTube caption/storyboard probe failed; continuing without fallback metadata"
+                    "InnerTube caption probe failed; continuing without fallback subtitles"
                 );
-                (Vec::new(), None)
+                Vec::new()
             }
         }
     }
@@ -1453,22 +1430,6 @@ struct InnerTubePlayerResponse {
     streaming_data: Option<InnerTubeStreamingData>,
     #[serde(default)]
     captions: Option<InnerTubeCaptions>,
-    #[serde(default)]
-    storyboards: Option<InnerTubeStoryboards>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InnerTubeStoryboards {
-    #[serde(default)]
-    player_storyboard_spec_renderer: Option<InnerTubeStoryboardSpecRenderer>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InnerTubeStoryboardSpecRenderer {
-    #[serde(default)]
-    spec: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1489,8 +1450,6 @@ struct InnerTubeVideoDetails {
     title: Option<String>,
     #[serde(default)]
     length_seconds: Option<serde_json::Value>,
-    #[serde(default)]
-    short_description: Option<String>,
     #[serde(default)]
     is_live: Option<bool>,
     #[serde(default)]
@@ -1751,7 +1710,7 @@ fn parse_innertube_player_response(
             );
         }
     } else {
-        select_innertube_streams(&streaming)?
+        select_innertube_streams(&streaming, user_agent)?
     };
 
     let video_id = details
@@ -1764,27 +1723,12 @@ fn parse_innertube_player_response(
     let mut http_headers = BTreeMap::new();
     http_headers.insert("User-Agent".to_string(), user_agent.to_string());
 
-    let chapters = if is_live {
-        Vec::new()
-    } else {
-        details
-            .as_ref()
-            .and_then(|d| d.short_description.as_deref())
-            .map(|desc| parse_description_chapters(desc, duration_sec))
-            .unwrap_or_default()
-    };
-    let storyboard = if is_live {
-        None
-    } else {
-        parse_innertube_storyboards(raw.storyboards.as_ref(), duration_sec)
-    };
-
     Ok(YtDlpMediaInfo {
         video_url,
         audio_url,
         audio_tracks,
         http_headers,
-        chapters,
+        chapters: Vec::new(),
         subtitles: parse_innertube_captions(raw.captions),
         youtube_id: Some(video_id.clone()),
         title: details.as_ref().and_then(|d| d.title.clone()),
@@ -1792,7 +1736,6 @@ fn parse_innertube_player_response(
         webpage_url: Some(format!("https://www.youtube.com/watch?v={video_id}")),
         extractor_key: Some("Youtube".to_string()),
         is_live,
-        storyboard,
     })
 }
 
@@ -1859,6 +1802,7 @@ fn sort_audio_tracks(tracks: &mut [YtDlpAudioTrack]) {
 
 fn select_innertube_streams(
     streaming: &InnerTubeStreamingData,
+    user_agent: &str,
 ) -> Result<(String, Option<String>, Vec<YtDlpAudioTrack>), String> {
     let best_video = streaming
         .adaptive_formats
@@ -1945,6 +1889,9 @@ fn select_innertube_streams(
             && (id_lower.ends_with(".4") || label_lower.contains("original"));
         let is_default = track_meta.and_then(|t| t.audio_is_default) == Some(true);
 
+        let mut track_headers = BTreeMap::new();
+        track_headers.insert("User-Agent".to_string(), user_agent.to_string());
+
         grouped_audio.insert(
             group_key.clone(),
             (
@@ -1961,6 +1908,7 @@ fn select_innertube_streams(
                     is_auto_dubbed,
                     codec: extract_audio_codec(f.mime_type.as_deref(), None),
                     bitrate_bps: (br > 0).then_some(br),
+                    http_headers: track_headers,
                 },
             ),
         );
@@ -2038,8 +1986,6 @@ struct RawYtDlpRoot {
     #[serde(default)]
     duration: Option<f64>,
     #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
     is_live: Option<bool>,
     #[serde(default)]
     live_status: Option<String>,
@@ -2060,14 +2006,6 @@ struct RawYtDlpRoot {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct RawYtDlpFragment {
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    duration: Option<f64>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
 struct RawYtDlpFormat {
     #[serde(default)]
     url: Option<String>,
@@ -2078,17 +2016,7 @@ struct RawYtDlpFormat {
     #[serde(default)]
     acodec: Option<String>,
     #[serde(default)]
-    width: Option<u32>,
-    #[serde(default)]
     height: Option<u32>,
-    #[serde(default)]
-    rows: Option<u32>,
-    #[serde(default)]
-    columns: Option<u32>,
-    #[serde(default)]
-    fps: Option<f64>,
-    #[serde(default)]
-    fragments: Option<Vec<RawYtDlpFragment>>,
     #[serde(default)]
     tbr: Option<f64>,
     #[serde(default)]
@@ -2150,6 +2078,7 @@ pub fn parse_ytdlp_json(raw_json: &str) -> Result<YtDlpMediaInfo, LocalRpcError>
         }
     }
 
+    let root_headers = root.http_headers.clone();
     let mut http_headers = root.http_headers.unwrap_or_default();
     let (video_url, mut audio_url) = select_streams(
         root.requested_formats.as_deref(),
@@ -2158,7 +2087,7 @@ pub fn parse_ytdlp_json(raw_json: &str) -> Result<YtDlpMediaInfo, LocalRpcError>
         &mut http_headers,
     )?;
 
-    let audio_tracks = extract_ytdlp_audio_tracks(root.formats.as_deref());
+    let audio_tracks = extract_ytdlp_audio_tracks(root.formats.as_deref(), root_headers.as_ref());
     if audio_tracks.len() >= 2 {
         if let Some(ref current) = audio_url {
             if audio_tracks[0].is_original
@@ -2178,17 +2107,7 @@ pub fn parse_ytdlp_json(raw_json: &str) -> Result<YtDlpMediaInfo, LocalRpcError>
             .map(|s| s.eq_ignore_ascii_case("is_live"))
             .unwrap_or(false);
 
-    let mut chapters = parse_chapters(root.chapters.unwrap_or_default());
-    if !is_live && chapters.is_empty() {
-        if let Some(ref desc) = root.description {
-            chapters = parse_description_chapters(desc, duration_sec);
-        }
-    }
-    let storyboard = if is_live {
-        None
-    } else {
-        parse_ytdlp_storyboard(root.formats.as_deref(), duration_sec)
-    };
+    let chapters = parse_chapters(root.chapters.unwrap_or_default());
 
     let subtitles = parse_subtitles(
         root.subtitles.unwrap_or_default(),
@@ -2216,7 +2135,6 @@ pub fn parse_ytdlp_json(raw_json: &str) -> Result<YtDlpMediaInfo, LocalRpcError>
         webpage_url: root.webpage_url.or(root.original_url),
         extractor_key,
         is_live,
-        storyboard,
     })
 }
 
@@ -2234,7 +2152,10 @@ struct RankedAudioTrack {
     track: YtDlpAudioTrack,
 }
 
-fn extract_ytdlp_audio_tracks(formats: Option<&[RawYtDlpFormat]>) -> Vec<YtDlpAudioTrack> {
+fn extract_ytdlp_audio_tracks(
+    formats: Option<&[RawYtDlpFormat]>,
+    root_headers: Option<&BTreeMap<String, String>>,
+) -> Vec<YtDlpAudioTrack> {
     let Some(formats) = formats else {
         return Vec::new();
     };
@@ -2319,6 +2240,9 @@ fn extract_ytdlp_audio_tracks(formats: Option<&[RawYtDlpFormat]>) -> Vec<YtDlpAu
             if is_descriptive { ":desc" } else { "" },
         );
 
+        let mut track_headers = root_headers.cloned().unwrap_or_default();
+        merge_headers(&mut track_headers, f.http_headers.as_ref());
+
         grouped.insert(
             key,
             RankedAudioTrack {
@@ -2334,6 +2258,7 @@ fn extract_ytdlp_audio_tracks(formats: Option<&[RawYtDlpFormat]>) -> Vec<YtDlpAu
                     is_auto_dubbed,
                     codec,
                     bitrate_bps: (br_bps > 0).then_some(br_bps),
+                    http_headers: track_headers,
                 },
             },
         );
@@ -2525,432 +2450,6 @@ fn parse_chapters(raw_chapters: Vec<RawYtDlpChapter>) -> Vec<ChapterInfo> {
                 .unwrap_or_else(|| format!("Chapter {}", idx + 1)),
             start_sec,
             end_sec,
-        })
-        .collect()
-}
-
-const MAX_STORYBOARD_SHEETS: usize = 500;
-const MAX_STORYBOARD_LEVELS: usize = 16;
-const MAX_STORYBOARD_FORMATS: usize = 16;
-const MAX_STORYBOARD_TILE_WIDTH: u32 = 1920;
-const MAX_STORYBOARD_TILE_HEIGHT: u32 = 1080;
-const MAX_STORYBOARD_GRID_DIM: u32 = 100;
-const MIN_STORYBOARD_INTERVAL_SEC: f64 = 0.1;
-
-const YOUTUBE_STORYBOARD_HOSTS: &[&str] = &["ytimg.com", "ggpht.com", "googleusercontent.com"];
-
-fn is_youtube_storyboard_host(host: &str) -> bool {
-    let bare = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    YOUTUBE_STORYBOARD_HOSTS
-        .iter()
-        .any(|domain| bare == *domain || bare.ends_with(&format!(".{domain}")))
-}
-
-fn normalize_and_validate_storyboard_url(raw: &str, innertube_only: bool) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-        return None;
-    }
-    let normalized = if trimmed.starts_with("//") {
-        format!("https:{trimmed}")
-    } else {
-        trimmed.to_string()
-    };
-    let parsed = Url::parse(&normalized).ok()?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return None;
-    }
-    let host = parsed.host_str().filter(|h| !h.is_empty())?;
-    let scheme = parsed.scheme().to_ascii_lowercase();
-    if innertube_only {
-        if scheme != "https" || !is_youtube_storyboard_host(host) {
-            return None;
-        }
-    } else if (scheme != "http" && scheme != "https")
-        || crate::watch_together::is_private_loopback_or_link_local_host(host)
-    {
-        return None;
-    }
-    Some(parsed.to_string())
-}
-
-fn encode_sigh_value(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'$') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-fn select_best_storyboard_tier(candidates: Vec<StoryboardSpec>) -> Option<StoryboardSpec> {
-    candidates.into_iter().max_by_key(|spec| {
-        let w = spec.tile_width;
-        let tier = if (120..=240).contains(&w) {
-            3u8
-        } else if w <= 320 {
-            2u8
-        } else {
-            1u8
-        };
-        // Prefer 120..=240 highest width; then <=320 highest width; then >320 smallest width.
-        let secondary: u32 = if tier == 1 { u32::MAX - w } else { w };
-        (tier, secondary, spec.frame_count)
-    })
-}
-
-fn append_sigh_param(url: &str, sigh: &str) -> String {
-    let trimmed_sigh = sigh.trim();
-    if trimmed_sigh.is_empty() {
-        return url.to_string();
-    }
-    let query_part = url.split_once('?').map(|(_, q)| q).unwrap_or("");
-    if query_part
-        .split('&')
-        .any(|p| p.to_ascii_lowercase().starts_with("sigh="))
-    {
-        return url.to_string();
-    }
-    let sep = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{sep}sigh={}", encode_sigh_value(trimmed_sigh))
-}
-
-fn parse_innertube_storyboards(
-    storyboards: Option<&InnerTubeStoryboards>,
-    duration_sec: Option<f64>,
-) -> Option<StoryboardSpec> {
-    let spec_str = storyboards?
-        .player_storyboard_spec_renderer
-        .as_ref()?
-        .spec
-        .as_deref()?;
-    parse_innertube_storyboard_spec(spec_str, duration_sec)
-}
-
-/// Parses YouTube's `playerStoryboardSpecRenderer.spec` pipe-delimited string into a
-/// pre-expanded [`StoryboardSpec`], picking the optimal resolution tier (`120..=240px` preferred).
-#[must_use]
-pub fn parse_innertube_storyboard_spec(
-    raw_spec: &str,
-    duration_sec: Option<f64>,
-) -> Option<StoryboardSpec> {
-    let mut parts = raw_spec.split('|');
-    let base_url = parts.next()?.trim();
-    if base_url.is_empty() {
-        return None;
-    }
-
-    let mut candidates = Vec::new();
-    for (level_idx, level_raw) in parts.enumerate().take(MAX_STORYBOARD_LEVELS) {
-        let fields: Vec<&str> = level_raw.split('#').collect();
-        if fields.len() < 7 {
-            continue;
-        }
-        let Ok(tile_width) = fields[0].trim().parse::<u32>() else {
-            continue;
-        };
-        let Ok(tile_height) = fields[1].trim().parse::<u32>() else {
-            continue;
-        };
-        let Ok(raw_count) = fields[2].trim().parse::<u32>() else {
-            continue;
-        };
-        let Ok(cols) = fields[3].trim().parse::<u32>() else {
-            continue;
-        };
-        let Ok(rows) = fields[4].trim().parse::<u32>() else {
-            continue;
-        };
-        let Ok(interval_ms) = fields[5].trim().parse::<f64>() else {
-            continue;
-        };
-        if tile_width == 0
-            || tile_height == 0
-            || tile_width > MAX_STORYBOARD_TILE_WIDTH
-            || tile_height > MAX_STORYBOARD_TILE_HEIGHT
-            || raw_count == 0
-            || cols == 0
-            || rows == 0
-            || cols > MAX_STORYBOARD_GRID_DIM
-            || rows > MAX_STORYBOARD_GRID_DIM
-        {
-            continue;
-        }
-        let interval_sec = if interval_ms.is_finite() && interval_ms > 0.0 {
-            interval_ms / 1000.0
-        } else if let Some(dur) = duration_sec.filter(|d| d.is_finite() && *d > 0.0) {
-            dur / f64::from(raw_count)
-        } else {
-            continue;
-        };
-        if !interval_sec.is_finite() || interval_sec < MIN_STORYBOARD_INTERVAL_SEC {
-            continue;
-        }
-
-        let name = {
-            let trimmed = fields[6].trim();
-            if trimmed.is_empty() {
-                "default"
-            } else {
-                trimmed
-            }
-        };
-        let sigh = fields.get(7).copied().unwrap_or("");
-        let per_sheet = cols.saturating_mul(rows);
-        if per_sheet == 0 {
-            continue;
-        }
-        let raw_sheet_count = raw_count.div_ceil(per_sheet) as usize;
-        let sheet_count = raw_sheet_count.min(MAX_STORYBOARD_SHEETS);
-        if sheet_count == 0 {
-            continue;
-        }
-
-        let mut sheet_urls = Vec::with_capacity(sheet_count);
-        let mut all_valid = true;
-        for sheet_idx in 0..sheet_count {
-            let expanded = base_url
-                .replace("$L", &level_idx.to_string())
-                .replace("$N", name)
-                .replace("$M", &sheet_idx.to_string());
-            let with_sigh = append_sigh_param(&expanded, sigh);
-            if let Some(valid_url) = normalize_and_validate_storyboard_url(&with_sigh, true) {
-                sheet_urls.push(valid_url);
-            } else {
-                all_valid = false;
-                break;
-            }
-        }
-        if !all_valid || sheet_urls.is_empty() {
-            continue;
-        }
-
-        let max_frames = (sheet_urls.len() as u32).saturating_mul(per_sheet);
-        let frame_count = raw_count.min(max_frames);
-        candidates.push(StoryboardSpec {
-            tile_width,
-            tile_height,
-            cols,
-            rows,
-            interval_sec,
-            frame_count,
-            sheet_urls,
-        });
-    }
-
-    select_best_storyboard_tier(candidates)
-}
-
-fn parse_ytdlp_storyboard(
-    formats: Option<&[RawYtDlpFormat]>,
-    duration_sec: Option<f64>,
-) -> Option<StoryboardSpec> {
-    let formats = formats?;
-    let mut candidates = Vec::new();
-    let mut mhtml_seen = 0usize;
-    for fmt in formats {
-        let is_mhtml = fmt
-            .protocol
-            .as_deref()
-            .is_some_and(|p| p.eq_ignore_ascii_case("mhtml"));
-        if !is_mhtml {
-            continue;
-        }
-        if mhtml_seen >= MAX_STORYBOARD_FORMATS {
-            break;
-        }
-        mhtml_seen += 1;
-        let (Some(tile_width), Some(tile_height), Some(cols), Some(rows)) = (
-            fmt.width
-                .filter(|&w| w > 0 && w <= MAX_STORYBOARD_TILE_WIDTH),
-            fmt.height
-                .filter(|&h| h > 0 && h <= MAX_STORYBOARD_TILE_HEIGHT),
-            fmt.columns
-                .filter(|&c| c > 0 && c <= MAX_STORYBOARD_GRID_DIM),
-            fmt.rows.filter(|&r| r > 0 && r <= MAX_STORYBOARD_GRID_DIM),
-        ) else {
-            continue;
-        };
-        let Some(ref fragments) = fmt.fragments else {
-            continue;
-        };
-        let mut sheet_urls = Vec::new();
-        let mut total_frag_dur = 0.0f64;
-        for frag in fragments.iter().take(MAX_STORYBOARD_SHEETS) {
-            if let Some(ref raw_url) = frag.url {
-                if let Some(valid) = normalize_and_validate_storyboard_url(raw_url, false) {
-                    sheet_urls.push(valid);
-                    if let Some(d) = frag.duration.filter(|d| d.is_finite() && *d > 0.0) {
-                        total_frag_dur += d;
-                    }
-                }
-            }
-        }
-        if sheet_urls.is_empty() {
-            continue;
-        }
-
-        let per_sheet = cols.saturating_mul(rows);
-        let max_frames = (sheet_urls.len() as u32).saturating_mul(per_sheet);
-        if max_frames == 0 {
-            continue;
-        }
-
-        let effective_duration = duration_sec
-            .filter(|d| d.is_finite() && *d > 0.0)
-            .or_else(|| (total_frag_dur > 0.0).then_some(total_frag_dur));
-        let interval_sec = fmt
-            .fps
-            .filter(|fps| fps.is_finite() && *fps > 0.0)
-            .map(|fps| 1.0 / fps)
-            .or_else(|| effective_duration.map(|d| d / f64::from(max_frames)));
-        let Some(interval_sec) =
-            interval_sec.filter(|i| i.is_finite() && *i >= MIN_STORYBOARD_INTERVAL_SEC)
-        else {
-            continue;
-        };
-
-        let frame_count = effective_duration
-            .map(|d| ((d / interval_sec).ceil().max(1.0) as u32).min(max_frames))
-            .unwrap_or(max_frames);
-
-        candidates.push(StoryboardSpec {
-            tile_width,
-            tile_height,
-            cols,
-            rows,
-            interval_sec,
-            frame_count,
-            sheet_urls,
-        });
-    }
-
-    select_best_storyboard_tier(candidates)
-}
-
-fn parse_leading_timestamp_and_title(line: &str) -> Option<(f64, String)> {
-    let mut trimmed = line.trim();
-    if let Some(after_dash) = trimmed.strip_prefix('-') {
-        if !after_dash.starts_with(|c: char| c.is_whitespace()) {
-            return None;
-        }
-        trimmed = after_dash;
-    }
-    let trimmed = trimmed
-        .trim_start_matches(['•', '*', '|', '[', '('])
-        .trim_start();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    // Read leading `[0-9:]+` token.
-    let ts_end = trimmed
-        .bytes()
-        .take_while(|b| b.is_ascii_digit() || *b == b':')
-        .count();
-    if ts_end < 4 {
-        return None;
-    }
-    let ts_str = &trimmed[..ts_end];
-    let parts: Vec<&str> = ts_str.split(':').collect();
-    let start_sec = match parts.as_slice() {
-        [mm, ss] if (1..=3).contains(&mm.len()) && ss.len() == 2 => {
-            let m: u64 = mm.parse().ok()?;
-            let s: u64 = ss.parse().ok()?;
-            if s >= 60 {
-                return None;
-            }
-            (m * 60 + s) as f64
-        }
-        [hh, mm, ss] if (1..=3).contains(&hh.len()) && mm.len() == 2 && ss.len() == 2 => {
-            let h: u64 = hh.parse().ok()?;
-            let m: u64 = mm.parse().ok()?;
-            let s: u64 = ss.parse().ok()?;
-            if m >= 60 || s >= 60 {
-                return None;
-            }
-            (h * 3600 + m * 60 + s) as f64
-        }
-        _ => return None,
-    };
-
-    let rest = &trimmed[ts_end..];
-    // Require a delimiter (whitespace or punctuation) immediately after the timestamp so
-    // tokens like "1:23abc" are not mistaken for chapters.
-    let first_ch = rest.chars().next()?;
-    if !matches!(
-        first_ch,
-        ' ' | '\t' | '-' | '–' | '—' | ':' | '|' | ']' | ')'
-    ) {
-        return None;
-    }
-    let title = rest
-        .trim_start_matches(|c: char| {
-            c.is_whitespace() || matches!(c, '-' | '–' | '—' | ':' | '|' | ']' | ')')
-        })
-        .trim()
-        .to_string();
-    if title.is_empty() {
-        return None;
-    }
-    Some((start_sec, truncate_chapter_title(&title)))
-}
-
-/// Parses standard YouTube timestamp chapters from a video description.
-/// Enforces YouTube's official chapter rules: >= 3 entries, first entry at `0:00`,
-/// strictly increasing timestamps, within `duration_sec` when known, and capped at `MAX_CHAPTERS`.
-#[must_use]
-pub fn parse_description_chapters(
-    description: &str,
-    duration_sec: Option<f64>,
-) -> Vec<ChapterInfo> {
-    let mut raw: Vec<(f64, String)> = Vec::new();
-    let max_dur = duration_sec.filter(|d| d.is_finite() && *d > 0.0);
-
-    for line in description.lines() {
-        if raw.len() >= MAX_CHAPTERS {
-            break;
-        }
-        let Some((start_sec, title)) = parse_leading_timestamp_and_title(line) else {
-            continue;
-        };
-        if let Some(dur) = max_dur {
-            if start_sec >= dur {
-                continue;
-            }
-        }
-        if raw.is_empty() {
-            if start_sec == 0.0 {
-                raw.push((start_sec, title));
-            }
-            continue;
-        }
-        if start_sec > raw.last().expect("non-empty checked").0 {
-            raw.push((start_sec, title));
-        }
-    }
-
-    if raw.len() < 3 {
-        return Vec::new();
-    }
-
-    raw.iter()
-        .enumerate()
-        .map(|(idx, (start_sec, title))| {
-            let end_sec = if idx + 1 < raw.len() {
-                Some(raw[idx + 1].0)
-            } else {
-                max_dur.filter(|&d| d > *start_sec)
-            };
-            ChapterInfo {
-                index: idx as u32,
-                title: title.clone(),
-                start_sec: *start_sec,
-                end_sec,
-            }
         })
         .collect()
 }
@@ -4556,136 +4055,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_innertube_storyboard_specs_and_prefers_120_to_240px_tier() {
-        let raw_spec = "https://i.ytimg.com/sb/dQw4w9WgXcQ/storyboard3_L$L/$N.jpg?sqp=abc|48#27#100#10#10#0#default#rs$S0|80#45#30#10#10#5000#M$M#rs$S1|160#90#30#5#5#5000#M$M#rs$S2|320#180#30#3#3#5000#M$M#rs$S3";
-        let spec = parse_innertube_storyboard_spec(raw_spec, Some(150.0)).expect("storyboard");
-        assert_eq!(spec.tile_width, 160);
-        assert_eq!(spec.tile_height, 90);
-        assert_eq!(spec.cols, 5);
-        assert_eq!(spec.rows, 5);
-        assert!((spec.interval_sec - 5.0).abs() < 1e-6);
-        assert_eq!(spec.frame_count, 30);
-        assert_eq!(spec.sheet_urls.len(), 2);
-        assert_eq!(
-            spec.sheet_urls[0],
-            "https://i.ytimg.com/sb/dQw4w9WgXcQ/storyboard3_L2/M0.jpg?sqp=abc&sigh=rs$S2"
-        );
-        assert_eq!(
-            spec.sheet_urls[1],
-            "https://i.ytimg.com/sb/dQw4w9WgXcQ/storyboard3_L2/M1.jpg?sqp=abc&sigh=rs$S2"
-        );
-
-        // interval_ms == 0 falls back to duration_sec / count, and protocol-relative URLs normalize to https.
-        let zero_interval = "//i.ytimg.com/sb/abc/storyboard3_L$L/$N.jpg|120#68#10#5#2#0#M$M#rs$Z";
-        let derived =
-            parse_innertube_storyboard_spec(zero_interval, Some(100.0)).expect("derived interval");
-        assert!((derived.interval_sec - 10.0).abs() < 1e-6);
-        assert_eq!(
-            derived.sheet_urls[0],
-            "https://i.ytimg.com/sb/abc/storyboard3_L0/M0.jpg?sigh=rs$Z"
-        );
-
-        // Non-http(s) base URL is rejected.
-        assert!(parse_innertube_storyboard_spec(
-            "file:///etc/passwd|160#90#5#5#1#5000#M$M#sig",
-            Some(25.0)
-        )
-        .is_none());
-        // InnerTube storyboards require https + YouTube image hosts (no SSRF/plain HTTP).
-        assert!(parse_innertube_storyboard_spec(
-            "http://i.ytimg.com/sb/abc/storyboard3_L$L/$N.jpg|160#90#5#5#1#5000#M$M#rs$A",
-            Some(25.0)
-        )
-        .is_none());
-        assert!(parse_innertube_storyboard_spec(
-            "https://evil.example/sb/abc/storyboard3_L$L/$N.jpg|160#90#5#5#1#5000#M$M#rs$A",
-            Some(25.0)
-        )
-        .is_none());
-        assert!(parse_innertube_storyboard_spec(
-            "https://127.0.0.1:21470/v1/state|160#90#5#5#1#5000#M$M#rs$A",
-            Some(25.0)
-        )
-        .is_none());
-        // sigh value injection characters are percent-encoded while `$` is preserved.
-        let encoded_sigh = parse_innertube_storyboard_spec(
-            "https://i.ytimg.com/sb/abc/storyboard3_L$L/$N.jpg|160#90#1#1#1#5000#M$M#rs$A&x=1?z=2",
-            Some(5.0),
-        )
-        .expect("encoded sigh");
-        assert!(encoded_sigh.sheet_urls[0].ends_with("sigh=rs$A%26x%3D1%3Fz%3D2"));
-        // Oversized tile dimensions and sub-0.1s intervals are skipped.
-        assert!(parse_innertube_storyboard_spec(
-            "https://i.ytimg.com/sb/abc/storyboard3_L$L/$N.jpg|9999#9999#5#5#1#5000#M$M#rs$A",
-            Some(25.0)
-        )
-        .is_none());
-        assert!(parse_innertube_storyboard_spec(
-            "https://i.ytimg.com/sb/abc/storyboard3_L$L/$N.jpg|160#90#5#5#1#10#M$M#rs$A",
-            Some(25.0)
-        )
-        .is_none());
-        // mhtml storyboard rejects loopback/private/link-local hosts.
-        assert!(parse_ytdlp_storyboard(
-            Some(&[RawYtDlpFormat {
-                url: None,
-                protocol: Some("mhtml".to_string()),
-                vcodec: None,
-                acodec: None,
-                width: Some(160),
-                height: Some(90),
-                rows: Some(5),
-                columns: Some(5),
-                fps: Some(0.2),
-                fragments: Some(vec![
-                    RawYtDlpFragment {
-                        url: Some("http://127.0.0.1:21470/v1/state".to_string()),
-                        duration: Some(10.0),
-                    },
-                    RawYtDlpFragment {
-                        url: Some("http://169.254.169.254/latest/meta-data/".to_string()),
-                        duration: Some(10.0),
-                    },
-                    RawYtDlpFragment {
-                        url: Some("http://192.168.1.5/sb.jpg".to_string()),
-                        duration: Some(10.0),
-                    },
-                ]),
-                tbr: None,
-                vbr: None,
-                abr: None,
-                http_headers: None,
-                language: None,
-                format_note: None,
-                format_id: None,
-                language_preference: None,
-            }]),
-            Some(30.0)
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn caps_chapter_count_truncates_titles_and_ignores_negative_dash() {
-        let mut desc = String::new();
-        for i in 0..(MAX_CHAPTERS + 50) {
-            let mm = i / 60;
-            let ss = i % 60;
-            desc.push_str(&format!("{mm}:{ss:02} {}\n", "T".repeat(250)));
-        }
-        let chapters = parse_description_chapters(&desc, None);
-        assert_eq!(chapters.len(), MAX_CHAPTERS);
-        assert!(chapters
-            .iter()
-            .all(|c| c.title.chars().count() == MAX_CHAPTER_TITLE_CHARS));
-
-        // `-0:05` without space after `-` must not be parsed as positive 0:05.
-        let neg_desc = "0:00 Start\n-0:05 Negative\n1:00 Mid\n2:00 End";
-        let neg_chapters = parse_description_chapters(neg_desc, Some(200.0));
-        assert_eq!(neg_chapters.len(), 3);
-        assert!(neg_chapters.iter().all(|c| c.title != "Negative"));
-
-        // parse_chapters drops invalid entries, re-indexes sequentially, truncates titles, and caps count.
+    fn parse_chapters_drops_invalid_reindexes_truncates_and_caps() {
         let mut raw = vec![RawYtDlpChapter {
             title: Some("Bad".to_string()),
             start_time: Some(-1.0),
@@ -4706,156 +4076,77 @@ mod tests {
     }
 
     #[test]
-    fn parses_ytdlp_mhtml_storyboards_and_description_chapters_fallback() {
+    fn audio_tracks_preserve_per_format_http_headers() {
         let json = serde_json::json!({
             "id": "dQw4w9WgXcQ",
-            "title": "Demo Video",
+            "title": "Per-Track Headers",
             "extractor_key": "Youtube",
-            "duration": 300.0,
-            "description": "Watch this!\n0:00 - Intro\n01:00 Deep Dive\n[03:30] Wrap Up\n99:00 Out of bounds",
+            "duration": 120.0,
+            "http_headers": {
+                "User-Agent": "RootUA/1.0",
+                "Referer": "https://www.youtube.com/"
+            },
+            "requested_formats": [
+                {
+                    "format_id": "248",
+                    "url": "https://rr1.googlevideo.com/videoplayback?itag=248",
+                    "vcodec": "vp9",
+                    "acodec": "none",
+                    "height": 1080,
+                    "http_headers": { "User-Agent": "VideoClientUA/1.0" }
+                },
+                {
+                    "format_id": "251",
+                    "url": "https://rr1.googlevideo.com/videoplayback?itag=251",
+                    "vcodec": "none",
+                    "acodec": "opus",
+                    "http_headers": { "User-Agent": "AudioClientUA/2.0" }
+                }
+            ],
             "formats": [
                 {
-                    "format_id": "sb1",
-                    "protocol": "mhtml",
+                    "format_id": "251.4",
+                    "url": "https://rr1.googlevideo.com/videoplayback?itag=251&lang=en",
                     "vcodec": "none",
-                    "acodec": "none",
-                    "width": 160,
-                    "height": 90,
-                    "rows": 5,
-                    "columns": 5,
-                    "fps": 0.2,
-                    "fragments": [
-                        { "url": "https://i.ytimg.com/sb/x/M0.jpg", "duration": 125.0 },
-                        { "url": "https://i.ytimg.com/sb/x/M1.jpg", "duration": 175.0 }
-                    ]
+                    "acodec": "opus",
+                    "language": "en",
+                    "format_note": "English (original)",
+                    "abr": 128.0,
+                    "http_headers": { "User-Agent": "AudioOrigUA/2.0" }
                 },
                 {
-                    "format_id": "sb0",
-                    "protocol": "mhtml",
+                    "format_id": "251.3",
+                    "url": "https://rr1.googlevideo.com/videoplayback?itag=251&lang=es",
                     "vcodec": "none",
-                    "acodec": "none",
-                    "width": 48,
-                    "height": 27,
-                    "rows": 10,
-                    "columns": 10,
-                    "fps": 0.2,
-                    "fragments": [
-                        { "url": "https://i.ytimg.com/sb/x/small.jpg", "duration": 300.0 }
-                    ]
-                },
-                {
-                    "format_id": "22",
-                    "url": "https://rr1.googlevideo.com/v.mp4",
-                    "vcodec": "avc1",
-                    "acodec": "mp4a",
-                    "height": 720
+                    "acodec": "opus",
+                    "language": "es",
+                    "format_note": "Spanish (auto-dubbed)",
+                    "abr": 128.0,
+                    "http_headers": { "User-Agent": "AudioDubUA/3.0" }
                 }
             ]
         })
         .to_string();
 
         let parsed = parse_ytdlp_json(&json).unwrap();
-        let sb = parsed.storyboard.expect("mhtml storyboard");
-        assert_eq!(sb.tile_width, 160);
-        assert_eq!(sb.tile_height, 90);
-        assert_eq!(sb.cols, 5);
-        assert_eq!(sb.rows, 5);
-        assert!((sb.interval_sec - 5.0).abs() < 1e-6);
-        assert_eq!(sb.sheet_urls.len(), 2);
-        assert_eq!(sb.frame_count, 50);
-
-        assert_eq!(parsed.chapters.len(), 3);
-        assert_eq!(parsed.chapters[0].title, "Intro");
-        assert_eq!(parsed.chapters[0].start_sec, 0.0);
-        assert_eq!(parsed.chapters[0].end_sec, Some(60.0));
-        assert_eq!(parsed.chapters[1].title, "Deep Dive");
-        assert_eq!(parsed.chapters[1].start_sec, 60.0);
-        assert_eq!(parsed.chapters[1].end_sec, Some(210.0));
-        assert_eq!(parsed.chapters[2].title, "Wrap Up");
-        assert_eq!(parsed.chapters[2].start_sec, 210.0);
-        assert_eq!(parsed.chapters[2].end_sec, Some(300.0));
-    }
-
-    #[test]
-    fn enforces_youtube_description_chapter_rules() {
-        // Fewer than 3 chapters -> ignored.
-        assert!(parse_description_chapters("0:00 Intro\n1:00 End", Some(120.0)).is_empty());
-        // Does not start at 0:00 -> ignored.
-        assert!(
-            parse_description_chapters("0:15 One\n1:00 Two\n2:00 Three", Some(180.0)).is_empty()
-        );
-        // Handles HH:MM:SS, bullets, and ignores non-increasing lines & trailing noise.
-        let long_desc = "- 00:00 Opening\n• 0:10:00 Part 2\n0:05:00 Ignored out-of-order\n1:02:30 Finale\n1:23abc not a chapter";
-        let chapters = parse_description_chapters(long_desc, Some(4000.0));
-        assert_eq!(chapters.len(), 3);
-        assert_eq!(chapters[0].start_sec, 0.0);
-        assert_eq!(chapters[1].start_sec, 600.0);
-        assert_eq!(chapters[2].start_sec, 3750.0);
-        assert_eq!(chapters[2].end_sec, Some(4000.0));
-    }
-
-    #[tokio::test]
-    async fn native_innertube_harvests_storyboard_from_android_fallback() {
-        use axum::routing::post;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = Router::new().route(
-            "/youtubei/v1/player",
-            post(|Json(req): Json<serde_json::Value>| async move {
-                let client_name = req["context"]["client"]["clientName"]
-                    .as_str()
-                    .unwrap_or_default();
-                if client_name == "VISIONOS" {
-                    Json(serde_json::json!({
-                        "playabilityStatus": { "status": "OK" },
-                        "videoDetails": {
-                            "videoId": "dQw4w9WgXcQ",
-                            "title": "Chapters + Fallback Storyboard",
-                            "lengthSeconds": "200",
-                            "shortDescription": "0:00 Start\n0:45 Middle\n1:30 End",
-                            "isLive": false
-                        },
-                        "streamingData": {
-                            "adaptiveFormats": [
-                                { "url": "https://rr1.googlevideo.com/v.mp4", "mimeType": "video/mp4", "height": 1080 },
-                                { "url": "https://rr1.googlevideo.com/a.m4a", "mimeType": "audio/mp4", "averageBitrate": 128000 }
-                            ]
-                        }
-                    }))
-                } else {
-                    Json(serde_json::json!({
-                        "playabilityStatus": { "status": "OK" },
-                        "storyboards": {
-                            "playerStoryboardSpecRenderer": {
-                                "spec": "https://i.ytimg.com/sb/dQw4w9WgXcQ/storyboard3_L$L/$N.jpg|160#90#20#5#4#10000#M$M#rs$A"
-                            }
-                        }
-                    }))
-                }
-            }),
-        );
-        let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let missing_bin =
-            std::env::temp_dir().join(format!("floatplay_no_ytdlp_{}", Uuid::new_v4().simple()));
-        let manager = YtDlpManager::system_only()
-            .with_binary_path(&missing_bin)
-            .with_innertube_api_url(format!("http://{addr}/youtubei/v1/player"));
-
-        let info = manager
-            .extract("https://www.youtube.com/watch?v=dQw4w9WgXcQ", None)
-            .await
+        assert_eq!(parsed.audio_tracks.len(), 2);
+        let orig = parsed.audio_tracks.iter().find(|t| t.is_original).unwrap();
+        let dub = parsed
+            .audio_tracks
+            .iter()
+            .find(|t| t.is_auto_dubbed)
             .unwrap();
-        assert_eq!(info.chapters.len(), 3);
-        assert_eq!(info.chapters[1].title, "Middle");
-        let sb = info.storyboard.expect("storyboard from ANDROID fallback");
-        assert_eq!(sb.tile_width, 160);
-        assert_eq!(sb.sheet_urls.len(), 1);
-        assert!(sb.sheet_urls[0].ends_with("sigh=rs$A"));
-
-        server_task.abort();
+        assert_eq!(
+            orig.http_headers.get("User-Agent").map(String::as_str),
+            Some("AudioOrigUA/2.0")
+        );
+        assert_eq!(
+            orig.http_headers.get("Referer").map(String::as_str),
+            Some("https://www.youtube.com/")
+        );
+        assert_eq!(
+            dub.http_headers.get("User-Agent").map(String::as_str),
+            Some("AudioDubUA/3.0")
+        );
     }
 }

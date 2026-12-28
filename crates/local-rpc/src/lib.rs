@@ -5,7 +5,6 @@ pub mod auth;
 pub mod error;
 pub mod proxy;
 pub mod server;
-pub mod thumbnails;
 pub mod uri;
 pub mod watch_together;
 pub mod ytdlp;
@@ -22,11 +21,6 @@ pub use server::{
     build_rpc_router, spawn_rpc_server, EngineBridgeAdapter, HealthResponse, PlayerControlBridge,
     RpcAppState, RpcEvent, RpcRequest, RpcServerConfig, RpcServerHandle, StateResponse,
 };
-pub use thumbnails::{
-    classify_thumbnail_source, get_thumbnail_handler, is_trusted_thumbnail_cors_origin,
-    is_trusted_thumbnail_origin, ThumbnailBinary, ThumbnailMetadata, ThumbnailService,
-    ThumbnailSourceKind, ThumbnailSourceTarget, DEFAULT_THUMBNAIL_BUCKET_SEC,
-};
 pub use uri::{
     build_open_uri, build_play_uri, build_queue_uri, build_wake_uri, classify_cli_arg,
     classify_cli_args, parse_external_player_cli_options, parse_floatplay_uri, path_to_file_url,
@@ -36,11 +30,10 @@ pub use uri::{
 };
 pub use ytdlp::{
     extract_youtube_id_from_url, find_ytdlp_binary, find_ytdlp_in_dirs, is_direct_stream_url,
-    is_live_stream_page_url, is_twitch_url, managed_ytdlp_path, parse_description_chapters,
-    parse_innertube_storyboard_spec, parse_ytdlp_json, preferred_release_asset_names,
-    ytdlp_binary_name, StoryboardSpec, YtDlpAudioTrack, YtDlpManager, YtDlpMediaInfo,
-    YtDlpUpdateInfo, YTDLP_CACHE_MAX_ENTRIES, YTDLP_DEFAULT_CACHE_TTL, YTDLP_LATEST_RELEASE_API,
-    YTDLP_LIVE_CACHE_TTL,
+    is_live_stream_page_url, is_twitch_url, managed_ytdlp_path, parse_ytdlp_json,
+    preferred_release_asset_names, ytdlp_binary_name, YtDlpAudioTrack, YtDlpManager,
+    YtDlpMediaInfo, YtDlpUpdateInfo, YTDLP_CACHE_MAX_ENTRIES, YTDLP_DEFAULT_CACHE_TTL,
+    YTDLP_LATEST_RELEASE_API, YTDLP_LIVE_CACHE_TTL,
 };
 
 /// Returns the crate identifier and confirms upstream crate linkage.
