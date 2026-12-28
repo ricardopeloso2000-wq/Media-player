@@ -436,10 +436,8 @@ pub async fn close_media_internal(
     }
 
     clear_stremio_playback_state(state, false);
-    state.sleep_timer.on_media_closed(app, state).await;
     crate::queue::clear_active_item_on_close(state);
     crate::context_profiles::clear_active_profile_on_close(app, state).await;
-    clear_thumbnail_metadata(app, state).await;
     reset_track_session_and_restore_global_delays(state).await;
     if let Ok(mut tracker) = state.segment_tracker.lock() {
         tracker.reset(Vec::new());
@@ -450,30 +448,6 @@ pub async fn close_media_internal(
     emit_stremio_player_fallback(app, None);
     emit_state_and_rpc(app, state).await;
     Ok(())
-}
-
-/// Emits `floatplay://thumbnails` strictly over Tauri IPC (never broadcast over WS RPC).
-pub fn emit_thumbnail_metadata(app: Option<&AppHandle>, metadata: &local_rpc::ThumbnailMetadata) {
-    if let Some(app_handle) = app {
-        let _ = app_handle.emit("floatplay://thumbnails", metadata);
-    }
-}
-
-/// Revokes any active thumbnail capability token, cancels in-flight extraction, and resets HUD metadata.
-pub async fn clear_thumbnail_metadata(app: Option<&AppHandle>, state: &Arc<AppState>) {
-    let rpc_thumbs = {
-        let guard = state.rpc_server.lock().await;
-        guard.as_ref().map(|h| h.thumbnails())
-    };
-    if let Some(thumbs) = rpc_thumbs {
-        thumbs.clear_active_media();
-    }
-    let next_seq = state.media_open_seq.load(Ordering::SeqCst);
-    let empty = local_rpc::ThumbnailMetadata::none(next_seq);
-    if let Ok(mut ov) = state.overlay.write() {
-        ov.thumbnail_metadata = empty.clone();
-    }
-    emit_thumbnail_metadata(app, &empty);
 }
 
 /// Opens media through the unified desktop + RPC pipeline:
@@ -511,7 +485,6 @@ pub struct OpenMediaUnifiedOptions {
     pub youtube_id_hint: Option<String>,
     pub preloaded_chapters: Vec<ChapterInfo>,
     pub preloaded_audio_tracks: Vec<YtDlpAudioTrack>,
-    pub preloaded_storyboard: Option<local_rpc::StoryboardSpec>,
     pub origin_url_hint: Option<String>,
     pub duration_hint_sec: Option<f64>,
     pub start_paused: bool,
@@ -544,7 +517,6 @@ pub async fn open_media_unified_with_options(
             youtube_id_hint,
             preloaded_chapters,
             preloaded_audio_tracks: Vec::new(),
-            preloaded_storyboard: None,
             origin_url_hint,
             duration_hint_sec: None,
             start_paused,
@@ -665,7 +637,7 @@ pub(crate) async fn open_media_unified_impl(
                 ov.available_subtitles.clear();
                 ov.available_audio_tracks.clear();
                 ov.available_audio_headers.clear();
-                ov.preloaded_chapters.clear();
+                ov.available_audio_track_headers.clear();
                 ov.last_effective_sub_scale = None;
                 ov.track_session = ActiveTrackSession::default();
                 ov.stremio_player_fallback.take().is_some()
@@ -705,11 +677,6 @@ pub(crate) async fn open_media_unified_impl(
         let _ = state.close_mpv_engine_suppressing_closed_event().await;
         crate::queue::clear_active_item_on_close(state);
         crate::context_profiles::clear_active_profile_on_close(app, state).await;
-        clear_thumbnail_metadata(app, state).await;
-        state
-            .sleep_timer
-            .on_playback_resumed_or_opened(app, state)
-            .await;
         reset_track_session_and_restore_global_delays(state).await;
         if let Ok(mut host) = state.overlay_host.lock() {
             let _ = host.set_visible(false);
@@ -794,6 +761,7 @@ pub(crate) async fn open_media_unified_impl(
         .or_else(|| extract_youtube_id_from_url(&payload.url));
     let mut chapters = opts.preloaded_chapters;
 
+    let orig_input_url = payload.url.clone();
     let ytdlp_started = Instant::now();
     if opts.extract_with_ytdlp && !is_direct_stream_url(&payload.url) {
         match state
@@ -820,8 +788,15 @@ pub(crate) async fn open_media_unified_impl(
                 if opts.preloaded_audio_tracks.is_empty() && !resolved.audio_tracks.is_empty() {
                     opts.preloaded_audio_tracks = resolved.audio_tracks.clone();
                 }
-                if opts.preloaded_storyboard.is_none() && resolved.storyboard.is_some() {
-                    opts.preloaded_storyboard = resolved.storyboard.clone();
+                if let Some(ref resolved_title) = resolved.title {
+                    maybe_enrich_active_queue_item_title(
+                        app,
+                        state,
+                        &orig_input_url,
+                        &origin_url,
+                        resolved_title,
+                    )
+                    .await;
                 }
                 let orig_title = payload.title.clone();
                 let orig_subs = payload.subtitles.clone();
@@ -1176,17 +1151,24 @@ pub(crate) async fn open_media_unified_impl(
         build_available_audio_tracks(&opts.preloaded_audio_tracks, payload.audio_url.as_deref());
     let available_audio_headers: BTreeMap<String, String> =
         payload.headers.clone().unwrap_or_default();
+    let available_audio_track_headers: HashMap<String, BTreeMap<String, String>> = opts
+        .preloaded_audio_tracks
+        .iter()
+        .filter(|t| !t.http_headers.is_empty())
+        .map(|t| {
+            (
+                t.id.clone(),
+                merge_audio_track_headers(&available_audio_headers, &t.http_headers),
+            )
+        })
+        .collect();
     engine_payload.subtitles = None;
 
     if let Ok(mut ov) = state.overlay.write() {
         ov.available_subtitles = available_subs.clone();
         ov.available_audio_tracks = available_audio.clone();
         ov.available_audio_headers = available_audio_headers;
-        ov.preloaded_chapters = if payload.is_live {
-            Vec::new()
-        } else {
-            chapters.clone()
-        };
+        ov.available_audio_track_headers = available_audio_track_headers;
         ov.last_effective_sub_scale = None;
     }
     if let Ok(mut prefetched) = state.next_episode_prefetched_key.lock() {
@@ -1208,7 +1190,13 @@ pub(crate) async fn open_media_unified_impl(
             }
             if let Some(ref audio_url) = engine_payload.audio_url {
                 if is_youtube_chunked_proxy_candidate(audio_url) {
-                    let token = proxy.register(audio_url.clone(), upstream_headers);
+                    let audio_headers = opts
+                        .preloaded_audio_tracks
+                        .iter()
+                        .find(|t| t.url.trim() == audio_url.trim())
+                        .map(|t| merge_audio_track_headers(&upstream_headers, &t.http_headers))
+                        .unwrap_or_else(|| upstream_headers.clone());
+                    let token = proxy.register(audio_url.clone(), audio_headers);
                     engine_payload.audio_url = Some(proxy.stream_url(&base_url, &token));
                 }
             }
@@ -1231,7 +1219,7 @@ pub(crate) async fn open_media_unified_impl(
                 ov.available_subtitles.clear();
                 ov.available_audio_tracks.clear();
                 ov.available_audio_headers.clear();
-                ov.preloaded_chapters.clear();
+                ov.available_audio_track_headers.clear();
                 ov.last_effective_sub_scale = None;
                 ov.track_session = ActiveTrackSession::default();
                 ov.last_error = Some(msg.clone());
@@ -1239,45 +1227,11 @@ pub(crate) async fn open_media_unified_impl(
             emit_available_subtitles(app, &[]);
             emit_available_audio_tracks(app, &[]);
             crate::context_profiles::clear_active_profile_on_close(app, state).await;
-            clear_thumbnail_metadata(app, state).await;
             emit_state_and_rpc(app, state).await;
         }
         return Err(msg);
     }
     sync_pip_subtitle_scale(state, None).await;
-    // Register scrubber thumbnails (storyboard spec takes priority; otherwise capability-gated local/Stremio-local extraction).
-    let thumb_meta = {
-        let rpc_info = {
-            let guard = state.rpc_server.lock().await;
-            guard.as_ref().map(|h| (h.http_url(), h.thumbnails()))
-        };
-        if let Some(spec) = opts.preloaded_storyboard.clone() {
-            if let Some((_, thumbs)) = &rpc_info {
-                thumbs.clear_active_media();
-            }
-            local_rpc::ThumbnailMetadata::storyboard(open_seq, spec)
-        } else if let Some((base_url, thumbs)) = rpc_info {
-            thumbs.register_active_media(
-                &base_url,
-                open_seq,
-                &payload.url,
-                opts.allow_file_url,
-                payload.is_live,
-                opts.duration_hint_sec,
-            )
-        } else {
-            local_rpc::ThumbnailMetadata::none(open_seq)
-        }
-    };
-    if let Ok(mut ov) = state.overlay.write() {
-        ov.thumbnail_metadata = thumb_meta.clone();
-    }
-    emit_thumbnail_metadata(app, &thumb_meta);
-
-    state
-        .sleep_timer
-        .on_playback_resumed_or_opened(app, state)
-        .await;
     if opts.start_paused {
         let _ = state.engine.set_paused(true).await;
     }
@@ -3185,7 +3139,101 @@ fn select_best_available_subtitle<'a>(
         .map(|(_, item)| item)
 }
 
-fn find_matching_sub_track_id(tracks: &[TrackInfo], label: &str, url: &str) -> Option<u64> {
+fn merge_audio_track_headers(
+    base_headers: &BTreeMap<String, String>,
+    track_headers: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    if track_headers.is_empty() {
+        return base_headers.clone();
+    }
+    let mut merged = base_headers.clone();
+    for (k, v) in track_headers {
+        merged.retain(|existing_k, _| !existing_k.eq_ignore_ascii_case(k));
+        merged.insert(k.clone(), v.clone());
+    }
+    merged
+}
+
+fn title_needs_enrichment(title: Option<&str>) -> bool {
+    let Some(trimmed) = title.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+        || lower.starts_with("www.")
+}
+
+async fn maybe_enrich_active_queue_item_title(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    orig_input_url: &str,
+    resolved_origin_url: &str,
+    resolved_title: &str,
+) {
+    let trimmed = resolved_title.trim();
+    if title_needs_enrichment(Some(trimmed)) {
+        return;
+    }
+    let (active_id, auto_advance) = match state.overlay.read() {
+        Ok(ov) => (ov.active_queue_item_id.clone(), ov.queue_auto_advance),
+        Err(_) => return,
+    };
+    let Some(active_id) = active_id else {
+        return;
+    };
+    let orig_canon = canonicalize_resume_url(orig_input_url);
+    let resolved_canon = canonicalize_resume_url(resolved_origin_url);
+    let updated_items = {
+        let mut store = state.profile_store.lock().await;
+        let Some(existing) = store.get_queue_item(&active_id) else {
+            return;
+        };
+        let item_canon = canonicalize_resume_url(&existing.payload.url);
+        let url_matches = existing.payload.url == orig_input_url
+            || (!orig_canon.is_empty() && item_canon == orig_canon)
+            || (!resolved_canon.is_empty() && item_canon == resolved_canon);
+        if !url_matches || !title_needs_enrichment(existing.payload.title.as_deref()) {
+            return;
+        }
+        if store.update_queue_item_title(&active_id, trimmed.to_string()) {
+            Some(store.queue().to_vec())
+        } else {
+            None
+        }
+    };
+    if let Some(items) = updated_items {
+        if let Err(err) = state.persist_profile_store_async().await {
+            warn!(error = %err, "failed to persist enriched queue item title");
+        }
+        crate::queue::emit_queue_changed(
+            app,
+            state,
+            &crate::queue::QueueStateDto {
+                items,
+                active_item_id: Some(active_id),
+                auto_advance,
+            },
+        );
+    }
+}
+
+fn find_matching_sub_track_id(
+    tracks: &[TrackInfo],
+    label: &str,
+    url: &str,
+    is_secondary: bool,
+) -> Option<u64> {
+    if is_secondary {
+        return tracks
+            .iter()
+            .rev()
+            .find(|t| {
+                t.track_type == TrackType::Sub && !t.selected && t.title.as_deref() == Some(label)
+            })
+            .map(|t| t.id);
+    }
     tracks
         .iter()
         .filter(|t| t.track_type == TrackType::Sub)
@@ -4592,7 +4640,7 @@ async fn try_restore_exact_secondary_external_subtitle(
         return false;
     }
     let tracks = state.engine.state().await.tracks;
-    let Some(tid) = find_matching_sub_track_id(&tracks, &label, &prepared_path) else {
+    let Some(tid) = find_matching_sub_track_id(&tracks, &label, &prepared_path, true) else {
         return false;
     };
     if let Ok(mut ov) = state.overlay.write() {
@@ -4792,7 +4840,7 @@ pub async fn load_available_secondary_subtitle_internal(
         .map_err(|e| e.to_string())?;
 
     let tracks = state.engine.state().await.tracks;
-    if let Some(tid) = find_matching_sub_track_id(&tracks, &entry.label, &prepared_path) {
+    if let Some(tid) = find_matching_sub_track_id(&tracks, &entry.label, &prepared_path, true) {
         if let Err(err) = state.engine.select_secondary_subtitle(Some(tid)).await {
             if let Some((prev_override, prev_restored)) = prev_sec_flags {
                 if let Ok(mut ov) = state.overlay.write() {
@@ -5333,10 +5381,6 @@ pub async fn apply_modifiers_internal(
 
     if subtitle_patched {
         sync_pip_subtitle_scale(state, None).await;
-    }
-
-    if let Some(vol) = web_vol {
-        state.sleep_timer.on_user_volume_change(vol);
     }
 
     if let Some(spd) = web_speed {
@@ -5895,7 +5939,7 @@ async fn add_subtitle_prepared_for_seq(
         addon_name: None,
     };
     let tracks = state.engine.state().await.tracks;
-    if let Some(tid) = find_matching_sub_track_id(&tracks, &orig_label, &prepared_path) {
+    if let Some(tid) = find_matching_sub_track_id(&tracks, &orig_label, &prepared_path, false) {
         if let Ok(mut ov) = state.overlay.write() {
             ov.track_session
                 .loaded_external_subs
@@ -6043,7 +6087,7 @@ async fn load_available_subtitle_for_seq(
         .map_err(|e| e.to_string())?;
 
     let tracks = state.engine.state().await.tracks;
-    if let Some(tid) = find_matching_sub_track_id(&tracks, &entry.label, &prepared_path) {
+    if let Some(tid) = find_matching_sub_track_id(&tracks, &entry.label, &prepared_path, false) {
         let updated_subs = state.overlay.write().ok().map(|mut ov| {
             if let Some(item) = ov.available_subtitles.iter_mut().find(|s| s.id == sub_id) {
                 item.loaded_track_id = Some(tid);
@@ -6114,7 +6158,11 @@ pub async fn load_available_audio_track_internal(
             .find(|a| a.id == audio_id)
             .cloned()
             .ok_or_else(|| format!("Audio track `{audio_id}` not found"))?;
-        let headers = ov.available_audio_headers.clone();
+        let headers = ov
+            .available_audio_track_headers
+            .get(audio_id)
+            .cloned()
+            .unwrap_or_else(|| ov.available_audio_headers.clone());
         (entry, headers, bound_initial)
     };
 
@@ -7373,7 +7421,6 @@ impl PlayerControlBridge for HostRpcBridge {
 
         let duration_hint_sec = resolved.duration_sec;
         let audio_tracks = resolved.audio_tracks.clone();
-        let storyboard = resolved.storyboard.clone();
         open_media_unified_impl(
             self.app.as_ref(),
             &self.state,
@@ -7385,7 +7432,6 @@ impl PlayerControlBridge for HostRpcBridge {
                 youtube_id_hint: youtube_id,
                 preloaded_chapters: chapters,
                 preloaded_audio_tracks: audio_tracks,
-                preloaded_storyboard: storyboard,
                 origin_url_hint,
                 duration_hint_sec,
                 start_paused: false,
@@ -7673,23 +7719,8 @@ pub async fn process_engine_event(
             if time_pos_sec > 0.5 {
                 confirm_pending_addon_playback(app, state, true).await;
             }
-            if let Some(dur) = duration_sec.filter(|d| d.is_finite() && *d > 0.0) {
-                let seq = state.media_open_seq.load(Ordering::SeqCst);
-                let rpc_thumbs = {
-                    let guard = state.rpc_server.lock().await;
-                    guard.as_ref().map(|h| h.thumbnails())
-                };
-                if let Some(thumbs) = rpc_thumbs {
-                    thumbs.update_duration(seq, dur);
-                }
-                let snap = state.engine.state().await;
-                state
-                    .sleep_timer
-                    .on_time_pos(app, state, time_pos_sec, dur, snap.is_live, snap.paused)
-                    .await;
-            }
 
-            // Enforce A-B loop.
+            // Enforce A-B loop without stalling the event-forwarding task on slow seeks.
             let ab_target = state.overlay.read().ok().and_then(|ov| {
                 match (ov.ab_loop.enabled, ov.ab_loop.a_sec, ov.ab_loop.b_sec) {
                     (true, Some(a), Some(b)) if b > a && time_pos_sec >= b => Some(a),
@@ -7697,7 +7728,10 @@ pub async fn process_engine_event(
                 }
             });
             if let Some(a_sec) = ab_target {
-                let _ = state.engine.seek(a_sec, false).await;
+                let engine = Arc::clone(&state.engine);
+                tokio::spawn(async move {
+                    let _ = engine.seek(a_sec, false).await;
+                });
                 return;
             }
 
@@ -7705,7 +7739,11 @@ pub async fn process_engine_event(
             let skip_action = evaluate_auto_skip_if_enabled(state, time_pos_sec);
 
             if let Some(action) = skip_action {
-                let _ = state.engine.seek(action.seek_to_sec, false).await;
+                let engine = Arc::clone(&state.engine);
+                let seek_to_sec = action.seek_to_sec;
+                tokio::spawn(async move {
+                    let _ = engine.seek(seek_to_sec, false).await;
+                });
                 let expires_at_ms = Utc::now().timestamp_millis() + action.undo_window_ms as i64;
                 if let Some(app_handle) = app {
                     let _ = app_handle.emit(
@@ -7968,11 +8006,9 @@ pub async fn process_engine_event(
                     }
                     flush_active_resume_async(app, state, Some(true), true).await;
                 }
-                // EOF precedence: Sleep Timer EndOfEpisode > Up-Next Queue > Stremio Next Episode.
-                if state.sleep_timer.on_eof_clean(app, state).await {
-                    emit_state_and_rpc(app, state).await;
-                    return;
-                }
+                // Clear dedupe guard so manual replay of the finished item is permitted immediately.
+                crate::queue::clear_last_started(state);
+                // EOF precedence: Up-Next Queue > Stremio Next Episode.
                 if !state.watch_together.suppress_active_room_auto_advance()
                     && crate::queue::advance_on_eof(app, state, snap.is_live).await
                 {
@@ -8034,7 +8070,7 @@ pub async fn process_engine_event(
                     ov.available_subtitles.clear();
                     ov.available_audio_tracks.clear();
                     ov.available_audio_headers.clear();
-                    ov.preloaded_chapters.clear();
+                    ov.available_audio_track_headers.clear();
                     ov.last_effective_sub_scale = None;
                     (false, prev_live, origin)
                 })
@@ -8042,10 +8078,8 @@ pub async fn process_engine_event(
             if is_webview {
                 return;
             }
-            state.sleep_timer.on_media_closed(app, state).await;
             crate::queue::clear_active_item_on_close(state);
             crate::context_profiles::clear_active_profile_on_close(app, state).await;
-            clear_thumbnail_metadata(app, state).await;
             if let Ok(mut prefetched) = state.next_episode_prefetched_key.lock() {
                 *prefetched = None;
             }
@@ -9198,7 +9232,7 @@ pub fn clear_stremio_playback_state(state: &Arc<AppState>, clear_account_addons:
         ov.available_subtitles.clear();
         ov.available_audio_tracks.clear();
         ov.available_audio_headers.clear();
-        ov.preloaded_chapters.clear();
+        ov.available_audio_track_headers.clear();
         ov.last_effective_sub_scale = None;
     }
 }
@@ -11268,5 +11302,131 @@ impl crate::watch_together::WatchTogetherHostAdapter for HostWatchTogetherAdapte
             ov.watch_together_relay_url = custom_relay_url;
         }
         state.mark_preferences_dirty();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_matching_sub_track_id_secondary_never_falls_back_to_primary() {
+        let tracks = vec![
+            TrackInfo {
+                id: 1,
+                track_type: TrackType::Sub,
+                lang: Some("en".to_string()),
+                title: Some("English".to_string()),
+                codec: None,
+                selected: true,
+                default: None,
+                forced: None,
+                external: Some(true),
+                channels: None,
+                sample_rate_hz: None,
+                width: None,
+                height: None,
+            },
+            TrackInfo {
+                id: 2,
+                track_type: TrackType::Sub,
+                lang: Some("pt-BR".to_string()),
+                title: Some("Portuguese".to_string()),
+                codec: None,
+                selected: false,
+                default: None,
+                forced: None,
+                external: Some(true),
+                channels: None,
+                sample_rate_hz: None,
+                width: None,
+                height: None,
+            },
+        ];
+
+        // Primary preserves existing fallback behavior.
+        assert_eq!(
+            find_matching_sub_track_id(&tracks, "Unmatched", "sub.srt", false),
+            Some(1)
+        );
+        // Secondary must never match or fall back to the selected primary track.
+        assert_eq!(
+            find_matching_sub_track_id(&tracks, "Unmatched", "sub.srt", true),
+            None
+        );
+        assert_eq!(
+            find_matching_sub_track_id(&tracks, "English", "sub.srt", true),
+            None
+        );
+        assert_eq!(
+            find_matching_sub_track_id(&tracks, "Portuguese", "sub.srt", true),
+            Some(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn maybe_enrich_active_queue_item_title_updates_only_missing_or_url_titles() {
+        use local_rpc::{AuthConfig, OriginAuthStore, YtDlpManager};
+        use media_intel::ProfileStore;
+        use mpv_bridge::MockMpvEngine;
+        use overlay_win32::{MockGameHookBackend, NoopOverlayHost};
+
+        let dir = std::env::temp_dir().join(format!(
+            "floatplay_title_enrich_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let state = Arc::new(
+            AppState::new(
+                Arc::new(MockMpvEngine::new()),
+                dir.clone(),
+                dir.join("shaders"),
+                Box::new(NoopOverlayHost::default()),
+                Box::new(MockGameHookBackend::default()),
+                ProfileStore::new(dir.join("floatplay_store.json")),
+                OriginAuthStore::in_memory(AuthConfig::default()),
+                Arc::new(YtDlpManager::new(&dir)),
+                None,
+            )
+            .unwrap(),
+        );
+
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let q = crate::queue::enqueue_item(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: url.to_string(),
+                title: Some(url.to_string()),
+                ..Default::default()
+            },
+            Some(true),
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let id = q.items[0].id.clone();
+        state.overlay.write().unwrap().active_queue_item_id = Some(id.clone());
+
+        // Raw URL title should be replaced by resolved title.
+        maybe_enrich_active_queue_item_title(None, &state, url, url, "Real Video Title").await;
+        let updated = crate::queue::get_queue_state(&state).await;
+        assert_eq!(
+            updated.items[0].payload.title.as_deref(),
+            Some("Real Video Title")
+        );
+
+        // Once a real title is present, it is not overwritten.
+        maybe_enrich_active_queue_item_title(None, &state, url, url, "Other Title").await;
+        let unchanged = crate::queue::get_queue_state(&state).await;
+        assert_eq!(
+            unchanged.items[0].payload.title.as_deref(),
+            Some("Real Video Title")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

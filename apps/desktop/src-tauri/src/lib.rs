@@ -3,7 +3,6 @@ pub mod context_profiles;
 pub mod native_messaging;
 pub mod player;
 pub mod queue;
-pub mod sleep_timer;
 pub mod state;
 pub mod stremio_desktop;
 pub mod watch_together;
@@ -278,13 +277,6 @@ fn create_platform_game_hook() -> Box<dyn GameHookBackend> {
 }
 
 fn flush_on_shutdown(state: &Arc<AppState>, shutdown_wt_sync: bool) {
-    if let Some(vol) = state.sleep_timer.take_pre_fade_volume() {
-        if let Ok(mut ov) = state.overlay.write() {
-            ov.modifiers.audio.volume = vol;
-            ov.base_global_modifiers.audio.volume = vol;
-        }
-    }
-    state.sleep_timer.cancel_sync();
     if shutdown_wt_sync {
         state.watch_together.shutdown_sync();
     }
@@ -613,15 +605,6 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             // Spawn localhost RPC server on 127.0.0.1:21470 as early as possible during startup.
             let rpc_state = Arc::clone(&app_state);
             let rpc_app_handle = app.handle().clone();
-            let thumb_extra_dirs: Vec<std::path::PathBuf> = [
-                app.path().resource_dir().ok(),
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(std::path::Path::to_path_buf)),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
             tauri::async_runtime::spawn(async move {
                 let bridge = Arc::new(HostRpcBridge::new(
                     Arc::clone(&rpc_state),
@@ -636,10 +619,6 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
                 .await
                 {
                     Ok(handle) => {
-                        handle.thumbnails().configure_search_dirs(
-                            Some(rpc_state.app_data_dir.clone()),
-                            thumb_extra_dirs,
-                        );
                         info!(url = %handle.http_url(), "FloatPlay local RPC server listening");
                         let mut guard = rpc_state.rpc_server.lock().await;
                         *guard = Some(handle);
@@ -1001,7 +980,6 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             commands::load_available_secondary_subtitle,
             commands::attach_dropped_subtitle_file,
             commands::search_subtitle_dialogue,
-            commands::get_thumbnail_metadata,
             commands::get_queue,
             commands::add_to_queue,
             commands::remove_from_queue,
@@ -1014,10 +992,6 @@ pub fn run_with_timer(startup_timer: StartupTimer) {
             commands::save_context_profile,
             commands::delete_context_profile,
             commands::apply_context_profile,
-            commands::get_sleep_timer_state,
-            commands::start_sleep_timer,
-            commands::extend_sleep_timer,
-            commands::cancel_sleep_timer,
             commands::get_watch_together_state,
             commands::create_watch_together_room,
             commands::join_watch_together_room,
@@ -3189,7 +3163,6 @@ mod tests {
                     http_headers: Default::default(),
                     chapters: Vec::new(),
                     subtitles: Vec::new(),
-                    storyboard: None,
                     youtube_id: None,
                     title: Some("Twitch Live".to_string()),
                     duration_sec: None,
@@ -5148,7 +5121,6 @@ mod tests {
             http_headers: std::collections::BTreeMap::new(),
             subtitles: Vec::new(),
             chapters: Vec::new(),
-            storyboard: None,
             youtube_id: Some("dQw4w9WgXcQ".to_string()),
             duration_sec: Some(212.0),
             webpage_url: Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string()),
@@ -5842,7 +5814,6 @@ mod tests {
                     http_headers: Default::default(),
                     chapters: Vec::new(),
                     subtitles: Vec::new(),
-                    storyboard: None,
                     youtube_id: None,
                     title: Some("Vimeo Short".to_string()),
                     duration_sec: Some(612.0),
@@ -6403,6 +6374,7 @@ mod tests {
             is_auto_dubbed: false,
             codec: Some("opus".to_string()),
             bitrate_bps: Some(128_000),
+            http_headers: Default::default(),
         };
         let dub_track = YtDlpAudioTrack {
             id: "yt-audio:pt-br.3".to_string(),
@@ -6414,6 +6386,7 @@ mod tests {
             is_auto_dubbed: true,
             codec: Some("opus".to_string()),
             bitrate_bps: Some(160_000),
+            http_headers: Default::default(),
         };
 
         bridge
@@ -6431,7 +6404,6 @@ mod tests {
                     http_headers: Default::default(),
                     chapters: Vec::new(),
                     subtitles: Vec::new(),
-                    storyboard: None,
                     youtube_id: Some("dQw4w9WgXcQ".to_string()),
                     title: Some("Multi Audio Video".to_string()),
                     duration_sec: Some(212.0),
@@ -8466,49 +8438,183 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preloaded_chapters_fallback_surfaces_in_state_and_clears_on_close() {
+    async fn open_media_unified_accepts_local_file_url_with_spaces_brackets_and_unicode() {
         let mock = Arc::new(MockMpvEngine::new());
         let state = unique_test_app_state_with_engine(
             Arc::clone(&mock) as Arc<dyn MediaEngine>,
             None,
             None,
         );
-        let chapters = vec![
-            mpv_bridge::ChapterInfo {
-                index: 0,
-                title: "Intro".to_string(),
-                start_sec: 0.0,
-                end_sec: Some(60.0),
-            },
-            mpv_bridge::ChapterInfo {
-                index: 1,
-                title: "Main Topic".to_string(),
-                start_sec: 60.0,
-                end_sec: Some(300.0),
-            },
-        ];
-        let opened = crate::player::open_media_unified_impl(
+        let url = "file:///C:/My%20Videos/Ep%2001%20%5B1080p%5D%20%E3%83%86%E3%82%B9%E3%83%88.mkv";
+
+        let opened = open_media_unified(
             None,
             &state,
             OpenMediaPayload {
-                url: "https://cdn.example.com/video.mp4".to_string(),
+                url: url.to_string(),
+                title: Some("Local Test".to_string()),
                 ..Default::default()
             },
-            crate::player::OpenMediaUnifiedOptions {
-                preloaded_chapters: chapters,
-                ..Default::default()
-            },
+            false,
+            true,
+            None,
+            Vec::new(),
         )
         .await
-        .unwrap();
-        assert_eq!(opened.chapters.len(), 2);
-        assert_eq!(opened.chapters[1].title, "Main Topic");
+        .expect("trusted local file:/// path with spaces/brackets/unicode should open");
 
-        crate::player::close_media_internal(None, &state)
+        assert_eq!(
+            opened.media.as_ref().map(|m| m.url.as_str()),
+            Some(url),
+            "canonical file:/// URL should be preserved when passed to engine"
+        );
+
+        let untrusted = open_media_unified(
+            None,
+            &state,
+            OpenMediaPayload {
+                url: url.to_string(),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert!(
+            untrusted.is_err(),
+            "untrusted callers must still reject file:///"
+        );
+
+        let _ = std::fs::remove_dir_all(&state.app_data_dir);
+    }
+
+    #[tokio::test]
+    async fn audio_track_per_track_http_headers_override_base_headers() {
+        use local_rpc::{
+            spawn_rpc_server, AuthConfig, OriginAuthStore, PlayerControlBridge, RpcServerConfig,
+            YtDlpAudioTrack, YtDlpMediaInfo,
+        };
+        use mpv_bridge::OpenMediaPayload;
+        use std::collections::BTreeMap;
+
+        let state = unique_test_app_state(None, None);
+        let auth = OriginAuthStore::in_memory(AuthConfig::default());
+        let bridge = Arc::new(crate::player::HostRpcBridge::new(Arc::clone(&state), None));
+        let handle = spawn_rpc_server(
+            RpcServerConfig {
+                port: 0,
+                ..RpcServerConfig::default()
+            },
+            bridge.clone(),
+            auth,
+            Arc::clone(&state.ytdlp),
+        )
+        .await
+        .expect("spawn rpc server");
+        *state.rpc_server.lock().await = Some(handle);
+
+        let mut base_headers = BTreeMap::new();
+        base_headers.insert("User-Agent".to_string(), "VideoClientUA/1.0".to_string());
+        base_headers.insert(
+            "Referer".to_string(),
+            "https://www.youtube.com/".to_string(),
+        );
+
+        let mut orig_headers = BTreeMap::new();
+        orig_headers.insert("User-Agent".to_string(), "OrigAudioUA/2.0".to_string());
+
+        let mut dub_headers = BTreeMap::new();
+        dub_headers.insert("user-agent".to_string(), "DubAudioUA/3.0".to_string());
+        dub_headers.insert(
+            "Referer".to_string(),
+            "https://music.youtube.com/".to_string(),
+        );
+
+        let orig_track = YtDlpAudioTrack {
+            id: "yt-audio:en.1".to_string(),
+            url: "https://rr1---sn-test.googlevideo.com/videoplayback?id=orig-hdr".to_string(),
+            lang: Some("en".to_string()),
+            label: "English".to_string(),
+            is_default: true,
+            is_original: true,
+            is_auto_dubbed: false,
+            codec: Some("opus".to_string()),
+            bitrate_bps: Some(128_000),
+            http_headers: orig_headers,
+        };
+        let dub_track = YtDlpAudioTrack {
+            id: "yt-audio:es.2".to_string(),
+            url: "https://rr1---sn-test.googlevideo.com/videoplayback?id=dub-hdr".to_string(),
+            lang: Some("es".to_string()),
+            label: "Spanish".to_string(),
+            is_default: false,
+            is_original: false,
+            is_auto_dubbed: true,
+            codec: Some("opus".to_string()),
+            bitrate_bps: Some(128_000),
+            http_headers: dub_headers,
+        };
+
+        bridge
+            .open_ytdlp_media(
+                OpenMediaPayload {
+                    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+                    source_origin: Some("youtube.com".to_string()),
+                    ..Default::default()
+                },
+                YtDlpMediaInfo {
+                    video_url: "https://rr1---sn-test.googlevideo.com/videoplayback?id=vid-hdr"
+                        .to_string(),
+                    audio_url: Some(orig_track.url.clone()),
+                    audio_tracks: vec![orig_track, dub_track],
+                    http_headers: base_headers,
+                    chapters: Vec::new(),
+                    subtitles: Vec::new(),
+                    youtube_id: Some("dQw4w9WgXcQ".to_string()),
+                    title: Some("Header Test".to_string()),
+                    duration_sec: Some(100.0),
+                    webpage_url: Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string()),
+                    extractor_key: Some("Youtube".to_string()),
+                    is_live: false,
+                },
+            )
             .await
-            .unwrap();
-        assert!(state.compose_playback_state().await.chapters.is_empty());
+            .expect("open multi-audio with per-track headers");
 
+        {
+            let ov = state.overlay.read().unwrap();
+            let stored_orig = ov
+                .available_audio_track_headers
+                .get("yt-audio:en.1")
+                .expect("orig headers stored");
+            assert_eq!(
+                stored_orig.get("User-Agent").map(String::as_str),
+                Some("OrigAudioUA/2.0")
+            );
+            assert_eq!(
+                stored_orig.get("Referer").map(String::as_str),
+                Some("https://www.youtube.com/")
+            );
+            let stored_dub = ov
+                .available_audio_track_headers
+                .get("yt-audio:es.2")
+                .expect("dub headers stored");
+            assert!(!stored_dub.contains_key("User-Agent"));
+            assert_eq!(
+                stored_dub.get("user-agent").map(String::as_str),
+                Some("DubAudioUA/3.0")
+            );
+            assert_eq!(
+                stored_dub.get("Referer").map(String::as_str),
+                Some("https://music.youtube.com/")
+            );
+        }
+
+        if let Some(mut handle) = state.rpc_server.lock().await.take() {
+            handle.shutdown();
+        }
         let _ = std::fs::remove_dir_all(&state.app_data_dir);
     }
 

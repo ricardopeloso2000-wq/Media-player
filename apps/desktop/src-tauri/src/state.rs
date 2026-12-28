@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use local_rpc::{OriginAuthStore, RpcEvent, RpcServerHandle, ThumbnailMetadata, YtDlpManager};
+use local_rpc::{OriginAuthStore, RpcEvent, RpcServerHandle, YtDlpManager};
 use media_intel::{
     canonicalize_resume_url, compute_media_key, detect_system_subtitle_lang,
     normalize_sub_lang_code, AniSkipClient, AudioTrackPreference, Bookmark, CinemetaClient,
@@ -15,9 +15,9 @@ use media_intel::{
     TraktConfig, TraktToken, UserPreferences, WindowBounds, DEFAULT_HOLD_BOOST_MULTIPLIER,
 };
 use mpv_bridge::{
-    AbLoopState, BufferPreset, ChapterInfo, GameProcessInfo, GraphicsApi as MpvGraphicsApi,
-    MediaEngine, OpenMediaPayload, PartialVideoModifiers, PlaybackBackend, PlaybackState,
-    SkipSegment, SkipSegmentCategory, SubtitleSource, VideoModifiers, WindowMode,
+    AbLoopState, BufferPreset, GameProcessInfo, GraphicsApi as MpvGraphicsApi, MediaEngine,
+    OpenMediaPayload, PartialVideoModifiers, PlaybackBackend, PlaybackState, SkipSegment,
+    SkipSegmentCategory, SubtitleSource, VideoModifiers, WindowMode,
 };
 use overlay_win32::{
     GameCandidate, GameHookBackend, GameHookConfig, GraphicsApi as OverlayGraphicsApi,
@@ -633,8 +633,8 @@ pub struct OverlayRuntimeState {
     pub active_profile_modifiers: Option<PartialVideoModifiers>,
     pub active_queue_item_id: Option<String>,
     pub queue_auto_advance: bool,
-    pub preloaded_chapters: Vec<ChapterInfo>,
-    pub thumbnail_metadata: ThumbnailMetadata,
+    pub queue_play_in_flight_id: Option<String>,
+    pub queue_last_started: Option<(String, Instant)>,
     pub watch_together_display_name: Option<String>,
     pub watch_together_relay_url: Option<String>,
     pub last_window_height_px: u32,
@@ -671,6 +671,7 @@ pub struct OverlayRuntimeState {
     pub available_subtitles: Vec<AvailableSubtitleDto>,
     pub available_audio_tracks: Vec<AvailableAudioTrackDto>,
     pub available_audio_headers: BTreeMap<String, String>,
+    pub available_audio_track_headers: HashMap<String, BTreeMap<String, String>>,
     pub track_session: ActiveTrackSession,
     pub auto_restore_last_media: bool,
 }
@@ -689,8 +690,8 @@ impl Default for OverlayRuntimeState {
             active_profile_modifiers: None,
             active_queue_item_id: None,
             queue_auto_advance: true,
-            preloaded_chapters: Vec::new(),
-            thumbnail_metadata: ThumbnailMetadata::none(0),
+            queue_play_in_flight_id: None,
+            queue_last_started: None,
             watch_together_display_name: None,
             watch_together_relay_url: None,
             last_window_height_px: 0,
@@ -727,6 +728,7 @@ impl Default for OverlayRuntimeState {
             available_subtitles: Vec::new(),
             available_audio_tracks: Vec::new(),
             available_audio_headers: BTreeMap::new(),
+            available_audio_track_headers: HashMap::new(),
             track_session: ActiveTrackSession::default(),
             auto_restore_last_media: false,
         }
@@ -859,7 +861,6 @@ pub struct AppState {
     pub explicit_media_open: AtomicBool,
     pub pending_mpv_close_events: AtomicUsize,
     pub media_open_seq: AtomicU64,
-    pub sleep_timer: Arc<crate::sleep_timer::SleepTimerController>,
     pub watch_together: Arc<crate::watch_together::WatchTogetherController>,
     pub watch_together_adapter: Arc<DeferredWatchTogetherAdapter>,
 }
@@ -1035,7 +1036,6 @@ impl AppState {
 
         let system_sub_lang = detect_system_subtitle_lang();
         let subtitle_cache_dir = app_data_dir.join("subtitle-cache");
-        let sleep_timer = Arc::new(crate::sleep_timer::SleepTimerController::new());
         let watch_together_adapter = Arc::new(DeferredWatchTogetherAdapter::unbound());
         let watch_together = Arc::new(crate::watch_together::WatchTogetherController::new(
             Arc::clone(&watch_together_adapter)
@@ -1119,7 +1119,6 @@ impl AppState {
             explicit_media_open: AtomicBool::new(false),
             pending_mpv_close_events: AtomicUsize::new(0),
             media_open_seq: AtomicU64::new(0),
-            sleep_timer,
             watch_together,
             watch_together_adapter,
         })
@@ -1220,9 +1219,6 @@ impl AppState {
             }
             if state.error.is_none() {
                 state.error = ov.last_error.clone().or_else(|| ov.fallback_error.clone());
-            }
-            if state.chapters.is_empty() && !ov.preloaded_chapters.is_empty() {
-                state.chapters = ov.preloaded_chapters.clone();
             }
         }
         if let Ok(tracker) = self.segment_tracker.lock() {

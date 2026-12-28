@@ -2078,22 +2078,7 @@ pub async fn set_auto_restore_last_media(
 }
 
 // ---------------------------------------------------------------------------
-// Feature 3: Scrubber Hover Thumbnails Metadata
-// ---------------------------------------------------------------------------
-
-#[tauri::command]
-pub async fn get_thumbnail_metadata(
-    state: State<'_, Arc<AppState>>,
-) -> Result<local_rpc::ThumbnailMetadata, String> {
-    Ok(state
-        .overlay
-        .read()
-        .map(|ov| ov.thumbnail_metadata.clone())
-        .unwrap_or_else(|_| local_rpc::ThumbnailMetadata::none(0)))
-}
-
-// ---------------------------------------------------------------------------
-// Feature 2: Up-Next Queue, Smart Context Profiles & Sleep Timer
+// Feature 2: Up-Next Queue & Smart Context Profiles
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
@@ -2213,47 +2198,6 @@ pub async fn apply_context_profile(
     id: Option<String>,
 ) -> Result<crate::context_profiles::ContextProfilesStateDto, String> {
     crate::context_profiles::apply_profile(Some(&app), &state, id.as_deref()).await
-}
-
-#[tauri::command]
-pub async fn get_sleep_timer_state(
-    state: State<'_, Arc<AppState>>,
-) -> Result<crate::sleep_timer::SleepTimerStateDto, String> {
-    Ok(state.sleep_timer.state_dto())
-}
-
-#[tauri::command]
-pub async fn start_sleep_timer(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    mode: crate::sleep_timer::SleepTimerMode,
-    duration_sec: Option<u64>,
-    action: Option<crate::sleep_timer::SleepTimerAction>,
-) -> Result<crate::sleep_timer::SleepTimerStateDto, String> {
-    state
-        .sleep_timer
-        .start(Some(&app), &state, mode, duration_sec, action)
-        .await
-}
-
-#[tauri::command]
-pub async fn extend_sleep_timer(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    extra_sec: u64,
-) -> Result<crate::sleep_timer::SleepTimerStateDto, String> {
-    state
-        .sleep_timer
-        .extend(Some(&app), &state, extra_sec)
-        .await
-}
-
-#[tauri::command]
-pub async fn cancel_sleep_timer(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-) -> Result<crate::sleep_timer::SleepTimerStateDto, String> {
-    Ok(state.sleep_timer.cancel(Some(&app), &state).await)
 }
 
 // ---------------------------------------------------------------------------
