@@ -139,13 +139,49 @@ pub fn build_buffer_options(preset: BufferPreset, is_live: bool) -> Vec<(&'stati
     ]
 }
 
+/// Returns `true` when `url` is an HTTP(S) URL targeting loopback (`127.0.0.1`, `localhost`, `[::1]`).
+#[must_use]
+pub fn is_loopback_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(s) = lower.strip_prefix("http://") {
+        s
+    } else if let Some(s) = lower.strip_prefix("https://") {
+        s
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Builds bounded FFmpeg `stream-lavf-o` reconnect options for `libmpv`.
+/// Loopback proxy URLs omit `reconnect_streamed=1` so explicit HTTP 403/410/416 responses
+/// from the local proxy terminate promptly instead of looping indefinitely.
+#[must_use]
+pub fn build_stream_lavf_options(media_url: Option<&str>) -> String {
+    if media_url.is_some_and(is_loopback_http_url) {
+        "reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=2,reconnect_max_retries=3,http_persistent=1"
+            .to_string()
+    } else {
+        "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,reconnect_max_retries=3,http_persistent=1"
+            .to_string()
+    }
+}
+
 /// Platform-parameterized variant of [`build_init_options`] for deterministic tests.
 #[must_use]
 pub fn build_init_options_for_platform(
     wid: Option<i64>,
     target_os: MpvTargetOs,
 ) -> Vec<(&'static str, String)> {
-    let mut opts = Vec::with_capacity(27);
+    let mut opts = Vec::with_capacity(28);
     if let Some(hwnd) = wid {
         opts.push(("wid", hwnd.to_string()));
     }
@@ -170,6 +206,7 @@ pub fn build_init_options_for_platform(
     opts.push(("keep-open", "yes".to_string()));
     opts.push(("volume-max", "300".to_string()));
     opts.push(("sub-ass-override", "scale".to_string()));
+    opts.push(("secondary-sub-ass-override", "scale".to_string()));
     opts.push(("sub-codepage", "auto".to_string()));
     opts.push(("sub-visibility", "yes".to_string()));
     opts.push(("idle", "yes".to_string()));
@@ -185,11 +222,7 @@ pub fn build_init_options_for_platform(
     opts.push(("demuxer-max-back-bytes", "33554432".to_string()));
     opts.push(("demuxer-readahead-secs", "60".to_string()));
     opts.push(("network-timeout", "20".to_string()));
-    opts.push((
-        "stream-lavf-o",
-        "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,http_persistent=1"
-            .to_string(),
-    ));
+    opts.push(("stream-lavf-o", build_stream_lavf_options(None)));
     opts
 }
 
@@ -834,6 +867,10 @@ pub fn build_modifier_ops(
             name: "sub-scale".to_string(),
             value: next.subtitle.scale,
         });
+        ops.push(MpvOp::SetPropertyF64 {
+            name: "secondary-sub-scale".to_string(),
+            value: next.subtitle.scale,
+        });
     }
     if changed(prev.is_some_and(|p| (p.subtitle.pos - next.subtitle.pos).abs() > f64::EPSILON)) {
         ops.push(MpvOp::SetPropertyF64 {
@@ -841,31 +878,46 @@ pub fn build_modifier_ops(
             value: next.subtitle.pos,
         });
     }
-    if changed(prev.is_some_and(|p| p.subtitle.color != next.subtitle.color)) {
+    let color_changed = prev.is_some_and(|p| p.subtitle.color != next.subtitle.color);
+    let outline_size_changed = prev.is_some_and(|p| {
+        (p.subtitle.outline_size - next.subtitle.outline_size).abs() > f64::EPSILON
+    });
+    let outline_color_changed =
+        prev.is_some_and(|p| p.subtitle.outline_color != next.subtitle.outline_color);
+    let bg_opacity_changed = prev
+        .is_some_and(|p| (p.subtitle.bg_opacity - next.subtitle.bg_opacity).abs() > f64::EPSILON);
+
+    if changed(color_changed || outline_size_changed || outline_color_changed || bg_opacity_changed)
+    {
+        let ass_override = next.subtitle.mpv_ass_override().to_string();
+        ops.push(MpvOp::SetPropertyString {
+            name: "sub-ass-override".to_string(),
+            value: ass_override.clone(),
+        });
+        ops.push(MpvOp::SetPropertyString {
+            name: "secondary-sub-ass-override".to_string(),
+            value: ass_override,
+        });
+    }
+    if changed(color_changed) {
         ops.push(MpvOp::SetPropertyString {
             name: "sub-color".to_string(),
             value: next.subtitle.color.clone(),
         });
     }
-    if changed(prev.is_some_and(|p| {
-        (p.subtitle.outline_size - next.subtitle.outline_size).abs() > f64::EPSILON
-    })) {
+    if changed(outline_size_changed) {
         ops.push(MpvOp::SetPropertyF64 {
             name: "sub-border-size".to_string(),
             value: next.subtitle.outline_size,
         });
     }
-    if changed(prev.is_some_and(|p| p.subtitle.outline_color != next.subtitle.outline_color)) {
+    if changed(outline_color_changed) {
         ops.push(MpvOp::SetPropertyString {
             name: "sub-border-color".to_string(),
             value: next.subtitle.outline_color.clone(),
         });
     }
-    if changed(
-        prev.is_some_and(|p| {
-            (p.subtitle.bg_opacity - next.subtitle.bg_opacity).abs() > f64::EPSILON
-        }),
-    ) {
+    if changed(bg_opacity_changed) {
         ops.push(MpvOp::SetPropertyString {
             name: "sub-back-color".to_string(),
             value: next.subtitle.mpv_back_color(),
@@ -918,6 +970,8 @@ mod tests {
         assert!(!linux_headless.iter().any(|(k, _)| *k == "wid"));
         assert!(linux_headless.contains(&("gpu-context", "auto".to_string())));
 
+        assert!(win.contains(&("sub-ass-override", "scale".to_string())));
+        assert!(win.contains(&("secondary-sub-ass-override", "scale".to_string())));
         assert!(win.contains(&("sub-codepage", "auto".to_string())));
         assert!(win.contains(&("sub-visibility", "yes".to_string())));
         assert!(win.contains(&("cache-pause", "yes".to_string())));
@@ -930,7 +984,7 @@ mod tests {
         assert!(win.contains(&("network-timeout", "20".to_string())));
         assert!(win.contains(&(
             "stream-lavf-o",
-            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,http_persistent=1"
+            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,reconnect_max_retries=3,http_persistent=1"
                 .to_string(),
         )));
     }
@@ -1016,8 +1070,20 @@ mod tests {
             value: 1.5,
         }));
         assert!(ops.contains(&MpvOp::SetPropertyF64 {
+            name: "secondary-sub-scale".to_string(),
+            value: 1.5,
+        }));
+        assert!(ops.contains(&MpvOp::SetPropertyF64 {
             name: "sub-pos".to_string(),
             value: 85.0,
+        }));
+        assert!(ops.contains(&MpvOp::SetPropertyString {
+            name: "sub-ass-override".to_string(),
+            value: "force".to_string(),
+        }));
+        assert!(ops.contains(&MpvOp::SetPropertyString {
+            name: "secondary-sub-ass-override".to_string(),
+            value: "force".to_string(),
         }));
         assert!(ops.contains(&MpvOp::SetPropertyString {
             name: "sub-color".to_string(),
@@ -1033,11 +1099,26 @@ mod tests {
         }));
         assert!(ops.contains(&MpvOp::SetPropertyString {
             name: "sub-border-style".to_string(),
-            value: "opaque-box".to_string(),
+            value: "background-box".to_string(),
         }));
         assert!(ops.contains(&MpvOp::SetPropertyF64 {
             name: "secondary-sub-pos".to_string(),
             value: 12.0,
+        }));
+
+        // Resetting back to default styling restores `"scale"` ASS override mode for both tracks.
+        let reset_ops = build_modifier_ops(Some(&next), &base, None);
+        assert!(reset_ops.contains(&MpvOp::SetPropertyString {
+            name: "sub-ass-override".to_string(),
+            value: "scale".to_string(),
+        }));
+        assert!(reset_ops.contains(&MpvOp::SetPropertyString {
+            name: "secondary-sub-ass-override".to_string(),
+            value: "scale".to_string(),
+        }));
+        assert!(reset_ops.contains(&MpvOp::SetPropertyF64 {
+            name: "secondary-sub-scale".to_string(),
+            value: 1.0,
         }));
 
         // PiP auto-scale curve: neutral at >=480px, 1.45x at 180px, respects toggle.
@@ -1078,7 +1159,8 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(tiny_alpha.subtitle.mpv_back_color(), "#01000000");
-        assert_eq!(tiny_alpha.subtitle.mpv_border_style(), "opaque-box");
+        assert_eq!(tiny_alpha.subtitle.mpv_border_style(), "background-box");
+        assert_eq!(tiny_alpha.subtitle.mpv_ass_override(), "force");
 
         let zero_alpha = VideoModifiers::default().merge(&PartialVideoModifiers {
             subtitle: Some(PartialSubtitleStyleSettings {
@@ -1089,5 +1171,54 @@ mod tests {
         });
         assert_eq!(zero_alpha.subtitle.mpv_back_color(), "#00000000");
         assert_eq!(zero_alpha.subtitle.mpv_border_style(), "outline-and-shadow");
+        assert_eq!(zero_alpha.subtitle.mpv_ass_override(), "scale");
+
+        // Each styling knob independently triggers `"force"` override mode.
+        let color_only = VideoModifiers::default().merge(&PartialVideoModifiers {
+            subtitle: Some(PartialSubtitleStyleSettings {
+                color: Some("#FFFFE066".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(color_only.subtitle.mpv_ass_override(), "force");
+        let outline_only = VideoModifiers::default().merge(&PartialVideoModifiers {
+            subtitle: Some(PartialSubtitleStyleSettings {
+                outline_size: Some(4.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(outline_only.subtitle.mpv_ass_override(), "force");
+        let outline_color_only = VideoModifiers::default().merge(&PartialVideoModifiers {
+            subtitle: Some(PartialSubtitleStyleSettings {
+                outline_color: Some("#FF112233".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(outline_color_only.subtitle.mpv_ass_override(), "force");
+    }
+
+    #[test]
+    fn stream_lavf_options_bound_retries_and_omit_reconnect_streamed_for_loopback() {
+        assert!(is_loopback_http_url("http://127.0.0.1:11470/stream/0"));
+        assert!(is_loopback_http_url("HTTP://LOCALHOST:8080/chunk"));
+        assert!(is_loopback_http_url("http://[::1]:9000/video"));
+        assert!(!is_loopback_http_url("http://127.0.0.1.evil.com/video"));
+        assert!(!is_loopback_http_url("https://example.com/video.mp4"));
+        assert!(!is_loopback_http_url("file:///C:/Videos/movie.mkv"));
+
+        let loopback = build_stream_lavf_options(Some("http://127.0.0.1:11470/proxy/abc"));
+        assert!(loopback.contains("reconnect_max_retries=3"));
+        assert!(!loopback.contains("reconnect_streamed=1"));
+
+        let remote = build_stream_lavf_options(Some("https://cdn.example.com/video.mp4"));
+        assert!(remote.contains("reconnect_max_retries=3"));
+        assert!(remote.contains("reconnect_streamed=1"));
+
+        let startup = build_stream_lavf_options(None);
+        assert!(startup.contains("reconnect_max_retries=3"));
+        assert!(startup.contains("reconnect_streamed=1"));
     }
 }

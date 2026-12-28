@@ -678,12 +678,33 @@ impl SubtitleStyleSettings {
     }
 
     /// Returns the `libmpv` `sub-border-style` string derived from `bg_opacity`.
+    /// Uses `background-box` (ASS `BorderStyle=4`) so `sub-back-color` alpha controls
+    /// box translucency instead of `opaque-box` (`BorderStyle=3`, which uses `sub-border-color`).
     #[must_use]
     pub fn mpv_border_style(&self) -> &'static str {
         if self.mpv_back_alpha() > 0 {
-            "opaque-box"
+            "background-box"
         } else {
             "outline-and-shadow"
+        }
+    }
+
+    /// Returns the `libmpv` `sub-ass-override` / `secondary-sub-ass-override` value.
+    /// Uses `"scale"` when all styling fields are at defaults (preserving native ASS typesetting),
+    /// and `"force"` whenever the user customizes color, background opacity, outline size, or outline color.
+    #[must_use]
+    pub fn mpv_ass_override(&self) -> &'static str {
+        let color_norm = sanitize_mpv_color(&self.color, "#FFFFFFFF");
+        let outline_color_norm = sanitize_mpv_color(&self.outline_color, "#FF000000");
+        let outline_norm = clamp_finite(self.outline_size, 0.0, 10.0, SUB_OUTLINE_SIZE_DEFAULT);
+        let customized = color_norm != "#FFFFFFFF"
+            || self.mpv_back_alpha() > 0
+            || (outline_norm - SUB_OUTLINE_SIZE_DEFAULT).abs() > f64::EPSILON
+            || outline_color_norm != "#FF000000";
+        if customized {
+            "force"
+        } else {
+            "scale"
         }
     }
 }

@@ -290,6 +290,7 @@ mod tests {
         assert!(win_opts.contains(&("keep-open", "yes".to_string())));
         assert!(win_opts.contains(&("volume-max", "300".to_string())));
         assert!(win_opts.contains(&("sub-ass-override", "scale".to_string())));
+        assert!(win_opts.contains(&("secondary-sub-ass-override", "scale".to_string())));
         assert!(win_opts.contains(&("sub-codepage", "auto".to_string())));
         assert!(win_opts.contains(&("sub-visibility", "yes".to_string())));
         assert!(win_opts.contains(&("cache", "yes".to_string())));
@@ -303,7 +304,7 @@ mod tests {
         assert!(win_opts.contains(&("network-timeout", "20".to_string())));
         assert!(win_opts.contains(&(
             "stream-lavf-o",
-            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,http_persistent=1"
+            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,reconnect_max_retries=3,http_persistent=1"
                 .to_string()
         )));
 
