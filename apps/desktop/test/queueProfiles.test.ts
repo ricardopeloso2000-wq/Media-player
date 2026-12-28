@@ -5,13 +5,12 @@ import type { ContextProfile, QueueItem } from '@floatplay/protocol';
 import {
   computeMovedIndex,
   countUpcomingQueueItems,
+  findNextUnplayedQueueItem,
   formatDurationCompact,
   formatProfileKeyTypeLabel,
   formatQueueItemTitle,
-  formatSleepCountdown,
-  formatSleepTimerBadge,
   isQueueableUrl,
-  parseCustomSleepMinutes,
+  partitionQueueItems,
   sortContextProfiles,
   summarizeProfileModifiers,
 } from '../src/lib/queueProfiles.ts';
@@ -92,58 +91,46 @@ describe('queueProfiles pure helpers', () => {
     assert.equal(formatProfileKeyTypeLabel('preset'), 'Preset');
   });
 
-  it('formats sleep timer countdowns, badges, and parses custom minutes safely', () => {
-    assert.equal(formatSleepCountdown(42), '0:42');
-    assert.equal(formatSleepCountdown(185), '3:05');
-    assert.equal(formatSleepCountdown(15 * 60), '15m');
-    assert.equal(formatSleepCountdown(90 * 60), '1h 30m');
+  it('finds next unplayed queue item and partitions upcoming vs recently played newest-first', () => {
+    const activePlayed: QueueItem = {
+      id: 'q-active',
+      payload: { url: 'https://example.com/active.mp4', title: 'Active' },
+      addedAt: '2026-12-25T00:00:00Z',
+      played: true,
+      lastPlayedAt: '2026-12-25T00:05:00Z',
+    };
+    const nextUnplayed: QueueItem = {
+      id: 'q-next',
+      payload: { url: 'https://example.com/next.mp4', title: 'Next' },
+      addedAt: '2026-12-25T00:01:00Z',
+      played: false,
+    };
+    const playedOlder: QueueItem = {
+      id: 'q-old',
+      payload: { url: 'https://example.com/old.mp4', title: 'Old' },
+      addedAt: '2026-12-25T00:02:00Z',
+      played: true,
+      lastPlayedAt: '2026-12-25T00:03:00Z',
+    };
+    const playedNewer: QueueItem = {
+      id: 'q-new',
+      payload: { url: 'https://example.com/new.mp4', title: 'New' },
+      addedAt: '2026-12-25T00:02:30Z',
+      played: true,
+      lastPlayedAt: '2026-12-25T00:09:00Z',
+    };
+    const items = [activePlayed, playedOlder, nextUnplayed, playedNewer];
+    assert.equal(findNextUnplayedQueueItem(items, 'q-active')?.id, 'q-next');
+    assert.equal(findNextUnplayedQueueItem([activePlayed, playedOlder], 'q-active'), null);
 
-    assert.equal(
-      formatSleepTimerBadge({
-        mode: 'off',
-        action: 'pause',
-        fadingOut: false,
-        fadeProgress: 0,
-        triggered: false,
-      }),
-      null,
+    const { upcoming, recentlyPlayed } = partitionQueueItems(items, 'q-active');
+    assert.deepEqual(
+      upcoming.map((i) => i.id),
+      ['q-active', 'q-next'],
     );
-    assert.equal(
-      formatSleepTimerBadge({
-        mode: 'end_of_episode',
-        action: 'pause',
-        fadingOut: false,
-        fadeProgress: 0,
-        triggered: false,
-      }),
-      'After ep',
+    assert.deepEqual(
+      recentlyPlayed.map((i) => i.id),
+      ['q-new', 'q-old'],
     );
-    assert.equal(
-      formatSleepTimerBadge({
-        mode: 'countdown',
-        action: 'pause',
-        remainingSec: 9,
-        fadingOut: true,
-        fadeProgress: 0.4,
-        triggered: false,
-      }),
-      'Fade 9s',
-    );
-    assert.equal(
-      formatSleepTimerBadge({
-        mode: 'countdown',
-        action: 'pause',
-        remainingSec: 18 * 60,
-        fadingOut: false,
-        fadeProgress: 0,
-        triggered: false,
-      }),
-      '18m',
-    );
-
-    assert.equal(parseCustomSleepMinutes('25'), 25 * 60);
-    assert.equal(parseCustomSleepMinutes('9999'), 1440 * 60);
-    assert.equal(parseCustomSleepMinutes('0'), null);
-    assert.equal(parseCustomSleepMinutes('abc'), null);
   });
 });

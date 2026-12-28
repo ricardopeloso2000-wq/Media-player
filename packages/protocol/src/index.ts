@@ -378,7 +378,7 @@ export interface PlaybackState {
 }
 
 // ---------------------------------------------------------------------------
-// Feature DTOs (Subtitles Search, Queue, Profiles, Sleep Timer, Thumbnails, Watch Together)
+// Feature DTOs (Subtitles Search, Queue, Profiles, Watch Together)
 // ---------------------------------------------------------------------------
 
 /** Single dialogue hit returned by backend subtitle cue search. */
@@ -406,6 +406,7 @@ export interface QueueItem {
   payload: OpenMediaPayload;
   addedAt: string;
   played: boolean;
+  lastPlayedAt?: string | null;
   resolveWithYtdlp?: boolean;
   durationSec?: number | null;
   thumbnailUrl?: string | null;
@@ -439,45 +440,6 @@ export interface SaveContextProfileInput {
   autoSkipCategories?: SkipSegmentCategory[] | null;
   preferredAudioLang?: string | null;
   preferredSubLang?: string | null;
-}
-
-export type SleepTimerMode = 'off' | 'countdown' | 'end_of_episode';
-export type SleepTimerAction = 'pause' | 'stop' | 'minimize' | 'close_app';
-
-/** Synchronized Sleep Timer snapshot emitted over `floatplay://sleep-timer`. */
-export interface SleepTimerStateDto {
-  mode: SleepTimerMode;
-  action: SleepTimerAction;
-  totalSec?: number | null;
-  remainingSec?: number | null;
-  fadingOut: boolean;
-  fadeProgress: number;
-  targetEpochMs?: number | null;
-  triggered: boolean;
-}
-
-/** Pre-expanded YouTube / mosaic storyboard sprite-sheet specification. */
-export interface StoryboardSpec {
-  tileWidth: number;
-  tileHeight: number;
-  cols: number;
-  rows: number;
-  intervalSec: number;
-  frameCount: number;
-  sheetUrls: string[];
-}
-
-export type ThumbnailSourceKind = 'none' | 'storyboard' | 'on_demand';
-
-/** Thumbnail preview metadata emitted over `floatplay://thumbnails`. */
-export interface ThumbnailMetadata {
-  kind: ThumbnailSourceKind;
-  mediaSeq: number;
-  storyboard?: StoryboardSpec | null;
-  endpointUrl?: string | null;
-  bucketSec?: number | null;
-  width?: number | null;
-  height?: number | null;
 }
 
 export type WatchTogetherControlMode = 'anyone' | 'host_only';

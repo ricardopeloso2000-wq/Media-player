@@ -4,7 +4,6 @@ import {
   Check,
   ChevronRight,
   Command,
-  Crop,
   FlipHorizontal,
   FlipVertical,
   Gamepad2,
@@ -13,14 +12,17 @@ import {
   Layers,
   ListOrdered,
   ListVideo,
+  Palette,
   Play,
   RefreshCw,
   RotateCcw,
   RotateCw,
   Search,
+  Settings2,
   ShieldAlert,
   ShieldCheck,
   SkipForward,
+  SlidersHorizontal,
   Sparkles,
   Subtitles,
   Tv,
@@ -30,14 +32,19 @@ import {
 } from 'lucide-react';
 import {
   ASPECT_RATIO_PRESETS,
+  DEFAULT_COLOR_SETTINGS,
   DEFAULT_SUBTITLE_STYLE_SETTINGS,
+  OPACITY_MAX,
+  OPACITY_MIN,
   SPEED_MAX,
   SPEED_MIN,
   type BufferPreset,
   type SkipSegmentCategory,
+  type WindowMode,
 } from '@floatplay/protocol';
 import { formatTimestamp, getSkipCategoryVisual } from '../lib/timeline.ts';
 import {
+  SHADER_CARDS,
   formatDelayMs,
   formatZoomMultiplier,
   groupStreamsByAddon,
@@ -48,10 +55,8 @@ import {
   type InspectorTabId,
 } from '../lib/inspector.ts';
 import { AudioEqSection } from '../components/AudioEqSection.tsx';
-import { ChaptersSection } from '../components/ChaptersSection.tsx';
 import { CollapsibleSection } from '../components/CollapsibleSection.tsx';
 import { ContextProfilesPanel } from '../components/ContextProfilesPanel.tsx';
-import { SleepTimerPanel } from '../components/SleepTimerPanel.tsx';
 import { SubtitleToolsSection } from '../components/SubtitleToolsSection.tsx';
 import { UpNextQueuePanel } from '../components/UpNextQueuePanel.tsx';
 import { WatchTogetherSection } from '../components/WatchTogetherSection.tsx';
@@ -84,13 +89,28 @@ export interface InspectorPopoverProps {
 
 const TABS: Array<{ id: InspectorTabId; label: string; icon: typeof Zap }> = [
   { id: 'speed', label: 'Speed', icon: Zap },
-  { id: 'transform', label: 'Crop', icon: Crop },
+  { id: 'transform', label: 'Video', icon: SlidersHorizontal },
   { id: 'audio', label: 'Audio', icon: Volume2 },
   { id: 'tracks', label: 'Tracks', icon: Subtitles },
   { id: 'queue', label: 'Queue', icon: ListOrdered },
   { id: 'sync', label: 'Sync', icon: Tv },
-  { id: 'overlay', label: 'Overlay', icon: Gamepad2 },
+  { id: 'overlay', label: 'Player', icon: Settings2 },
   { id: 'keys', label: 'Keys', icon: Keyboard },
+];
+
+const OPACITY_PRESETS = [1.0, 0.85, 0.7, 0.5, 0.3, 0.15] as const;
+const ZOOM_SCALE_PRESETS = [1, 1.25, 1.5, 2] as const;
+const COLOR_SLIDERS = [
+  { key: 'brightness', label: 'Brightness' },
+  { key: 'contrast', label: 'Contrast' },
+  { key: 'saturation', label: 'Saturation' },
+  { key: 'gamma', label: 'Gamma' },
+  { key: 'hue', label: 'Hue' },
+] as const;
+const WINDOW_MODE_OPTIONS: ReadonlyArray<{ id: WindowMode; label: string }> = [
+  { id: 'overlay', label: 'Overlay' },
+  { id: 'standard', label: 'Standard' },
+  { id: 'fullscreen', label: 'Fullscreen' },
 ];
 
 const BUFFER_PRESET_OPTIONS: ReadonlyArray<{
@@ -143,8 +163,11 @@ function normalizeVisibleTab(
   showPlayersTab: boolean,
   stremioConnected: boolean,
 ): InspectorTabId {
-  if (!tab || tab === 'color') {
+  if (!tab) {
     return 'speed';
+  }
+  if (tab === 'color') {
+    return 'transform';
   }
   if (tab === 'episodes' && !showEpisodesTab) {
     return showPlayersTab ? 'players' : stremioConnected ? 'speed' : 'sync';
@@ -870,12 +893,34 @@ export function InspectorPopover({
     .filter(Boolean)
     .join(' · ');
   const enabledOverlayFlags = [
-    autoRestoreLastMedia && 'Auto-restore',
     state.excludeFromCapture && 'Hidden from capture',
     platformCapabilities.supportsScreenShareMode && state.screenShareMode && 'Share Mode',
   ].filter(Boolean) as string[];
   const startupPrivacySummary =
-    enabledOverlayFlags.length > 0 ? enabledOverlayFlags.join(' · ') : 'All off';
+    enabledOverlayFlags.length > 0 ? enabledOverlayFlags.join(' · ') : 'Default';
+  const modifiedColorCount = COLOR_SLIDERS.filter(
+    ({ key }) => Math.abs(mods.color[key]) > 0.5,
+  ).length;
+  const activeShaderLabel =
+    SHADER_CARDS.find((card) => card.id === mods.shaderPreset)?.name ?? 'None';
+  const enhanceSummary = [
+    activeShaderLabel,
+    mods.sharpen > 0.01 ? `Sharpen ${mods.sharpen.toFixed(1)}` : null,
+    mods.deband ? 'Deband' : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const opacityPct = Math.round(state.opacity * 100);
+  const windowModeLabel =
+    WINDOW_MODE_OPTIONS.find((opt) => opt.id === state.windowMode)?.label ??
+    state.windowMode;
+  const playbackDefaultsSummary = [
+    activeBufferLabel,
+    autoRestoreLastMedia ? 'Auto-restore' : null,
+    snapshot.queueState.autoAdvance ? 'Queue Auto' : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
   const attachedGame = games.find((g) => g.attached);
   const gameOverlaySummary = !platformCapabilities.supportsGameHook
     ? 'Windows only'
@@ -1494,7 +1539,7 @@ export function InspectorPopover({
           </div>
         )}
 
-        {/* TAB 2: TRANSFORM & CROP */}
+        {/* TAB 2: VIDEO, PICTURE, SHADERS & TRANSFORM */}
         {activeTab === 'transform' && (
           <div className="space-y-2.5">
             {/* Zoom & Pan */}
@@ -1531,6 +1576,176 @@ export function InspectorPopover({
                 }
                 className="fp-slider w-full"
               />
+              <div className="mt-2 flex flex-wrap gap-1">
+                {ZOOM_SCALE_PRESETS.map((scale) => {
+                  const targetZoom = Number(Math.log2(scale).toFixed(3));
+                  const active = Math.abs(mods.zoom - targetZoom) < 0.04;
+                  return (
+                    <button
+                      key={scale}
+                      type="button"
+                      onClick={() =>
+                        void bridge.setModifiers({
+                          zoom: targetZoom,
+                          ...(scale === 1 ? { panX: 0, panY: 0 } : {}),
+                        })
+                      }
+                      className={`rounded-md border px-2 py-0.5 font-mono text-[10px] ${
+                        active
+                          ? 'border-cyan-400/45 bg-cyan-400/20 text-cyan-200'
+                          : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10'
+                      }`}
+                    >
+                      {scale}×
+                    </button>
+                  );
+                })}
+              </div>
+            </CollapsibleSection>
+
+            {/* Color & Picture */}
+            <CollapsibleSection
+              title="Color & Picture"
+              icon={<Palette className="h-3.5 w-3.5 text-cyan-300" />}
+              defaultOpen={false}
+              summary={
+                modifiedColorCount > 0
+                  ? `${modifiedColorCount} modified`
+                  : 'Default'
+              }
+              headerAction={
+                modifiedColorCount > 0 ? (
+                  <button
+                    type="button"
+                    aria-label="Reset Color Adjustments"
+                    onClick={() =>
+                      void bridge.setModifiers({
+                        color: { ...DEFAULT_COLOR_SETTINGS },
+                      })
+                    }
+                    className="rounded-lg border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] font-medium text-zinc-200 hover:bg-white/10"
+                  >
+                    Reset
+                  </button>
+                ) : undefined
+              }
+              bodyClassName="space-y-2 px-2.5 py-2"
+            >
+              {COLOR_SLIDERS.map(({ key, label }) => {
+                const val = mods.color[key];
+                return (
+                  <div key={key} className="space-y-0.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-zinc-300">{label}</span>
+                      <span className="font-mono text-[10px] text-cyan-300">
+                        {val > 0 ? `+${Math.round(val)}` : Math.round(val)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label={label}
+                      min={-100}
+                      max={100}
+                      step={1}
+                      value={val}
+                      onChange={(e) =>
+                        void bridge.setModifiers({
+                          color: { [key]: Number(e.target.value) },
+                        })
+                      }
+                      className="fp-slider w-full"
+                    />
+                  </div>
+                );
+              })}
+            </CollapsibleSection>
+
+            {/* Enhancement & Shaders */}
+            <CollapsibleSection
+              title="Enhancement & Shaders"
+              icon={<Sparkles className="h-3.5 w-3.5 text-cyan-300" />}
+              defaultOpen={false}
+              summary={enhanceSummary}
+              bodyClassName="space-y-2.5 px-2.5 py-2"
+            >
+              <div className="grid grid-cols-2 gap-1.5">
+                {SHADER_CARDS.map((card) => {
+                  const active = mods.shaderPreset === card.id;
+                  return (
+                    <button
+                      key={card.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() =>
+                        void bridge.setModifiers({ shaderPreset: card.id })
+                      }
+                      className={`flex flex-col items-start rounded-lg border px-2 py-1.5 text-left transition-colors ${
+                        active
+                          ? 'border-cyan-400/50 bg-cyan-400/20 text-cyan-100'
+                          : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10'
+                      }`}
+                    >
+                      <div className="flex w-full items-center justify-between gap-1">
+                        <span className="truncate text-[10.5px] font-semibold">
+                          {card.name}
+                        </span>
+                        <span className="shrink-0 rounded bg-black/35 px-1 py-0.5 text-[8px] font-medium text-zinc-300">
+                          {card.badge}
+                        </span>
+                      </div>
+                      <span className="mt-0.5 line-clamp-1 text-[9px] text-zinc-400">
+                        {card.subtitle}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="space-y-1 border-t border-white/10 pt-2">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-zinc-300">Sharpen</span>
+                  <span className="font-mono text-[10px] text-cyan-300">
+                    {mods.sharpen.toFixed(1)}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  aria-label="Sharpen strength"
+                  min={0}
+                  max={5}
+                  step={0.1}
+                  value={mods.sharpen}
+                  onChange={(e) =>
+                    void bridge.setModifiers({ sharpen: Number(e.target.value) })
+                  }
+                  className="fp-slider w-full"
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-2 border-t border-white/10 pt-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-zinc-200">Deband</div>
+                  <div className="text-[10px] text-zinc-400">
+                    Smooth color banding in dark gradients
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Deband"
+                  aria-checked={mods.deband}
+                  onClick={() =>
+                    void bridge.setModifiers({ deband: !mods.deband })
+                  }
+                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                    mods.deband
+                      ? 'border border-cyan-400/40 bg-cyan-400/20 text-cyan-200'
+                      : 'border border-white/10 bg-white/5 text-zinc-400'
+                  }`}
+                >
+                  {mods.deband ? 'On' : 'Off'}
+                </button>
+              </div>
             </CollapsibleSection>
 
             {/* Crop + Auto Black-Bar Crop */}
@@ -2173,7 +2388,7 @@ export function InspectorPopover({
           </div>
         )}
 
-        {/* TAB 3B: QUEUE, CHAPTERS & SLEEP TIMER */}
+        {/* TAB 3B: QUEUE */}
         {activeTab === 'queue' && (
           <div className="space-y-2.5">
             <UpNextQueuePanel
@@ -2186,20 +2401,6 @@ export function InspectorPopover({
               onPlayNext={() => bridge.playNextInQueue()}
               onClear={(playedOnly) => bridge.clearQueue(playedOnly)}
               onSetAutoAdvance={(enabled) => bridge.setQueueAutoAdvance(enabled)}
-            />
-            <ChaptersSection
-              chapters={state.chapters}
-              timePosSec={state.timePosSec}
-              durationSec={state.durationSec}
-              onSeekChapter={(chapter) => void bridge.seek(chapter.startSec, false)}
-            />
-            <SleepTimerPanel
-              sleepTimer={snapshot.sleepTimer}
-              onStart={(mode, durationSec, action) =>
-                bridge.startSleepTimer(mode, durationSec ?? undefined, action)
-              }
-              onExtend={(extraSec) => bridge.extendSleepTimer(extraSec)}
-              onCancel={() => bridge.cancelSleepTimer()}
             />
           </div>
         )}
@@ -2714,23 +2915,166 @@ export function InspectorPopover({
           </div>
         )}
 
-        {/* TAB 5: OVERLAY & PRIVACY */}
+        {/* TAB 5: PLAYER, OPACITY & PRIVACY */}
         {activeTab === 'overlay' && (
           <div className="space-y-2.5">
-            {/* Startup & Privacy */}
+            {/* Window & Opacity */}
             <CollapsibleSection
-              title="Startup & Privacy"
+              title="Window & Opacity"
               defaultOpen={true}
-              summary={startupPrivacySummary}
+              summary={`${opacityPct}% · ${windowModeLabel}`}
+              headerAction={
+                opacityPct !== 100 ? (
+                  <button
+                    type="button"
+                    aria-label="Reset opacity to 100%"
+                    onClick={() => void bridge.setOpacity(1.0)}
+                    className="rounded-lg border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] font-medium text-zinc-200 hover:bg-white/10"
+                  >
+                    100%
+                  </button>
+                ) : undefined
+              }
+              bodyClassName="space-y-2.5 px-2.5 py-2"
+            >
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-medium text-zinc-200">Video Opacity</span>
+                  <span className="font-mono text-[10px] text-cyan-300">
+                    {opacityPct}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  aria-label="Video Opacity"
+                  min={OPACITY_MIN}
+                  max={OPACITY_MAX}
+                  step={0.01}
+                  value={state.opacity}
+                  onChange={(e) => void bridge.setOpacity(Number(e.target.value))}
+                  className="fp-slider w-full"
+                />
+                <div className="grid grid-cols-6 gap-1">
+                  {OPACITY_PRESETS.map((level) => {
+                    const pct = Math.round(level * 100);
+                    const active = Math.abs(state.opacity - level) < 0.015;
+                    return (
+                      <button
+                        key={pct}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => void bridge.setOpacity(level)}
+                        className={`rounded-md border py-0.5 font-mono text-[9.5px] font-medium transition-colors ${
+                          active
+                            ? 'border-cyan-400/50 bg-cyan-400/20 text-cyan-100'
+                            : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10'
+                        }`}
+                      >
+                        {pct}%
+                      </button>
+                    );
+                  })}
+                </div>
+                {state.screenShareMode && (
+                  <div className="rounded-lg border border-amber-400/35 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200">
+                    Bypassed while Screen Share Mode is active.
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1 border-t border-white/10 pt-2">
+                <div className="text-[11px] font-medium text-zinc-200">Window Mode</div>
+                <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+                  {WINDOW_MODE_OPTIONS.map((opt) => {
+                    const active = state.windowMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => void bridge.setWindowMode(opt.id)}
+                        className={`rounded-lg border py-1 font-semibold transition-colors ${
+                          active
+                            ? 'border-cyan-400/50 bg-cyan-400/20 text-cyan-100'
+                            : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 border-t border-white/10 pt-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-zinc-200">
+                    Always on Top
+                  </div>
+                  <div className="text-[10px] text-zinc-400">
+                    Keep overlay pinned above other windows
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Always on Top"
+                  aria-checked={snapshot.alwaysOnTop}
+                  onClick={() =>
+                    void bridge.setAlwaysOnTop(!snapshot.alwaysOnTop)
+                  }
+                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                    snapshot.alwaysOnTop
+                      ? 'border border-cyan-400/40 bg-cyan-400/20 text-cyan-200'
+                      : 'border border-white/10 bg-white/5 text-zinc-400'
+                  }`}
+                >
+                  {snapshot.alwaysOnTop ? 'On' : 'Off'}
+                </button>
+              </div>
+            </CollapsibleSection>
+
+            {/* Playback & Buffer Defaults */}
+            <CollapsibleSection
+              title="Playback & Buffer Defaults"
+              defaultOpen={false}
+              summary={playbackDefaultsSummary}
               bodyClassName="space-y-2 px-2.5 py-2"
             >
-              <div className="flex items-center justify-between gap-2">
+              <div className="space-y-1">
+                <div className="text-[11px] font-medium text-zinc-200">
+                  Network Buffer
+                </div>
+                <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+                  {BUFFER_PRESET_OPTIONS.map((opt) => {
+                    const active = snapshot.bufferPreset === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => void bridge.setBufferPreset(opt.id)}
+                        className={`flex flex-col items-center rounded-lg border px-1.5 py-1.5 text-center transition-colors ${
+                          active
+                            ? 'border-cyan-400/50 bg-cyan-400/20 text-cyan-100'
+                            : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10'
+                        }`}
+                      >
+                        <span className="font-semibold">{opt.label}</span>
+                        <span className="text-[9px] text-zinc-400">{opt.detail}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 border-t border-white/10 pt-2">
                 <div className="min-w-0">
                   <div className="text-[11px] font-medium text-zinc-200">
                     Auto-restore last video paused
                   </div>
                   <div className="text-[10px] text-zinc-400">
-                    On startup, reopen your last unfinished video paused when no new link is passed.
+                    Reopen your last unfinished video paused on startup
                   </div>
                 </div>
                 <button
@@ -2752,6 +3096,64 @@ export function InspectorPopover({
               </div>
 
               <div className="flex items-center justify-between gap-2 border-t border-white/10 pt-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-zinc-200">
+                    Queue Auto-Advance
+                  </div>
+                  <div className="text-[10px] text-zinc-400">
+                    Automatically play the next queued video when current ends
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Queue Auto-Advance"
+                  aria-checked={snapshot.queueState.autoAdvance}
+                  onClick={() =>
+                    void bridge.setQueueAutoAdvance(!snapshot.queueState.autoAdvance)
+                  }
+                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                    snapshot.queueState.autoAdvance
+                      ? 'border border-cyan-400/40 bg-cyan-400/20 text-cyan-200'
+                      : 'border border-white/10 bg-white/5 text-zinc-400'
+                  }`}
+                >
+                  {snapshot.queueState.autoAdvance ? 'On' : 'Off'}
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 border-t border-white/10 pt-2">
+                <span className="text-[11px] text-zinc-300">
+                  Hold-to-Boost Multiplier
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="range"
+                    aria-label="Player Hold-to-Boost multiplier"
+                    min={1.25}
+                    max={5.0}
+                    step={0.25}
+                    value={snapshot.holdBoostMultiplier}
+                    onChange={(e) =>
+                      void bridge.setHoldBoostMultiplier(Number(e.target.value))
+                    }
+                    className="fp-slider w-20"
+                  />
+                  <span className="w-9 text-right font-mono text-[10px] text-amber-300">
+                    {snapshot.holdBoostMultiplier.toFixed(1)}×
+                  </span>
+                </div>
+              </div>
+            </CollapsibleSection>
+
+            {/* Privacy & Screen Share */}
+            <CollapsibleSection
+              title="Privacy & Screen Share"
+              defaultOpen={false}
+              summary={startupPrivacySummary}
+              bodyClassName="space-y-2 px-2.5 py-2"
+            >
+              <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <div className="text-[11px] font-medium text-zinc-200">
                     Hide from Screen Capture
@@ -2829,7 +3231,7 @@ export function InspectorPopover({
             <CollapsibleSection
               title="Fullscreen Game Overlay"
               icon={<Gamepad2 className="h-3.5 w-3.5 text-cyan-300" />}
-              defaultOpen={true}
+              defaultOpen={Boolean(attachedGame)}
               summary={gameOverlaySummary}
               headerAction={
                 platformCapabilities.supportsGameHook ? (

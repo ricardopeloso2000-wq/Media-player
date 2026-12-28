@@ -22,8 +22,7 @@ const CATEGORY_LABELS: Record<CommandCategory | 'all', string> = {
   shaders: 'Shaders',
   audio: 'Audio',
   subtitles: 'Subtitles',
-  chapters: 'Chapters',
-  queue: 'Queue & Timer',
+  queue: 'Queue',
   room: 'Watch Together',
   window: 'Window & Game',
 };
@@ -35,7 +34,6 @@ const CATEGORY_BADGE_STYLES: Record<CommandCategory, string> = {
   shaders: 'bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-400/20',
   audio: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/20',
   subtitles: 'bg-amber-500/15 text-amber-300 border-amber-400/20',
-  chapters: 'bg-indigo-500/15 text-indigo-300 border-indigo-400/20',
   queue: 'bg-teal-500/15 text-teal-300 border-teal-400/20',
   room: 'bg-pink-500/15 text-pink-300 border-pink-400/20',
   window: 'bg-rose-500/15 text-rose-300 border-rose-400/20',
@@ -190,7 +188,7 @@ export function CommandPalette({
                 ? 'Paste media URL (https://, http://127.0.0.1:11470/..., file://)…'
                 : promptMode === 'joinRoom'
                   ? 'Paste room code or floatplay://room?... invite link…'
-                  : 'Search playback, chapters, audio, queue, rooms…'
+                  : 'Search playback, audio, queue, rooms…'
             }
             className="w-full bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
           />

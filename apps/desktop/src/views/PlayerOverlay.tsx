@@ -9,7 +9,6 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
-  Moon,
   Pause,
   Pin,
   PinOff,
@@ -18,12 +17,14 @@ import {
   ShieldAlert,
   SkipForward,
   Sliders,
+  SunMedium,
   Volume2,
   VolumeX,
   X,
   Zap,
 } from 'lucide-react';
 import {
+  DEFAULT_COLOR_SETTINGS,
   OPACITY_MAX,
   OPACITY_MIN,
   VOLUME_MAX,
@@ -32,8 +33,6 @@ import {
 } from '@floatplay/protocol';
 import { DropZoneOverlay } from '../components/DropZoneOverlay.tsx';
 import { EdgeGestureZone } from '../components/EdgeGestureZone.tsx';
-import { SleepTimerHudBadge } from '../components/SleepTimerPanel.tsx';
-import { ThumbnailPreview } from '../components/ThumbnailPreview.tsx';
 import { TimelineScrubber } from '../components/TimelineScrubber.tsx';
 import { VolumeSlider } from '../components/VolumeSlider.tsx';
 import { WatchTogetherPill } from '../components/WatchTogetherPill.tsx';
@@ -66,7 +65,11 @@ import {
   type FloatPlayDesktopBridge,
   type ResumeEntryDto,
 } from '../lib/ipc.ts';
-import { countUpcomingQueueItems } from '../lib/queueProfiles.ts';
+import {
+  countUpcomingQueueItems,
+  findNextUnplayedQueueItem,
+  formatQueueItemTitle,
+} from '../lib/queueProfiles.ts';
 import {
   formatEpisodeTag,
   formatResumeProgress,
@@ -111,7 +114,6 @@ export function PlayerOverlay({
     recentResumes,
     queueState,
     contextProfilesState,
-    sleepTimer,
     watchTogether,
     keybinds,
     platformCapabilities,
@@ -130,20 +132,32 @@ export function PlayerOverlay({
       stremioContext.episodes.length > 0,
   );
   const activePlayerFallback = stremioAuth.connected ? stremioPlayerFallback : null;
+  const nextQueueItem = useMemo(
+    () => findNextUnplayedQueueItem(queueState.items, queueState.activeItemId),
+    [queueState.items, queueState.activeItemId],
+  );
   const unplayedQueueCount = useMemo(
     () => countUpcomingQueueItems(queueState.items, queueState.activeItemId),
     [queueState.items, queueState.activeItemId],
   );
-  const sleepTimerActive = sleepTimer.mode !== 'off';
   const watchTogetherConnected = watchTogether.status !== 'disconnected';
+  const isRemoteStream = Boolean(
+    state.media?.url && !state.media.url.trim().toLowerCase().startsWith('file://'),
+  );
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteMounted, setPaletteMounted] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [opacityPopoverOpen, setOpacityPopoverOpen] = useState(false);
   const [hoveringControls, setHoveringControls] = useState(false);
   const [hoveringPrompts, setHoveringPrompts] = useState(false);
   const [pointerActive, setPointerActive] = useState(true);
   const [openUrlDraft, setOpenUrlDraft] = useState('');
+  const [nextQueueLoading, setNextQueueLoading] = useState(false);
+  const [nextQueueError, setNextQueueError] = useState<string | null>(null);
+  const [dismissedNextQueueKey, setDismissedNextQueueKey] = useState<string | null>(null);
+  const [nextQueueCountdownSec, setNextQueueCountdownSec] = useState<number | null>(null);
+  const [failedNextQueueThumbKey, setFailedNextQueueThumbKey] = useState<string | null>(null);
   const [nextEpisodeLoading, setNextEpisodeLoading] = useState(false);
   const [nextEpisodeError, setNextEpisodeError] = useState<string | null>(null);
   const [dismissedError, setDismissedError] = useState<string | null>(null);
@@ -160,6 +174,7 @@ export function PlayerOverlay({
   }>({ visible: false, subtitleCount: 0, mediaCount: 0, activeZone: 'play' });
   const [noticeToast, setNoticeToast] = useState<string | null>(null);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const opacityPopoverRef = useRef<HTMLDivElement | null>(null);
   const dragFilesRef = useRef<{ subtitles: string[]; media: string[] }>({
     subtitles: [],
     media: [],
@@ -167,6 +182,9 @@ export function PlayerOverlay({
   const dropZoneRef = useRef<DragDropTargetZone>('play');
   const stateIdleRef = useRef(state.idle);
   stateIdleRef.current = state.idle;
+  const activeQueueItemIdRef = useRef<string | null | undefined>(queueState.activeItemId);
+  activeQueueItemIdRef.current = queueState.activeItemId;
+  const autoTriggeredQueueKeyRef = useRef<string | null>(null);
   const autoTriggeredEpisodeKeyRef = useRef<string | null>(null);
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastNonFullscreenModeRef = useRef<'overlay' | 'standard'>(
@@ -219,6 +237,15 @@ export function PlayerOverlay({
     setDismissedError(null);
   }, [state.error]);
 
+  const queuePromptKey = `${mediaUrl ?? ''}|${nextQueueItem?.id ?? ''}`;
+  useEffect(() => {
+    setDismissedNextQueueKey(null);
+    setNextQueueCountdownSec(null);
+    setNextQueueError(null);
+    setFailedNextQueueThumbKey(null);
+    autoTriggeredQueueKeyRef.current = null;
+  }, [queuePromptKey]);
+
   const episodeKey = `${mediaUrl ?? ''}|${stremioContext?.imdbId ?? ''}|${stremioContext?.activeSeason ?? ''}|${stremioContext?.activeEpisode ?? ''}`;
   useEffect(() => {
     setDismissedNextEpisodeKey(null);
@@ -226,6 +253,21 @@ export function PlayerOverlay({
     setFailedNextThumbKey(null);
     autoTriggeredEpisodeKeyRef.current = null;
   }, [episodeKey]);
+
+  useEffect(() => {
+    if (!opacityPopoverOpen) return;
+    const onOutside = (event: PointerEvent) => {
+      if (
+        opacityPopoverRef.current &&
+        event.target instanceof Node &&
+        !opacityPopoverRef.current.contains(event.target)
+      ) {
+        setOpacityPopoverOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onOutside);
+    return () => window.removeEventListener('pointerdown', onOutside);
+  }, [opacityPopoverOpen]);
 
   const isFullscreen = state.windowMode === 'fullscreen';
 
@@ -242,12 +284,15 @@ export function PlayerOverlay({
         segments: state.skipSegments,
         skippedSegmentIds: dismissedSkipSet,
         activeUndoToast: undoSkipToast !== null,
+        nextQueueAvailable: Boolean(nextQueueItem),
+        dismissedNextQueue: dismissedNextQueueKey === queuePromptKey,
         nextEpisodeAvailable: Boolean(isStremioSeries && nextStremioEpisode),
         nextEpisodePromptEnabled: skipPrefs.nextEpisodePromptEnabled,
         dismissedNextEpisode: dismissedNextEpisodeKey === episodeKey,
         eofReached: state.eofReached,
         isIdle: state.idle,
         isLoading: Boolean(state.loading),
+        isLive: state.isLive,
         hasPlayerFallback: activePlayerFallback !== null,
       }),
     [
@@ -256,6 +301,9 @@ export function PlayerOverlay({
       state.skipSegments,
       dismissedSkipSet,
       undoSkipToast,
+      nextQueueItem,
+      dismissedNextQueueKey,
+      queuePromptKey,
       isStremioSeries,
       nextStremioEpisode,
       skipPrefs.nextEpisodePromptEnabled,
@@ -264,24 +312,119 @@ export function PlayerOverlay({
       state.eofReached,
       state.idle,
       state.loading,
+      state.isLive,
       activePlayerFallback,
     ],
   );
-  const { manualSkipSegment, manualSkipLabel, showNextEpisodeCard } = promptDecision;
+  const {
+    manualSkipSegment,
+    manualSkipLabel,
+    showNextQueueCard,
+    showNextEpisodeCard,
+  } = promptDecision;
   const showManualSkipPill = manualSkipSegment !== null && manualSkipLabel !== null;
+  const showNextQueuePrompt = Boolean(showNextQueueCard && nextQueueItem);
   const showNextEpisodePrompt = Boolean(showNextEpisodeCard && nextStremioEpisode);
+  const autoPlayNextQueueEnabled =
+    queueState.autoAdvance && !watchTogetherConnected;
   const autoPlayNextEnabled =
     skipPrefs.autoPlayNextEpisode &&
-    sleepTimer.mode !== 'end_of_episode' &&
     !(queueState.autoAdvance && unplayedQueueCount > 0) &&
     !watchTogetherConnected;
   const countdownPaused = state.paused && !state.eofReached;
 
   useEffect(() => {
-    if (!showManualSkipPill && !showNextEpisodePrompt) {
+    if (!showManualSkipPill && !showNextQueuePrompt && !showNextEpisodePrompt) {
       setHoveringPrompts(false);
     }
-  }, [showManualSkipPill, showNextEpisodePrompt]);
+  }, [showManualSkipPill, showNextQueuePrompt, showNextEpisodePrompt]);
+
+  const handleDismissNextQueue = useCallback(() => {
+    setDismissedNextQueueKey(queuePromptKey);
+    setNextQueueCountdownSec(null);
+    autoTriggeredQueueKeyRef.current = queuePromptKey;
+  }, [queuePromptKey]);
+
+  const handleNextQueueItem = useCallback(async () => {
+    if (
+      !nextQueueItem ||
+      nextQueueLoading ||
+      activeQueueItemIdRef.current === nextQueueItem.id
+    ) {
+      return;
+    }
+    setNextQueueError(null);
+    setNextQueueLoading(true);
+    try {
+      await bridge.playQueueItem(nextQueueItem.id);
+    } catch (err) {
+      setNextQueueError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setNextQueueLoading(false);
+    }
+  }, [bridge, nextQueueItem, nextQueueLoading]);
+
+  useEffect(() => {
+    if (!showNextQueuePrompt || !autoPlayNextQueueEnabled) {
+      setNextQueueCountdownSec(null);
+      return;
+    }
+    setNextQueueCountdownSec((prev) => prev ?? NEXT_EPISODE_COUNTDOWN_SEC);
+  }, [showNextQueuePrompt, autoPlayNextQueueEnabled, queuePromptKey]);
+
+  useEffect(() => {
+    if (
+      !showNextQueuePrompt ||
+      !autoPlayNextQueueEnabled ||
+      countdownPaused ||
+      nextQueueLoading ||
+      nextQueueError !== null
+    ) {
+      return;
+    }
+    const timer = setInterval(() => {
+      setNextQueueCountdownSec((prev) => {
+        if (prev === null) return null;
+        return prev > 0 ? prev - 1 : 0;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [
+    showNextQueuePrompt,
+    autoPlayNextQueueEnabled,
+    countdownPaused,
+    nextQueueLoading,
+    nextQueueError,
+  ]);
+
+  useEffect(() => {
+    if (
+      !showNextQueuePrompt ||
+      !autoPlayNextQueueEnabled ||
+      countdownPaused ||
+      nextQueueCountdownSec !== 0 ||
+      nextQueueLoading ||
+      nextQueueError !== null ||
+      autoTriggeredQueueKeyRef.current === queuePromptKey
+    ) {
+      return;
+    }
+    if (nextQueueItem && activeQueueItemIdRef.current === nextQueueItem.id) {
+      return;
+    }
+    autoTriggeredQueueKeyRef.current = queuePromptKey;
+    void handleNextQueueItem();
+  }, [
+    showNextQueuePrompt,
+    autoPlayNextQueueEnabled,
+    countdownPaused,
+    nextQueueCountdownSec,
+    nextQueueLoading,
+    nextQueueError,
+    queuePromptKey,
+    nextQueueItem,
+    handleNextQueueItem,
+  ]);
 
   const nextEpisodeThumbUrl = useMemo(() => {
     if (!nextStremioEpisode) return null;
@@ -632,13 +775,12 @@ export function PlayerOverlay({
     pointerActive,
     hoveringControls: hoveringControls || hoveringPrompts,
     paused: state.paused,
-    menuOpen: contextMenu !== null,
+    menuOpen: contextMenu !== null || opacityPopoverOpen,
     paletteOpen,
     inspectorOpen,
     hasApprovalToast: authPrompt !== null,
     hasUndoToast: undoSkipToast !== null,
     hasPlayerFallbackToast: activePlayerFallback !== null,
-    hasSleepFadeToast: sleepTimer.fadingOut,
   });
   const isIdleScreen = state.idle && !state.loading;
   const showBottomBar = hudVisible && !isIdleScreen;
@@ -788,9 +930,9 @@ export function PlayerOverlay({
           },
           playNextInQueue: () => bridge.playNextInQueue().then(() => undefined),
           clearQueue: () => bridge.clearQueue(false).then(() => undefined),
-          startSleepTimer: (mode, durationSec) =>
-            bridge.startSleepTimer(mode, durationSec).then(() => undefined),
-          cancelSleepTimer: () => bridge.cancelSleepTimer().then(() => undefined),
+          setOpacity: (opacity) => bridge.setOpacity(opacity),
+          resetColor: () => bridge.setModifiers({ color: { ...DEFAULT_COLOR_SETTINGS } }),
+          toggleDeband: () => bridge.setModifiers({ deband: !mods.deband }),
           applyProfile: (profileId) =>
             bridge.applyContextProfile(profileId).then(() => undefined),
           createWatchTogetherRoom: () =>
@@ -805,7 +947,6 @@ export function PlayerOverlay({
         games,
         {
           queueCount: unplayedQueueCount,
-          sleepTimerActive,
           watchTogetherConnected,
           profiles: contextProfilesState.profiles,
           activeProfileId: contextProfilesState.activeProfileId,
@@ -820,7 +961,6 @@ export function PlayerOverlay({
       openGamePicker,
       onOpenInspectorTab,
       unplayedQueueCount,
-      sleepTimerActive,
       watchTogetherConnected,
       contextProfilesState.profiles,
       contextProfilesState.activeProfileId,
@@ -849,7 +989,9 @@ export function PlayerOverlay({
       }
 
       if (event.key === 'Escape') {
-        if (contextMenu) {
+        if (opacityPopoverOpen) {
+          setOpacityPopoverOpen(false);
+        } else if (contextMenu) {
           setContextMenu(null);
         } else if (state.windowMode === 'fullscreen') {
           void bridge.setWindowMode(lastNonFullscreenModeRef.current);
@@ -874,6 +1016,12 @@ export function PlayerOverlay({
             event.preventDefault();
             registerActivity();
             handleTriggerSkipSegment(manualSkipSegment);
+            return;
+          }
+          if (showNextQueuePrompt && !nextQueueLoading) {
+            event.preventDefault();
+            registerActivity();
+            void handleNextQueueItem();
             return;
           }
           if (showNextEpisodePrompt && !nextEpisodeLoading) {
@@ -968,18 +1116,22 @@ export function PlayerOverlay({
   }, [
     bridge,
     contextMenu,
+    opacityPopoverOpen,
+    handleNextQueueItem,
     handleNextEpisode,
     handleTriggerSkipSegment,
     keybinds,
     manualSkipSegment,
     mods.audio.volume,
     mods.speed,
+    nextQueueLoading,
     nextEpisodeLoading,
     openCommandPalette,
     paletteOpen,
     primaryMod,
     registerActivity,
     showManualSkipPill,
+    showNextQueuePrompt,
     showNextEpisodePrompt,
     state.windowMode,
   ]);
@@ -1037,9 +1189,11 @@ export function PlayerOverlay({
           <div data-hud-control="true" className="flex shrink-0 items-center gap-1.5">
             <div
               title={`Overlay Opacity: ${Math.round(state.opacity * 100)}%`}
-              className="hidden items-center gap-1 sm:flex"
+              className="flex items-center gap-1"
             >
-              <span className="text-[10px] text-zinc-400">α</span>
+              <span className="font-mono text-[10px] text-zinc-400">
+                α {Math.round(state.opacity * 100)}%
+              </span>
               <input
                 type="range"
                 aria-label="Web Player Opacity"
@@ -1236,7 +1390,9 @@ export function PlayerOverlay({
                   e.preventDefault();
                   const url = openUrlDraft.trim();
                   if (!url) return;
-                  void bridge.openMedia({ url, sourceOrigin: 'desktop-input' }, true);
+                  void bridge
+                    .openMedia({ url, sourceOrigin: 'desktop-input' }, true)
+                    .catch(() => undefined);
                   setOpenUrlDraft('');
                 }}
               >
@@ -1381,14 +1537,6 @@ export function PlayerOverlay({
               onClick={() => {
                 onOpenInspectorTab?.('sync');
                 void bridge.toggleInspector(true, 'sync');
-              }}
-            />
-            <SleepTimerHudBadge
-              sleepTimer={sleepTimer}
-              onCancel={() => bridge.cancelSleepTimer()}
-              onOpenPanel={() => {
-                onOpenInspectorTab?.('queue');
-                void bridge.toggleInspector(true, 'queue');
               }}
             />
             {state.attachedGame && (
@@ -1557,14 +1705,15 @@ export function PlayerOverlay({
         </div>
 
         {/* Unified Bottom-Right Toasts & Skip / Next Episode Prompts Stack */}
-        {(nextEpisodeError ||
+        {(nextQueueError ||
+          nextEpisodeError ||
           visibleStateError ||
           activePlayerFallback ||
           authPrompt ||
           undoSkipToast ||
-          sleepTimer.fadingOut ||
           noticeToast ||
           showManualSkipPill ||
+          showNextQueuePrompt ||
           showNextEpisodePrompt) && (
           <div
             className={`pointer-events-none absolute inset-x-3 z-30 flex flex-col items-end gap-1.5 transition-all duration-300 ${
@@ -1573,12 +1722,12 @@ export function PlayerOverlay({
                 : 'bottom-2.5'
             }`}
           >
-            {(nextEpisodeError ||
+            {(nextQueueError ||
+              nextEpisodeError ||
               visibleStateError ||
               activePlayerFallback ||
               authPrompt ||
               undoSkipToast ||
-              sleepTimer.fadingOut ||
               noticeToast) && (
               <div
                 data-hud-control="true"
@@ -1600,36 +1749,19 @@ export function PlayerOverlay({
                   </div>
                 )}
 
-                {sleepTimer.fadingOut && (
-                  <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-amber-400/45 bg-zinc-950/94 px-3 py-1 text-xs text-amber-100 shadow-2xl backdrop-blur-xl">
-                    <Moon className="h-3.5 w-3.5 animate-pulse text-amber-300" />
-                    <span className="text-[11px] font-medium">
-                      Sleep timer fading out…
-                      {sleepTimer.remainingSec != null
-                        ? ` ${Math.max(0, Math.ceil(sleepTimer.remainingSec))}s`
-                        : ''}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void bridge.cancelSleepTimer()}
-                      className="rounded-full bg-amber-400/20 px-2 py-0.5 text-[10px] font-semibold text-amber-100 hover:bg-amber-400/30"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                )}
-
-                {(nextEpisodeError || visibleStateError) && (
+                {(nextQueueError || nextEpisodeError || visibleStateError) && (
                   <div className="pointer-events-auto flex max-w-sm items-start gap-2 rounded-2xl border border-rose-400/35 bg-zinc-950/92 px-3 py-2 text-xs text-rose-100 shadow-2xl backdrop-blur-xl">
                     <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
                     <div className="min-w-0 flex-1 break-words text-[11px] leading-snug">
-                      {nextEpisodeError ?? visibleStateError}
+                      {nextQueueError ?? nextEpisodeError ?? visibleStateError}
                     </div>
                     <button
                       type="button"
                       aria-label="Dismiss error"
                       onClick={() => {
-                        if (nextEpisodeError) {
+                        if (nextQueueError) {
+                          setNextQueueError(null);
+                        } else if (nextEpisodeError) {
                           setNextEpisodeError(null);
                         } else if (state.error) {
                           setDismissedError(state.error);
@@ -1747,7 +1879,7 @@ export function PlayerOverlay({
               </div>
             )}
 
-            {(showManualSkipPill || showNextEpisodePrompt) && (
+            {(showManualSkipPill || showNextQueuePrompt || showNextEpisodePrompt) && (
               <div
                 data-hud-control="true"
                 onPointerEnter={() => setHoveringPrompts(true)}
@@ -1794,6 +1926,98 @@ export function PlayerOverlay({
                         >
                           <X className="h-3 w-3" />
                         </button>
+                      </div>
+                    );
+                  })()}
+
+                {showNextQueuePrompt &&
+                  nextQueueItem &&
+                  (() => {
+                    const thumbUrl = nextQueueItem.thumbnailUrl ?? null;
+                    const showThumb =
+                      Boolean(thumbUrl) && failedNextQueueThumbKey !== queuePromptKey;
+                    const progressPct =
+                      autoPlayNextQueueEnabled && nextQueueCountdownSec !== null
+                        ? Math.max(
+                            0,
+                            Math.min(
+                              100,
+                              Math.round(
+                                (nextQueueCountdownSec / NEXT_EPISODE_COUNTDOWN_SEC) * 100,
+                              ),
+                            ),
+                          )
+                        : 0;
+                    return (
+                      <div className="pointer-events-auto w-[296px] max-w-[calc(100vw-1.5rem)] cursor-pointer overflow-hidden rounded-2xl border border-white/15 bg-zinc-950/92 p-2.5 shadow-2xl backdrop-blur-xl sm:w-[352px] sm:p-3">
+                        <div className="flex items-start gap-2.5 sm:gap-3">
+                          {showThumb && thumbUrl && (
+                            <div className="hidden h-14 w-24 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-zinc-900 sm:block">
+                              <img
+                                src={thumbUrl}
+                                alt={formatQueueItemTitle(nextQueueItem)}
+                                onError={() => setFailedNextQueueThumbKey(queuePromptKey)}
+                                className="h-full w-full object-cover"
+                              />
+                            </div>
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wider">
+                              <span className="text-cyan-300">UP NEXT IN QUEUE</span>
+                              {autoPlayNextQueueEnabled && nextQueueCountdownSec !== null && (
+                                <span className="font-mono text-zinc-300">
+                                  {countdownPaused
+                                    ? `Paused (${nextQueueCountdownSec}s)`
+                                    : `in ${nextQueueCountdownSec}s`}
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 truncate text-xs font-semibold text-zinc-100">
+                              {formatQueueItemTitle(nextQueueItem)}
+                            </div>
+                          </div>
+                        </div>
+
+                        {autoPlayNextQueueEnabled && nextQueueCountdownSec !== null && (
+                          <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-white/10 sm:mt-2.5">
+                            <div
+                              className="h-full rounded-full bg-cyan-400 transition-all duration-500"
+                              style={{ width: `${progressPct}%` }}
+                            />
+                          </div>
+                        )}
+
+                        <div className="mt-2 flex items-center gap-2 sm:mt-2.5">
+                          <button
+                            type="button"
+                            disabled={nextQueueLoading}
+                            onClick={(e) => {
+                              e.currentTarget.blur();
+                              void handleNextQueueItem();
+                            }}
+                            className="flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white px-3 py-1.5 text-xs font-bold text-zinc-950 shadow transition-colors hover:bg-cyan-200 disabled:opacity-60"
+                          >
+                            {nextQueueLoading ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <SkipForward className="h-3.5 w-3.5 fill-current" />
+                            )}
+                            <span>Skip to Next</span>
+                            <span className="hidden rounded bg-zinc-900/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-zinc-800 sm:inline-block">
+                              Enter
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.currentTarget.blur();
+                              handleDismissNextQueue();
+                            }}
+                            className="cursor-pointer rounded-xl border border-white/15 bg-white/8 px-3 py-1.5 text-[11px] font-medium text-zinc-200 transition-colors hover:bg-white/15 hover:text-white"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
                       </div>
                     );
                   })()}
@@ -1923,32 +2147,13 @@ export function PlayerOverlay({
                 durationSec={state.durationSec}
                 bufferedSec={state.bufferedSec}
                 isLive={state.isLive}
+                isRemoteStream={isRemoteStream}
                 chapters={state.chapters}
                 skipSegments={state.skipSegments}
                 onSeek={(sec) => void bridge.seek(sec, false)}
                 onSkipSegmentClick={(seg: SkipSegment) =>
                   void bridge.triggerSkipSegment(seg)
                 }
-                renderHoverPreview={(hoverInfo, trackWidthPx) => (
-                  <ThumbnailPreview
-                    thumbnailMetadata={{
-                      kind: snapshot.thumbnailMetadata.kind,
-                      mediaSeq: snapshot.thumbnailMetadata.mediaSeq,
-                      storyboard: snapshot.thumbnailMetadata.storyboard ?? undefined,
-                      endpointUrl: snapshot.thumbnailMetadata.endpointUrl ?? undefined,
-                      bucketSec: snapshot.thumbnailMetadata.bucketSec ?? undefined,
-                      width: snapshot.thumbnailMetadata.width ?? undefined,
-                      height: snapshot.thumbnailMetadata.height ?? undefined,
-                    }}
-                    timeSec={hoverInfo.timeSec}
-                    durationSec={state.durationSec}
-                    ratio01={hoverInfo.percent / 100}
-                    trackWidthPx={trackWidthPx}
-                    formattedTime={hoverInfo.formattedTime}
-                    chapter={hoverInfo.chapter}
-                    segment={hoverInfo.segment}
-                  />
-                )}
               />
             </div>
 
@@ -1973,8 +2178,22 @@ export function PlayerOverlay({
                   )}
                 </button>
 
-                {/* Next Episode (Stremio Series) */}
-                {isStremioSeries && nextStremioEpisode && (
+                {/* Skip to Next Video (Queue priority > Stremio Series) */}
+                {nextQueueItem ? (
+                  <button
+                    type="button"
+                    disabled={nextQueueLoading}
+                    aria-label="Skip to Next Video"
+                    title={`Next in Queue: ${formatQueueItemTitle(nextQueueItem)}`}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      void handleNextQueueItem();
+                    }}
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/15 bg-white/8 text-zinc-100 transition-colors hover:border-cyan-400/50 hover:bg-cyan-500/25 hover:text-cyan-100 disabled:opacity-50 [@media(max-height:240px)]:h-6 [@media(max-height:240px)]:w-6"
+                  >
+                    <SkipForward className="h-3.5 w-3.5 fill-current [@media(max-height:240px)]:h-3 [@media(max-height:240px)]:w-3" />
+                  </button>
+                ) : isStremioSeries && nextStremioEpisode ? (
                   <button
                     type="button"
                     disabled={nextEpisodeLoading}
@@ -1988,7 +2207,7 @@ export function PlayerOverlay({
                   >
                     <SkipForward className="h-3.5 w-3.5 fill-current [@media(max-height:240px)]:h-3 [@media(max-height:240px)]:w-3" />
                   </button>
-                )}
+                ) : null}
 
                 {/* Time / Duration or LIVE */}
                 {state.isLive ? (
@@ -2093,12 +2312,14 @@ export function PlayerOverlay({
                   />
                 </div>
 
-                {/* Opacity Mini-Slider */}
+                {/* Opacity Control: inline slider at md+, compact popover below md */}
                 <div
                   title={`Overlay Opacity: ${Math.round(state.opacity * 100)}%`}
                   className="hidden shrink-0 items-center gap-1.5 md:flex"
                 >
-                  <span className="text-[10px] text-zinc-400">α</span>
+                  <span className="font-mono text-[10px] text-zinc-400">
+                    {Math.round(state.opacity * 100)}%
+                  </span>
                   <input
                     type="range"
                     aria-label="Overlay Opacity"
@@ -2109,6 +2330,73 @@ export function PlayerOverlay({
                     onChange={(e) => void bridge.setOpacity(Number(e.target.value))}
                     className="fp-slider w-14"
                   />
+                </div>
+                <div ref={opacityPopoverRef} className="relative shrink-0 md:hidden">
+                  <button
+                    type="button"
+                    aria-label="Adjust Overlay Opacity"
+                    aria-expanded={opacityPopoverOpen}
+                    title={`Opacity: ${Math.round(state.opacity * 100)}%`}
+                    onClick={() => setOpacityPopoverOpen((prev) => !prev)}
+                    className={`flex items-center gap-0.5 rounded-full border px-1.5 py-1 text-[9.5px] font-mono transition-colors [@media(max-height:240px)]:py-0.5 ${
+                      opacityPopoverOpen || state.opacity < 0.99
+                        ? 'border-cyan-400/50 bg-cyan-400/20 text-cyan-200'
+                        : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/12 hover:text-white'
+                    }`}
+                  >
+                    <SunMedium className="h-3 w-3" />
+                    <span className="hidden [@media(min-width:420px)]:inline">
+                      {Math.round(state.opacity * 100)}%
+                    </span>
+                  </button>
+                  {opacityPopoverOpen && (
+                    <div
+                      data-hud-control="true"
+                      className="absolute right-0 bottom-9 z-40 w-44 space-y-2 rounded-xl border border-white/15 bg-zinc-950/95 p-2.5 shadow-2xl backdrop-blur-xl"
+                    >
+                      <div className="flex items-center justify-between text-[10.5px]">
+                        <span className="font-medium text-zinc-200">Opacity</span>
+                        <span className="font-mono text-cyan-300">
+                          {Math.round(state.opacity * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="Overlay Opacity Popover"
+                        min={OPACITY_MIN}
+                        max={OPACITY_MAX}
+                        step={0.01}
+                        value={state.opacity}
+                        onChange={(e) => void bridge.setOpacity(Number(e.target.value))}
+                        className="fp-slider w-full"
+                      />
+                      <div className="grid grid-cols-5 gap-1">
+                        {([1, 0.75, 0.5, 0.3, 0.15] as const).map((level) => {
+                          const pct = Math.round(level * 100);
+                          const active = Math.abs(state.opacity - level) < 0.015;
+                          return (
+                            <button
+                              key={pct}
+                              type="button"
+                              onClick={() => void bridge.setOpacity(level)}
+                              className={`rounded border py-0.5 font-mono text-[9px] ${
+                                active
+                                  ? 'border-cyan-400/50 bg-cyan-400/20 text-cyan-100'
+                                  : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10'
+                              }`}
+                            >
+                              {pct}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {state.screenShareMode && (
+                        <p className="text-[9px] leading-tight text-amber-300">
+                          Bypassed while Screen Share Mode is active.
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Inspector Popover Toggle */}
@@ -2220,7 +2508,9 @@ export function PlayerOverlay({
             commands={commands}
             onClose={() => openCommandPalette(false)}
             onSubmitOpenUrl={(url) =>
-              bridge.openMedia({ url, sourceOrigin: 'command-palette' }, true)
+              bridge
+                .openMedia({ url, sourceOrigin: 'command-palette' }, true)
+                .catch(() => undefined)
             }
             onSubmitJoinRoom={(inviteOrCode) => {
               onOpenInspectorTab?.('sync');

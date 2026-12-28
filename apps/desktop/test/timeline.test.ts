@@ -9,6 +9,7 @@ import {
   computeChapterDividers,
   computeEndOfEpisodeLeadSec,
   computeSegmentRects,
+  createSeekDragThrottler,
   describeTimelineHover,
   evaluateOverlayPrompts,
   findActiveSkipSegment,
@@ -298,5 +299,107 @@ describe('TimelineScrubber math helpers', () => {
     });
     assert.equal(eofPrompt.showNextEpisodeCard, true);
     assert.equal(eofPrompt.nextEpisodeReason, 'eof');
+  });
+
+  it('prioritizes Up-Next Queue card over Stremio Next Episode and suppresses during live playback', () => {
+    const outroSeg: SkipSegment = {
+      id: 'idb:outro',
+      startSec: 1200,
+      endSec: 1290,
+      category: 'outro',
+      source: 'introdb',
+    };
+    const queueWins = evaluateOverlayPrompts({
+      timePosSec: 1220,
+      durationSec: 1300,
+      segments: [outroSeg],
+      nextQueueAvailable: true,
+      nextEpisodeAvailable: true,
+      nextEpisodePromptEnabled: true,
+    });
+    assert.equal(queueWins.showNextQueueCard, true);
+    assert.equal(queueWins.nextQueueReason, 'outro');
+    assert.equal(queueWins.showNextEpisodeCard, false);
+    assert.equal(queueWins.nextEpisodeReason, null);
+    assert.equal(queueWins.manualSkipSegment, null);
+
+    // Dismissing queue falls back to Stremio Next Episode.
+    const fallbackEp = evaluateOverlayPrompts({
+      timePosSec: 1220,
+      durationSec: 1300,
+      segments: [outroSeg],
+      nextQueueAvailable: true,
+      dismissedNextQueue: true,
+      nextEpisodeAvailable: true,
+      nextEpisodePromptEnabled: true,
+    });
+    assert.equal(fallbackEp.showNextQueueCard, false);
+    assert.equal(fallbackEp.showNextEpisodeCard, true);
+    assert.equal(fallbackEp.nextEpisodeReason, 'outro');
+
+    // Live streams suppress both queue and next-episode cards.
+    const live = evaluateOverlayPrompts({
+      timePosSec: 1290,
+      durationSec: 1300,
+      segments: [],
+      nextQueueAvailable: true,
+      nextEpisodeAvailable: true,
+      nextEpisodePromptEnabled: true,
+      eofReached: true,
+      isLive: true,
+    });
+    assert.equal(live.showNextQueueCard, false);
+    assert.equal(live.showNextEpisodeCard, false);
+  });
+
+  it('throttles local drag seeks and defers remote drag seeks until commit', () => {
+    const remoteEmits: number[] = [];
+    const remote = createSeekDragThrottler({
+      isRemote: true,
+      onEmit: (sec) => remoteEmits.push(sec),
+    });
+    remote.start(10);
+    for (let i = 1; i <= 50; i += 1) {
+      remote.move(10 + i * 2);
+    }
+    assert.deepEqual(remoteEmits, []);
+    remote.commit(110);
+    assert.deepEqual(remoteEmits, [110]);
+
+    // Local throttler emits leading + coalesced trailing seek.
+    let nowMs = 0;
+    const timers: Array<{ fn: () => void; id: number }> = [];
+    let nextTimerId = 1;
+    const localEmits: number[] = [];
+    const local = createSeekDragThrottler({
+      isRemote: false,
+      intervalMs: 100,
+      now: () => nowMs,
+      onEmit: (sec) => localEmits.push(sec),
+      schedule: (fn) => {
+        const id = nextTimerId++;
+        timers.push({ fn, id });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      cancel: (h) => {
+        const idx = timers.findIndex((t) => t.id === (h as unknown as number));
+        if (idx >= 0) timers.splice(idx, 1);
+      },
+    });
+    local.start(5);
+    assert.deepEqual(localEmits, [5]);
+    nowMs = 20;
+    local.move(25);
+    nowMs = 40;
+    local.move(45);
+    assert.deepEqual(localEmits, [5]);
+    assert.equal(timers.length, 1);
+    nowMs = 100;
+    timers.shift()?.fn();
+    assert.deepEqual(localEmits, [5, 45]);
+    local.commit(45);
+    assert.deepEqual(localEmits, [5, 45]);
+    local.commit(60);
+    assert.deepEqual(localEmits, [5, 45, 60]);
   });
 });

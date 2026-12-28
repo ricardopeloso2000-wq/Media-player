@@ -5,11 +5,9 @@ import type {
   GameProcessInfo,
   PlaybackState,
   ShaderPreset,
-  SleepTimerMode,
   WindowMode,
 } from '@floatplay/protocol';
 import { EQ_PRESETS, type EqPresetId } from './inspector.ts';
-import { formatTimestamp } from './timeline.ts';
 
 export type CommandCategory =
   | 'playback'
@@ -18,7 +16,6 @@ export type CommandCategory =
   | 'shaders'
   | 'audio'
   | 'subtitles'
-  | 'chapters'
   | 'queue'
   | 'room'
   | 'window';
@@ -66,11 +63,14 @@ export interface CommandHandlers {
   adjustAudioDelay?: (deltaMs: number) => void | Promise<void>;
   togglePipSubAutoScale?: () => void | Promise<void>;
   clearSecondarySubtitle?: () => void | Promise<void>;
-  openInspectorTab?: (tab: 'audio' | 'tracks' | 'queue' | 'sync' | 'speed') => void | Promise<void>;
+  openInspectorTab?: (
+    tab: 'audio' | 'tracks' | 'queue' | 'sync' | 'speed' | 'transform' | 'overlay',
+  ) => void | Promise<void>;
   playNextInQueue?: () => void | Promise<void>;
   clearQueue?: () => void | Promise<void>;
-  startSleepTimer?: (mode: SleepTimerMode, durationSec?: number) => void | Promise<void>;
-  cancelSleepTimer?: () => void | Promise<void>;
+  setOpacity?: (opacity: number) => void | Promise<void>;
+  resetColor?: () => void | Promise<void>;
+  toggleDeband?: () => void | Promise<void>;
   applyProfile?: (profileId: string | null) => void | Promise<void>;
   createWatchTogetherRoom?: () => void | Promise<void>;
   leaveWatchTogetherRoom?: () => void | Promise<void>;
@@ -78,7 +78,6 @@ export interface CommandHandlers {
 
 export interface CommandExtraContext {
   queueCount?: number;
-  sleepTimerActive?: boolean;
   watchTogetherConnected?: boolean;
   profiles?: readonly ContextProfile[];
   activeProfileId?: string | null;
@@ -332,6 +331,30 @@ export function buildDefaultCommandList(
       keywords: ['shader', 'glsl', 'upscale', preset, label.toLowerCase()],
       run: () => handlers.setShaderPreset(preset),
     })),
+    ...(handlers.toggleDeband
+      ? [
+          {
+            id: 'shaders.toggle-deband',
+            title: mods.deband ? 'Disable Deband Filter' : 'Enable Deband Filter',
+            category: 'shaders' as const,
+            active: mods.deband,
+            keywords: ['deband', 'banding', 'gradient', 'filter', 'picture', 'video'],
+            run: () => handlers.toggleDeband?.(),
+          },
+        ]
+      : []),
+    ...(handlers.resetColor
+      ? [
+          {
+            id: 'shaders.reset-color',
+            title: 'Reset Color Adjustments',
+            subtitle: 'Restore brightness, contrast, saturation, gamma & hue',
+            category: 'shaders' as const,
+            keywords: ['color', 'picture', 'brightness', 'contrast', 'saturation', 'gamma', 'hue', 'reset'],
+            run: () => handlers.resetColor?.(),
+          },
+        ]
+      : []),
     {
       id: 'modifiers.reset-all',
       title: 'Reset All Video & Audio Modifiers',
@@ -432,36 +455,18 @@ export function buildDefaultCommandList(
         ]
       : []),
 
-    // Chapters (dynamic jump list — also works at 320x180)
-    ...state.chapters.map((ch) => ({
-      id: `chapters.jump.${ch.index}`,
-      title: `Chapter: ${ch.title || `Chapter ${ch.index + 1}`}`,
-      subtitle: formatTimestamp(ch.startSec),
-      category: 'chapters' as const,
-      active:
-        state.timePosSec >= ch.startSec &&
-        (ch.endSec === undefined || state.timePosSec < ch.endSec),
-      keywords: [
-        'chapter',
-        'jump',
-        formatTimestamp(ch.startSec),
-        (ch.title || '').toLowerCase(),
-      ],
-      run: () => handlers.seekAbsolute(ch.startSec),
-    })),
-
-    // Queue & Sleep Timer
+    // Queue
     ...(handlers.openInspectorTab
       ? [
           {
             id: 'queue.open',
-            title: 'Open Up-Next Queue & Sleep Timer',
+            title: 'Open Up-Next Queue',
             subtitle:
               extra?.queueCount && extra.queueCount > 0
                 ? `${extra.queueCount} queued`
-                : 'Manage queue, chapters, and sleep timer',
+                : 'Manage playback queue and history',
             category: 'queue' as const,
-            keywords: ['queue', 'up next', 'playlist', 'sleep', 'timer', 'chapters'],
+            keywords: ['queue', 'up next', 'playlist', 'history'],
             run: () => handlers.openInspectorTab?.('queue'),
           },
         ]
@@ -485,37 +490,6 @@ export function buildDefaultCommandList(
             category: 'queue' as const,
             keywords: ['queue', 'clear', 'empty'],
             run: () => handlers.clearQueue?.(),
-          },
-        ]
-      : []),
-    ...(handlers.startSleepTimer
-      ? [
-          ...[15, 30, 45, 60].map((min) => ({
-            id: `queue.sleep.${min}m`,
-            title: `Sleep Timer: ${min} min`,
-            subtitle: '15s smooth fade-out before pausing',
-            category: 'queue' as const,
-            keywords: ['sleep', 'timer', `${min}m`, `${min} min`, 'bedtime', 'fade'],
-            run: () => handlers.startSleepTimer?.('countdown', min * 60),
-          })),
-          {
-            id: 'queue.sleep.end-of-episode',
-            title: 'Sleep Timer: Stop After Current Episode',
-            category: 'queue' as const,
-            keywords: ['sleep', 'stop', 'after', 'episode', 'end'],
-            run: () => handlers.startSleepTimer?.('end_of_episode'),
-          },
-        ]
-      : []),
-    ...(handlers.cancelSleepTimer && extra?.sleepTimerActive
-      ? [
-          {
-            id: 'queue.sleep.cancel',
-            title: 'Cancel Sleep Timer',
-            category: 'queue' as const,
-            active: true,
-            keywords: ['sleep', 'timer', 'cancel', 'stop', 'off'],
-            run: () => handlers.cancelSleepTimer?.(),
           },
         ]
       : []),
@@ -594,6 +568,28 @@ export function buildDefaultCommandList(
       keywords: ['fullscreen', 'window', 'maximize'],
       run: () => handlers.setWindowMode('fullscreen'),
     },
+    ...(handlers.openInspectorTab
+      ? [
+          {
+            id: 'window.open-player-config',
+            title: 'Open Player & Opacity Settings',
+            subtitle: 'Opacity, window mode, buffer preset, and privacy',
+            category: 'window' as const,
+            keywords: ['player', 'opacity', 'alpha', 'transparency', 'config', 'settings', 'buffer'],
+            run: () => handlers.openInspectorTab?.('overlay'),
+          },
+        ]
+      : []),
+    ...(handlers.setOpacity
+      ? ([1, 0.85, 0.7, 0.5, 0.3] as const).map((level) => ({
+          id: `window.opacity.${Math.round(level * 100)}`,
+          title: `Overlay Opacity: ${Math.round(level * 100)}%`,
+          category: 'window' as const,
+          active: Math.abs((state.opacity ?? 1) - level) < 0.015,
+          keywords: ['opacity', 'alpha', 'transparency', `${Math.round(level * 100)}%`, 'window'],
+          run: () => handlers.setOpacity?.(level),
+        }))
+      : []),
     {
       id: 'window.toggle-inspector',
       title: 'Toggle Inspector Popover',

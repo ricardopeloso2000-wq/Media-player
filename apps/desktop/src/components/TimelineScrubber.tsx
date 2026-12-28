@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ChapterInfo, SkipSegment } from '@floatplay/protocol';
 import {
   computeChapterDividers,
   computeSegmentRects,
+  createSeekDragThrottler,
   describeTimelineHover,
   formatSegmentDuration,
   formatSegmentSource,
@@ -10,7 +11,7 @@ import {
   getSkipCategoryVisual,
   percentToTime,
   timeToPercent,
-  type TimelineHoverInfo,
+  type SeekDragThrottler,
 } from '../lib/timeline.ts';
 
 export interface TimelineScrubberProps {
@@ -18,11 +19,11 @@ export interface TimelineScrubberProps {
   durationSec: number;
   bufferedSec?: number;
   isLive?: boolean;
+  isRemoteStream?: boolean;
   chapters: readonly ChapterInfo[];
   skipSegments: readonly SkipSegment[];
   onSeek: (timeSec: number) => void;
   onSkipSegmentClick?: (segment: SkipSegment) => void;
-  renderHoverPreview?: (hoverInfo: TimelineHoverInfo, trackWidthPx: number) => ReactNode;
 }
 
 export function TimelineScrubber({
@@ -30,32 +31,45 @@ export function TimelineScrubber({
   durationSec,
   bufferedSec,
   isLive = false,
+  isRemoteStream = false,
   chapters,
   skipSegments,
   onSeek,
   onSkipSegmentClick,
-  renderHoverPreview,
 }: TimelineScrubberProps) {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [dragRatio, setDragRatio] = useState<number | null>(null);
   const [hoverRatio, setHoverRatio] = useState<number | null>(null);
-  const [trackWidthPx, setTrackWidthPx] = useState(0);
+  const onSeekRef = useRef(onSeek);
+  onSeekRef.current = onSeek;
+  const throttlerRef = useRef<SeekDragThrottler | null>(null);
 
   useEffect(() => {
-    const el = trackRef.current;
-    if (!el) return;
-    const measure = () => setTrackWidthPx(el.getBoundingClientRect().width);
-    measure();
-    if (typeof ResizeObserver === 'undefined') {
-      return;
-    }
-    const observer = new ResizeObserver(measure);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
+    const throttler = createSeekDragThrottler({
+      isRemote: isRemoteStream,
+      intervalMs: 100,
+      onEmit: (sec) => onSeekRef.current(sec),
+    });
+    throttlerRef.current = throttler;
+    return () => {
+      throttler.cancel();
+      if (throttlerRef.current === throttler) {
+        throttlerRef.current = null;
+      }
+    };
+  }, [isRemoteStream]);
 
   const isLiveUnbounded = isLive && durationSec <= 0;
-  const progressPct = isLiveUnbounded ? 100 : timeToPercent(timePosSec, durationSec);
+  const displayTimeSec =
+    dragging && dragRatio !== null && !isLiveUnbounded
+      ? percentToTime(dragRatio, durationSec)
+      : timePosSec;
+  const progressPct = isLiveUnbounded
+    ? 100
+    : dragging && dragRatio !== null
+      ? dragRatio * 100
+      : timeToPercent(timePosSec, durationSec);
   const bufferedPct = isLiveUnbounded
     ? 0
     : timeToPercent(bufferedSec ?? 0, durationSec);
@@ -64,10 +78,11 @@ export function TimelineScrubber({
     ? []
     : computeChapterDividers(chapters, durationSec);
 
+  const activeTooltipRatio = dragging && dragRatio !== null ? dragRatio : hoverRatio;
   const hoverInfo =
-    hoverRatio !== null && !isLiveUnbounded
+    activeTooltipRatio !== null && !isLiveUnbounded
       ? describeTimelineHover(
-          hoverRatio,
+          activeTooltipRatio,
           durationSec,
           chapters,
           skipSegments,
@@ -80,29 +95,13 @@ export function TimelineScrubber({
     if (!el) return 0;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0) return 0;
-    if (trackWidthPx !== rect.width) {
-      setTrackWidthPx(rect.width);
-    }
     return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
   };
 
-  const seekAtClientX = (clientX: number) => {
-    if (isLiveUnbounded) return;
-    const ratio = getRatioFromClientX(clientX);
-    setHoverRatio(ratio);
-    onSeek(percentToTime(ratio, durationSec));
-  };
-
-  const customPreview =
-    hoverInfo && durationSec > 0 && !isLiveUnbounded && renderHoverPreview
-      ? renderHoverPreview(hoverInfo, trackWidthPx)
-      : null;
-
   return (
     <div className="relative flex w-full flex-col justify-center" data-hud-control="true">
-      {/* Hover preview tooltip (or rich ThumbnailPreview slot) */}
+      {/* Hover preview tooltip */}
       {hoverInfo && durationSec > 0 && !isLiveUnbounded && (
-        customPreview ?? (
         <div
           className="pointer-events-none absolute -top-9 z-40 max-w-[calc(100vw-2rem)] whitespace-nowrap"
           style={{
@@ -145,7 +144,6 @@ export function TimelineScrubber({
             })()}
           </div>
         </div>
-        )
       )}
 
       {/* Interactive Scrub Bar */}
@@ -156,7 +154,7 @@ export function TimelineScrubber({
         aria-label={isLiveUnbounded ? 'Live stream progress' : 'Seek timeline'}
         aria-valuemin={0}
         aria-valuemax={isLiveUnbounded ? 100 : Math.round(durationSec)}
-        aria-valuenow={isLiveUnbounded ? 100 : Math.round(timePosSec)}
+        aria-valuenow={isLiveUnbounded ? 100 : Math.round(displayTimeSec)}
         aria-disabled={isLiveUnbounded}
         className={`group relative flex h-6 w-full items-center rounded-full touch-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-400/50 ${
           isLiveUnbounded ? 'cursor-default' : 'cursor-pointer'
@@ -165,32 +163,41 @@ export function TimelineScrubber({
           if (event.button !== 0 || isLiveUnbounded) return;
           event.stopPropagation();
           event.currentTarget.setPointerCapture(event.pointerId);
+          const ratio = getRatioFromClientX(event.clientX);
           setDragging(true);
-          seekAtClientX(event.clientX);
+          setDragRatio(ratio);
+          setHoverRatio(ratio);
+          throttlerRef.current?.start(percentToTime(ratio, durationSec));
         }}
         onPointerMove={(event) => {
           if (isLiveUnbounded) return;
           const ratio = getRatioFromClientX(event.clientX);
           setHoverRatio(ratio);
           if (dragging) {
-            onSeek(percentToTime(ratio, durationSec));
+            setDragRatio(ratio);
+            throttlerRef.current?.move(percentToTime(ratio, durationSec));
           }
         }}
         onPointerUp={(event) => {
           if (dragging) {
+            const ratio = getRatioFromClientX(event.clientX);
             setDragging(false);
+            setDragRatio(null);
             if (event.currentTarget.hasPointerCapture(event.pointerId)) {
               event.currentTarget.releasePointerCapture(event.pointerId);
             }
+            throttlerRef.current?.commit(percentToTime(ratio, durationSec));
           }
         }}
         onPointerCancel={(event) => {
           if (dragging) {
             setDragging(false);
+            setDragRatio(null);
             if (event.currentTarget.hasPointerCapture(event.pointerId)) {
               event.currentTarget.releasePointerCapture(event.pointerId);
             }
             setHoverRatio(null);
+            throttlerRef.current?.cancel();
           }
         }}
         onPointerLeave={() => {

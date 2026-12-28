@@ -30,6 +30,14 @@ export const MEDIA_EXTENSIONS = new Set([
   'mpeg',
   'ogv',
   '3gp',
+  '3g2',
+  'vob',
+  'divx',
+  'asf',
+  'rm',
+  'rmvb',
+  'f4v',
+  'iso',
   'mp3',
   'flac',
   'm4a',
@@ -87,9 +95,15 @@ export function classifyDroppedFiles(paths: readonly string[]): ClassifiedDroppe
 
 /** Converts a local filesystem path into a safe `file://` URI for `openMedia` / queue items. */
 export function localPathToFileUrl(filePath: string): string {
-  const trimmed = filePath.trim();
+  let trimmed = filePath.trim();
   if (/^file:\/\//i.test(trimmed)) {
     return trimmed;
+  }
+  // Strip Windows extended-length path prefixes (\\?\C:\..., \\?\UNC\server\share\...).
+  if (/^(?:\\\\\?\\|\/\/\?\/)UNC[\\/]/i.test(trimmed)) {
+    trimmed = `//${trimmed.slice(8)}`;
+  } else if (/^(?:\\\\\?\\|\/\/\?\/)/.test(trimmed)) {
+    trimmed = trimmed.slice(4);
   }
   const normalized = trimmed.replace(/\\/g, '/');
   // Windows drive path (e.g. C:/Movies/video.mkv)

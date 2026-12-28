@@ -29,12 +29,8 @@ import type {
   SaveContextProfileInput,
   SkipSegment,
   SkipSegmentCategory,
-  SleepTimerAction,
-  SleepTimerMode,
-  SleepTimerStateDto,
   SubtitleInput,
   SubtitleSearchResult,
-  ThumbnailMetadata,
   TrackType,
   VideoModifiers,
   WatchTogetherControlMode,
@@ -52,6 +48,7 @@ import {
   type KeybindActionId,
 } from './keybinds.ts';
 import { UNDO_TOAST_DURATION_MS } from './hudState.ts';
+import { MAX_QUEUE_ITEMS } from './queueProfiles.ts';
 
 export type WindowLabel = 'main' | 'inspector';
 export type BridgeMode = 'tauri' | 'ws' | 'demo';
@@ -356,8 +353,6 @@ export interface DesktopBridgeSnapshot {
   contextProfiles: ContextProfile[];
   queueState: QueueStateDto;
   contextProfilesState: ContextProfilesStateDto;
-  sleepTimer: SleepTimerStateDto;
-  thumbnailMetadata: ThumbnailMetadata;
   watchTogether: WatchTogetherStateDto;
   subtitleSearchResult: SubtitleSearchResult | null;
   subtitleSearchLoading: boolean;
@@ -381,31 +376,6 @@ export function createDefaultContextProfilesState(): ContextProfilesStateDto {
     currentImdbId: null,
     currentTitle: null,
     activeProfileDirty: false,
-  };
-}
-
-export function createDefaultSleepTimerState(): SleepTimerStateDto {
-  return {
-    mode: 'off',
-    action: 'pause',
-    totalSec: null,
-    remainingSec: null,
-    fadingOut: false,
-    fadeProgress: 0,
-    targetEpochMs: null,
-    triggered: false,
-  };
-}
-
-export function createDefaultThumbnailMetadata(): ThumbnailMetadata {
-  return {
-    kind: 'none',
-    mediaSeq: 0,
-    storyboard: null,
-    endpointUrl: null,
-    bucketSec: 5,
-    width: null,
-    height: null,
   };
 }
 
@@ -1134,8 +1104,6 @@ type BridgeHydrationDomain =
   | 'recentResumes'
   | 'queue'
   | 'profiles'
-  | 'sleepTimer'
-  | 'thumbnails'
   | 'watchTogether';
 
 function createInitialHydrationDirtyMap(): Record<BridgeHydrationDomain, boolean> {
@@ -1156,8 +1124,6 @@ function createInitialHydrationDirtyMap(): Record<BridgeHydrationDomain, boolean
     recentResumes: false,
     queue: false,
     profiles: false,
-    sleepTimer: false,
-    thumbnails: false,
     watchTogether: false,
   };
 }
@@ -1173,6 +1139,9 @@ export class FloatPlayDesktopBridge {
   private wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private demoTimer: ReturnType<typeof setInterval> | null = null;
   private undoToastTimer: ReturnType<typeof setTimeout> | null = null;
+  private seekFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private stateEventSeq = 0;
+  private lastSeekSeq = 0;
   private initHydrationEpoch = 0;
   private liveDirty: Record<BridgeHydrationDomain, boolean> =
     createInitialHydrationDirtyMap();
@@ -1242,8 +1211,6 @@ export class FloatPlayDesktopBridge {
       contextProfiles: [],
       queueState: createDefaultQueueState(),
       contextProfilesState: createDefaultContextProfilesState(),
-      sleepTimer: createDefaultSleepTimerState(),
-      thumbnailMetadata: createDefaultThumbnailMetadata(),
       watchTogether: createDefaultWatchTogetherState(),
       subtitleSearchResult: null,
       subtitleSearchLoading: false,
@@ -1321,9 +1288,6 @@ export class FloatPlayDesktopBridge {
               queueState: msg.snapshot.queueState ?? this.snapshot.queueState,
               contextProfilesState:
                 msg.snapshot.contextProfilesState ?? this.snapshot.contextProfilesState,
-              sleepTimer: msg.snapshot.sleepTimer ?? this.snapshot.sleepTimer,
-              thumbnailMetadata:
-                msg.snapshot.thumbnailMetadata ?? this.snapshot.thumbnailMetadata,
               watchTogether: msg.snapshot.watchTogether ?? this.snapshot.watchTogether,
             };
             this.emit(false);
@@ -1361,6 +1325,10 @@ export class FloatPlayDesktopBridge {
     if (this.undoToastTimer) {
       clearTimeout(this.undoToastTimer);
       this.undoToastTimer = null;
+    }
+    if (this.seekFallbackTimer) {
+      clearTimeout(this.seekFallbackTimer);
+      this.seekFallbackTimer = null;
     }
     if (this.ws) {
       try {
@@ -1433,6 +1401,10 @@ export class FloatPlayDesktopBridge {
     if (this.undoToastTimer) {
       clearTimeout(this.undoToastTimer);
       this.undoToastTimer = null;
+    }
+    if (this.seekFallbackTimer) {
+      clearTimeout(this.seekFallbackTimer);
+      this.seekFallbackTimer = null;
     }
     if (!toast || this.disposed) {
       return;
@@ -1517,12 +1489,6 @@ export class FloatPlayDesktopBridge {
       }
       if (next.contextProfilesState !== prev.contextProfilesState) {
         this.liveDirty.profiles = true;
-      }
-      if (next.sleepTimer !== prev.sleepTimer) {
-        this.liveDirty.sleepTimer = true;
-      }
-      if (next.thumbnailMetadata !== prev.thumbnailMetadata) {
-        this.liveDirty.thumbnails = true;
       }
       if (next.watchTogether !== prev.watchTogether) {
         this.liveDirty.watchTogether = true;
@@ -1624,6 +1590,7 @@ export class FloatPlayDesktopBridge {
       const [unlisteners] = await Promise.all([
         Promise.all([
           listen<PlaybackState>('floatplay://state', (ev) => {
+            this.stateEventSeq += 1;
             this.updateSnapshot(
               (prev) => ({
                 ...prev,
@@ -1850,28 +1817,6 @@ export class FloatPlayDesktopBridge {
               }),
               false,
               { touchDomains: ['profiles'] },
-            );
-          }),
-          listen<SleepTimerStateDto>('floatplay://sleep-timer', (ev) => {
-            if (!ev.payload) return;
-            this.updateSnapshot(
-              (prev) => ({
-                ...prev,
-                sleepTimer: ev.payload,
-              }),
-              false,
-              { touchDomains: ['sleepTimer'] },
-            );
-          }),
-          listen<ThumbnailMetadata>('floatplay://thumbnails', (ev) => {
-            if (!ev.payload) return;
-            this.updateSnapshot(
-              (prev) => ({
-                ...prev,
-                thumbnailMetadata: ev.payload,
-              }),
-              false,
-              { touchDomains: ['thumbnails'] },
             );
           }),
           listen<WatchTogetherStateDto>('floatplay://watch-together', (ev) => {
@@ -2101,32 +2046,6 @@ export class FloatPlayDesktopBridge {
             );
           },
         ),
-        this.invokeTauri<SleepTimerStateDto>('get_sleep_timer_state').then(
-          (sleepTimer) => {
-            if (!canApplyInit() || !sleepTimer) return;
-            this.updateSnapshot(
-              (prev) =>
-                this.liveDirty.sleepTimer
-                  ? prev
-                  : { ...prev, mode: 'tauri', sleepTimer },
-              false,
-              { fromInitHydration: true },
-            );
-          },
-        ),
-        this.invokeTauri<ThumbnailMetadata>('get_thumbnail_metadata').then(
-          (thumbnailMetadata) => {
-            if (!canApplyInit() || !thumbnailMetadata) return;
-            this.updateSnapshot(
-              (prev) =>
-                this.liveDirty.thumbnails
-                  ? prev
-                  : { ...prev, mode: 'tauri', thumbnailMetadata },
-              false,
-              { fromInitHydration: true },
-            );
-          },
-        ),
         this.invokeTauri<WatchTogetherStateDto>('get_watch_together_state').then(
           (watchTogether) => {
             if (!canApplyInit() || !watchTogether) return;
@@ -2229,6 +2148,7 @@ export class FloatPlayDesktopBridge {
   private handleRpcEvent(event: RpcEvent): void {
     switch (event.type) {
       case 'state':
+        this.stateEventSeq += 1;
         this.updateSnapshot((prev) => ({ ...prev, state: event.state }), false);
         break;
       case 'timePos':
@@ -2415,6 +2335,24 @@ export class FloatPlayDesktopBridge {
   async openMedia(payload: OpenMediaPayload, resolveWithYtdlp = false): Promise<void> {
     this.skippedSegmentIds.clear();
     const tauriActive = this.isTauriActive();
+    const prevSnapshot = this.snapshot;
+    const prevStateSnapshot = {
+      idle: prevSnapshot.state.idle,
+      loading: prevSnapshot.state.loading,
+      buffering: prevSnapshot.state.buffering,
+      bufferingPercent: prevSnapshot.state.bufferingPercent,
+      bufferingReason: prevSnapshot.state.bufferingReason,
+      bufferedSec: prevSnapshot.state.bufferedSec,
+      isLive: prevSnapshot.state.isLive,
+      media: prevSnapshot.state.media,
+      playbackBackend: prevSnapshot.state.playbackBackend,
+      timePosSec: prevSnapshot.state.timePosSec,
+      durationSec: prevSnapshot.state.durationSec,
+      paused: prevSnapshot.state.paused,
+      eofReached: prevSnapshot.state.eofReached,
+      skipSegments: prevSnapshot.state.skipSegments,
+      chapters: prevSnapshot.state.chapters,
+    };
     this.updateSnapshot((prev) => ({
       ...prev,
       undoSkipToast: null,
@@ -2457,14 +2395,29 @@ export class FloatPlayDesktopBridge {
     }));
 
     if (tauriActive) {
-      const next = await this.invokeTauri<PlaybackState>('open_media', {
-        payload,
-        resolveWithYtdlp,
-      });
-      if (next) {
-        this.updateSnapshot((prev) => ({ ...prev, state: next }));
+      try {
+        const next = await this.invokeTauriStrict<PlaybackState>('open_media', {
+          payload,
+          resolveWithYtdlp,
+        });
+        if (next) {
+          this.updateSnapshot((prev) => ({ ...prev, state: next }));
+        }
+        return;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.updateSnapshot((prev) => ({
+          ...prev,
+          availableSubtitles: prevSnapshot.availableSubtitles,
+          availableAudioTracks: prevSnapshot.availableAudioTracks,
+          state: {
+            ...prev.state,
+            ...prevStateSnapshot,
+            error: message,
+          },
+        }));
+        throw err;
       }
-      return;
     }
 
     this.sendWs({ type: 'openMedia', payload, resolveWithYtdlp });
@@ -2484,7 +2437,6 @@ export class FloatPlayDesktopBridge {
       availableAudioTracks: [],
       subtitleSearchResult: null,
       subtitleSearchLoading: false,
-      thumbnailMetadata: createDefaultThumbnailMetadata(),
       state: {
         ...prev.state,
         idle: true,
@@ -2530,6 +2482,13 @@ export class FloatPlayDesktopBridge {
     const dur = this.snapshot.state.durationSec;
     const prevPos = this.snapshot.state.timePosSec;
     const prevBuffered = this.snapshot.state.bufferedSec ?? 0;
+    const prevSeekState = {
+      timePosSec: prevPos,
+      eofReached: this.snapshot.state.eofReached,
+      buffering: this.snapshot.state.buffering,
+      bufferingReason: this.snapshot.state.bufferingReason,
+      bufferedSec: prevBuffered,
+    };
     const rawTarget = relative ? prevPos + timeSec : timeSec;
     const clamped =
       dur > 0 ? clamp(rawTarget, 0, dur) : Math.max(0, rawTarget);
@@ -2541,7 +2500,15 @@ export class FloatPlayDesktopBridge {
       (clamped > prevBuffered + 0.25 ||
         clamped + 5 < prevPos ||
         (prevBuffered <= 0.01 && clamped > 0.5));
-    const isLiveBackend = isTauriRuntime() || this.snapshot.mode === 'ws';
+    const tauriActive = this.isTauriActive();
+    const isLiveBackend = tauriActive || this.snapshot.mode === 'ws';
+    const seekSeq = ++this.lastSeekSeq;
+    const seqAtStart = this.stateEventSeq;
+
+    if (this.seekFallbackTimer) {
+      clearTimeout(this.seekFallbackTimer);
+      this.seekFallbackTimer = null;
+    }
 
     if (isLiveBackend) {
       this.updateSnapshot((prev) => ({
@@ -2561,8 +2528,41 @@ export class FloatPlayDesktopBridge {
       }));
     }
 
-    if (isTauriRuntime()) {
-      await this.invokeTauri('seek_media', { timeSec, relative });
+    if (tauriActive) {
+      try {
+        await this.invokeTauriStrict('seek_media', { timeSec, relative });
+      } catch {
+        if (this.lastSeekSeq === seekSeq && this.stateEventSeq === seqAtStart) {
+          this.updateSnapshot((prev) => ({
+            ...prev,
+            state: {
+              ...prev.state,
+              ...prevSeekState,
+            },
+          }));
+        }
+        return;
+      }
+      if (!this.disposed && this.lastSeekSeq === seekSeq && this.stateEventSeq === seqAtStart) {
+        const timer = setTimeout(() => {
+          this.seekFallbackTimer = null;
+          if (this.disposed || this.lastSeekSeq !== seekSeq || this.stateEventSeq !== seqAtStart) {
+            return;
+          }
+          void this.invokeTauri<PlaybackState>('get_playback_state').then((refreshed) => {
+            if (
+              refreshed &&
+              !this.disposed &&
+              this.lastSeekSeq === seekSeq &&
+              this.stateEventSeq === seqAtStart
+            ) {
+              this.updateSnapshot((prev) => ({ ...prev, state: refreshed }));
+            }
+          });
+        }, 750);
+        (timer as unknown as { unref?: () => void })?.unref?.();
+        this.seekFallbackTimer = timer;
+      }
       return;
     }
     if (this.snapshot.mode === 'ws') {
@@ -5025,7 +5025,7 @@ export class FloatPlayDesktopBridge {
   }
 
   // -------------------------------------------------------------------------
-  // Feature 2: Up-Next Queue, Context Profiles, & Sleep Timer
+  // Feature 2: Up-Next Queue & Context Profiles
   // -------------------------------------------------------------------------
 
   async addToQueue(
@@ -5048,27 +5048,105 @@ export class FloatPlayDesktopBridge {
       this.updateSnapshot((prev) => ({ ...prev, queueState: next }));
       return next;
     }
-    const item = {
-      id: `demo-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      payload,
-      addedAt: new Date().toISOString(),
-      played: false,
-      resolveWithYtdlp: Boolean(options?.resolveWithYtdlp),
-      durationSec: options?.durationSec ?? null,
-      thumbnailUrl: options?.thumbnailUrl ?? null,
+    const nowIso = new Date().toISOString();
+    const canonicalUrl = (raw: string): string => {
+      const trimmed = raw.trim();
+      try {
+        return new URL(trimmed).toString();
+      } catch {
+        return trimmed;
+      }
+    };
+    const incomingUrl = canonicalUrl(payload.url);
+    const computePlayNextIdx = (
+      list: QueueStateDto['items'],
+      activeId?: string | null,
+    ): number => {
+      if (activeId) {
+        const activeIdx = list.findIndex((entry) => entry.id === activeId);
+        if (activeIdx >= 0) return activeIdx + 1;
+      }
+      const firstUnplayed = list.findIndex((entry) => !entry.played);
+      return firstUnplayed >= 0 ? firstUnplayed : 0;
     };
     this.updateSnapshot((prev) => {
       const items = [...prev.queueState.items];
-      if (options?.playNext) {
-        const firstUnplayed = items.findIndex((entry) => !entry.played);
-        if (firstUnplayed >= 0) {
-          items.splice(firstUnplayed, 0, item);
+      const activeId = prev.queueState.activeItemId ?? null;
+      const existingIdx = items.findIndex(
+        (entry) =>
+          entry.id !== activeId && canonicalUrl(entry.payload.url) === incomingUrl,
+      );
+      let targetId: string;
+      if (existingIdx >= 0) {
+        const existing = items[existingIdx]!;
+        const wasPlayed = existing.played;
+        const updated = {
+          ...existing,
+          payload: {
+            ...existing.payload,
+            title: existing.payload.title ?? payload.title,
+            imdbId: existing.payload.imdbId ?? payload.imdbId,
+            season: existing.payload.season ?? payload.season,
+            episode: existing.payload.episode ?? payload.episode,
+            sourceOrigin: existing.payload.sourceOrigin ?? payload.sourceOrigin,
+          },
+          resolveWithYtdlp: Boolean(existing.resolveWithYtdlp || options?.resolveWithYtdlp),
+          durationSec: existing.durationSec ?? options?.durationSec ?? null,
+          thumbnailUrl: existing.thumbnailUrl ?? options?.thumbnailUrl ?? null,
+          ...(wasPlayed ? { played: false, lastPlayedAt: null, addedAt: nowIso } : {}),
+        };
+        targetId = updated.id;
+        if (options?.playNext) {
+          items.splice(existingIdx, 1);
+          const insertIdx = computePlayNextIdx(items, activeId);
+          items.splice(insertIdx, 0, updated);
+        } else if (wasPlayed) {
+          items.splice(existingIdx, 1);
+          items.push(updated);
         } else {
-          items.unshift(item);
+          items[existingIdx] = updated;
         }
       } else {
-        items.push(item);
+        targetId = `demo-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const item = {
+          id: targetId,
+          payload: { ...payload, url: incomingUrl },
+          addedAt: nowIso,
+          played: false,
+          lastPlayedAt: null,
+          resolveWithYtdlp: Boolean(options?.resolveWithYtdlp),
+          durationSec: options?.durationSec ?? null,
+          thumbnailUrl: options?.thumbnailUrl ?? null,
+        };
+        if (options?.playNext) {
+          const insertIdx = computePlayNextIdx(items, activeId);
+          items.splice(insertIdx, 0, item);
+        } else {
+          items.push(item);
+        }
       }
+
+      while (items.length > MAX_QUEUE_ITEMS) {
+        let evictIdx = -1;
+        let oldestPlayedKey = '\uffff';
+        for (let i = 0; i < items.length; i += 1) {
+          const entry = items[i]!;
+          if (!entry.played || entry.id === targetId || entry.id === activeId) continue;
+          const key = entry.lastPlayedAt ?? entry.addedAt ?? '';
+          if (key < oldestPlayedKey) {
+            oldestPlayedKey = key;
+            evictIdx = i;
+          }
+        }
+        if (evictIdx < 0) {
+          evictIdx = items.findIndex(
+            (entry) => entry.id !== targetId && entry.id !== activeId,
+          );
+        }
+        if (evictIdx < 0) break;
+        items.splice(evictIdx, 1);
+      }
+
       return {
         ...prev,
         queueState: { ...prev.queueState, items },
@@ -5127,13 +5205,14 @@ export class FloatPlayDesktopBridge {
     }
     const target = this.snapshot.queueState.items.find((item) => item.id === id);
     if (!target) return null;
+    const playedAt = new Date().toISOString();
     this.updateSnapshot((prev) => ({
       ...prev,
       queueState: {
         ...prev.queueState,
         activeItemId: id,
         items: prev.queueState.items.map((item) =>
-          item.id === id ? { ...item, played: true } : item,
+          item.id === id ? { ...item, played: true, lastPlayedAt: playedAt } : item,
         ),
       },
     }));
@@ -5294,74 +5373,6 @@ export class FloatPlayDesktopBridge {
       },
     }));
     return this.snapshot.contextProfilesState;
-  }
-
-  async startSleepTimer(
-    mode: SleepTimerMode,
-    durationSec?: number,
-    action: SleepTimerAction = 'pause',
-  ): Promise<SleepTimerStateDto> {
-    if (this.isTauriActive()) {
-      const next = await this.invokeTauriStrict<SleepTimerStateDto>('start_sleep_timer', {
-        mode,
-        durationSec,
-        action,
-      });
-      this.updateSnapshot((prev) => ({ ...prev, sleepTimer: next }));
-      return next;
-    }
-    const total = mode === 'countdown' ? (durationSec ?? 1800) : null;
-    const next: SleepTimerStateDto = {
-      mode,
-      action,
-      totalSec: total,
-      remainingSec: total,
-      fadingOut: false,
-      fadeProgress: 0,
-      targetEpochMs: total !== null ? Date.now() + total * 1000 : null,
-      triggered: false,
-    };
-    this.updateSnapshot((prev) => ({ ...prev, sleepTimer: next }));
-    return next;
-  }
-
-  async extendSleepTimer(extraSec: number): Promise<SleepTimerStateDto> {
-    if (this.isTauriActive()) {
-      const next = await this.invokeTauriStrict<SleepTimerStateDto>('extend_sleep_timer', {
-        extraSec,
-      });
-      this.updateSnapshot((prev) => ({ ...prev, sleepTimer: next }));
-      return next;
-    }
-    this.updateSnapshot((prev) => {
-      const nextRem = (prev.sleepTimer.remainingSec ?? 0) + extraSec;
-      const nextTotal = Math.max(prev.sleepTimer.totalSec ?? 0, nextRem);
-      return {
-        ...prev,
-        sleepTimer: {
-          ...prev.sleepTimer,
-          mode: 'countdown',
-          totalSec: nextTotal,
-          remainingSec: nextRem,
-          fadingOut: false,
-          fadeProgress: 0,
-          targetEpochMs: Date.now() + nextRem * 1000,
-          triggered: false,
-        },
-      };
-    });
-    return this.snapshot.sleepTimer;
-  }
-
-  async cancelSleepTimer(): Promise<SleepTimerStateDto> {
-    if (this.isTauriActive()) {
-      const next = await this.invokeTauriStrict<SleepTimerStateDto>('cancel_sleep_timer');
-      this.updateSnapshot((prev) => ({ ...prev, sleepTimer: next }));
-      return next;
-    }
-    const next = createDefaultSleepTimerState();
-    this.updateSnapshot((prev) => ({ ...prev, sleepTimer: next }));
-    return next;
   }
 
   // -------------------------------------------------------------------------

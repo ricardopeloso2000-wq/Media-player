@@ -25,6 +25,14 @@ describe('dragDrop helpers', () => {
     assert.equal(classifyDroppedFilePath('D:\\Movies\\dune.mkv'), 'media');
     assert.equal(classifyDroppedFilePath('/home/u/clip.mp4'), 'media');
     assert.equal(classifyDroppedFilePath('/home/u/playlist.m3u8'), 'media');
+    assert.equal(classifyDroppedFilePath('D:\\Rip\\VIDEO_TS.vob'), 'media');
+    assert.equal(classifyDroppedFilePath('/home/u/old.divx'), 'media');
+    assert.equal(classifyDroppedFilePath('/home/u/clip.3g2'), 'media');
+    assert.equal(classifyDroppedFilePath('/home/u/clip.asf'), 'media');
+    assert.equal(classifyDroppedFilePath('/home/u/clip.rm'), 'media');
+    assert.equal(classifyDroppedFilePath('/home/u/clip.rmvb'), 'media');
+    assert.equal(classifyDroppedFilePath('/home/u/clip.f4v'), 'media');
+    assert.equal(classifyDroppedFilePath('/home/u/disc.iso'), 'media');
     assert.equal(classifyDroppedFilePath('/home/u/notes.txt'), 'unknown');
 
     const grouped = classifyDroppedFiles([
@@ -50,6 +58,18 @@ describe('dragDrop helpers', () => {
     );
     assert.equal(
       localPathToFileUrl('\\\\nas\\media\\film.mkv'),
+      'file://nas/media/film.mkv',
+    );
+    assert.equal(
+      localPathToFileUrl('\\\\?\\C:\\My Videos\\Episode 01 [1080p].mkv'),
+      'file:///C:/My%20Videos/Episode%2001%20%5B1080p%5D.mkv',
+    );
+    assert.equal(
+      localPathToFileUrl('//?/D:/Movies/Film.mp4'),
+      'file:///D:/Movies/Film.mp4',
+    );
+    assert.equal(
+      localPathToFileUrl('\\\\?\\UNC\\nas\\media\\film.mkv'),
       'file://nas/media/film.mkv',
     );
     assert.equal(

@@ -73,13 +73,10 @@ describe('CommandPalette fuzzy search & registry', () => {
     assert.ok(blockedHits.some((c) => c.id === 'window.attach.31044' && c.disabled));
   });
 
-  it('includes dynamic chapters, audio EQ presets, subtitles, queue, sleep timer, profiles, and watch-together commands', () => {
+  it('includes audio EQ presets, subtitles, queue, opacity/player config, profiles, and watch-together commands', () => {
     const state = {
       ...createDemoPlaybackState(),
-      chapters: [
-        { index: 0, title: 'Cold Open', startSec: 0, endSec: 60 },
-        { index: 1, title: 'Title Card', startSec: 60, endSec: 120 },
-      ],
+      opacity: 0.7,
       secondarySubId: 5,
     };
     const noop = () => undefined;
@@ -94,8 +91,9 @@ describe('CommandPalette fuzzy search & registry', () => {
         openInspectorTab: noop,
         playNextInQueue: noop,
         clearQueue: noop,
-        startSleepTimer: noop,
-        cancelSleepTimer: noop,
+        setOpacity: noop,
+        resetColor: noop,
+        toggleDeband: noop,
         applyProfile: noop,
         createWatchTogetherRoom: noop,
         leaveWatchTogetherRoom: noop,
@@ -104,7 +102,6 @@ describe('CommandPalette fuzzy search & registry', () => {
       [],
       {
         queueCount: 2,
-        sleepTimerActive: true,
         watchTogetherConnected: true,
         profiles: [
           {
@@ -120,14 +117,18 @@ describe('CommandPalette fuzzy search & registry', () => {
       },
     );
 
-    assert.ok(commands.some((c) => c.id === 'chapters.jump.1' && c.category === 'chapters'));
+    assert.equal(commands.some((c) => c.id.startsWith('chapters.jump.')), false);
+    assert.equal(commands.some((c) => c.id.startsWith('queue.sleep.')), false);
     assert.ok(commands.some((c) => c.id === 'audio.eq.cinema' && c.category === 'audio'));
     assert.ok(commands.some((c) => c.id === 'audio.night-mode'));
     assert.ok(commands.some((c) => c.id === 'subtitles.secondary-off'));
     assert.ok(commands.some((c) => c.id === 'queue.play-next'));
     assert.ok(commands.some((c) => c.id === 'queue.clear'));
-    assert.ok(commands.some((c) => c.id === 'queue.sleep.end-of-episode'));
-    assert.ok(commands.some((c) => c.id === 'queue.sleep.cancel'));
+    assert.ok(commands.some((c) => c.id === 'window.open-player-config'));
+    assert.ok(commands.some((c) => c.id === 'window.opacity.70' && c.active));
+    assert.ok(commands.some((c) => c.id === 'window.opacity.100' && !c.active));
+    assert.ok(commands.some((c) => c.id === 'shaders.reset-color'));
+    assert.ok(commands.some((c) => c.id === 'shaders.toggle-deband'));
     assert.ok(commands.some((c) => c.id === 'modifiers.profile.p1' && c.active));
     assert.ok(commands.some((c) => c.id === 'room.create' && c.category === 'room'));
     assert.ok(commands.some((c) => c.id === 'room.join' && c.promptKind === 'joinRoom'));

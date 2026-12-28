@@ -3,9 +3,11 @@ import {
   ArrowDown,
   ArrowUp,
   GripVertical,
+  History,
   ListVideo,
   Play,
   Plus,
+  RotateCcw,
   SkipForward,
   Trash2,
   X,
@@ -13,11 +15,13 @@ import {
 import type { OpenMediaPayload, QueueStateDto } from '@floatplay/protocol';
 import { CollapsibleSection } from './CollapsibleSection.tsx';
 import {
+  MAX_QUEUE_ITEMS,
   computeMovedIndex,
   countUpcomingQueueItems,
   formatDurationCompact,
   formatQueueItemTitle,
   isQueueableUrl,
+  partitionQueueItems,
 } from '../lib/queueProfiles.ts';
 
 export interface UpNextQueuePanelProps {
@@ -56,8 +60,12 @@ export function UpNextQueuePanel({
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
 
+  const { upcoming, recentlyPlayed } = partitionQueueItems(
+    queue.items,
+    queue.activeItemId,
+  );
   const upcomingCount = countUpcomingQueueItems(queue.items, queue.activeItemId);
-  const hasPlayed = queue.items.some((item) => item.played && item.id !== queue.activeItemId);
+  const hasPlayed = recentlyPlayed.length > 0;
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -96,6 +104,14 @@ export function UpNextQueuePanel({
       title="Up-Next Queue"
       icon={<ListVideo className="h-3.5 w-3.5 text-cyan-300" />}
       count={queue.items.length > 0 ? upcomingCount : undefined}
+      badge={
+        <span
+          title={`Queue capacity: ${queue.items.length} of ${MAX_QUEUE_ITEMS} videos`}
+          className="rounded border border-white/10 bg-white/[0.04] px-1 py-0.5 font-mono text-[9px] text-zinc-400"
+        >
+          {queue.items.length}/{MAX_QUEUE_ITEMS}
+        </span>
+      }
       summary={
         queue.items.length === 0
           ? 'Add URLs or right-click links in browser'
@@ -179,19 +195,33 @@ export function UpNextQueuePanel({
           {inputError && <p className="text-[10px] text-rose-300">{inputError}</p>}
         </form>
 
-        {queue.items.length === 0 ? (
+        {upcoming.length === 0 ? (
           <div className="rounded-lg border border-dashed border-white/10 bg-black/20 px-2.5 py-3 text-center text-[11px] text-zinc-400">
-            Queue is empty. Paste a link above or use &ldquo;Add to FloatPlay Queue&rdquo; in the
-            browser extension.
+            {hasPlayed
+              ? 'No upcoming videos queued. Replay from Recently Played below or paste a URL.'
+              : 'Queue is empty. Paste a link above or use “Add to FloatPlay Queue” in the browser extension.'}
           </div>
         ) : (
           <div className="fp-scroll max-h-44 space-y-1 overflow-y-auto pr-0.5">
-            {queue.items.map((item, idx) => {
+            {upcoming.map((item, idx) => {
               const isActive = queue.activeItemId === item.id;
               const isDragOver = dragOverId === item.id && draggingId !== item.id;
               const durationLabel = formatDurationCompact(item.durationSec);
-              const upTarget = computeMovedIndex(queue.items.length, idx, -1);
-              const downTarget = computeMovedIndex(queue.items.length, idx, 1);
+              const fullIndex = queue.items.findIndex((entry) => entry.id === item.id);
+              const upTargetUpcoming = computeMovedIndex(upcoming.length, idx, -1);
+              const downTargetUpcoming = computeMovedIndex(upcoming.length, idx, 1);
+              const upTarget =
+                upTargetUpcoming !== null
+                  ? queue.items.findIndex(
+                      (entry) => entry.id === upcoming[upTargetUpcoming]!.id,
+                    )
+                  : null;
+              const downTarget =
+                downTargetUpcoming !== null
+                  ? queue.items.findIndex(
+                      (entry) => entry.id === upcoming[downTargetUpcoming]!.id,
+                    )
+                  : null;
 
               return (
                 <div
@@ -206,7 +236,7 @@ export function UpNextQueuePanel({
                   onDragLeave={() => {
                     if (dragOverId === item.id) setDragOverId(null);
                   }}
-                  onDrop={(e) => handleDrop(e, idx)}
+                  onDrop={(e) => handleDrop(e, fullIndex)}
                   onDragEnd={() => {
                     setDraggingId(null);
                     setDragOverId(null);
@@ -216,9 +246,7 @@ export function UpNextQueuePanel({
                       ? 'border-cyan-400/70 bg-cyan-500/15'
                       : isActive
                         ? 'border-cyan-400/45 bg-cyan-500/12'
-                        : item.played
-                          ? 'border-white/5 bg-black/20 opacity-60'
-                          : 'border-white/8 bg-white/[0.03] hover:bg-white/[0.06]'
+                        : 'border-white/8 bg-white/[0.03] hover:bg-white/[0.06]'
                   }`}
                 >
                   <GripVertical
@@ -238,11 +266,6 @@ export function UpNextQueuePanel({
                           Now
                         </span>
                       )}
-                      {!isActive && item.played && (
-                        <span className="shrink-0 rounded bg-white/10 px-1 text-[9px] text-zinc-400">
-                          Played
-                        </span>
-                      )}
                       <span className="truncate text-[11px] font-medium text-zinc-100 group-hover:text-white">
                         {formatQueueItemTitle(item)}
                       </span>
@@ -260,9 +283,11 @@ export function UpNextQueuePanel({
                     <button
                       type="button"
                       aria-label={`Move ${formatQueueItemTitle(item)} up`}
-                      disabled={upTarget === null}
+                      disabled={upTarget === null || upTarget < 0}
                       onClick={() => {
-                        if (upTarget !== null) void onReorder(item.id, upTarget);
+                        if (upTarget !== null && upTarget >= 0) {
+                          void onReorder(item.id, upTarget);
+                        }
                       }}
                       className="rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-zinc-100 disabled:opacity-25"
                     >
@@ -271,9 +296,11 @@ export function UpNextQueuePanel({
                     <button
                       type="button"
                       aria-label={`Move ${formatQueueItemTitle(item)} down`}
-                      disabled={downTarget === null}
+                      disabled={downTarget === null || downTarget < 0}
                       onClick={() => {
-                        if (downTarget !== null) void onReorder(item.id, downTarget);
+                        if (downTarget !== null && downTarget >= 0) {
+                          void onReorder(item.id, downTarget);
+                        }
                       }}
                       className="rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-zinc-100 disabled:opacity-25"
                     >
@@ -300,6 +327,64 @@ export function UpNextQueuePanel({
               );
             })}
           </div>
+        )}
+
+        {hasPlayed && (
+          <CollapsibleSection
+            variant="nested"
+            title="Recently Played"
+            icon={<History className="h-3 w-3 text-zinc-400" />}
+            count={recentlyPlayed.length}
+            defaultOpen={false}
+            bodyClassName="space-y-1 px-2 py-1.5"
+          >
+            <div className="fp-scroll max-h-36 space-y-1 overflow-y-auto pr-0.5">
+              {recentlyPlayed.map((item) => {
+                const durationLabel = formatDurationCompact(item.durationSec);
+                const title = formatQueueItemTitle(item);
+                return (
+                  <div
+                    key={item.id}
+                    className="group flex items-center gap-1.5 rounded-lg border border-white/6 bg-black/25 px-1.5 py-1 opacity-80 transition-opacity hover:opacity-100"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void onPlayItem(item.id)}
+                      title={`Replay: ${item.payload.url}`}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="truncate text-[10.5px] font-medium text-zinc-200 group-hover:text-white">
+                        {title}
+                      </div>
+                      {durationLabel && (
+                        <div className="font-mono text-[9px] text-zinc-500">
+                          {durationLabel}
+                        </div>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Replay ${title}`}
+                      title="Replay"
+                      onClick={() => void onPlayItem(item.id)}
+                      className="rounded p-0.5 text-cyan-300 hover:bg-cyan-500/20"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${title} from history`}
+                      title="Remove"
+                      onClick={() => void onRemove(item.id)}
+                      className="rounded p-0.5 text-zinc-400 hover:bg-rose-500/20 hover:text-rose-300"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </CollapsibleSection>
         )}
 
         {queue.items.length > 0 && (

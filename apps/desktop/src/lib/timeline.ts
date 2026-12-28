@@ -308,12 +308,15 @@ export interface OverlayPromptInput {
   skippedSegmentIds?: ReadonlySet<string>;
   activeUndoToast?: boolean;
   dismissedSegmentId?: string | null;
+  nextQueueAvailable?: boolean;
+  dismissedNextQueue?: boolean;
   nextEpisodeAvailable: boolean;
   nextEpisodePromptEnabled: boolean;
   dismissedNextEpisode?: boolean;
   eofReached?: boolean;
   isIdle?: boolean;
   isLoading?: boolean;
+  isLive?: boolean;
   hasPlayerFallback?: boolean;
 }
 
@@ -322,6 +325,8 @@ export type NextEpisodeTriggerReason = 'outro' | 'end-window' | 'eof';
 export interface OverlayPromptDecision {
   manualSkipSegment: SkipSegment | null;
   manualSkipLabel: string | null;
+  showNextQueueCard: boolean;
+  nextQueueReason: NextEpisodeTriggerReason | null;
   showNextEpisodeCard: boolean;
   nextEpisodeReason: NextEpisodeTriggerReason | null;
   outroPostCreditsSec: number;
@@ -332,6 +337,8 @@ export function evaluateOverlayPrompts(input: OverlayPromptInput): OverlayPrompt
     return {
       manualSkipSegment: null,
       manualSkipLabel: null,
+      showNextQueueCard: false,
+      nextQueueReason: null,
       showNextEpisodeCard: false,
       nextEpisodeReason: null,
       outroPostCreditsSec: 0,
@@ -367,42 +374,78 @@ export function evaluateOverlayPrompts(input: OverlayPromptInput): OverlayPrompt
       ? Math.max(0, durationSec - activeOutro.endSec)
       : 0;
 
-  const canShowNext =
+  const detectTriggerReason = (): NextEpisodeTriggerReason | null => {
+    if (activeOutro) return 'outro';
+    if (input.eofReached) return 'eof';
+    const leadSec = computeEndOfEpisodeLeadSec(durationSec);
+    const remainingSec = durationSec - timePosSec;
+    if (leadSec > 0 && remainingSec <= leadSec) return 'end-window';
+    return null;
+  };
+
+  const triggerReason = input.isLive ? null : detectTriggerReason();
+  const canShowNextQueue =
+    Boolean(input.nextQueueAvailable) &&
+    !input.dismissedNextQueue &&
+    !input.isLive;
+  const canShowNextEpisode =
     input.nextEpisodeAvailable &&
     input.nextEpisodePromptEnabled &&
-    !input.dismissedNextEpisode;
+    !input.dismissedNextEpisode &&
+    !input.isLive;
 
+  let showNextQueueCard = false;
+  let nextQueueReason: NextEpisodeTriggerReason | null = null;
   let showNextEpisodeCard = false;
   let nextEpisodeReason: NextEpisodeTriggerReason | null = null;
   let manualSkipSegment: SkipSegment | null = rawActive;
 
-  if (canShowNext) {
-    if (activeOutro) {
-      showNextEpisodeCard = true;
-      nextEpisodeReason = 'outro';
-      if (rawActive && isOutroSkipCategory(rawActive.category) && outroPostCreditsSec < 25) {
-        manualSkipSegment = null;
-      }
-    } else if (input.eofReached) {
-      showNextEpisodeCard = true;
-      nextEpisodeReason = 'eof';
+  // Precedence: Up-Next Queue > Stremio Next Episode.
+  if (triggerReason && canShowNextQueue) {
+    showNextQueueCard = true;
+    nextQueueReason = triggerReason;
+    if (triggerReason === 'eof') {
       manualSkipSegment = null;
-    } else {
-      const leadSec = computeEndOfEpisodeLeadSec(durationSec);
-      const remainingSec = durationSec - timePosSec;
-      if (leadSec > 0 && remainingSec <= leadSec) {
-        showNextEpisodeCard = true;
-        nextEpisodeReason = 'end-window';
-        if (rawActive && isOutroSkipCategory(rawActive.category)) {
-          manualSkipSegment = null;
-        }
-      }
+    } else if (
+      triggerReason === 'outro' &&
+      rawActive &&
+      isOutroSkipCategory(rawActive.category) &&
+      outroPostCreditsSec < 25
+    ) {
+      manualSkipSegment = null;
+    } else if (
+      triggerReason === 'end-window' &&
+      rawActive &&
+      isOutroSkipCategory(rawActive.category)
+    ) {
+      manualSkipSegment = null;
+    }
+  } else if (triggerReason && canShowNextEpisode) {
+    showNextEpisodeCard = true;
+    nextEpisodeReason = triggerReason;
+    if (triggerReason === 'eof') {
+      manualSkipSegment = null;
+    } else if (
+      triggerReason === 'outro' &&
+      rawActive &&
+      isOutroSkipCategory(rawActive.category) &&
+      outroPostCreditsSec < 25
+    ) {
+      manualSkipSegment = null;
+    } else if (
+      triggerReason === 'end-window' &&
+      rawActive &&
+      isOutroSkipCategory(rawActive.category)
+    ) {
+      manualSkipSegment = null;
     }
   }
 
   return {
     manualSkipSegment,
     manualSkipLabel: manualSkipSegment ? formatSkipButtonLabel(manualSkipSegment) : null,
+    showNextQueueCard,
+    nextQueueReason,
     showNextEpisodeCard,
     nextEpisodeReason,
     outroPostCreditsSec,
@@ -593,5 +636,97 @@ export function describeTimelineHover(
     chapter,
     segment,
     bookmark: nearestBookmark,
+  };
+}
+
+export interface SeekDragThrottlerOptions {
+  isRemote: boolean;
+  intervalMs?: number;
+  onEmit: (timeSec: number) => void;
+  now?: () => number;
+  schedule?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  cancel?: (handle: ReturnType<typeof setTimeout>) => void;
+}
+
+export interface SeekDragThrottler {
+  start: (timeSec: number) => void;
+  move: (timeSec: number) => void;
+  commit: (timeSec: number) => void;
+  cancel: () => void;
+}
+
+/**
+ * Throttles/coalesces timeline drag seeks:
+ * - Local streams emit leading + trailing seeks at `intervalMs` (~100ms).
+ * - Remote HTTP/YouTube streams keep scrubbing local and commit only on pointer release.
+ */
+export function createSeekDragThrottler(
+  options: SeekDragThrottlerOptions,
+): SeekDragThrottler {
+  const intervalMs = options.intervalMs ?? 100;
+  const nowFn = options.now ?? (() => Date.now());
+  const scheduleFn = options.schedule ?? ((fn, ms) => setTimeout(fn, ms));
+  const cancelFn = options.cancel ?? ((h) => clearTimeout(h));
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let lastEmitAt = -Infinity;
+  let lastEmittedSec: number | null = null;
+  let pendingSec: number | null = null;
+
+  const clearPendingTimer = () => {
+    if (timer !== null) {
+      cancelFn(timer);
+      timer = null;
+    }
+  };
+
+  const emitNow = (sec: number) => {
+    lastEmitAt = nowFn();
+    lastEmittedSec = sec;
+    pendingSec = null;
+    options.onEmit(sec);
+  };
+
+  return {
+    start(timeSec: number) {
+      clearPendingTimer();
+      pendingSec = timeSec;
+      lastEmittedSec = null;
+      if (!options.isRemote) {
+        emitNow(timeSec);
+      }
+    },
+    move(timeSec: number) {
+      pendingSec = timeSec;
+      if (options.isRemote) {
+        return;
+      }
+      const elapsed = nowFn() - lastEmitAt;
+      if (elapsed >= intervalMs) {
+        clearPendingTimer();
+        emitNow(timeSec);
+      } else if (timer === null) {
+        timer = scheduleFn(() => {
+          timer = null;
+          if (pendingSec !== null) {
+            emitNow(pendingSec);
+          }
+        }, Math.max(0, intervalMs - elapsed));
+      }
+    },
+    commit(timeSec: number) {
+      clearPendingTimer();
+      const shouldEmit =
+        lastEmittedSec === null || Math.abs(timeSec - lastEmittedSec) > 0.001;
+      pendingSec = null;
+      if (shouldEmit) {
+        emitNow(timeSec);
+      }
+    },
+    cancel() {
+      clearPendingTimer();
+      pendingSec = null;
+      lastEmittedSec = null;
+    },
   };
 }

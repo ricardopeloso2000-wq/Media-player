@@ -3,23 +3,10 @@ import type {
   ContextProfileKeyType,
   PartialVideoModifiers,
   QueueItem,
-  SleepTimerAction,
-  SleepTimerStateDto,
 } from '@floatplay/protocol';
 
-/** Preset countdown durations surfaced as quick chips in the Sleep Timer panel. */
-export const SLEEP_TIMER_PRESET_MINUTES = [15, 30, 45, 60] as const;
-
-/** Action options presented in the Sleep Timer selector. */
-export const SLEEP_TIMER_ACTION_OPTIONS: ReadonlyArray<{
-  id: SleepTimerAction;
-  label: string;
-}> = [
-  { id: 'pause', label: 'Pause' },
-  { id: 'stop', label: 'Stop' },
-  { id: 'minimize', label: 'Minimize' },
-  { id: 'close_app', label: 'Close App' },
-];
+/** Maximum number of total queue + recently played history items retained. */
+export const MAX_QUEUE_ITEMS = 20;
 
 /** Formats a queue item's display label with fallback to hostname/path when untitled. */
 export function formatQueueItemTitle(item: QueueItem): string {
@@ -69,6 +56,41 @@ export function countUpcomingQueueItems(
     }
   }
   return count;
+}
+
+/** Returns the first unplayed queue item excluding the currently active item, or `null`. */
+export function findNextUnplayedQueueItem(
+  items: readonly QueueItem[],
+  activeItemId?: string | null,
+): QueueItem | null {
+  for (const item of items) {
+    if (!item.played && item.id !== activeItemId) {
+      return item;
+    }
+  }
+  return null;
+}
+
+/** Splits queue items into active/unplayed `upcoming` order and newest-first `recentlyPlayed` history. */
+export function partitionQueueItems(
+  items: readonly QueueItem[],
+  activeItemId?: string | null,
+): { upcoming: QueueItem[]; recentlyPlayed: QueueItem[] } {
+  const upcoming: QueueItem[] = [];
+  const recentlyPlayed: QueueItem[] = [];
+  for (const item of items) {
+    if (item.played && item.id !== activeItemId) {
+      recentlyPlayed.push(item);
+    } else {
+      upcoming.push(item);
+    }
+  }
+  recentlyPlayed.sort((a, b) => {
+    const aKey = a.lastPlayedAt ?? a.addedAt ?? '';
+    const bKey = b.lastPlayedAt ?? b.addedAt ?? '';
+    return bKey.localeCompare(aKey);
+  });
+  return { upcoming, recentlyPlayed };
 }
 
 /** Computes a target reorder index from a relative offset (`-1` up, `+1` down), or `null` if no move is valid. */
@@ -165,51 +187,6 @@ export function sortContextProfiles(
     if (rDiff !== 0) return rDiff;
     return a.name.localeCompare(b.name);
   });
-}
-
-/** Formats remaining countdown seconds as compact badge text (`14m`, `1h 5m`, `0:42`). */
-export function formatSleepCountdown(remainingSec?: number | null): string {
-  if (remainingSec === undefined || remainingSec === null || !Number.isFinite(remainingSec)) {
-    return '0:00';
-  }
-  const sec = Math.max(0, Math.ceil(remainingSec));
-  if (sec < 60) {
-    return `0:${String(sec).padStart(2, '0')}`;
-  }
-  const mins = Math.floor(sec / 60);
-  const remS = sec % 60;
-  if (mins >= 60) {
-    const h = Math.floor(mins / 60);
-    const m = mins % 60;
-    return m > 0 ? `${h}h ${m}m` : `${h}h`;
-  }
-  return remS > 0 && mins < 10 ? `${mins}:${String(remS).padStart(2, '0')}` : `${mins}m`;
-}
-
-/** Builds a concise label for the compact HUD sleep timer pill. */
-export function formatSleepTimerBadge(state: SleepTimerStateDto): string | null {
-  if (state.mode === 'off') {
-    return null;
-  }
-  if (state.fadingOut) {
-    return `Fade ${Math.max(0, Math.ceil(state.remainingSec ?? 0))}s`;
-  }
-  if (state.mode === 'end_of_episode') {
-    return 'After ep';
-  }
-  return formatSleepCountdown(state.remainingSec);
-}
-
-/** Parses custom sleep timer minutes input safely (`1..=1440`), returning seconds or `null`. */
-export function parseCustomSleepMinutes(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const num = Number(trimmed);
-  if (!Number.isFinite(num) || num <= 0) {
-    return null;
-  }
-  const mins = Math.min(1440, Math.max(1, Math.round(num)));
-  return mins * 60;
 }
 
 /** Checks whether a user-entered queue URL is a valid HTTP(S) or stream URL. */

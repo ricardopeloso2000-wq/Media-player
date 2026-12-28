@@ -300,8 +300,8 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     // Yield a microtask tick so all parallel calls inside initTauri() have started
     await Promise.resolve();
 
-    // All 22 listeners + initial state/prefs/settings/stremio/subtitle/audio/resume/v0.8 fetches must be dispatched in parallel before any resolve
-    assert.equal(listenedEvents.length, 22);
+    // All 20 listeners + initial state/prefs/settings/stremio/subtitle/audio/resume/v0.8 fetches must be dispatched in parallel before any resolve
+    assert.equal(listenedEvents.length, 20);
     assert.ok(listenedEvents.includes('floatplay://prefs-changed'));
     assert.ok(listenedEvents.includes('floatplay://stremio-auth'));
     assert.ok(listenedEvents.includes('floatplay://stremio-addons'));
@@ -314,9 +314,9 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     assert.ok(listenedEvents.includes('floatplay://resumes-changed'));
     assert.ok(listenedEvents.includes('floatplay://queue-changed'));
     assert.ok(listenedEvents.includes('floatplay://profiles-changed'));
-    assert.ok(listenedEvents.includes('floatplay://sleep-timer'));
-    assert.ok(listenedEvents.includes('floatplay://thumbnails'));
     assert.ok(listenedEvents.includes('floatplay://watch-together'));
+    assert.equal(listenedEvents.includes('floatplay://sleep-timer'), false);
+    assert.equal(listenedEvents.includes('floatplay://thumbnails'), false);
     assert.deepEqual(invokedCommands, [
       'get_playback_state',
       'get_user_preferences',
@@ -333,8 +333,6 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       'get_recent_resumes',
       'get_queue',
       'list_context_profiles',
-      'get_sleep_timer_state',
-      'get_thumbnail_metadata',
       'get_watch_together_state',
     ]);
     assert.equal(invokedCommands.includes('list_game_processes'), false);
@@ -379,8 +377,6 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
       'get_recent_resumes',
       'get_queue',
       'list_context_profiles',
-      'get_sleep_timer_state',
-      'get_thumbnail_metadata',
       'get_watch_together_state',
       'list_game_processes',
     ]);
@@ -2794,7 +2790,7 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     bridge.dispose();
   });
 
-  it('supports v0.8 dual subtitles, dropped subtitles, dialogue search, queue, profiles, sleep timer, and watch-together rooms', async () => {
+  it('supports v0.8 dual subtitles, dropped subtitles, dialogue search, queue, profiles, and watch-together rooms', async () => {
     const tauriCalls: Array<{ command: string; args?: Record<string, unknown> }> = [];
     const bridge = new FloatPlayDesktopBridge({
       enableWebSocket: false,
@@ -2846,15 +2842,6 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     assert.equal(afterSave.activeProfileId, afterSave.profiles[0]!.id);
     await bridge.deleteContextProfile(afterSave.profiles[0]!.id);
     assert.equal(bridge.getSnapshot().contextProfilesState.profiles.length, 0);
-
-    // Sleep timer start/extend/cancel
-    await bridge.startSleepTimer('countdown', 900, 'pause');
-    assert.equal(bridge.getSnapshot().sleepTimer.mode, 'countdown');
-    assert.equal(bridge.getSnapshot().sleepTimer.remainingSec, 900);
-    await bridge.extendSleepTimer(300);
-    assert.equal(bridge.getSnapshot().sleepTimer.remainingSec, 1200);
-    await bridge.cancelSleepTimer();
-    assert.equal(bridge.getSnapshot().sleepTimer.mode, 'off');
 
     // Watch-Together room create/control/leave
     await bridge.createWatchTogetherRoom({ displayName: 'Alex', controlMode: 'anyone' });
@@ -2910,5 +2897,121 @@ describe('IPC Bridge, state helpers & HUD visibility', () => {
     await tauriBridge.joinWatchTogetherRoom({ inviteOrCode: 'AB12CD', displayName: 'Sam' });
     assert.ok(tauriCalls.some((c) => c.command === 'join_watch_together_room'));
     tauriBridge.dispose();
+  });
+
+  it('rolls back optimistic openMedia and seek state on Tauri invoke failure and refreshes stale seeks', async () => {
+    let failSeek = true;
+    let getStateCalls = 0;
+    const eventSink: {
+      emitState: ((ev: { payload: PlaybackState }) => void) | null;
+    } = { emitState: null };
+    const initialState: PlaybackState = {
+      ...createInitialPlaybackState(),
+      idle: false,
+      loading: false,
+      buffering: false,
+      timePosSec: 12,
+      durationSec: 300,
+      bufferedSec: 20,
+      media: { url: 'https://cdn.example.com/movie.mp4', title: 'Movie' },
+    };
+
+    const bridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+      tauriApi: {
+        invoke: async <T>(command: string) => {
+          if (command === 'get_playback_state') {
+            getStateCalls += 1;
+            return { ...initialState, timePosSec: 120, buffering: false } as unknown as T;
+          }
+          if (command === 'open_media') {
+            throw new Error('open failed');
+          }
+          if (command === 'seek_media') {
+            if (failSeek) {
+              throw new Error('seek failed');
+            }
+            return undefined as unknown as T;
+          }
+          return undefined as unknown as T;
+        },
+        listen: async <T>(event: string, handler: (ev: { payload: T }) => void) => {
+          if (event === 'floatplay://state') {
+            eventSink.emitState = handler as unknown as (ev: { payload: PlaybackState }) => void;
+          }
+          return () => undefined;
+        },
+      },
+    });
+    await bridge.start();
+    eventSink.emitState?.({ payload: initialState });
+
+    // openMedia rejects and restores prior state + records error
+    await assert.rejects(
+      () => bridge.openMedia({ url: 'file:///C:/bad.mkv', title: 'Bad' }, false),
+      /open failed/,
+    );
+    assert.equal(bridge.getSnapshot().state.loading, false);
+    assert.equal(bridge.getSnapshot().state.buffering, false);
+    assert.equal(bridge.getSnapshot().state.media?.title, 'Movie');
+    assert.equal(bridge.getSnapshot().state.error, 'open failed');
+
+    // seek rejection rolls back optimistic buffering + timePosSec
+    await bridge.seek(180, false);
+    assert.equal(bridge.getSnapshot().state.timePosSec, 12);
+    assert.equal(bridge.getSnapshot().state.buffering, false);
+    assert.equal(bridge.getSnapshot().state.bufferingReason, undefined);
+
+    // seek resolving without StateChanged triggers fallback get_playback_state refresh
+    failSeek = false;
+    const callsBefore = getStateCalls;
+    await bridge.seek(120, false);
+    assert.equal(bridge.getSnapshot().state.buffering, true);
+    await new Promise((resolve) => setTimeout(resolve, 820));
+    assert.ok(getStateCalls > callsBefore);
+    assert.equal(bridge.getSnapshot().state.timePosSec, 120);
+    assert.equal(bridge.getSnapshot().state.buffering, false);
+    bridge.dispose();
+  });
+
+  it('caps demo queue at 20 items, tracks lastPlayedAt, evicts oldest-played first, and promotes re-queued played URLs', async () => {
+    const bridge = new FloatPlayDesktopBridge({
+      enableWebSocket: false,
+      enableBroadcastSync: false,
+      seedDemoMedia: false,
+    });
+    for (let i = 1; i <= 20; i += 1) {
+      await bridge.addToQueue({ url: `https://example.com/v${i}.mp4`, title: `V${i}` });
+    }
+    assert.equal(bridge.getSnapshot().queueState.items.length, 20);
+    const firstId = bridge.getSnapshot().queueState.items[0]!.id;
+    const secondId = bridge.getSnapshot().queueState.items[1]!.id;
+    await bridge.playQueueItem(firstId);
+    assert.ok(
+      bridge.getSnapshot().queueState.items.find((i) => i.id === firstId)?.lastPlayedAt,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await bridge.playQueueItem(secondId);
+
+    // Adding a 21st item evicts the oldest non-active played item (firstId) and keeps activeItemId (secondId)
+    await bridge.addToQueue({ url: 'https://example.com/v21.mp4', title: 'V21' });
+    const afterCap = bridge.getSnapshot().queueState.items;
+    assert.equal(afterCap.length, 20);
+    assert.equal(afterCap.some((i) => i.id === firstId), false);
+    assert.equal(afterCap.some((i) => i.id === secondId), true);
+
+    // Re-queueing a played non-active URL promotes it back to unplayed without duplicating
+    const thirdId = afterCap.find((i) => !i.played)!.id;
+    await bridge.playQueueItem(thirdId);
+    await bridge.addToQueue({ url: 'https://example.com/v2.mp4', title: 'V2' });
+    const afterPromote = bridge.getSnapshot().queueState.items;
+    assert.equal(afterPromote.length, 20);
+    const promoted = afterPromote.find((i) => i.id === secondId);
+    assert.ok(promoted);
+    assert.equal(promoted.played, false);
+    assert.equal(promoted.lastPlayedAt, null);
+    bridge.dispose();
   });
 });
