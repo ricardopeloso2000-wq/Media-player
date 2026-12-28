@@ -11,6 +11,9 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::error::LocalRpcError;
+use crate::uri::{sanitize_duration_sec, sanitize_http_thumbnail_url};
+
+const METADATA_FAST_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Official GitHub REST API endpoint for the latest `yt-dlp` release.
 pub const YTDLP_LATEST_RELEASE_API: &str =
@@ -376,8 +379,22 @@ pub struct YtDlpMediaInfo {
     pub webpage_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extractor_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
     #[serde(default)]
     pub is_live: bool,
+}
+
+/// Lightweight metadata summary returned by [`YtDlpManager::extract_metadata_fast`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct YtDlpMetadataSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_sec: Option<f64>,
 }
 
 impl YtDlpMediaInfo {
@@ -1237,6 +1254,79 @@ impl YtDlpManager {
         }
     }
 
+    /// Returns lightweight `(title, thumbnail, duration_sec)` metadata without selecting streams.
+    ///
+    /// Checks the existing in-memory `YtDlpManager` cache first so already-resolved URLs return
+    /// immediately without spawning a subprocess. Otherwise invokes `yt-dlp --dump-single-json
+    /// --no-playlist --skip-download --no-warnings` with an 8-second timeout cap (never triggering
+    /// an automatic binary download).
+    pub async fn extract_metadata_fast(&self, url: &str) -> Result<YtDlpMetadataSummary, String> {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return Err("URL must not be empty".to_string());
+        }
+
+        let key = ExtractCacheKey::new(trimmed, None);
+        if let Some(cached) = self.get_cached(&key) {
+            return Ok(YtDlpMetadataSummary {
+                title: cached
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                thumbnail: cached
+                    .thumbnail
+                    .as_deref()
+                    .and_then(sanitize_http_thumbnail_url),
+                duration_sec: cached.duration_sec.and_then(sanitize_duration_sec),
+            });
+        }
+
+        let bin_path = self
+            .locate_binary()
+            .ok_or_else(|| "yt-dlp binary not found".to_string())?;
+        let timeout = self.extract_timeout.min(METADATA_FAST_TIMEOUT);
+
+        let mut cmd = Command::new(&bin_path);
+        cmd.arg("--dump-single-json")
+            .arg("--force-ipv4")
+            .arg("--no-playlist")
+            .arg("--skip-download")
+            .arg("--no-warnings")
+            .arg("--ignore-config")
+            .arg("--no-cache-dir")
+            .arg("--socket-timeout")
+            .arg("6")
+            .arg("--")
+            .arg(trimmed);
+        cmd.kill_on_drop(true);
+
+        #[cfg(windows)]
+        {
+            // CREATE_NO_WINDOW prevents flashing a console window when launched from the GUI host.
+            cmd.creation_flags(0x0800_0000);
+        }
+
+        let output = tokio::time::timeout(timeout, cmd.output())
+            .await
+            .map_err(|_| format!("yt-dlp metadata timed out after {timeout:?}"))?
+            .map_err(|err| format!("failed to spawn yt-dlp metadata process: {err}"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(format!(
+                "yt-dlp metadata exited with {:?}: {stderr}",
+                output.status.code()
+            ));
+        }
+
+        let stdout = String::from_utf8(output.stdout)
+            .map_err(|err| format!("yt-dlp metadata stdout was not valid UTF-8: {err}"))?;
+
+        parse_ytdlp_metadata_summary(&stdout)
+    }
+
     async fn extract_via_ytdlp_subprocess(
         &self,
         url: &str,
@@ -1454,6 +1544,40 @@ struct InnerTubeVideoDetails {
     is_live: Option<bool>,
     #[serde(default)]
     is_live_content: Option<bool>,
+    #[serde(default)]
+    thumbnail: Option<InnerTubeThumbnailContainer>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InnerTubeThumbnailContainer {
+    #[serde(default)]
+    thumbnails: Vec<InnerTubeThumbnail>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InnerTubeThumbnail {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+}
+
+fn pick_innertube_thumbnail(container: Option<&InnerTubeThumbnailContainer>) -> Option<String> {
+    let items = &container?.thumbnails;
+    items
+        .iter()
+        .filter_map(|t| {
+            let clean = sanitize_http_thumbnail_url(t.url.as_deref()?)?;
+            let w = u64::from(t.width.unwrap_or(0));
+            let h = u64::from(t.height.unwrap_or(0));
+            // Prefer exact/near 16:9 thumbnails over letterboxed 4:3 ones (e.g. mqdefault > hqdefault).
+            let is_16_9 = w > 0 && h > 0 && (w * 9).abs_diff(h * 16) * 50 <= w * 9;
+            Some((is_16_9, w, clean))
+        })
+        .max_by_key(|(is_16_9, w, _)| (*is_16_9, *w))
+        .map(|(_, _, url)| url)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1723,6 +1847,10 @@ fn parse_innertube_player_response(
     let mut http_headers = BTreeMap::new();
     http_headers.insert("User-Agent".to_string(), user_agent.to_string());
 
+    let thumbnail = details
+        .as_ref()
+        .and_then(|d| pick_innertube_thumbnail(d.thumbnail.as_ref()));
+
     Ok(YtDlpMediaInfo {
         video_url,
         audio_url,
@@ -1735,6 +1863,7 @@ fn parse_innertube_player_response(
         duration_sec,
         webpage_url: Some(format!("https://www.youtube.com/watch?v={video_id}")),
         extractor_key: Some("Youtube".to_string()),
+        thumbnail,
         is_live,
     })
 }
@@ -1968,11 +2097,53 @@ fn select_innertube_streams(
 }
 
 #[derive(Debug, Deserialize)]
+struct RawYtDlpMetadata {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    thumbnail: Option<String>,
+    #[serde(default)]
+    duration: Option<f64>,
+    #[serde(default)]
+    entries: Option<Vec<RawYtDlpMetadata>>,
+}
+
+/// Parses lightweight `title`, `thumbnail`, and `duration` fields from `yt-dlp --dump-single-json`.
+pub fn parse_ytdlp_metadata_summary(raw_json: &str) -> Result<YtDlpMetadataSummary, String> {
+    let mut root: RawYtDlpMetadata =
+        serde_json::from_str(raw_json).map_err(|err| format!("invalid metadata JSON: {err}"))?;
+
+    if root.title.is_none() && root.thumbnail.is_none() && root.duration.is_none() {
+        if let Some(mut entries) = root.entries.take() {
+            if !entries.is_empty() {
+                root = entries.remove(0);
+            }
+        }
+    }
+
+    Ok(YtDlpMetadataSummary {
+        title: root
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        thumbnail: root
+            .thumbnail
+            .as_deref()
+            .and_then(sanitize_http_thumbnail_url),
+        duration_sec: root.duration.and_then(sanitize_duration_sec),
+    })
+}
+
+#[derive(Debug, Deserialize)]
 struct RawYtDlpRoot {
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    thumbnail: Option<String>,
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
@@ -2134,6 +2305,10 @@ pub fn parse_ytdlp_json(raw_json: &str) -> Result<YtDlpMediaInfo, LocalRpcError>
         duration_sec,
         webpage_url: root.webpage_url.or(root.original_url),
         extractor_key,
+        thumbnail: root
+            .thumbnail
+            .as_deref()
+            .and_then(sanitize_http_thumbnail_url),
         is_live,
     })
 }
@@ -4148,5 +4323,209 @@ mod tests {
             dub.http_headers.get("User-Agent").map(String::as_str),
             Some("AudioDubUA/3.0")
         );
+    }
+
+    #[test]
+    fn parse_ytdlp_json_extracts_and_sanitizes_thumbnail() {
+        let with_thumb = serde_json::json!({
+            "id": "abc123",
+            "title": "Sample Video",
+            "thumbnail": "https://i.ytimg.com/vi/abc123/mqdefault.jpg",
+            "duration": 120.0,
+            "url": "https://cdn.example.com/v.mp4"
+        })
+        .to_string();
+        let parsed = parse_ytdlp_json(&with_thumb).unwrap();
+        assert_eq!(
+            parsed.thumbnail.as_deref(),
+            Some("https://i.ytimg.com/vi/abc123/mqdefault.jpg")
+        );
+
+        let with_bad_thumb = serde_json::json!({
+            "id": "abc123",
+            "thumbnail": "javascript:alert(1)",
+            "url": "https://cdn.example.com/v.mp4"
+        })
+        .to_string();
+        assert_eq!(parse_ytdlp_json(&with_bad_thumb).unwrap().thumbnail, None);
+
+        let without_thumb = serde_json::json!({
+            "id": "abc123",
+            "url": "https://cdn.example.com/v.mp4"
+        })
+        .to_string();
+        assert_eq!(parse_ytdlp_json(&without_thumb).unwrap().thumbnail, None);
+    }
+
+    #[test]
+    fn parse_innertube_picks_best_16_9_thumbnail() {
+        let raw: InnerTubePlayerResponse = serde_json::from_value(serde_json::json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": {
+                "videoId": "dQw4w9WgXcQ",
+                "title": "Rick Astley",
+                "lengthSeconds": "212",
+                "thumbnail": {
+                    "thumbnails": [
+                        { "url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", "width": 480, "height": 360 },
+                        { "url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg", "width": 320, "height": 180 },
+                        { "url": "javascript:alert(1)", "width": 1280, "height": 720 }
+                    ]
+                }
+            },
+            "streamingData": {
+                "formats": [
+                    { "url": "https://rr1.googlevideo.com/v.mp4", "mimeType": "video/mp4; codecs=\"avc1\"", "height": 720 }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let parsed =
+            parse_innertube_player_response("dQw4w9WgXcQ", raw, VISIONOS_INNERTUBE_UA).unwrap();
+        assert_eq!(
+            parsed.thumbnail.as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg")
+        );
+    }
+
+    #[tokio::test]
+    async fn extract_metadata_fast_uses_cache_and_parses_subprocess_summary() {
+        let summary = parse_ytdlp_metadata_summary(
+            &serde_json::json!({
+                "title": "  Demo Clip  ",
+                "thumbnail": "https://img.example/thumb.jpg",
+                "duration": 94.5
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            summary,
+            YtDlpMetadataSummary {
+                title: Some("Demo Clip".to_string()),
+                thumbnail: Some("https://img.example/thumb.jpg".to_string()),
+                duration_sec: Some(94.5),
+            }
+        );
+
+        let wrapped = parse_ytdlp_metadata_summary(
+            &serde_json::json!({
+                "entries": [{
+                    "title": "Wrapped Title",
+                    "thumbnail": "data:image/png;base64,AAAA",
+                    "duration": 0.0
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            wrapped,
+            YtDlpMetadataSummary {
+                title: Some("Wrapped Title".to_string()),
+                thumbnail: None,
+                duration_sec: None,
+            }
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("floatplay_meta_fast_{}", Uuid::new_v4().simple()));
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fixture_path = dir.join("meta.json");
+        let args_log_path = dir.join("args.log");
+        std::fs::write(
+            &fixture_path,
+            serde_json::json!({
+                "title": "Fast Metadata Title",
+                "thumbnail": "https://i.ytimg.com/vi/meta1234567/mqdefault.jpg",
+                "duration": 185.0,
+                "url": "https://cdn.example.com/stream.mp4"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        #[cfg(windows)]
+        {
+            let p = bin_dir.join("yt-dlp.cmd");
+            let body = format!(
+                "@echo off\r\necho %*>>\"{}\"\r\ntype \"{}\"\r\n",
+                args_log_path.display(),
+                fixture_path.display()
+            );
+            std::fs::write(&p, body).unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = bin_dir.join("yt-dlp");
+            let body = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\ncat \"{}\"\n",
+                args_log_path.display(),
+                fixture_path.display()
+            );
+            std::fs::write(&p, body).unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+        }
+
+        let manager = YtDlpManager::new(&dir).with_native_innertube(false);
+        let url = "https://vimeo.com/987654321";
+
+        // 1. Cold metadata fetch invokes yt-dlp with --dump-single-json --no-playlist --skip-download --no-warnings.
+        let cold = manager.extract_metadata_fast(url).await.unwrap();
+        assert_eq!(
+            cold,
+            YtDlpMetadataSummary {
+                title: Some("Fast Metadata Title".to_string()),
+                thumbnail: Some("https://i.ytimg.com/vi/meta1234567/mqdefault.jpg".to_string()),
+                duration_sec: Some(185.0),
+            }
+        );
+        let args_log = std::fs::read_to_string(&args_log_path).unwrap();
+        assert_eq!(args_log.lines().count(), 1);
+        assert!(args_log.contains("--dump-single-json"));
+        assert!(args_log.contains("--no-playlist"));
+        assert!(args_log.contains("--skip-download"));
+        assert!(args_log.contains("--no-warnings"));
+
+        // 2. Populating the extract cache causes extract_metadata_fast to return immediately (0 extra spawns).
+        let cached_url = "https://www.youtube.com/watch?v=meta1234567";
+        let _ = manager.extract(cached_url, None).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&args_log_path)
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        let hit = manager.extract_metadata_fast(cached_url).await.unwrap();
+        assert_eq!(hit, cold);
+        assert_eq!(
+            std::fs::read_to_string(&args_log_path)
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+
+        // 3. Missing binary returns Err immediately without downloading.
+        let empty_dir = std::env::temp_dir().join(format!(
+            "floatplay_meta_fast_missing_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let missing =
+            YtDlpManager::new(&empty_dir).with_binary_path(empty_dir.join("does-not-exist-yt-dlp"));
+        assert!(missing
+            .extract_metadata_fast("https://vimeo.com/111")
+            .await
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty_dir);
     }
 }

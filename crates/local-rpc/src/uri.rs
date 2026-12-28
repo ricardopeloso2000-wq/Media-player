@@ -29,6 +29,40 @@ pub const FLOATPLAY_URI_WAKE: &str = "floatplay://wake";
 /// Hard upper bound on `floatplay://` deep-link URI length accepted by [`parse_floatplay_uri`].
 pub const MAX_FLOATPLAY_URI_LEN: usize = 16 * 1024;
 
+/// Maximum length accepted for persisted HTTP(S) queue thumbnail URLs.
+pub const MAX_THUMBNAIL_URL_LEN: usize = 2048;
+
+/// Sanitizes an optional thumbnail URL to a safe `http://` or `https://` URL without
+/// control characters, credentials, or fragments, capped at [`MAX_THUMBNAIL_URL_LEN`] bytes.
+pub(crate) fn sanitize_http_thumbnail_url(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_THUMBNAIL_URL_LEN {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if parsed.host_str().is_none_or(|h| h.trim().is_empty()) {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.fragment().is_some() {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+/// Sanitizes an optional media duration in seconds to a finite value strictly greater than `0.0`.
+pub(crate) fn sanitize_duration_sec(val: f64) -> Option<f64> {
+    (val.is_finite() && val > 0.0).then_some(val)
+}
+
 const PLAYLIST_EXTENSIONS: &[&str] = &["m3u", "m3u8"];
 const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "vtt", "ass", "ssa", "sub", "idx", "smi"];
 
@@ -63,6 +97,10 @@ pub enum ParsedFloatPlayUri {
         resolve_with_ytdlp: Option<bool>,
         #[serde(default)]
         play_next: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thumbnail_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_sec: Option<f64>,
     },
     Room(crate::watch_together::WatchTogetherInvite),
 }
@@ -191,13 +229,16 @@ pub fn build_open_uri(payload: &OpenMediaPayload) -> Result<String, LocalRpcErro
     build_media_action_uri("open", payload, true)
 }
 
-/// Builds a `floatplay://queue?...` URI encoding an [`OpenMediaPayload`] plus optional queue flags.
+/// Builds a `floatplay://queue?...` URI encoding an [`OpenMediaPayload`] plus optional queue flags
+/// and sanitized metadata (`thumbnailUrl`, `durationSec`).
 ///
 /// Always forbids `file://` URLs since `floatplay://queue` is strictly for non-local media.
 pub fn build_queue_uri(
     payload: &OpenMediaPayload,
     resolve_with_ytdlp: Option<bool>,
     play_next: bool,
+    thumbnail_url: Option<&str>,
+    duration_sec: Option<f64>,
 ) -> Result<String, LocalRpcError> {
     let base = build_media_action_uri("queue", payload, false)?;
     let mut extras = url::form_urlencoded::Serializer::new(String::new());
@@ -208,6 +249,14 @@ pub fn build_queue_uri(
     }
     if play_next {
         extras.append_pair("playNext", "true");
+        count += 1;
+    }
+    if let Some(clean_thumb) = thumbnail_url.and_then(sanitize_http_thumbnail_url) {
+        extras.append_pair("thumbnailUrl", &clean_thumb);
+        count += 1;
+    }
+    if let Some(clean_dur) = duration_sec.and_then(sanitize_duration_sec) {
+        extras.append_pair("durationSec", &clean_dur.to_string());
         count += 1;
     }
     if count == 0 {
@@ -472,10 +521,22 @@ pub fn parse_floatplay_uri(
                         });
                     }
                 };
+                let thumbnail_url = params
+                    .remove("thumbnailUrl")
+                    .or_else(|| params.remove("thumbnail_url"))
+                    .as_deref()
+                    .and_then(sanitize_http_thumbnail_url);
+                let duration_sec = params
+                    .remove("durationSec")
+                    .or_else(|| params.remove("duration_sec"))
+                    .and_then(|raw| raw.trim().parse::<f64>().ok())
+                    .and_then(sanitize_duration_sec);
                 Ok(ParsedFloatPlayUri::Queue {
                     payload,
                     resolve_with_ytdlp,
                     play_next,
+                    thumbnail_url,
+                    duration_sec,
                 })
             } else {
                 Ok(ParsedFloatPlayUri::Open { payload })
@@ -1019,7 +1080,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            build_queue_uri(&file_payload, None, false),
+            build_queue_uri(&file_payload, None, false, None, None),
             Err(LocalRpcError::FileUrlForbidden(_))
         ));
 
@@ -1165,6 +1226,83 @@ mod tests {
         assert!(matches!(
             classify_cli_arg("\"http://127.0.0.1:11470/hash/0\"", false),
             Ok(CliTarget::StreamUrl { ref url, .. }) if url == "http://127.0.0.1:11470/hash/0"
+        ));
+    }
+
+    #[test]
+    fn queue_uri_round_trips_and_sanitizes_thumbnail_and_duration() {
+        let payload = OpenMediaPayload {
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+            title: Some("Rick Astley".to_string()),
+            ..Default::default()
+        };
+
+        // Backwards-compatible URI without thumbnail/duration still parses cleanly.
+        let legacy = parse_floatplay_uri(
+            "floatplay://queue?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ&playNext=true",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy,
+            ParsedFloatPlayUri::Queue {
+                payload: OpenMediaPayload {
+                    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+                    ..Default::default()
+                },
+                resolve_with_ytdlp: None,
+                play_next: true,
+                thumbnail_url: None,
+                duration_sec: None,
+            }
+        );
+
+        // Full round-trip preserves valid http(s) thumbnail and finite positive duration.
+        let thumb = "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg";
+        let uri = build_queue_uri(&payload, Some(true), true, Some(thumb), Some(212.5)).unwrap();
+        assert!(uri.contains("thumbnailUrl="));
+        assert!(uri.contains("durationSec=212.5"));
+        let parsed = parse_floatplay_uri(&uri, false).unwrap();
+        assert_eq!(
+            parsed,
+            ParsedFloatPlayUri::Queue {
+                payload: payload.clone(),
+                resolve_with_ytdlp: Some(true),
+                play_next: true,
+                thumbnail_url: Some(thumb.to_string()),
+                duration_sec: Some(212.5),
+            }
+        );
+
+        // Invalid thumbnails and non-positive/non-finite durations are sanitized away.
+        let oversized = format!(
+            "https://img.example/{}.jpg",
+            "a".repeat(MAX_THUMBNAIL_URL_LEN)
+        );
+        for bad_thumb in [
+            "javascript:alert(1)",
+            "data:image/png;base64,AAAA",
+            "https://user:pass@img.example/t.jpg",
+            "https://img.example/t.jpg#frag",
+            oversized.as_str(),
+        ] {
+            let built = build_queue_uri(&payload, None, false, Some(bad_thumb), Some(0.0)).unwrap();
+            assert!(!built.contains("thumbnailUrl="), "should drop {bad_thumb}");
+            assert!(!built.contains("durationSec="));
+        }
+
+        let bad_parsed = parse_floatplay_uri(
+            "floatplay://queue?url=https%3A%2F%2Fexample.com%2Fv.mp4&thumbnailUrl=javascript%3Aalert(1)&durationSec=-5",
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            bad_parsed,
+            ParsedFloatPlayUri::Queue {
+                thumbnail_url: None,
+                duration_sec: None,
+                ..
+            }
         ));
     }
 }

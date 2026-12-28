@@ -29,7 +29,10 @@ use crate::auth::{
 };
 use crate::error::LocalRpcError;
 use crate::proxy::{proxy_stream_handler, StreamProxyRegistry};
-use crate::uri::{validate_open_media_payload, FLOATPLAY_RPC_HOST, FLOATPLAY_RPC_PORT};
+use crate::uri::{
+    sanitize_duration_sec, sanitize_http_thumbnail_url, validate_open_media_payload,
+    FLOATPLAY_RPC_HOST, FLOATPLAY_RPC_PORT,
+};
 use crate::ytdlp::{is_direct_stream_url, PrefetchResult, YtDlpManager, YtDlpMediaInfo};
 
 const RPC_BROADCAST_CAPACITY: usize = 256;
@@ -146,6 +149,18 @@ pub enum RpcRequest {
         resolve_with_ytdlp: Option<bool>,
         #[serde(default)]
         play_next: bool,
+        #[serde(
+            default,
+            alias = "thumbnail_url",
+            skip_serializing_if = "Option::is_none"
+        )]
+        thumbnail_url: Option<String>,
+        #[serde(
+            default,
+            alias = "duration_sec",
+            skip_serializing_if = "Option::is_none"
+        )]
+        duration_sec: Option<f64>,
     },
 }
 
@@ -229,11 +244,14 @@ pub trait PlayerControlBridge: Send + Sync {
     async fn open_media(&self, payload: OpenMediaPayload) -> Result<(), LocalRpcError>;
 
     /// Enqueues media onto the host Up-Next queue without interrupting active playback.
+    #[allow(clippy::too_many_arguments)]
     async fn add_to_queue(
         &self,
         _payload: OpenMediaPayload,
         _resolve_with_ytdlp: Option<bool>,
         _play_next: bool,
+        _thumbnail_url: Option<String>,
+        _duration_sec: Option<f64>,
     ) -> Result<usize, LocalRpcError> {
         Err(LocalRpcError::InvalidRequest(
             "queue operations are not supported by this host".to_string(),
@@ -1036,6 +1054,10 @@ enum HttpQueueBody {
         resolve_with_ytdlp: Option<bool>,
         #[serde(default, rename = "playNext")]
         play_next: bool,
+        #[serde(default, rename = "thumbnailUrl", alias = "thumbnail_url")]
+        thumbnail_url: Option<String>,
+        #[serde(default, rename = "durationSec", alias = "duration_sec")]
+        duration_sec: Option<f64>,
     },
     Direct {
         #[serde(flatten)]
@@ -1044,6 +1066,10 @@ enum HttpQueueBody {
         resolve_with_ytdlp: Option<bool>,
         #[serde(default, rename = "playNext")]
         play_next: bool,
+        #[serde(default, rename = "thumbnailUrl", alias = "thumbnail_url")]
+        thumbnail_url: Option<String>,
+        #[serde(default, rename = "durationSec", alias = "duration_sec")]
+        duration_sec: Option<f64>,
     },
 }
 
@@ -1107,17 +1133,29 @@ async fn queue_post_handler(
     let http_origin = extract_origin_header(&headers).map_err(ApiError::from_rpc)?;
     let token = extract_token(&headers, query.token.as_deref());
 
-    let (payload, resolve_with_ytdlp, play_next) = match body {
+    let (payload, resolve_with_ytdlp, play_next, thumbnail_url, duration_sec) = match body {
         HttpQueueBody::Wrapped {
             payload,
             resolve_with_ytdlp,
             play_next,
+            thumbnail_url,
+            duration_sec,
         }
         | HttpQueueBody::Direct {
             payload,
             resolve_with_ytdlp,
             play_next,
-        } => (payload, resolve_with_ytdlp, play_next),
+            thumbnail_url,
+            duration_sec,
+        } => (
+            payload,
+            resolve_with_ytdlp,
+            play_next,
+            thumbnail_url
+                .as_deref()
+                .and_then(sanitize_http_thumbnail_url),
+            duration_sec.and_then(sanitize_duration_sec),
+        ),
     };
 
     // Enforce file:// restriction immediately before auth prompt.
@@ -1165,7 +1203,13 @@ async fn queue_post_handler(
 
     let queue_length = state
         .bridge
-        .add_to_queue(payload, resolve_with_ytdlp, play_next)
+        .add_to_queue(
+            payload,
+            resolve_with_ytdlp,
+            play_next,
+            thumbnail_url,
+            duration_sec,
+        )
         .await
         .map_err(ApiError::from_rpc)?;
 
@@ -1758,11 +1802,23 @@ async fn handle_authenticated_ws_request(
             payload,
             resolve_with_ytdlp,
             play_next,
+            thumbnail_url,
+            duration_sec,
         } => {
             validate_open_media_payload(&payload, false)?;
+            let clean_thumb = thumbnail_url
+                .as_deref()
+                .and_then(sanitize_http_thumbnail_url);
+            let clean_dur = duration_sec.and_then(sanitize_duration_sec);
             let _ = state
                 .bridge
-                .add_to_queue(payload, resolve_with_ytdlp, play_next)
+                .add_to_queue(
+                    payload,
+                    resolve_with_ytdlp,
+                    play_next,
+                    clean_thumb,
+                    clean_dur,
+                )
                 .await?;
             send_optional_ack(socket, request_id).await
         }
@@ -3120,6 +3176,7 @@ mod tests {
                     duration_sec: None,
                     webpage_url: Some("https://www.twitch.tv/shroud".to_string()),
                     extractor_key: Some("TwitchStream".to_string()),
+                    thumbnail: None,
                     is_live: false,
                 },
             )
@@ -3568,6 +3625,248 @@ mod tests {
             .unwrap();
         assert_eq!(res_unapproved.status(), StatusCode::FORBIDDEN);
         assert_eq!(exit_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        handle.stop().await;
+    }
+
+    #[tokio::test]
+    async fn http_and_ws_add_to_queue_forward_and_sanitize_metadata() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::sync::Mutex as TokioMutex;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        type QueueCall = (
+            OpenMediaPayload,
+            Option<bool>,
+            bool,
+            Option<String>,
+            Option<f64>,
+        );
+
+        struct RecordingQueueBridge {
+            inner: EngineBridgeAdapter,
+            calls: Arc<TokioMutex<Vec<QueueCall>>>,
+        }
+
+        #[async_trait]
+        impl PlayerControlBridge for RecordingQueueBridge {
+            async fn state(&self) -> Result<PlaybackState, LocalRpcError> {
+                self.inner.state().await
+            }
+            async fn open_media(&self, payload: OpenMediaPayload) -> Result<(), LocalRpcError> {
+                self.inner.open_media(payload).await
+            }
+            async fn add_to_queue(
+                &self,
+                payload: OpenMediaPayload,
+                resolve_with_ytdlp: Option<bool>,
+                play_next: bool,
+                thumbnail_url: Option<String>,
+                duration_sec: Option<f64>,
+            ) -> Result<usize, LocalRpcError> {
+                let mut calls = self.calls.lock().await;
+                calls.push((
+                    payload,
+                    resolve_with_ytdlp,
+                    play_next,
+                    thumbnail_url,
+                    duration_sec,
+                ));
+                Ok(calls.len())
+            }
+            async fn set_paused(&self, paused: bool) -> Result<(), LocalRpcError> {
+                self.inner.set_paused(paused).await
+            }
+            async fn toggle_pause(&self) -> Result<bool, LocalRpcError> {
+                self.inner.toggle_pause().await
+            }
+            async fn seek(&self, time_sec: f64, relative: bool) -> Result<(), LocalRpcError> {
+                self.inner.seek(time_sec, relative).await
+            }
+            async fn frame_step(&self, direction: FrameStepDirection) -> Result<(), LocalRpcError> {
+                self.inner.frame_step(direction).await
+            }
+            async fn apply_modifiers(
+                &self,
+                patch: PartialVideoModifiers,
+            ) -> Result<VideoModifiers, LocalRpcError> {
+                self.inner.apply_modifiers(patch).await
+            }
+            async fn reset_modifiers(&self) -> Result<VideoModifiers, LocalRpcError> {
+                self.inner.reset_modifiers().await
+            }
+            async fn set_window_mode(&self, mode: WindowMode) -> Result<(), LocalRpcError> {
+                self.inner.set_window_mode(mode).await
+            }
+            async fn set_opacity(&self, opacity: f64) -> Result<(), LocalRpcError> {
+                self.inner.set_opacity(opacity).await
+            }
+            async fn select_track(
+                &self,
+                track_type: TrackType,
+                track_id: Option<u64>,
+            ) -> Result<(), LocalRpcError> {
+                self.inner.select_track(track_type, track_id).await
+            }
+            async fn add_subtitle(&self, subtitle: SubtitleInput) -> Result<(), LocalRpcError> {
+                self.inner.add_subtitle(subtitle).await
+            }
+            async fn close_media(&self) -> Result<(), LocalRpcError> {
+                self.inner.close_media().await
+            }
+            fn subscribe_events(&self) -> broadcast::Receiver<RpcEvent> {
+                self.inner.subscribe_events()
+            }
+        }
+
+        let calls = Arc::new(TokioMutex::new(Vec::new()));
+        let bridge = Arc::new(RecordingQueueBridge {
+            inner: EngineBridgeAdapter::new(Arc::new(MockMpvEngine::new())),
+            calls: Arc::clone(&calls),
+        });
+        let auth_store =
+            OriginAuthStore::in_memory(AuthConfig::default().with_trust_any_extension_scheme(true));
+        let handle = spawn_rpc_server(
+            RpcServerConfig::for_testing(),
+            bridge,
+            auth_store,
+            Arc::new(YtDlpManager::system_only()),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let queue_url = format!("{}/v1/queue", handle.http_url());
+
+        // 1. Wrapped HTTP body with camelCase thumbnailUrl + durationSec.
+        let r1 = client
+            .post(&queue_url)
+            .header(header::ORIGIN, "chrome-extension://test-ext")
+            .json(&serde_json::json!({
+                "payload": {
+                    "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "title": "Never Gonna Give You Up"
+                },
+                "resolveWithYtdlp": true,
+                "playNext": true,
+                "thumbnailUrl": "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg",
+                "durationSec": 212.5
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            r1.json::<serde_json::Value>().await.unwrap()["queueLength"],
+            1
+        );
+
+        // 2. Direct HTTP body without metadata (backwards-compatible).
+        let r2 = client
+            .post(&queue_url)
+            .header(header::ORIGIN, "chrome-extension://test-ext")
+            .json(&serde_json::json!({
+                "url": "https://example.com/legacy.mp4",
+                "title": "Legacy Item"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(
+            r2.json::<serde_json::Value>().await.unwrap()["queueLength"],
+            2
+        );
+
+        // 3. Direct HTTP body with snake_case aliases and invalid values sanitized to None.
+        let r3 = client
+            .post(&queue_url)
+            .header(header::ORIGIN, "chrome-extension://test-ext")
+            .json(&serde_json::json!({
+                "url": "https://example.com/sanitized.mp4",
+                "thumbnail_url": "javascript:alert(1)",
+                "duration_sec": 0.0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert_eq!(
+            r3.json::<serde_json::Value>().await.unwrap()["queueLength"],
+            3
+        );
+
+        // 4. WebSocket AddToQueue forwards thumbnailUrl and durationSec.
+        let (mut ws, _) = tokio_tungstenite::connect_async(handle.ws_url())
+            .await
+            .unwrap();
+        let _ready = ws.next().await.unwrap().unwrap();
+        ws.send(WsMessage::Text(
+            serde_json::json!({
+                "type": "hello",
+                "requestId": "h-1",
+                "clientName": "ext",
+                "origin": "chrome-extension://test-ext"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let _hello_ack = ws.next().await.unwrap().unwrap();
+
+        ws.send(WsMessage::Text(
+            serde_json::json!({
+                "type": "addToQueue",
+                "requestId": "q-1",
+                "payload": {
+                    "url": "https://vimeo.com/123456",
+                    "title": "Vimeo Clip"
+                },
+                "playNext": false,
+                "thumbnailUrl": "https://i.vimeocdn.com/video/123456.jpg",
+                "durationSec": 95.0
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let ack = loop {
+            let text = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let ev: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if ev["type"] == "ack" && ev["requestId"] == "q-1" {
+                break ev;
+            }
+        };
+        assert_eq!(ack["type"], "ack");
+        assert_eq!(ack["requestId"], "q-1");
+        let _ = ws.close(None).await;
+
+        let recorded = calls.lock().await;
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded[0].1, Some(true));
+        assert!(recorded[0].2);
+        assert_eq!(
+            recorded[0].3.as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg")
+        );
+        assert_eq!(recorded[0].4, Some(212.5));
+
+        assert_eq!(recorded[1].0.url, "https://example.com/legacy.mp4");
+        assert_eq!(recorded[1].3, None);
+        assert_eq!(recorded[1].4, None);
+
+        assert_eq!(recorded[2].0.url, "https://example.com/sanitized.mp4");
+        assert_eq!(recorded[2].3, None);
+        assert_eq!(recorded[2].4, None);
+
+        assert_eq!(recorded[3].0.url, "https://vimeo.com/123456");
+        assert_eq!(
+            recorded[3].3.as_deref(),
+            Some("https://i.vimeocdn.com/video/123456.jpg")
+        );
+        assert_eq!(recorded[3].4, Some(95.0));
 
         handle.stop().await;
     }
