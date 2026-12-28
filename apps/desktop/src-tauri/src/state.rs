@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -8,11 +8,12 @@ use local_rpc::{OriginAuthStore, RpcEvent, RpcServerHandle, YtDlpManager};
 use media_intel::{
     canonicalize_resume_url, compute_media_key, detect_system_subtitle_lang,
     normalize_sub_lang_code, AniSkipClient, AudioTrackPreference, Bookmark, CinemetaClient,
-    ExternalSubtitleRef, IntroDbClient, OpenSubtitlesRestClient, OpenSubtitlesRestConfig,
-    PersistedSkipPreferences, ProfileStore, SegmentSkipTracker, SilenceSkipper, SponsorBlockClient,
-    StremioAddonDescriptor, StremioAddonStream, StremioApiClient, StremioLocalServerClient,
-    StremioOpenSubtitlesClient, StremioPlayerPreference, SubtitleTrackPreference, TraktClient,
-    TraktConfig, TraktToken, UserPreferences, WindowBounds, DEFAULT_HOLD_BOOST_MULTIPLIER,
+    CinemetaMeta, CinemetaSeriesMeta, ExternalSubtitleRef, IntroDbClient, OpenSubtitlesRestClient,
+    OpenSubtitlesRestConfig, PersistedSkipPreferences, ProfileStore, SegmentSkipTracker,
+    SilenceSkipper, SponsorBlockClient, StremioAddonDescriptor, StremioAddonStream,
+    StremioApiClient, StremioLocalServerClient, StremioOpenSubtitlesClient,
+    StremioPlayerPreference, SubtitleTrackPreference, TraktClient, TraktConfig, TraktToken,
+    UserPreferences, WindowBounds, DEFAULT_HOLD_BOOST_MULTIPLIER,
 };
 use mpv_bridge::{
     AbLoopState, BufferPreset, GameProcessInfo, GraphicsApi as MpvGraphicsApi, MediaEngine,
@@ -30,6 +31,10 @@ pub use crate::stremio_desktop::StremioDesktopIntegrationStatus;
 
 pub const EPISODE_STREAMS_CACHE_TTL: Duration = Duration::from_secs(300);
 pub const EPISODE_STREAMS_CACHE_MAX_ENTRIES: usize = 24;
+pub const CINEMETA_META_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+pub const CINEMETA_META_CACHE_MAX_ENTRIES: usize = 64;
+pub const QUEUE_ENRICH_HTTP_CONCURRENCY: usize = 4;
+pub const QUEUE_ENRICH_YTDLP_CONCURRENCY: usize = 2;
 pub const SUBTITLE_CACHE_MAX_FILES: usize = 100;
 pub const STREMIO_ADDONS_DISK_CACHE_STALE_AGE: Duration = Duration::from_secs(15 * 60);
 
@@ -493,6 +498,115 @@ impl EpisodeStreamsCache {
     }
 }
 
+pub type CinemetaMetaCacheKey = (String, String);
+
+#[derive(Debug, Clone)]
+pub enum CachedCinemetaMeta {
+    Series(CinemetaSeriesMeta),
+    Movie(CinemetaMeta),
+}
+
+#[derive(Debug, Clone)]
+struct CachedCinemetaEntry {
+    meta: CachedCinemetaMeta,
+    cached_at: Instant,
+}
+
+/// Bounded 30-minute TTL cache for Cinemeta series and movie metadata lookups.
+#[derive(Debug, Default)]
+pub struct CinemetaMetaCache {
+    entries: HashMap<CinemetaMetaCacheKey, CachedCinemetaEntry>,
+}
+
+impl CinemetaMetaCache {
+    fn normalize_key(media_type: &str, imdb_id: &str) -> CinemetaMetaCacheKey {
+        (
+            media_type.trim().to_ascii_lowercase(),
+            imdb_id.trim().to_ascii_lowercase(),
+        )
+    }
+
+    pub fn prune_expired(&mut self) {
+        self.entries
+            .retain(|_, entry| entry.cached_at.elapsed() < CINEMETA_META_CACHE_TTL);
+    }
+
+    pub fn get_series(&mut self, imdb_id: &str) -> Option<CinemetaSeriesMeta> {
+        self.prune_expired();
+        let key = Self::normalize_key("series", imdb_id);
+        match self.entries.get(&key).map(|entry| &entry.meta) {
+            Some(CachedCinemetaMeta::Series(meta)) => Some(meta.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn insert_series(&mut self, imdb_id: &str, meta: CinemetaSeriesMeta) {
+        self.insert_raw("series", imdb_id, CachedCinemetaMeta::Series(meta));
+    }
+
+    pub fn get_movie(&mut self, imdb_id: &str) -> Option<CinemetaMeta> {
+        self.prune_expired();
+        let key = Self::normalize_key("movie", imdb_id);
+        match self.entries.get(&key).map(|entry| &entry.meta) {
+            Some(CachedCinemetaMeta::Movie(meta)) => Some(meta.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn insert_movie(&mut self, imdb_id: &str, meta: CinemetaMeta) {
+        self.insert_raw("movie", imdb_id, CachedCinemetaMeta::Movie(meta));
+    }
+
+    fn insert_raw(&mut self, media_type: &str, imdb_id: &str, meta: CachedCinemetaMeta) {
+        let key = Self::normalize_key(media_type, imdb_id);
+        if key.1.is_empty() {
+            return;
+        }
+        self.prune_expired();
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= CINEMETA_META_CACHE_MAX_ENTRIES {
+                let oldest_key = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.cached_at)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest_key {
+                    self.entries.remove(&k);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.entries.insert(
+            key,
+            CachedCinemetaEntry {
+                meta,
+                cached_at: Instant::now(),
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn backdate_entry(&mut self, media_type: &str, imdb_id: &str, age: Duration) {
+        let key = Self::normalize_key(media_type, imdb_id);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if let Some(ts) = Instant::now().checked_sub(age) {
+                entry.cached_at = ts;
+            }
+        }
+    }
+}
+
 /// Failure category matching `StremioPlayerFallbackReason` in `apps/desktop/src/lib/ipc.ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -853,6 +967,10 @@ pub struct AppState {
     pub subtitle_cache_dir: PathBuf,
     pub addon_resolve_lock: AsyncMutex<()>,
     pub episode_streams_cache: Mutex<EpisodeStreamsCache>,
+    pub cinemeta_meta_cache: Mutex<CinemetaMetaCache>,
+    pub queue_enrich_http_sem: Arc<tokio::sync::Semaphore>,
+    pub queue_enrich_ytdlp_sem: Arc<tokio::sync::Semaphore>,
+    pub queue_enrich_in_flight: Arc<Mutex<HashSet<String>>>,
     pub next_episode_prefetched_key: Mutex<Option<String>>,
     pub stremio_addons_disk_loaded: Mutex<Option<String>>,
     pub stremio_swr_refresh_in_flight: AtomicBool,
@@ -1111,6 +1229,14 @@ impl AppState {
             subtitle_cache_dir,
             addon_resolve_lock: AsyncMutex::new(()),
             episode_streams_cache: Mutex::new(EpisodeStreamsCache::default()),
+            cinemeta_meta_cache: Mutex::new(CinemetaMetaCache::default()),
+            queue_enrich_http_sem: Arc::new(tokio::sync::Semaphore::new(
+                QUEUE_ENRICH_HTTP_CONCURRENCY,
+            )),
+            queue_enrich_ytdlp_sem: Arc::new(tokio::sync::Semaphore::new(
+                QUEUE_ENRICH_YTDLP_CONCURRENCY,
+            )),
+            queue_enrich_in_flight: Arc::new(Mutex::new(HashSet::new())),
             next_episode_prefetched_key: Mutex::new(None),
             stremio_addons_disk_loaded: Mutex::new(None),
             stremio_swr_refresh_in_flight: AtomicBool::new(false),

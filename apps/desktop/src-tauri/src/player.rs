@@ -25,14 +25,14 @@ use media_intel::{
     parse_stremio_local_url, parse_stremio_m3u_payloads, parse_stremio_video_id,
     parse_subtitle_cues, rank_subtitles, save_stremio_addons_cache_async,
     score_external_subtitle_for_pref, search_subtitle_cues, stremio_addons_cache_path,
-    write_snapshot_bytes_async, AudioTrackPreference, CinemetaMediaType, CinemetaSeriesMeta,
-    ContextProfileKeyType, EffectiveMediaTrackPreferences, ExternalSubtitleDescriptor,
-    ExternalSubtitleRef, ResumeEntry, StremioAddonDescriptor, StremioAddonManifest,
-    StremioAddonResource, StremioAddonStream, StremioAddonsDiskCache, StremioLibraryItem,
-    StremioLibraryItemState, StremioPlayerPreference, StremioSession, StremioSubtitleQuery,
-    StremioTorrentFile, SubtitleCandidate, SubtitlePreferenceMode, SubtitleSearchResult,
-    SubtitleSourceKind, SubtitleTrackPreference, DEFAULT_RECENT_RESUMES_LIMIT,
-    MAX_SUBTITLE_SEARCH_HITS, STREMIO_OPENSUBTITLES_V3_BASE_URL,
+    title_needs_enrichment, write_snapshot_bytes_async, AudioTrackPreference, CinemetaMediaType,
+    CinemetaSeriesMeta, ContextProfileKeyType, EffectiveMediaTrackPreferences,
+    ExternalSubtitleDescriptor, ExternalSubtitleRef, ResumeEntry, StremioAddonDescriptor,
+    StremioAddonManifest, StremioAddonResource, StremioAddonStream, StremioAddonsDiskCache,
+    StremioLibraryItem, StremioLibraryItemState, StremioPlayerPreference, StremioSession,
+    StremioSubtitleQuery, StremioTorrentFile, SubtitleCandidate, SubtitlePreferenceMode,
+    SubtitleSearchResult, SubtitleSourceKind, SubtitleTrackPreference,
+    DEFAULT_RECENT_RESUMES_LIMIT, MAX_SUBTITLE_SEARCH_HITS, STREMIO_OPENSUBTITLES_V3_BASE_URL,
 };
 use mpv_bridge::{
     compute_pip_sub_scale, BufferPreset, ChapterInfo, EngineEvent, FrameStepDirection,
@@ -788,16 +788,16 @@ pub(crate) async fn open_media_unified_impl(
                 if opts.preloaded_audio_tracks.is_empty() && !resolved.audio_tracks.is_empty() {
                     opts.preloaded_audio_tracks = resolved.audio_tracks.clone();
                 }
-                if let Some(ref resolved_title) = resolved.title {
-                    maybe_enrich_active_queue_item_title(
-                        app,
-                        state,
-                        &orig_input_url,
-                        &origin_url,
-                        resolved_title,
-                    )
-                    .await;
-                }
+                maybe_enrich_active_queue_item_metadata(
+                    app,
+                    state,
+                    &orig_input_url,
+                    &origin_url,
+                    resolved.title.as_deref(),
+                    resolved.thumbnail.as_deref(),
+                    resolved.duration_sec,
+                )
+                .await;
                 let orig_title = payload.title.clone();
                 let orig_subs = payload.subtitles.clone();
                 let orig_imdb = payload.imdb_id.clone();
@@ -3154,26 +3154,25 @@ fn merge_audio_track_headers(
     merged
 }
 
-fn title_needs_enrichment(title: Option<&str>) -> bool {
-    let Some(trimmed) = title.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true;
-    };
-    let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("file://")
-        || lower.starts_with("www.")
-}
-
-async fn maybe_enrich_active_queue_item_title(
+async fn maybe_enrich_active_queue_item_metadata(
     app: Option<&AppHandle>,
     state: &Arc<AppState>,
     orig_input_url: &str,
     resolved_origin_url: &str,
-    resolved_title: &str,
+    resolved_title: Option<&str>,
+    resolved_thumbnail: Option<&str>,
+    resolved_duration_sec: Option<f64>,
 ) {
-    let trimmed = resolved_title.trim();
-    if title_needs_enrichment(Some(trimmed)) {
+    let clean_title = resolved_title
+        .map(str::trim)
+        .filter(|t| !title_needs_enrichment(Some(t)))
+        .map(str::to_string);
+    let clean_thumb = resolved_thumbnail
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::queue::normalize_youtube_thumbnail_url);
+    let valid_duration = resolved_duration_sec.filter(|d| d.is_finite() && *d > 0.0);
+    if clean_title.is_none() && clean_thumb.is_none() && valid_duration.is_none() {
         return;
     }
     let (active_id, auto_advance) = match state.overlay.read() {
@@ -3186,6 +3185,7 @@ async fn maybe_enrich_active_queue_item_title(
     let orig_canon = canonicalize_resume_url(orig_input_url);
     let resolved_canon = canonicalize_resume_url(resolved_origin_url);
     let updated_items = {
+        let _write_guard = state.profile_store_write_lock.lock().await;
         let mut store = state.profile_store.lock().await;
         let Some(existing) = store.get_queue_item(&active_id) else {
             return;
@@ -3194,10 +3194,28 @@ async fn maybe_enrich_active_queue_item_title(
         let url_matches = existing.payload.url == orig_input_url
             || (!orig_canon.is_empty() && item_canon == orig_canon)
             || (!resolved_canon.is_empty() && item_canon == resolved_canon);
-        if !url_matches || !title_needs_enrichment(existing.payload.title.as_deref()) {
+        if !url_matches {
             return;
         }
-        if store.update_queue_item_title(&active_id, trimmed.to_string()) {
+        let thumb_to_apply = if existing.thumbnail_url.is_none()
+            || crate::queue::is_metahub_fallback_thumbnail(existing.thumbnail_url.as_deref())
+        {
+            clean_thumb
+        } else {
+            None
+        };
+        let duration_to_apply = if existing.duration_sec.is_none() {
+            valid_duration
+        } else {
+            None
+        };
+        if store.update_queue_item_metadata(
+            &active_id,
+            clean_title,
+            thumb_to_apply,
+            duration_to_apply,
+            false,
+        ) {
             Some(store.queue().to_vec())
         } else {
             None
@@ -3205,7 +3223,7 @@ async fn maybe_enrich_active_queue_item_title(
     };
     if let Some(items) = updated_items {
         if let Err(err) = state.persist_profile_store_async().await {
-            warn!(error = %err, "failed to persist enriched queue item title");
+            warn!(error = %err, "failed to persist enriched queue item metadata");
         }
         crate::queue::emit_queue_changed(
             app,
@@ -7448,6 +7466,8 @@ impl PlayerControlBridge for HostRpcBridge {
         payload: OpenMediaPayload,
         resolve_with_ytdlp: Option<bool>,
         play_next: bool,
+        thumbnail_url: Option<String>,
+        duration_sec: Option<f64>,
     ) -> Result<usize, LocalRpcError> {
         let dto = crate::queue::enqueue_item(
             self.app.as_ref(),
@@ -7455,8 +7475,8 @@ impl PlayerControlBridge for HostRpcBridge {
             payload,
             resolve_with_ytdlp,
             play_next,
-            None,
-            None,
+            duration_sec,
+            thumbnail_url,
             false,
         )
         .await
@@ -8645,6 +8665,8 @@ pub async fn handle_cli_args(
                     payload,
                     resolve_with_ytdlp,
                     play_next,
+                    thumbnail_url,
+                    duration_sec,
                 } => {
                     if let Err(err) = crate::queue::enqueue_item(
                         Some(app),
@@ -8652,8 +8674,8 @@ pub async fn handle_cli_args(
                         payload,
                         resolve_with_ytdlp,
                         play_next,
-                        None,
-                        None,
+                        duration_sec,
+                        thumbnail_url,
                         false,
                     )
                     .await
@@ -11365,7 +11387,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn maybe_enrich_active_queue_item_title_updates_only_missing_or_url_titles() {
+    async fn maybe_enrich_active_queue_item_metadata_backfills_title_thumb_and_duration() {
         use local_rpc::{AuthConfig, OriginAuthStore, YtDlpManager};
         use media_intel::ProfileStore;
         use mpv_bridge::MockMpvEngine;
@@ -11391,13 +11413,14 @@ mod tests {
             .unwrap(),
         );
 
-        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        // Non-YouTube page without thumbnail/duration and with generic title.
+        let url = "https://vimeo.com/123456789";
         let q = crate::queue::enqueue_item(
             None,
             &state,
             OpenMediaPayload {
                 url: url.to_string(),
-                title: Some(url.to_string()),
+                title: Some("Vimeo".to_string()),
                 ..Default::default()
             },
             Some(true),
@@ -11411,21 +11434,49 @@ mod tests {
         let id = q.items[0].id.clone();
         state.overlay.write().unwrap().active_queue_item_id = Some(id.clone());
 
-        // Raw URL title should be replaced by resolved title.
-        maybe_enrich_active_queue_item_title(None, &state, url, url, "Real Video Title").await;
+        // Generic title, missing thumbnail (normalized from hqdefault), and missing duration are backfilled.
+        maybe_enrich_active_queue_item_metadata(
+            None,
+            &state,
+            url,
+            url,
+            Some("Real Video Title"),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"),
+            Some(212.5),
+        )
+        .await;
         let updated = crate::queue::get_queue_state(&state).await;
         assert_eq!(
             updated.items[0].payload.title.as_deref(),
             Some("Real Video Title")
         );
+        assert_eq!(
+            updated.items[0].thumbnail_url.as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg")
+        );
+        assert_eq!(updated.items[0].duration_sec, Some(212.5));
 
-        // Once a real title is present, it is not overwritten.
-        maybe_enrich_active_queue_item_title(None, &state, url, url, "Other Title").await;
+        // Once real title, thumbnail, and duration are present, they are not overwritten.
+        maybe_enrich_active_queue_item_metadata(
+            None,
+            &state,
+            url,
+            url,
+            Some("Other Title"),
+            Some("https://cdn.example.com/other.jpg"),
+            Some(999.0),
+        )
+        .await;
         let unchanged = crate::queue::get_queue_state(&state).await;
         assert_eq!(
             unchanged.items[0].payload.title.as_deref(),
             Some("Real Video Title")
         );
+        assert_eq!(
+            unchanged.items[0].thumbnail_url.as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg")
+        );
+        assert_eq!(unchanged.items[0].duration_sec, Some(212.5));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

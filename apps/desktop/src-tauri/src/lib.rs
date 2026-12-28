@@ -1770,6 +1770,7 @@ mod tests {
             imdb_id: None,
             name: "Game of Thrones".to_string(),
             poster: None,
+            background: None,
             videos: vec![
                 CinemetaEpisode {
                     id: "tt0944947:2:1".to_string(),
@@ -3165,6 +3166,7 @@ mod tests {
                     subtitles: Vec::new(),
                     youtube_id: None,
                     title: Some("Twitch Live".to_string()),
+                    thumbnail: None,
                     duration_sec: None,
                     webpage_url: Some("https://www.twitch.tv/demo".to_string()),
                     extractor_key: Some("TwitchStream".to_string()),
@@ -5012,6 +5014,7 @@ mod tests {
             imdb_id: Some("tt43691353".to_string()),
             name: "Overgeared".to_string(),
             poster: None,
+            background: None,
             videos: (1..=9)
                 .map(|ep| CinemetaEpisode {
                     id: format!("tt43691353:1:{ep}"),
@@ -5062,6 +5065,7 @@ mod tests {
             imdb_id: Some("tt2560140".to_string()),
             name: "Attack on Titan".to_string(),
             poster: None,
+            background: None,
             videos: multi_videos,
         };
         assert_eq!(
@@ -5118,6 +5122,7 @@ mod tests {
             ),
             audio_tracks: Vec::new(),
             title: Some("Never Gonna Give You Up".to_string()),
+            thumbnail: None,
             http_headers: std::collections::BTreeMap::new(),
             subtitles: Vec::new(),
             chapters: Vec::new(),
@@ -5816,6 +5821,7 @@ mod tests {
                     subtitles: Vec::new(),
                     youtube_id: None,
                     title: Some("Vimeo Short".to_string()),
+                    thumbnail: None,
                     duration_sec: Some(612.0),
                     webpage_url: Some("https://vimeo.com/123456789".to_string()),
                     extractor_key: Some("Vimeo".to_string()),
@@ -6406,6 +6412,7 @@ mod tests {
                     subtitles: Vec::new(),
                     youtube_id: Some("dQw4w9WgXcQ".to_string()),
                     title: Some("Multi Audio Video".to_string()),
+                    thumbnail: None,
                     duration_sec: Some(212.0),
                     webpage_url: Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string()),
                     extractor_key: Some("Youtube".to_string()),
@@ -8574,6 +8581,7 @@ mod tests {
                     subtitles: Vec::new(),
                     youtube_id: Some("dQw4w9WgXcQ".to_string()),
                     title: Some("Header Test".to_string()),
+                    thumbnail: None,
                     duration_sec: Some(100.0),
                     webpage_url: Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string()),
                     extractor_key: Some("Youtube".to_string()),
