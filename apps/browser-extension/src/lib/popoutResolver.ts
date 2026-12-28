@@ -191,10 +191,19 @@ export function resolvePopOutPayload(input: PopOutResolveInput): ResolvedPopOutM
       const episode =
         basePayload?.episode ??
         (canFallbackEpisode ? effectiveStremioState?.stremio.episode : undefined);
+      const rawBaseTitle = basePayload?.title?.trim();
+      const baseTitleLooksNoisy =
+        !rawBaseTitle ||
+        /\r?\n/.test(rawBaseTitle) ||
+        /^(?:stremio|freedom to stream|stremio\s*[-–|:]\s*freedom to stream)$/i.test(rawBaseTitle);
+      const cachedStremioTitle = canFallbackToStremio
+        ? effectiveStremioState?.stremio.title
+        : undefined;
       const title =
-        basePayload?.title ??
-        (canFallbackToStremio ? effectiveStremioState?.stremio.title : undefined) ??
-        pageTitle;
+        (!baseTitleLooksNoisy ? rawBaseTitle : undefined) ??
+        cachedStremioTitle ??
+        pageTitle ??
+        rawBaseTitle;
       const finalStart =
         startTimeSec !== undefined && startTimeSec >= 0
           ? startTimeSec

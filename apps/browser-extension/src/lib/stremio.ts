@@ -1,4 +1,8 @@
-import type { OpenMediaPayload, SubtitleInput } from '@floatplay/protocol';
+import {
+  isValidHttpThumbnailUrl,
+  type OpenMediaPayload,
+  type SubtitleInput,
+} from '@floatplay/protocol';
 
 export type StremioMediaType = 'movie' | 'series' | 'anime' | 'channel' | 'tv';
 
@@ -10,6 +14,7 @@ export interface StremioParsedState {
   season?: number;
   episode?: number;
   title?: string;
+  thumbnailUrl?: string;
   streamUrl?: string;
   headers?: Record<string, string>;
   subtitles: SubtitleInput[];
@@ -17,11 +22,117 @@ export interface StremioParsedState {
 
 export interface StremioDomSnapshot {
   title?: string;
+  thumbnailUrl?: string;
   imdbId?: string;
   season?: number;
   episode?: number;
   videoSrc?: string;
   subtitles: SubtitleInput[];
+}
+
+const STREMIO_PLACEHOLDER_TITLES = new Set([
+  'stremio',
+  'freedom to stream',
+  'stremio - freedom to stream',
+  'stremio web',
+  'undefined',
+  'null',
+]);
+
+function cleanStremioTitle(raw: string | null | undefined): string | undefined {
+  if (!raw || typeof raw !== 'string') {
+    return undefined;
+  }
+  const cleaned = raw
+    .replace(/^\(\d+\+?\)\s*/, '')
+    .replace(/^Stremio\s*[-–|:]\s*/i, '')
+    .replace(/\s*[-–|:]\s*Stremio$/i, '')
+    .trim();
+  if (!cleaned || STREMIO_PLACEHOLDER_TITLES.has(cleaned.toLowerCase())) {
+    return undefined;
+  }
+  return cleaned;
+}
+
+function formatEpisodeTag(season?: number, episode?: number): string | undefined {
+  if (
+    season === undefined ||
+    episode === undefined ||
+    !Number.isInteger(season) ||
+    !Number.isInteger(episode) ||
+    season < 0 ||
+    episode < 0
+  ) {
+    return undefined;
+  }
+  return `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`;
+}
+
+/**
+ * Derives a deterministic Metahub thumbnail URL for IMDb (`tt...`) catalog items:
+ * episode still for series episodes, or background/backdrop for movies and shows.
+ */
+export function deriveStremioMetahubThumbnail(
+  imdbId?: string,
+  season?: number,
+  episode?: number,
+): string | undefined {
+  if (!imdbId) {
+    return undefined;
+  }
+  const normalized = imdbId.trim().toLowerCase();
+  if (!/^tt\d{6,10}$/.test(normalized)) {
+    return undefined;
+  }
+  const candidate =
+    season !== undefined &&
+    episode !== undefined &&
+    Number.isInteger(season) &&
+    Number.isInteger(episode) &&
+    season >= 0 &&
+    episode >= 0
+      ? `https://episodes.metahub.space/${normalized}/${season}/${episode}/w780.jpg`
+      : `https://images.metahub.space/background/medium/${normalized}/img`;
+  return isValidHttpThumbnailUrl(candidate) ? candidate : undefined;
+}
+
+function pickValidStremioThumbnail(
+  candidates: Array<unknown>,
+  baseUrl?: string,
+): string | undefined {
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') {
+      continue;
+    }
+    const trimmed = raw.trim();
+    if (!trimmed || /^(?:data|blob|javascript):/i.test(trimmed)) {
+      continue;
+    }
+    try {
+      const parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
+      parsed.hash = '';
+      if (isValidHttpThumbnailUrl(parsed.href)) {
+        return parsed.href;
+      }
+    } catch {
+      // Ignore malformed thumbnail candidates.
+    }
+  }
+  return undefined;
+}
+
+function cleanTorrentStreamTitle(raw: string | undefined): string | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) {
+    return undefined;
+  }
+  return cleanStremioTitle(lines[0]);
 }
 
 const STREMIO_WEB_HOSTS = new Set([
@@ -286,6 +397,11 @@ export function parseStremioWebHash(urlOrHash: string): StremioParsedState {
   let streamUrl: string | undefined;
   let headers: Record<string, string> | undefined;
   let title: string | undefined;
+  let metaName: string | undefined;
+  let videoName: string | undefined;
+  let jsonTitle: string | undefined;
+  let streamTitle: string | undefined;
+  let thumbnailUrl: string | undefined;
   let subtitles: SubtitleInput[] = [];
 
   if (route === 'player') {
@@ -344,17 +460,59 @@ export function parseStremioWebHash(urlOrHash: string): StremioParsedState {
         if (subtitles.length === 0) {
           subtitles = parseSubtitlesField(innerStream.subtitles ?? jsonObj.subtitles);
         }
-        if (!title) {
-          if (typeof jsonObj.title === 'string' && jsonObj.title.trim()) {
-            title = jsonObj.title.trim();
-          } else if (typeof innerStream.title === 'string' && innerStream.title.trim()) {
-            title = innerStream.title.trim();
-          }
-        }
         const metaObj =
           typeof jsonObj.metaItem === 'object' && jsonObj.metaItem !== null
             ? (jsonObj.metaItem as Record<string, unknown>)
             : jsonObj;
+        const videoObj =
+          typeof jsonObj.video === 'object' && jsonObj.video !== null
+            ? (jsonObj.video as Record<string, unknown>)
+            : typeof metaObj.video === 'object' && metaObj.video !== null
+              ? (metaObj.video as Record<string, unknown>)
+              : null;
+        if (!metaName) {
+          const candidateMetaName =
+            cleanStremioTitle(typeof metaObj.name === 'string' ? metaObj.name : undefined) ??
+            cleanStremioTitle(typeof metaObj.title === 'string' ? metaObj.title : undefined) ??
+            cleanStremioTitle(typeof jsonObj.name === 'string' ? jsonObj.name : undefined);
+          if (candidateMetaName) {
+            metaName = candidateMetaName;
+          }
+        }
+        if (!videoName && videoObj) {
+          const candidateVideoName =
+            cleanStremioTitle(typeof videoObj.name === 'string' ? videoObj.name : undefined) ??
+            cleanStremioTitle(typeof videoObj.title === 'string' ? videoObj.title : undefined);
+          if (candidateVideoName) {
+            videoName = candidateVideoName;
+          }
+        }
+        if (!jsonTitle && typeof jsonObj.title === 'string') {
+          const candidate = jsonObj.title.trim();
+          if (candidate && !/\r?\n/.test(candidate)) {
+            jsonTitle = cleanStremioTitle(candidate);
+          } else if (candidate && !streamTitle) {
+            streamTitle = cleanTorrentStreamTitle(candidate);
+          }
+        }
+        if (!streamTitle && typeof innerStream.title === 'string') {
+          const candidate = innerStream.title.trim();
+          if (candidate) {
+            streamTitle = /\r?\n/.test(candidate)
+              ? cleanTorrentStreamTitle(candidate)
+              : cleanStremioTitle(candidate);
+          }
+        }
+        if (!thumbnailUrl) {
+          thumbnailUrl = pickValidStremioThumbnail([
+            videoObj?.thumbnail,
+            innerStream.thumbnail,
+            metaObj.poster,
+            metaObj.background,
+            jsonObj.thumbnail,
+            jsonObj.poster,
+          ]);
+        }
         for (const candidate of [
           jsonObj.videoId,
           jsonObj.video_id,
@@ -384,6 +542,33 @@ export function parseStremioWebHash(urlOrHash: string): StremioParsedState {
     }
   }
 
+  if (!title) {
+    if (metaName) {
+      const epTag = formatEpisodeTag(season, episode);
+      const hasEpTag = epTag ? metaName.toUpperCase().includes(epTag) : false;
+      const parts = [metaName];
+      if (epTag && !hasEpTag) {
+        parts.push(epTag);
+      }
+      if (videoName && videoName.toLowerCase() !== metaName.toLowerCase()) {
+        title = `${parts.join(' ')} - ${videoName}`;
+      } else {
+        title = parts.join(' ');
+      }
+    } else if (jsonTitle) {
+      title = jsonTitle;
+    } else if (videoName) {
+      const epTag = formatEpisodeTag(season, episode);
+      title = epTag && !videoName.toUpperCase().includes(epTag) ? `${epTag} - ${videoName}` : videoName;
+    } else if (streamTitle) {
+      title = streamTitle;
+    }
+  }
+
+  if (!thumbnailUrl) {
+    thumbnailUrl = deriveStremioMetahubThumbnail(imdbId, season, episode);
+  }
+
   return {
     isStremioWeb,
     route,
@@ -392,6 +577,7 @@ export function parseStremioWebHash(urlOrHash: string): StremioParsedState {
     ...(season !== undefined ? { season } : {}),
     ...(episode !== undefined ? { episode } : {}),
     ...(title ? { title } : {}),
+    ...(thumbnailUrl ? { thumbnailUrl } : {}),
     ...(streamUrl ? { streamUrl } : {}),
     ...(headers ? { headers } : {}),
     subtitles,
@@ -466,10 +652,7 @@ export function extractStremioDomSnapshot(doc: Document, baseUrl?: string): Stre
   ];
   let title: string | undefined;
   for (const raw of titleCandidates) {
-    const cleaned = raw
-      ?.replace(/^Stremio\s*[-–|:]\s*/i, '')
-      .replace(/\s*[-–|:]\s*Stremio$/i, '')
-      .trim();
+    const cleaned = cleanStremioTitle(raw);
     if (cleaned) {
       title = cleaned;
       break;
@@ -484,12 +667,30 @@ export function extractStremioDomSnapshot(doc: Document, baseUrl?: string): Stre
     }
   }
 
+  let thumbnailUrl: string | undefined;
+  if (typeof doc.querySelector === 'function') {
+    const imgCandidates = [
+      doc.querySelector('img[src*="episodes.metahub.space"]'),
+      doc.querySelector('img[src*="metahub.space"]'),
+      doc.querySelector('[class*="poster"] img'),
+      doc.querySelector('[class*="thumbnail"] img'),
+    ];
+    thumbnailUrl = pickValidStremioThumbnail(
+      imgCandidates.map((img) => img?.getAttribute?.('src') ?? (img as HTMLImageElement | null)?.src),
+      baseUrl ?? doc.URL,
+    );
+  }
+  if (!thumbnailUrl) {
+    thumbnailUrl = deriveStremioMetahubThumbnail(imdbId, season, episode);
+  }
+
   const video = doc.querySelector('video');
   const rawVideoSrc = video?.currentSrc || video?.getAttribute('src') || '';
   const videoSrc = /^https?:\/\//i.test(rawVideoSrc) ? rawVideoSrc : undefined;
 
   return {
     ...(title ? { title } : {}),
+    ...(thumbnailUrl ? { thumbnailUrl } : {}),
     ...(imdbId ? { imdbId } : {}),
     ...(season !== undefined ? { season } : {}),
     ...(episode !== undefined ? { episode } : {}),

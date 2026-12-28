@@ -20,10 +20,13 @@ import {
 import {
   extractBestPageTitle,
   extractDirectVideoSrc,
+  extractPageThumbnail,
+  extractThumbnailFromLinkElement,
   extractTitleFromLinkElement,
   extractVideoTrackSubtitles,
   isLiveVideoElement,
 } from '../lib/videoUtils.ts';
+import { extractYouTubeVideoId } from '../lib/sniffer.ts';
 
 declare global {
   interface Window {
@@ -712,6 +715,7 @@ function collectCurrentStremioState(
     season: hashState.season ?? dom.season,
     episode: hashState.episode ?? dom.episode,
     title: hashState.title ?? dom.title,
+    thumbnailUrl: hashState.thumbnailUrl ?? dom.thumbnailUrl,
     subtitles:
       hashState.subtitles.length > 0 ? hashState.subtitles : dom.subtitles,
   };
@@ -787,7 +791,13 @@ function initStremioWebAdapter(): void {
         ? video.duration
         : undefined;
     const videoSrc = extractVideoSrcSafe(video);
-    const pageTitle = extractBestPageTitle(document, window.location.hostname, window.location.pathname);
+    const { stremio } = collectCurrentStremioState(undefined, video);
+    const pageTitle =
+      stremio.title ??
+      (extractBestPageTitle(document, window.location.hostname, window.location.pathname).trim() ||
+        undefined);
+    const thumbnailUrl =
+      stremio.thumbnailUrl ?? extractPageThumbnail(document, video, window.location.href);
 
     if (!preservePlayback) {
       if (!video.paused && typeof video.pause === 'function') {
@@ -804,7 +814,8 @@ function initStremioWebAdapter(): void {
       ...(currentTimeSec !== undefined ? { currentTimeSec } : {}),
       ...(durationSec !== undefined ? { durationSec } : {}),
       isLive,
-      pageTitle,
+      ...(pageTitle ? { pageTitle } : {}),
+      ...(thumbnailUrl ? { thumbnailUrl } : {}),
     };
   };
 
@@ -1033,7 +1044,7 @@ function initStremioWebAdapter(): void {
     true,
   );
 
-  let lastContextLink: { href: string; title?: string } | null = null;
+  let lastContextLink: { href: string; title?: string; thumbnailUrl?: string } | null = null;
 
   // Capture phase: track the right-clicked/active <video> before Stremio handlers run.
   document.addEventListener(
@@ -1043,10 +1054,39 @@ function initStremioWebAdapter(): void {
         return;
       }
       lastContextLink = null;
-      const anchor =
+      let anchor: Element | null =
         event.target && typeof (event.target as Element).closest === 'function'
           ? (event.target as Element).closest('a[href]')
           : null;
+      if (!anchor && typeof event.composedPath === 'function') {
+        for (const item of event.composedPath()) {
+          if (item && typeof (item as Element).closest === 'function') {
+            const closestAnchor = (item as Element).closest('a[href]');
+            if (closestAnchor) {
+              anchor = closestAnchor;
+              break;
+            }
+          }
+        }
+      }
+      if (
+        !anchor &&
+        typeof event.clientX === 'number' &&
+        Number.isFinite(event.clientX) &&
+        typeof event.clientY === 'number' &&
+        Number.isFinite(event.clientY) &&
+        typeof document.elementsFromPoint === 'function'
+      ) {
+        for (const el of document.elementsFromPoint(event.clientX, event.clientY)) {
+          if (el && typeof el.closest === 'function') {
+            const closestAnchor = el.closest('a[href]');
+            if (closestAnchor) {
+              anchor = closestAnchor;
+              break;
+            }
+          }
+        }
+      }
       if (anchor) {
         const rawHref =
           anchor.getAttribute?.('href') ?? (anchor as HTMLAnchorElement).href ?? '';
@@ -1055,9 +1095,15 @@ function initStremioWebAdapter(): void {
             const resolvedHref = new URL(rawHref, window.location.href).href;
             if (/^https?:\/\//i.test(resolvedHref)) {
               const linkTitle = extractTitleFromLinkElement(anchor, resolvedHref);
+              const linkThumb = extractThumbnailFromLinkElement(
+                anchor,
+                resolvedHref,
+                window.location.href,
+              );
               lastContextLink = {
                 href: resolvedHref,
                 ...(linkTitle ? { title: linkTitle } : {}),
+                ...(linkThumb ? { thumbnailUrl: linkThumb } : {}),
               };
             }
           } catch {
@@ -1147,30 +1193,48 @@ function initStremioWebAdapter(): void {
         const preservePlayback = Boolean(message.preservePlayback);
         const requestedLinkUrl = message.linkUrl?.trim();
         let matchedLinkTitle: string | undefined;
+        let matchedLinkThumb: string | undefined;
         if (requestedLinkUrl && lastContextLink) {
+          let reqHref = requestedLinkUrl;
           try {
-            const reqHref = new URL(requestedLinkUrl, window.location.href).href;
-            if (lastContextLink.href === reqHref && lastContextLink.title) {
-              matchedLinkTitle = lastContextLink.title;
-            }
+            reqHref = new URL(requestedLinkUrl, window.location.href).href;
           } catch {
-            if (lastContextLink.href === requestedLinkUrl && lastContextLink.title) {
-              matchedLinkTitle = lastContextLink.title;
-            }
+            // Compare raw strings below.
+          }
+          const ytMatch =
+            extractYouTubeVideoId(lastContextLink.href) !== null &&
+            extractYouTubeVideoId(lastContextLink.href) === extractYouTubeVideoId(reqHref);
+          if (lastContextLink.href === reqHref || lastContextLink.href === requestedLinkUrl || ytMatch) {
+            matchedLinkTitle = lastContextLink.title;
+            matchedLinkThumb = lastContextLink.thumbnailUrl;
           }
         }
         if (preservePlayback && requestedLinkUrl) {
           sendResponse({
             ok: true,
             ...(matchedLinkTitle ? { linkTitle: matchedLinkTitle } : {}),
+            ...(matchedLinkThumb ? { thumbnailUrl: matchedLinkThumb } : {}),
           } satisfies ContextVideoCaptureResponse);
           return false;
         }
         dismissContextMenu();
         const targetVideo = resolveActiveContextVideo();
         if (!targetVideo) {
+          const { stremio } = collectCurrentStremioState(undefined, null);
+          const fallbackTitle =
+            stremio.title ??
+            (extractBestPageTitle(
+              document,
+              window.location.hostname,
+              window.location.pathname,
+            ).trim() ||
+              undefined);
+          const fallbackThumb =
+            stremio.thumbnailUrl ?? extractPageThumbnail(document, null, window.location.href);
           sendResponse({
             ok: false,
+            ...(fallbackTitle ? { pageTitle: fallbackTitle } : {}),
+            ...(fallbackThumb ? { thumbnailUrl: fallbackThumb } : {}),
             ...(matchedLinkTitle ? { linkTitle: matchedLinkTitle } : {}),
           } satisfies ContextVideoCaptureResponse);
           return false;

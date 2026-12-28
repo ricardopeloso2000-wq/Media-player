@@ -242,6 +242,11 @@ export function formatPipTimestamp(sec?: number): string | null {
   return `${minutes}:${ss}`;
 }
 
+export interface PermissionsSnapshot {
+  origins?: string[];
+  permissions?: string[];
+}
+
 export interface PermissionsApiLike {
   contains?: (
     permissions: { origins?: string[] },
@@ -251,11 +256,43 @@ export interface PermissionsApiLike {
     permissions: { origins?: string[] },
     callback?: (granted: boolean) => void,
   ) => Promise<boolean> | void;
+  getAll?: (
+    callback?: (permissions: PermissionsSnapshot) => void,
+  ) => Promise<PermissionsSnapshot> | void;
   onAdded?: {
     addListener: (
-      callback: (permissions: { origins?: string[]; permissions?: string[] }) => void,
+      callback: (permissions: PermissionsSnapshot) => void,
     ) => void;
   };
+  onRemoved?: {
+    addListener: (
+      callback: (permissions: PermissionsSnapshot) => void,
+    ) => void;
+  };
+}
+
+export interface PermissionRequestResult {
+  granted: boolean;
+  error?: string;
+}
+
+function toPermissionErrorMessage(err: unknown): string {
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message;
+  }
+  if (typeof err === 'string' && err.trim().length > 0) {
+    return err;
+  }
+  if (
+    typeof err === 'object' &&
+    err !== null &&
+    'message' in err &&
+    typeof (err as { message?: unknown }).message === 'string' &&
+    (err as { message: string }).message.trim().length > 0
+  ) {
+    return (err as { message: string }).message;
+  }
+  return 'Permission request failed';
 }
 
 function invokePermissionBoolSafe(
@@ -339,4 +376,134 @@ export async function requestHostPermissionSafe(
 ): Promise<boolean> {
   const result = await invokePermissionBoolSafe(api, 'request', origins);
   return result === true;
+}
+
+/**
+ * Requests host permission for `origins` SYNCHRONOUSLY inside the caller's turn (critical for
+ * Firefox MV3 user-gesture requirements — do not `await` before calling this).
+ * Distinguishes explicit user denial (`{ granted: false }`) from API/manifest errors
+ * (`{ granted: false, error }`).
+ */
+export function requestHostPermissionDetailed(
+  api: { permissions?: PermissionsApiLike; runtime?: { lastError?: { message?: string } } } | undefined | null,
+  origins: string[],
+): Promise<PermissionRequestResult> {
+  const permissions = api?.permissions;
+  const fn = permissions?.request;
+  if (!permissions || typeof fn !== 'function') {
+    return Promise.resolve({
+      granted: false,
+      error: 'permissions.request API is unavailable',
+    });
+  }
+  const query = { origins };
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: PermissionRequestResult): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve(result);
+    };
+
+    try {
+      const maybePromise = (fn as (perms: { origins: string[] }) => unknown).call(
+        permissions,
+        query,
+      );
+      if (maybePromise && typeof (maybePromise as Promise<boolean>).then === 'function') {
+        void (maybePromise as Promise<boolean>).then(
+          (res) => finish({ granted: Boolean(res) }),
+          (err) => finish({ granted: false, error: toPermissionErrorMessage(err) }),
+        );
+        return;
+      }
+      if (typeof maybePromise === 'boolean') {
+        finish({ granted: maybePromise });
+        return;
+      }
+    } catch (err) {
+      const msg = toPermissionErrorMessage(err);
+      if (!/callback|argument|parameter|at least 2|invocation/i.test(msg)) {
+        finish({ granted: false, error: msg });
+        return;
+      }
+    }
+
+    try {
+      const cbResult = fn.call(permissions, query, (res) => {
+        const lastError = api?.runtime?.lastError?.message;
+        if (lastError) {
+          finish({ granted: false, error: lastError });
+          return;
+        }
+        finish({ granted: Boolean(res) });
+      });
+      if (cbResult && typeof (cbResult as Promise<boolean>).then === 'function') {
+        void (cbResult as Promise<boolean>).then(
+          (res) => finish({ granted: Boolean(res) }),
+          (err) => finish({ granted: false, error: toPermissionErrorMessage(err) }),
+        );
+      } else if (cbResult === undefined) {
+        setTimeout(() => finish({ granted: false, error: 'Permission request timed out' }), 60_000);
+      }
+    } catch (err) {
+      finish({ granted: false, error: toPermissionErrorMessage(err) });
+    }
+  });
+}
+
+/** Reads the extension's currently granted permissions snapshot when `permissions.getAll` is available. */
+export function getAllPermissionsSafe(
+  api: { permissions?: PermissionsApiLike } | undefined | null,
+): Promise<PermissionsSnapshot | null> {
+  const permissions = api?.permissions;
+  const fn = permissions?.getAll;
+  if (!permissions || typeof fn !== 'function') {
+    return Promise.resolve(null);
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value: PermissionsSnapshot | null): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve(value);
+    };
+
+    try {
+      const maybePromise = (fn as () => unknown).call(permissions);
+      if (maybePromise && typeof (maybePromise as Promise<PermissionsSnapshot>).then === 'function') {
+        void (maybePromise as Promise<PermissionsSnapshot>).then(
+          (res) => finish(res ?? null),
+          () => finish(null),
+        );
+        return;
+      }
+      if (maybePromise && typeof maybePromise === 'object') {
+        finish(maybePromise as PermissionsSnapshot);
+        return;
+      }
+    } catch {
+      // Fall back to callback-style getAll() below.
+    }
+
+    try {
+      const cbResult = fn.call(permissions, (res) => finish(res ?? null));
+      if (cbResult && typeof (cbResult as Promise<PermissionsSnapshot>).then === 'function') {
+        void (cbResult as Promise<PermissionsSnapshot>).then(
+          (res) => finish(res ?? null),
+          () => finish(null),
+        );
+      } else if (cbResult === undefined) {
+        setTimeout(() => finish(null), 0);
+      }
+    } catch {
+      finish(null);
+    }
+  });
 }

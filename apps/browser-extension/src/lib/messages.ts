@@ -16,13 +16,24 @@ export interface ActiveTabVideoState {
   isLive?: boolean;
   src?: string;
   title?: string;
+  thumbnailUrl?: string;
   subtitles: SubtitleInput[];
+}
+
+export interface PendingPermissionAction {
+  nonce: string;
+  action: 'popOut' | 'addToQueue';
+  tabId: number;
+  originPattern: string;
+  preferredStreamUrl?: string;
+  expiresAt: number;
 }
 
 export interface TabInspectionResponse {
   ok: true;
   extensionEnabled: boolean;
   hostPermissionMissing?: boolean;
+  tabOriginPattern?: string;
   available: boolean;
   connected: boolean;
   authRequiredOrigin?: string;
@@ -64,6 +75,9 @@ export type ExtensionRuntimeMessage =
       subtitles?: SubtitleInput[];
       resolveWithYtdlp?: boolean;
       preferredStreamUrl?: string;
+      ensureScripts?: boolean;
+      thumbnailUrl?: string;
+      durationSec?: number;
     }
   | {
       type: 'floatplay:addToQueue';
@@ -77,6 +91,17 @@ export type ExtensionRuntimeMessage =
       resolveWithYtdlp?: boolean;
       preferredStreamUrl?: string;
       playNext?: boolean;
+      ensureScripts?: boolean;
+      thumbnailUrl?: string;
+      durationSec?: number;
+    }
+  | {
+      type: 'floatplay:armPendingPermissionAction';
+      pending: PendingPermissionAction;
+    }
+  | {
+      type: 'floatplay:clearPendingPermissionAction';
+      nonce: string;
     }
   | {
       type: 'floatplay:stremioState';
@@ -111,6 +136,7 @@ export interface ContextVideoCaptureResponse {
   isLive?: boolean;
   pageTitle?: string;
   linkTitle?: string;
+  thumbnailUrl?: string;
 }
 
 export type TabInboundMessage =

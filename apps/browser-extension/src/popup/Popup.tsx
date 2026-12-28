@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   getBrowserApi,
   readStorageKeySafe,
-  requestHostPermissionSafe,
+  requestHostPermissionDetailed,
   sendRuntimeMessageSafe,
 } from '../lib/browserApi.ts';
 import type {
@@ -12,6 +12,21 @@ import type {
   PopOutResult,
   TabInspectionResponse,
 } from '../lib/messages.ts';
+
+function getTabHostLabel(url?: string | null): string | null {
+  if (!url || !/^https?:\/\//i.test(url)) {
+    return null;
+  }
+  try {
+    return new URL(url).hostname.replace(/^www\./i, '');
+  } catch {
+    return null;
+  }
+}
+
+function makePermissionNonce(): string {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 function formatTime(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) {
@@ -103,17 +118,19 @@ export function Popup() {
     }
   };
 
-  const handleRequestHostPermission = async () => {
+  const handleRequestAllSites = async () => {
     setPermBusy(true);
     setErrorMsg(null);
     setStatusNote(null);
     try {
-      const granted = await requestHostPermissionSafe(getBrowserApi(), ['<all_urls>']);
-      if (granted) {
-        setStatusNote('Site access granted — FloatPlay button enabled on open tabs');
+      const res = await requestHostPermissionDetailed(getBrowserApi(), ['<all_urls>']);
+      if (res.granted) {
+        setStatusNote('Site access granted across all sites');
         await refresh();
+      } else if (!res.error) {
+        setErrorMsg('Site access denied — allow access in your browser add-on settings.');
       } else {
-        setErrorMsg('Site access was not granted. Allow access in your browser add-on settings.');
+        setErrorMsg(`Could not request site access: ${res.error}`);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to request site access');
@@ -132,56 +149,144 @@ export function Popup() {
     return () => clearInterval(timer);
   }, [refresh]);
 
-  const handlePopOut = async () => {
-    setBusy(true);
-    setErrorMsg(null);
-    setStatusNote(null);
-    try {
-      const res = await sendRuntime<PopOutResult>({
-        type: 'floatplay:popOut',
-        ...(selectedStreamUrl ? { preferredStreamUrl: selectedStreamUrl } : {}),
-      });
-      if (!res.ok) {
-        setErrorMsg(res.error ?? 'Failed to open tab in FloatPlay');
-      } else {
-        setStatusNote(
-          res.resolveWithYtdlp
-            ? 'Sent page URL to FloatPlay (yt-dlp extraction)'
-            : 'Opened stream in FloatPlay',
-        );
-        await refresh();
-      }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Pop-out failed');
-    } finally {
-      setBusy(false);
+  const executePopOut = async () => {
+    const res = await sendRuntime<PopOutResult>({
+      type: 'floatplay:popOut',
+      ensureScripts: true,
+      ...(selectedStreamUrl ? { preferredStreamUrl: selectedStreamUrl } : {}),
+    });
+    if (!res.ok) {
+      setErrorMsg(res.error ?? 'Failed to open tab in FloatPlay');
+    } else {
+      setStatusNote(
+        res.resolveWithYtdlp
+          ? 'Sent page URL to FloatPlay (yt-dlp extraction)'
+          : 'Opened stream in FloatPlay',
+      );
+      await refresh();
     }
   };
 
-  const handleAddToQueue = async () => {
+  const executeAddToQueue = async () => {
+    const res = await sendRuntime<AddToQueueResult>({
+      type: 'floatplay:addToQueue',
+      ensureScripts: true,
+      ...(selectedStreamUrl ? { preferredStreamUrl: selectedStreamUrl } : {}),
+    });
+    if (!res.ok) {
+      setErrorMsg(res.error ?? 'Failed to add tab to FloatPlay Queue');
+    } else {
+      setStatusNote(
+        res.queueLength !== undefined
+          ? `Added to FloatPlay Queue (${res.queueLength} item${res.queueLength === 1 ? '' : 's'})`
+          : 'Added to FloatPlay Queue',
+      );
+      await refresh();
+    }
+  };
+
+  const runActionWithHostPermission = async (
+    action: 'popOut' | 'addToQueue',
+    exec: () => Promise<void>,
+  ) => {
+    const needsPerm = Boolean(info?.hostPermissionMissing);
+    const originPattern = info?.tabOriginPattern;
+    const hostLabel = getTabHostLabel(info?.tabUrl) ?? 'this site';
+
+    if (!needsPerm) {
+      await exec();
+      return;
+    }
+
+    // CRITICAL (Firefox MV3): requestHostPermissionDetailed MUST be the first synchronous
+    // call inside the click handler with NO await before it so the user gesture is preserved.
+    const origins = originPattern ? [originPattern] : ['<all_urls>'];
+    const nonce = makePermissionNonce();
+    const permPromise = requestHostPermissionDetailed(getBrowserApi(), origins);
+
+    // Same tick (before awaiting permPromise): arm background continuation in case Firefox's
+    // permission doorhanger steals focus and closes the popup before this handler resumes.
+    const armed = Boolean(typeof info?.tabId === 'number' && originPattern);
+    if (armed && info && typeof info.tabId === 'number' && originPattern) {
+      void sendRuntimeMessageSafe({
+        type: 'floatplay:armPendingPermissionAction',
+        pending: {
+          nonce,
+          action,
+          tabId: info.tabId,
+          originPattern,
+          ...(selectedStreamUrl ? { preferredStreamUrl: selectedStreamUrl } : {}),
+          expiresAt: Date.now() + 60_000,
+        },
+      } satisfies ExtensionRuntimeMessage);
+    }
+
+    const permRes = await permPromise;
+    if (permRes.granted) {
+      if (armed) {
+        const clearRes = await sendRuntimeMessageSafe<{ ok?: boolean; cleared?: boolean }>({
+          type: 'floatplay:clearPendingPermissionAction',
+          nonce,
+        } satisfies ExtensionRuntimeMessage);
+        if (clearRes && clearRes.cleared === false) {
+          setStatusNote(
+            action === 'popOut'
+              ? 'Site access granted — opening in FloatPlay'
+              : 'Site access granted — added to FloatPlay Queue',
+          );
+          await refresh();
+          return;
+        }
+      }
+      await exec();
+      return;
+    }
+
+    if (armed) {
+      void sendRuntimeMessageSafe({
+        type: 'floatplay:clearPendingPermissionAction',
+        nonce,
+      } satisfies ExtensionRuntimeMessage);
+    }
+
+    if (!permRes.error) {
+      setErrorMsg(
+        `Site access denied — allow access for ${hostLabel} to ${
+          action === 'popOut' ? 'pop out' : 'queue'
+        } videos.`,
+      );
+      return;
+    }
+
+    // Chrome MV3 rejects permissions.request for non-optional host_permissions; fall back to
+    // activeTab seamlessly so the click still works immediately.
+    await exec();
+  };
+
+  const handlePopOut = () => {
+    setBusy(true);
+    setErrorMsg(null);
+    setStatusNote(null);
+    void runActionWithHostPermission('popOut', executePopOut)
+      .catch((err) => {
+        setErrorMsg(err instanceof Error ? err.message : 'Pop-out failed');
+      })
+      .finally(() => {
+        setBusy(false);
+      });
+  };
+
+  const handleAddToQueue = () => {
     setQueueBusy(true);
     setErrorMsg(null);
     setStatusNote(null);
-    try {
-      const res = await sendRuntime<AddToQueueResult>({
-        type: 'floatplay:addToQueue',
-        ...(selectedStreamUrl ? { preferredStreamUrl: selectedStreamUrl } : {}),
+    void runActionWithHostPermission('addToQueue', executeAddToQueue)
+      .catch((err) => {
+        setErrorMsg(err instanceof Error ? err.message : 'Add to queue failed');
+      })
+      .finally(() => {
+        setQueueBusy(false);
       });
-      if (!res.ok) {
-        setErrorMsg(res.error ?? 'Failed to add tab to FloatPlay Queue');
-      } else {
-        setStatusNote(
-          res.queueLength !== undefined
-            ? `Added to FloatPlay Queue (${res.queueLength} item${res.queueLength === 1 ? '' : 's'})`
-            : 'Added to FloatPlay Queue',
-        );
-        await refresh();
-      }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Add to queue failed');
-    } finally {
-      setQueueBusy(false);
-    }
   };
 
   const runControl = async (action: ControlAction) => {
@@ -223,6 +328,10 @@ export function Popup() {
   const isFullscreen = currentMode === 'fullscreen';
   const silenceEnabled = pb?.modifiers.silenceSkip.enabled ?? false;
   const nightModeEnabled = pb?.modifiers.audio.nightMode ?? false;
+  const hostLabel = getTabHostLabel(info?.tabUrl);
+  const canActOnTab = Boolean(
+    info && (info.hostPermissionMissing || (info.tabUrl && /^https?:\/\//i.test(info.tabUrl))),
+  );
 
   return (
     <div className="popup-shell">
@@ -309,27 +418,6 @@ export function Popup() {
         </section>
       ) : (
         <>
-          {info?.hostPermissionMissing && (
-            <section className="card" style={{ borderColor: 'rgba(251, 191, 36, 0.45)' }}>
-              <div className="section-title">
-                <span>Site Access Needed</span>
-                <span className="chip live">Action Required</span>
-              </div>
-              <div className="muted-note">
-                Allow FloatPlay to access websites so the &ldquo;Pop out to FloatPlay&rdquo; button
-                appears automatically on video tabs without reloading.
-              </div>
-              <button
-                type="button"
-                className="primary-btn"
-                disabled={permBusy}
-                onClick={() => void handleRequestHostPermission()}
-              >
-                {permBusy ? 'Requesting Access...' : 'Grant Site Access'}
-              </button>
-            </section>
-          )}
-
           <section className="card">
             <div className="section-title">
               <span>Active Tab</span>
@@ -378,22 +466,54 @@ export function Popup() {
                 type="button"
                 className="primary-btn"
                 style={{ flex: 1 }}
-                disabled={busy || queueBusy || !info?.tabUrl}
-                onClick={() => void handlePopOut()}
+                disabled={loading || busy || queueBusy || !canActOnTab}
+                onClick={handlePopOut}
               >
-                {busy ? 'Opening FloatPlay...' : 'Pop out Current Tab'}
+                {busy ? 'Opening FloatPlay...' : 'Pop out to FloatPlay'}
               </button>
               <button
                 type="button"
                 className="mini-btn"
                 style={{ flex: 'none', padding: '0 10px', whiteSpace: 'nowrap' }}
-                disabled={busy || queueBusy || !info?.tabUrl}
+                disabled={loading || busy || queueBusy || !canActOnTab}
                 title="Add current tab or selected stream to FloatPlay Up-Next Queue"
-                onClick={() => void handleAddToQueue()}
+                onClick={handleAddToQueue}
               >
                 {queueBusy ? 'Adding...' : '+ Queue'}
               </button>
             </div>
+
+            {info?.hostPermissionMissing && (
+              <div
+                className="muted-note"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  paddingTop: 2,
+                }}
+              >
+                <span>
+                  Site access not granted yet — click to allow on {hostLabel ?? 'this site'}
+                </span>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  style={{
+                    flex: 'none',
+                    minWidth: 'auto',
+                    padding: '2px 7px',
+                    fontSize: 10,
+                    whiteSpace: 'nowrap',
+                  }}
+                  disabled={permBusy}
+                  onClick={() => void handleRequestAllSites()}
+                >
+                  {permBusy ? 'Allowing...' : 'Allow all sites'}
+                </button>
+              </div>
+            )}
           </section>
 
           <section className="card">

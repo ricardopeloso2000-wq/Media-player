@@ -1,6 +1,7 @@
 import {
   FLOATPLAY_RPC_HTTP_URL,
   FLOATPLAY_RPC_WS_URL,
+  isValidHttpThumbnailUrl,
   type OpenMediaPayload,
   type PlaybackState,
 } from '@floatplay/protocol';
@@ -12,9 +13,12 @@ import {
 } from '@floatplay/web-sdk';
 import {
   checkHostPermissionSafe,
+  getAllPermissionsSafe,
   readStorageKeySafe,
+  requestHostPermissionDetailed,
   sendNativeMessageSafe,
   type PermissionsApiLike,
+  type PermissionsSnapshot,
   type StorageReadableArea,
 } from './lib/browserApi.ts';
 import type {
@@ -23,6 +27,7 @@ import type {
   ContextVideoCaptureResponse,
   ControlAction,
   ExtensionRuntimeMessage,
+  PendingPermissionAction,
   PopOutResult,
   TabInboundMessage,
   TabInspectionResponse,
@@ -43,9 +48,14 @@ import {
 } from './lib/sniffer.ts';
 import {
   buildStremioOpenMediaPayload,
+  deriveStremioMetahubThumbnail,
   isStremioWebUrl,
   parseStremioWebHash,
 } from './lib/stremio.ts';
+import {
+  extractThumbnailForUrl,
+  sanitizeTabTitleFallback,
+} from './lib/videoUtils.ts';
 import {
   evaluateRpcMediaAgainstSession,
   syncYouTubePlayerInPage,
@@ -223,6 +233,12 @@ const DEFAULT_MAX_RECONNECT_WINDOW_MS = 120_000;
 
 export const STREMIO_CONTEXT_MENU_ID = 'floatplay-stremio-popout';
 export const STREMIO_CONTEXT_MENU_TITLE = 'Pop out to FloatPlay';
+export const POPOUT_CONTEXT_MENU_ID = STREMIO_CONTEXT_MENU_ID;
+export const POPOUT_CONTEXT_MENU_TITLE = STREMIO_CONTEXT_MENU_TITLE;
+export const POPOUT_CONTEXT_MENU_DOCUMENT_URL_PATTERNS = [
+  'http://*/*',
+  'https://*/*',
+] as const;
 export const STREMIO_CONTEXT_MENU_DOCUMENT_URL_PATTERNS = [
   '*://web.stremio.com/*',
   '*://app.stremio.com/*',
@@ -236,6 +252,35 @@ export const QUEUE_CONTEXT_MENU_DOCUMENT_URL_PATTERNS = [
   'http://*/*',
   'https://*/*',
 ] as const;
+
+const PENDING_PERMISSION_ACTION_MAX_TTL_MS = 60_000;
+
+function getTabOriginPattern(url?: string | null): string | undefined {
+  if (!url || !/^https?:\/\//i.test(url)) {
+    return undefined;
+  }
+  try {
+    return `${new URL(url).origin}/*`;
+  } catch {
+    return undefined;
+  }
+}
+
+function originMatchesPattern(originPattern: string, grantedPattern: string): boolean {
+  if (grantedPattern === '<all_urls>' || grantedPattern === '*://*/*') {
+    return true;
+  }
+  if (grantedPattern === originPattern) {
+    return true;
+  }
+  if (grantedPattern === 'http://*/*' && originPattern.startsWith('http://')) {
+    return true;
+  }
+  if (grantedPattern === 'https://*/*' && originPattern.startsWith('https://')) {
+    return true;
+  }
+  return false;
+}
 
 function resolveExtensionOrigin(chromeApi?: ChromeApiSubset): string {
   try {
@@ -304,6 +349,160 @@ export function createBackgroundController(options: BackgroundControllerOptions)
   let contextMenuSyncInFlight = false;
   let contextMenuSyncChain: Promise<void> = Promise.resolve();
   const inflightTabInjections = new Map<number, Promise<boolean>>();
+  let hasAllUrlsPermission = false;
+  let permissionCacheLoaded = false;
+  const grantedOriginPatterns = new Set<string>();
+  const knownMissingOrigins = new Set<string>();
+  let pendingPermissionAction: PendingPermissionAction | null = null;
+
+  const isOriginCoveredByGranted = (originPattern: string): boolean => {
+    if (hasAllUrlsPermission) {
+      return true;
+    }
+    for (const pattern of grantedOriginPatterns) {
+      if (originMatchesPattern(originPattern, pattern)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const isOriginKnownMissing = (originPattern: string): boolean => {
+    if (knownMissingOrigins.has(originPattern)) {
+      return true;
+    }
+    return permissionCacheLoaded && !isOriginCoveredByGranted(originPattern);
+  };
+
+  const updatePermissionCache = (
+    perms: PermissionsSnapshot | null | undefined,
+    mode: 'replace' | 'add' | 'remove',
+  ): void => {
+    const origins = Array.isArray(perms?.origins) ? perms.origins : [];
+    if (mode === 'replace') {
+      permissionCacheLoaded = perms !== null && perms !== undefined;
+      grantedOriginPatterns.clear();
+      hasAllUrlsPermission = false;
+      for (const origin of origins) {
+        if (origin === '<all_urls>' || origin === '*://*/*') {
+          hasAllUrlsPermission = true;
+          knownMissingOrigins.clear();
+        } else if (typeof origin === 'string' && origin.length > 0) {
+          grantedOriginPatterns.add(origin);
+          knownMissingOrigins.delete(origin);
+        }
+      }
+      return;
+    }
+    if (mode === 'add') {
+      for (const origin of origins) {
+        if (origin === '<all_urls>' || origin === '*://*/*') {
+          hasAllUrlsPermission = true;
+          knownMissingOrigins.clear();
+        } else if (typeof origin === 'string' && origin.length > 0) {
+          grantedOriginPatterns.add(origin);
+          for (const missing of Array.from(knownMissingOrigins)) {
+            if (originMatchesPattern(missing, origin)) {
+              knownMissingOrigins.delete(missing);
+            }
+          }
+        }
+      }
+      return;
+    }
+    for (const origin of origins) {
+      if (origin === '<all_urls>' || origin === '*://*/*') {
+        hasAllUrlsPermission = false;
+        grantedOriginPatterns.clear();
+      } else if (typeof origin === 'string' && origin.length > 0) {
+        grantedOriginPatterns.delete(origin);
+        knownMissingOrigins.add(origin);
+      }
+    }
+  };
+
+  const syncPermissionCache = async (): Promise<void> => {
+    const snapshot = await getAllPermissionsSafe(chromeApi);
+    if (snapshot) {
+      updatePermissionCache(snapshot, 'replace');
+    }
+  };
+
+  const armPendingPermissionAction = (pending: PendingPermissionAction): void => {
+    if (
+      !pending ||
+      typeof pending.nonce !== 'string' ||
+      pending.nonce.length === 0 ||
+      typeof pending.tabId !== 'number' ||
+      pending.tabId < 0 ||
+      typeof pending.originPattern !== 'string' ||
+      pending.originPattern.length === 0 ||
+      (pending.action !== 'popOut' && pending.action !== 'addToQueue')
+    ) {
+      return;
+    }
+    const maxExpiresAt = now() + PENDING_PERMISSION_ACTION_MAX_TTL_MS;
+    pendingPermissionAction = {
+      ...pending,
+      expiresAt: Number.isFinite(pending.expiresAt)
+        ? Math.min(pending.expiresAt, maxExpiresAt)
+        : maxExpiresAt,
+    };
+  };
+
+  const clearPendingPermissionAction = (nonce: string): boolean => {
+    if (pendingPermissionAction && pendingPermissionAction.nonce === nonce) {
+      pendingPermissionAction = null;
+      return true;
+    }
+    return false;
+  };
+
+  const consumePendingPermissionAction = (
+    perms: PermissionsSnapshot | undefined,
+  ): PendingPermissionAction | null => {
+    const current = pendingPermissionAction;
+    if (!current) {
+      return null;
+    }
+    if (current.expiresAt <= now()) {
+      pendingPermissionAction = null;
+      return null;
+    }
+    const addedOrigins = Array.isArray(perms?.origins) ? perms.origins : [];
+    const matches =
+      addedOrigins.length === 0
+        ? isOriginCoveredByGranted(current.originPattern)
+        : addedOrigins.some((origin) => originMatchesPattern(current.originPattern, origin));
+    if (!matches) {
+      return null;
+    }
+    pendingPermissionAction = null;
+    return current;
+  };
+
+  const buildStremioFallbackFromUrl = (
+    tabId: number,
+    pageUrl?: string,
+  ): CachedStremioTabState | undefined => {
+    const existing = stremioCache.get(tabId);
+    if (existing) {
+      return existing;
+    }
+    if (!pageUrl || !isStremioWebUrl(pageUrl)) {
+      return undefined;
+    }
+    const hashState = parseStremioWebHash(pageUrl);
+    if (!hashState.isStremioWeb) {
+      return undefined;
+    }
+    const payload = buildStremioOpenMediaPayload({ hashState });
+    return {
+      stremio: hashState,
+      payload,
+      updatedAt: now(),
+    };
+  };
 
   const runSingleContextMenuSync = (): Promise<void> => {
     const menus = chromeApi.contextMenus;
@@ -327,10 +526,10 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       try {
         const menuEntries: chrome.contextMenus.CreateProperties[] = [
           {
-            id: STREMIO_CONTEXT_MENU_ID,
-            title: STREMIO_CONTEXT_MENU_TITLE,
+            id: POPOUT_CONTEXT_MENU_ID,
+            title: POPOUT_CONTEXT_MENU_TITLE,
             contexts: ['video', 'page', 'link'],
-            documentUrlPatterns: [...STREMIO_CONTEXT_MENU_DOCUMENT_URL_PATTERNS],
+            documentUrlPatterns: [...POPOUT_CONTEXT_MENU_DOCUMENT_URL_PATTERNS],
           },
           {
             id: QUEUE_CONTEXT_MENU_ID,
@@ -582,6 +781,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
   const initialHydrationPromise = Promise.all([
     hydrateExtensionEnabled(),
     ensureSessionHydrated(),
+    syncPermissionCache(),
   ]).then(() => {
     if (activeSession && !activeSession.isLive && !rpcClient.isConnected()) {
       const warmFn = warmRpcConnectionRef;
@@ -1592,25 +1792,27 @@ export function createBackgroundController(options: BackgroundControllerOptions)
           : await getActiveTab();
       const tabId = tab?.id ?? null;
       const tabUrl = tab?.url ?? null;
+      const tabOriginPattern = getTabOriginPattern(tabUrl);
       let hostPermissionMissing = false;
-      if (tabUrl && isInjectableHttpUrl(tabUrl)) {
-        try {
-          const originPattern = `${new URL(tabUrl).origin}/*`;
-          const hasPerm = await checkHostPermissionSafe(chromeApi, [originPattern]);
-          if (hasPerm === false) {
-            hostPermissionMissing = true;
-          }
-        } catch {
-          // Ignore malformed URLs.
+      if (tabOriginPattern) {
+        const hasPerm = await checkHostPermissionSafe(chromeApi, [tabOriginPattern]);
+        if (hasPerm === false) {
+          hostPermissionMissing = true;
+          knownMissingOrigins.add(tabOriginPattern);
+          grantedOriginPatterns.delete(tabOriginPattern);
+        } else if (hasPerm === true) {
+          knownMissingOrigins.delete(tabOriginPattern);
+          grantedOriginPatterns.add(tabOriginPattern);
         }
       }
       let videoState = tabId !== null ? await queryTabVideoState(tabId) : null;
+      // Opening the popup grants temporary `activeTab` permission on the active tab, so we can
+      // detect/inject immediately even while persistent host permission is still missing.
       if (
         extensionEnabled &&
         videoState === null &&
         tabId !== null &&
         isInjectableHttpUrl(tabUrl) &&
-        !hostPermissionMissing &&
         typeof chromeApi.scripting?.executeScript === 'function'
       ) {
         const injected = await ensureContentScriptsOnTab(tabId, tabUrl);
@@ -1618,17 +1820,20 @@ export function createBackgroundController(options: BackgroundControllerOptions)
           videoState = await queryTabVideoState(tabId);
         }
       }
-      return { tab, tabId, videoState, hostPermissionMissing };
+      return { tab, tabId, videoState, hostPermissionMissing, tabOriginPattern };
     })();
 
     const [rpcInfo, tabInfo] = await Promise.all([rpcInfoPromise, tabInfoPromise]);
-    const { tab, tabId, videoState, hostPermissionMissing } = tabInfo;
+    const { tab, tabId, videoState, hostPermissionMissing, tabOriginPattern } = tabInfo;
     const tabUrl = tab?.url ?? null;
     const tabTitle = tab?.title ?? null;
 
     const streams = tabId !== null ? ringBuffer.getStreams(tabId) : [];
     const bestStream = tabId !== null ? ringBuffer.getBestStream(tabId) : null;
-    const stremio = tabId !== null ? stremioCache.get(tabId) ?? null : null;
+    const stremio =
+      tabId !== null
+        ? stremioCache.get(tabId) ?? (tabUrl ? buildStremioFallbackFromUrl(tabId, tabUrl) ?? null : null)
+        : null;
 
     if (extensionEnabled && rpcInfo.available && tabUrl && isPrefetchableYouTubeUrl(tabUrl)) {
       void prefetchYouTubeUrl(tabUrl);
@@ -1638,6 +1843,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       ok: true,
       extensionEnabled,
       ...(hostPermissionMissing ? { hostPermissionMissing: true } : {}),
+      ...(tabOriginPattern ? { tabOriginPattern } : {}),
       available: rpcInfo.available,
       connected: rpcClient.isConnected(),
       ...(authRequiredOrigin ? { authRequiredOrigin } : {}),
@@ -1676,22 +1882,45 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     }
 
     const pageUrl = msg.pageUrl ?? tab?.url;
-    const pageTitle = msg.pageTitle ?? tab?.title;
+    const isSamePage = !msg.pageUrl || !tab?.url || urlsReferToSamePage(msg.pageUrl, tab.url);
+    const effectiveStremioUrl = pageUrl ?? tab?.url;
+    const isStremioSpaSameTab = Boolean(
+      tab?.url &&
+        isStremioWebUrl(tab.url) &&
+        effectiveStremioUrl &&
+        isStremioWebUrl(effectiveStremioUrl),
+    );
+    const canQueryActiveTab = isSamePage || isStremioSpaSameTab;
 
     let videoSrc = msg.videoSrc;
     let startTimeSec = msg.startTimeSec;
     let isLive = msg.isLive;
     let subtitles = msg.subtitles;
+    let freshVideoTitle: string | undefined;
     let pausePromise: Promise<unknown> | null = null;
 
-    // If triggered from Popup, query video state & (only on Stremio tabs) Stremio metadata concurrently.
-    const effectiveStremioUrl = pageUrl ?? tab?.url;
-    if (senderTab === undefined) {
+    // If triggered from Popup (or ensureScripts requested), query video state & (only on Stremio tabs)
+    // Stremio metadata concurrently, injecting content scripts on-demand via activeTab if missing.
+    if ((senderTab === undefined || msg.ensureScripts) && canQueryActiveTab) {
       const shouldQueryStremio = !effectiveStremioUrl || isStremioWebUrl(effectiveStremioUrl);
-      const [videoState] = await Promise.all([
+      let [videoState] = await Promise.all([
         queryTabVideoState(tabId),
         shouldQueryStremio ? queryStremioMedia(tabId, msg.startTimeSec) : Promise.resolve(null),
       ]);
+      if (
+        videoState === null &&
+        extensionEnabled &&
+        isInjectableHttpUrl(effectiveStremioUrl) &&
+        typeof chromeApi.scripting?.executeScript === 'function'
+      ) {
+        const injected = await ensureContentScriptsOnTab(tabId, effectiveStremioUrl);
+        if (injected) {
+          [videoState] = await Promise.all([
+            queryTabVideoState(tabId),
+            shouldQueryStremio ? queryStremioMedia(tabId, msg.startTimeSec) : Promise.resolve(null),
+          ]);
+        }
+      }
       if (videoState?.hasVideo) {
         videoSrc = videoSrc ?? videoState.src;
         isLive = isLive ?? videoState.isLive;
@@ -1703,16 +1932,28 @@ export function createBackgroundController(options: BackgroundControllerOptions)
           .sendMessage(tabId, { type: 'floatplay:pauseVideo' } satisfies TabInboundMessage)
           .catch(() => undefined);
       }
+      freshVideoTitle = videoState?.title?.trim() || undefined;
     } else if (
       !msg.payload?.url &&
+      canQueryActiveTab &&
       effectiveStremioUrl &&
       isStremioWebUrl(effectiveStremioUrl)
     ) {
       await queryStremioMedia(tabId, msg.startTimeSec);
     }
 
+    const effectiveStremioState = canQueryActiveTab
+      ? buildStremioFallbackFromUrl(tabId, effectiveStremioUrl)
+      : undefined;
+    const sanitizedTabTitle = canQueryActiveTab
+      ? sanitizeTabTitleFallback(tab?.title, pageUrl)
+      : undefined;
+    const pageTitle = canQueryActiveTab
+      ? (freshVideoTitle ?? msg.pageTitle?.trim() ?? effectiveStremioState?.stremio.title ?? sanitizedTabTitle)
+      : (msg.pageTitle?.trim() || undefined);
+
     const resolved = resolvePopOutPayload({
-      tabId,
+      tabId: canQueryActiveTab ? tabId : -1,
       pageUrl,
       pageTitle,
       videoSrc,
@@ -1723,7 +1964,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       explicitPayload: msg.payload,
       resolveWithYtdlp: msg.resolveWithYtdlp,
       ringBuffer,
-      stremioState: stremioCache.get(tabId),
+      stremioState: effectiveStremioState,
     });
 
     if (!resolved) {
@@ -1879,20 +2120,53 @@ export function createBackgroundController(options: BackgroundControllerOptions)
     let isLive = msg.isLive;
     let subtitles = msg.subtitles;
     let freshVideoTitle: string | undefined;
+    let freshVideoThumb: string | undefined;
+    let freshDurationSec: number | undefined;
 
     // Never pause the browser tab, alter activeSession, or borrow another page's title/state when queueing.
-    if (senderTab === undefined && tabId !== undefined && !msg.payload?.url && isSamePage) {
+    if (
+      (senderTab === undefined || msg.ensureScripts) &&
+      tabId !== undefined &&
+      !msg.payload?.url &&
+      isSamePage
+    ) {
       const shouldQueryStremio = !pageUrl || isStremioWebUrl(pageUrl);
-      const [videoState] = await Promise.all([
+      let [videoState] = await Promise.all([
         queryTabVideoState(tabId),
         shouldQueryStremio ? queryStremioMedia(tabId, msg.startTimeSec) : Promise.resolve(null),
       ]);
+      if (
+        videoState === null &&
+        extensionEnabled &&
+        isInjectableHttpUrl(pageUrl) &&
+        typeof chromeApi.scripting?.executeScript === 'function'
+      ) {
+        const injected = await ensureContentScriptsOnTab(tabId, pageUrl);
+        if (injected) {
+          [videoState] = await Promise.all([
+            queryTabVideoState(tabId),
+            shouldQueryStremio ? queryStremioMedia(tabId, msg.startTimeSec) : Promise.resolve(null),
+          ]);
+        }
+      }
       if (videoState?.hasVideo) {
         videoSrc = videoSrc ?? videoState.src;
         isLive = isLive ?? videoState.isLive;
         subtitles = subtitles ?? videoState.subtitles;
+        if (
+          !videoState.isLive &&
+          typeof videoState.duration === 'number' &&
+          Number.isFinite(videoState.duration) &&
+          videoState.duration > 0
+        ) {
+          freshDurationSec = videoState.duration;
+        }
       }
       freshVideoTitle = videoState?.title?.trim() || undefined;
+      freshVideoThumb =
+        videoState?.thumbnailUrl && isValidHttpThumbnailUrl(videoState.thumbnailUrl)
+          ? videoState.thumbnailUrl
+          : undefined;
     } else if (
       tabId !== undefined &&
       !msg.payload?.url &&
@@ -1903,10 +2177,15 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       await queryStremioMedia(tabId, msg.startTimeSec);
     }
 
+    const effectiveStremioState =
+      isSamePage && tabId !== undefined
+        ? buildStremioFallbackFromUrl(tabId, pageUrl)
+        : undefined;
+    const sanitizedTabTitle = isSamePage ? sanitizeTabTitleFallback(tab?.title, pageUrl) : undefined;
     const pageTitle = isSamePage
-      ? (senderTab === undefined
-          ? (freshVideoTitle ?? msg.pageTitle?.trim() ?? tab?.title)
-          : (msg.pageTitle?.trim() ?? tab?.title))
+      ? (senderTab === undefined || msg.ensureScripts
+          ? (freshVideoTitle ?? msg.pageTitle?.trim() ?? effectiveStremioState?.stremio.title ?? sanitizedTabTitle)
+          : (msg.pageTitle?.trim() ?? sanitizedTabTitle))
       : (msg.pageTitle?.trim() || undefined);
 
     const resolved = resolvePopOutPayload({
@@ -1921,7 +2200,7 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       explicitPayload: msg.payload,
       resolveWithYtdlp: msg.resolveWithYtdlp,
       ringBuffer,
-      stremioState: isSamePage && tabId !== undefined ? stremioCache.get(tabId) : undefined,
+      stremioState: effectiveStremioState,
     });
 
     if (!resolved) {
@@ -1938,11 +2217,40 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       };
     }
 
+    const explicitThumb =
+      typeof msg.thumbnailUrl === 'string' && isValidHttpThumbnailUrl(msg.thumbnailUrl)
+        ? msg.thumbnailUrl
+        : undefined;
+    const thumbnailUrl =
+      explicitThumb ??
+      (isSamePage
+        ? (freshVideoThumb ??
+          (effectiveStremioState?.stremio.thumbnailUrl &&
+          isValidHttpThumbnailUrl(effectiveStremioState.stremio.thumbnailUrl)
+            ? effectiveStremioState.stremio.thumbnailUrl
+            : undefined) ??
+          extractThumbnailForUrl(pageUrl) ??
+          extractThumbnailForUrl(resolved.payload.url))
+        : (extractThumbnailForUrl(pageUrl) ?? extractThumbnailForUrl(resolved.payload.url)));
+
+    const explicitDuration =
+      typeof msg.durationSec === 'number' &&
+      Number.isFinite(msg.durationSec) &&
+      msg.durationSec > 0
+        ? msg.durationSec
+        : undefined;
+    const durationSec =
+      isSamePage && !resolved.payload.isLive
+        ? (explicitDuration ?? freshDurationSec)
+        : explicitDuration;
+
     try {
       await warmTask;
       const result = await rpcClient.addToQueue(resolved.payload, {
         resolveWithYtdlp: resolved.resolveWithYtdlp,
         ...(msg.playNext !== undefined ? { playNext: msg.playNext } : {}),
+        ...(thumbnailUrl ? { thumbnailUrl } : {}),
+        ...(durationSec !== undefined ? { durationSec } : {}),
         wakeFallback: 'queue',
       });
       return {
@@ -2466,6 +2774,15 @@ export function createBackgroundController(options: BackgroundControllerOptions)
             void handleAddToQueue(message, sender.tab).then(sendResponse);
             return true;
 
+          case 'floatplay:armPendingPermissionAction':
+            armPendingPermissionAction(message.pending);
+            sendResponse({ ok: true });
+            return false;
+
+          case 'floatplay:clearPendingPermissionAction':
+            sendResponse({ ok: true, cleared: clearPendingPermissionAction(message.nonce) });
+            return false;
+
           case 'floatplay:setExtensionEnabled':
             void setExtensionEnabled(Boolean(message.enabled)).then(sendResponse);
             return true;
@@ -2552,19 +2869,26 @@ export function createBackgroundController(options: BackgroundControllerOptions)
           videoState = (await chromeApi.tabs.sendMessage(tab.id, {
             type: 'floatplay:getVideoState',
           })) as ActiveTabVideoState;
-          if (videoState?.hasVideo) {
-            void chromeApi.tabs
-              .sendMessage(tab.id, { type: 'floatplay:pauseVideo' })
-              .catch(() => undefined);
-          }
         } catch {
-          // Content script may not be injected on restricted pages; fall back to tab URL/sniffed streams.
+          if (isInjectableHttpUrl(tab.url)) {
+            const injected = await ensureContentScriptsOnTab(tab.id, tab.url);
+            if (injected) {
+              videoState = await queryTabVideoState(tab.id);
+            }
+          }
         }
+        if (videoState?.hasVideo) {
+          void chromeApi.tabs
+            .sendMessage(tab.id, { type: 'floatplay:pauseVideo' })
+            .catch(() => undefined);
+        }
+        const pageTitle =
+          videoState?.title?.trim() || sanitizeTabTitleFallback(tab.title, tab.url);
         await handlePopOut(
           {
             type: 'floatplay:popOut',
             pageUrl: tab.url,
-            pageTitle: videoState?.title ?? tab.title,
+            ...(pageTitle ? { pageTitle } : {}),
             ...(videoState?.src ? { videoSrc: videoState.src } : {}),
             ...(!videoState?.isLive && videoState && Number.isFinite(videoState.currentTime)
               ? { startTimeSec: videoState.currentTime }
@@ -2579,29 +2903,77 @@ export function createBackgroundController(options: BackgroundControllerOptions)
 
     syncContextMenus();
 
+    const sendCaptureToTab = async (
+      tabId: number,
+      msg: TabInboundMessage,
+      frameId?: number,
+    ): Promise<ContextVideoCaptureResponse | null> => {
+      if (typeof frameId === 'number' && frameId >= 0) {
+        try {
+          const res = await chromeApi.tabs.sendMessage(tabId, msg, { frameId });
+          if (res && typeof res === 'object' && 'ok' in res) {
+            return res as ContextVideoCaptureResponse;
+          }
+        } catch {
+          // Fall back to tab-level sendMessage below.
+        }
+      }
+      try {
+        const res = await chromeApi.tabs.sendMessage(tabId, msg);
+        if (res && typeof res === 'object' && 'ok' in res) {
+          return res as ContextVideoCaptureResponse;
+        }
+      } catch {
+        // Content script may be unavailable.
+      }
+      return null;
+    };
+
     chromeApi.contextMenus?.onClicked.addListener((info, tab) => {
-      const isStremioMenu = info.menuItemId === STREMIO_CONTEXT_MENU_ID;
+      const isPopOutMenu = info.menuItemId === POPOUT_CONTEXT_MENU_ID;
       const isQueueMenu = info.menuItemId === QUEUE_CONTEXT_MENU_ID;
       if (
-        (!isStremioMenu && !isQueueMenu) ||
+        (!isPopOutMenu && !isQueueMenu) ||
         !extensionEnabled ||
         typeof tab?.id !== 'number' ||
         tab.id < 0 ||
         !tab.url ||
-        (isStremioMenu && !isStremioWebUrl(tab.url)) ||
-        (isQueueMenu && !/^https?:\/\//i.test(tab.url))
+        !/^https?:\/\//i.test(tab.url)
       ) {
         return;
       }
 
+      // CRITICAL (Firefox MV3): invoke permissions.request synchronously BEFORE any await when
+      // this origin is already known to lack host permission!
+      const originPattern = getTabOriginPattern(tab.url);
+      const permPromise =
+        originPattern && isOriginKnownMissing(originPattern)
+          ? requestHostPermissionDetailed(chromeApi, [originPattern])
+          : null;
+
       void (async () => {
+        if (permPromise) {
+          const permRes = await permPromise;
+          if (!permRes.granted && !permRes.error) {
+            // Explicit user denial -> respect it and stop.
+            return;
+          }
+          // Granted OR API/manifest error (e.g. Chrome non-optional host_permissions) -> proceed via activeTab.
+        }
+
         const tabId = tab.id!;
         const tabUrl = tab.url!;
+        const frameId =
+          typeof info.frameId === 'number' && info.frameId >= 0 ? info.frameId : undefined;
 
         const resolveStremioLinkPayload = async (
           linkUrl: string,
           startTimeSec?: number,
-        ): Promise<{ linkPayload?: OpenMediaPayload; linkStreamUrl?: string }> => {
+        ): Promise<{
+          linkPayload?: OpenMediaPayload;
+          linkStreamUrl?: string;
+          linkThumbnailUrl?: string;
+        }> => {
           if (linkUrl.includes('#/player/')) {
             await queryStremioMedia(tabId, startTimeSec);
             const parsedLink = parseStremioWebHash(linkUrl);
@@ -2611,18 +2983,25 @@ export function createBackgroundController(options: BackgroundControllerOptions)
               !cachedStremio?.imdbId ||
               parsedLink.imdbId.toLowerCase() === cachedStremio.imdbId.toLowerCase();
             const isMovieLink = parsedLink.mediaType === 'movie';
+            const mergedSeason = isMovieLink
+              ? undefined
+              : parsedLink.season ?? (sameCatalogItem ? cachedStremio?.season : undefined);
+            const mergedEpisode = isMovieLink
+              ? undefined
+              : parsedLink.episode ?? (sameCatalogItem ? cachedStremio?.episode : undefined);
+            const mergedImdbId = parsedLink.imdbId ?? cachedStremio?.imdbId;
             const mergedHash = {
               ...parsedLink,
-              imdbId: parsedLink.imdbId ?? cachedStremio?.imdbId,
-              season: isMovieLink
-                ? undefined
-                : parsedLink.season ?? (sameCatalogItem ? cachedStremio?.season : undefined),
-              episode: isMovieLink
-                ? undefined
-                : parsedLink.episode ?? (sameCatalogItem ? cachedStremio?.episode : undefined),
+              imdbId: mergedImdbId,
+              season: mergedSeason,
+              episode: mergedEpisode,
               title:
                 parsedLink.title ??
                 (parsedLink.imdbId && sameCatalogItem ? cachedStremio?.title : undefined),
+              thumbnailUrl:
+                parsedLink.thumbnailUrl ??
+                (sameCatalogItem ? cachedStremio?.thumbnailUrl : undefined) ??
+                deriveStremioMetahubThumbnail(mergedImdbId, mergedSeason, mergedEpisode),
               subtitles:
                 parsedLink.subtitles.length > 0
                   ? parsedLink.subtitles
@@ -2631,10 +3010,17 @@ export function createBackgroundController(options: BackgroundControllerOptions)
                     : [],
             };
             const linkPayload = buildStremioOpenMediaPayload({ hashState: mergedHash }) ?? undefined;
-            return { linkPayload, linkStreamUrl: linkPayload?.url };
+            return {
+              linkPayload,
+              linkStreamUrl: linkPayload?.url,
+              linkThumbnailUrl: mergedHash.thumbnailUrl,
+            };
           }
           if (/^https?:\/\//i.test(linkUrl) && !isStremioWebUrl(linkUrl)) {
-            return { linkStreamUrl: linkUrl };
+            return {
+              linkStreamUrl: linkUrl,
+              linkThumbnailUrl: extractThumbnailForUrl(linkUrl),
+            };
           }
           return {};
         };
@@ -2646,28 +3032,28 @@ export function createBackgroundController(options: BackgroundControllerOptions)
               : undefined;
 
           if (linkUrl) {
-            let linkTitle: string | undefined;
-            try {
-              const res = await chromeApi.tabs.sendMessage(tabId, {
+            const capturedLink = await sendCaptureToTab(
+              tabId,
+              {
                 type: 'floatplay:captureContextVideo',
                 preservePlayback: true,
                 linkUrl,
-              } satisfies TabInboundMessage);
-              if (res && typeof res === 'object' && 'linkTitle' in res) {
-                const candidate = (res as ContextVideoCaptureResponse).linkTitle?.trim();
-                if (candidate) {
-                  linkTitle = candidate;
-                }
-              }
-            } catch {
-              // Content script may be unavailable; leave pageTitle omitted so backend resolves it.
-            }
+              } satisfies TabInboundMessage,
+              frameId,
+            );
+            const linkTitle = capturedLink?.linkTitle?.trim() || undefined;
+            const capturedLinkThumb =
+              capturedLink?.thumbnailUrl && isValidHttpThumbnailUrl(capturedLink.thumbnailUrl)
+                ? capturedLink.thumbnailUrl
+                : undefined;
 
             if (isStremioWebUrl(linkUrl)) {
-              const { linkPayload, linkStreamUrl } = await resolveStremioLinkPayload(linkUrl);
+              const { linkPayload, linkStreamUrl, linkThumbnailUrl } =
+                await resolveStremioLinkPayload(linkUrl);
               if (!linkPayload && !linkStreamUrl) {
                 return;
               }
+              const effectiveThumb = capturedLinkThumb ?? linkThumbnailUrl;
               await handleAddToQueue(
                 {
                   type: 'floatplay:addToQueue',
@@ -2675,17 +3061,20 @@ export function createBackgroundController(options: BackgroundControllerOptions)
                   ...(linkTitle ? { pageTitle: linkTitle } : {}),
                   ...(linkStreamUrl ? { videoSrc: linkStreamUrl } : {}),
                   ...(linkPayload ? { payload: linkPayload } : {}),
+                  ...(effectiveThumb ? { thumbnailUrl: effectiveThumb } : {}),
                 },
                 tab,
               );
               return;
             }
             const directMedia = classifyStreamUrl(linkUrl, undefined, 'media') !== null;
+            const effectiveThumb = capturedLinkThumb ?? extractThumbnailForUrl(linkUrl);
             await handleAddToQueue(
               {
                 type: 'floatplay:addToQueue',
                 pageUrl: linkUrl,
                 ...(linkTitle ? { pageTitle: linkTitle } : {}),
+                ...(effectiveThumb ? { thumbnailUrl: effectiveThumb } : {}),
                 ...(directMedia ? { preferredStreamUrl: linkUrl } : {}),
                 resolveWithYtdlp: !directMedia,
               },
@@ -2694,17 +3083,30 @@ export function createBackgroundController(options: BackgroundControllerOptions)
             return;
           }
 
-          let captured: ContextVideoCaptureResponse | null = null;
-          try {
-            const res = await chromeApi.tabs.sendMessage(tabId, {
+          let captured = await sendCaptureToTab(
+            tabId,
+            {
               type: 'floatplay:captureContextVideo',
               preservePlayback: true,
-            } satisfies TabInboundMessage);
-            if (res && typeof res === 'object' && 'ok' in res) {
-              captured = res as ContextVideoCaptureResponse;
+            } satisfies TabInboundMessage,
+            frameId,
+          );
+          if (
+            captured === null &&
+            isInjectableHttpUrl(tabUrl) &&
+            typeof chromeApi.scripting?.executeScript === 'function'
+          ) {
+            const injected = await ensureContentScriptsOnTab(tabId, tabUrl);
+            if (injected) {
+              captured = await sendCaptureToTab(
+                tabId,
+                {
+                  type: 'floatplay:captureContextVideo',
+                  preservePlayback: true,
+                } satisfies TabInboundMessage,
+                frameId,
+              );
             }
-          } catch {
-            // Content script may be unavailable; fall back to tab URL/sniffed headers.
           }
 
           const fallbackSrc =
@@ -2712,13 +3114,27 @@ export function createBackgroundController(options: BackgroundControllerOptions)
           const videoSrc = captured?.ok ? captured.videoSrc ?? fallbackSrc : fallbackSrc;
           const isLive = captured?.ok ? Boolean(captured.isLive) : false;
           const pageTitle =
-            (captured?.ok && captured.pageTitle ? captured.pageTitle : undefined) ?? tab.title;
+            captured?.pageTitle?.trim() || sanitizeTabTitleFallback(tab.title, tabUrl);
+          const thumbnailUrl =
+            captured?.thumbnailUrl && isValidHttpThumbnailUrl(captured.thumbnailUrl)
+              ? captured.thumbnailUrl
+              : undefined;
+          const durationSec =
+            captured?.ok &&
+            !isLive &&
+            typeof captured.durationSec === 'number' &&
+            Number.isFinite(captured.durationSec) &&
+            captured.durationSec > 0
+              ? captured.durationSec
+              : undefined;
           await handleAddToQueue(
             {
               type: 'floatplay:addToQueue',
               pageUrl: tabUrl,
               ...(pageTitle ? { pageTitle } : {}),
               ...(videoSrc ? { videoSrc } : {}),
+              ...(thumbnailUrl ? { thumbnailUrl } : {}),
+              ...(durationSec !== undefined ? { durationSec } : {}),
               ...(isLive ? { isLive: true } : {}),
             },
             tab,
@@ -2726,16 +3142,62 @@ export function createBackgroundController(options: BackgroundControllerOptions)
           return;
         }
 
-        let captured: ContextVideoCaptureResponse | null = null;
-        try {
-          const res = await chromeApi.tabs.sendMessage(tabId, {
-            type: 'floatplay:captureContextVideo',
-          } satisfies TabInboundMessage);
-          if (res && typeof res === 'object' && 'ok' in res) {
-            captured = res as ContextVideoCaptureResponse;
+        // Universal "Pop out to FloatPlay" context menu (Stremio Web + YouTube + any HTTP(S) page).
+        const isStremioTab = isStremioWebUrl(tabUrl);
+        if (!isStremioTab && typeof info.linkUrl === 'string' && /^https?:\/\//i.test(info.linkUrl.trim())) {
+          const linkUrl = info.linkUrl.trim();
+          const directMedia = classifyStreamUrl(linkUrl, undefined, 'media') !== null;
+          if (
+            directMedia ||
+            isYtdlpPreferredSite(linkUrl) ||
+            isDrmStreamingSite(linkUrl)
+          ) {
+            const capturedLink = await sendCaptureToTab(
+              tabId,
+              {
+                type: 'floatplay:captureContextVideo',
+                preservePlayback: true,
+                linkUrl,
+              } satisfies TabInboundMessage,
+              frameId,
+            );
+            const linkTitle = capturedLink?.linkTitle?.trim() || undefined;
+            await handlePopOut(
+              {
+                type: 'floatplay:popOut',
+                pageUrl: linkUrl,
+                ...(linkTitle ? { pageTitle: linkTitle } : {}),
+                ...(directMedia ? { preferredStreamUrl: linkUrl } : {}),
+                resolveWithYtdlp: !directMedia && !isDrmStreamingSite(linkUrl),
+              },
+              tab,
+            );
+            return;
           }
-        } catch {
-          // Content script may be unavailable; fall back to cached Stremio state and sniffed headers.
+        }
+
+        let captured = await sendCaptureToTab(
+          tabId,
+          {
+            type: 'floatplay:captureContextVideo',
+          } satisfies TabInboundMessage,
+          frameId,
+        );
+        if (
+          captured === null &&
+          isInjectableHttpUrl(tabUrl) &&
+          typeof chromeApi.scripting?.executeScript === 'function'
+        ) {
+          const injected = await ensureContentScriptsOnTab(tabId, tabUrl);
+          if (injected) {
+            captured = await sendCaptureToTab(
+              tabId,
+              {
+                type: 'floatplay:captureContextVideo',
+              } satisfies TabInboundMessage,
+              frameId,
+            );
+          }
         }
 
         const fallbackSrc =
@@ -2751,11 +3213,11 @@ export function createBackgroundController(options: BackgroundControllerOptions)
             ? captured.currentTimeSec
             : undefined;
         const pageTitle =
-          (captured?.ok && captured.pageTitle ? captured.pageTitle : undefined) ?? tab.title;
+          captured?.pageTitle?.trim() || sanitizeTabTitleFallback(tab.title, tabUrl);
 
         let linkPayload: OpenMediaPayload | undefined;
         let linkStreamUrl: string | undefined;
-        if (typeof info.linkUrl === 'string' && info.linkUrl.trim()) {
+        if (isStremioTab && typeof info.linkUrl === 'string' && info.linkUrl.trim()) {
           const resolvedLink = await resolveStremioLinkPayload(info.linkUrl, startTimeSec);
           linkPayload = resolvedLink.linkPayload;
           linkStreamUrl = resolvedLink.linkStreamUrl;
@@ -2777,10 +3239,51 @@ export function createBackgroundController(options: BackgroundControllerOptions)
       })();
     });
 
-    chromeApi.permissions?.onAdded?.addListener(() => {
-      if (extensionEnabled) {
-        void injectContentScriptsIntoOpenTabs({ force: true });
+    chromeApi.permissions?.onAdded?.addListener((perms) => {
+      updatePermissionCache(perms, 'add');
+      if (!extensionEnabled) {
+        return;
       }
+      const pending = consumePendingPermissionAction(perms);
+      void injectContentScriptsIntoOpenTabs({ force: true });
+      if (pending) {
+        void (async () => {
+          const tab = await chromeApi.tabs.get(pending.tabId).catch(() => null);
+          if (!tab) {
+            return;
+          }
+          if (tab.id !== undefined && isInjectableHttpUrl(tab.url)) {
+            await ensureContentScriptsOnTab(tab.id, tab.url);
+          }
+          if (pending.action === 'popOut') {
+            await handlePopOut(
+              {
+                type: 'floatplay:popOut',
+                ensureScripts: true,
+                ...(pending.preferredStreamUrl
+                  ? { preferredStreamUrl: pending.preferredStreamUrl }
+                  : {}),
+              },
+              tab,
+            );
+          } else {
+            await handleAddToQueue(
+              {
+                type: 'floatplay:addToQueue',
+                ensureScripts: true,
+                ...(pending.preferredStreamUrl
+                  ? { preferredStreamUrl: pending.preferredStreamUrl }
+                  : {}),
+              },
+              tab,
+            );
+          }
+        })();
+      }
+    });
+
+    chromeApi.permissions?.onRemoved?.addListener((perms) => {
+      updatePermissionCache(perms, 'remove');
     });
 
     chromeApi.runtime.onStartup?.addListener(() => {

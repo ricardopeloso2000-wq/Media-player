@@ -22,6 +22,8 @@ import {
 } from '../src/lib/sniffer.ts';
 import {
   buildStremioOpenMediaPayload,
+  deriveStremioMetahubThumbnail,
+  extractStremioDomSnapshot,
   isStremioWebUrl,
   parseStremioWebHash,
 } from '../src/lib/stremio.ts';
@@ -29,11 +31,15 @@ import { resolvePopOutPayload } from '../src/lib/popoutResolver.ts';
 import {
   disableNativePictureInPicture,
   extractBestPageTitle,
+  extractPageThumbnail,
+  extractThumbnailForUrl,
+  extractThumbnailFromLinkElement,
   extractTitleFromLinkElement,
   isEligibleVideoSize,
   isLiveVideoElement,
   isYouTubeLiveBadgeActive,
   restoreNativePictureInPicture,
+  sanitizeTabTitleFallback,
 } from '../src/lib/videoUtils.ts';
 import {
   FIREFOX_AMO_GECKO_ID,
@@ -51,6 +57,7 @@ import {
   checkHostPermissionSafe,
   formatPipTimestamp,
   readStorageKeySafe,
+  requestHostPermissionDetailed,
   requestHostPermissionSafe,
   sendNativeMessageSafe,
 } from '../src/lib/browserApi.ts';
@@ -77,10 +84,12 @@ if (!fs.existsSync(sdkDistUrl)) {
 const {
   createBackgroundController,
   FLOATPLAY_NATIVE_HOST_NAME,
+  POPOUT_CONTEXT_MENU_DOCUMENT_URL_PATTERNS,
+  POPOUT_CONTEXT_MENU_ID,
+  POPOUT_CONTEXT_MENU_TITLE,
   QUEUE_CONTEXT_MENU_DOCUMENT_URL_PATTERNS,
   QUEUE_CONTEXT_MENU_ID,
   QUEUE_CONTEXT_MENU_TITLE,
-  STREMIO_CONTEXT_MENU_DOCUMENT_URL_PATTERNS,
   STREMIO_CONTEXT_MENU_ID,
   STREMIO_CONTEXT_MENU_TITLE,
 } = await import('../src/background.ts');
@@ -1749,7 +1758,7 @@ describe('@floatplay/browser-extension background warming & parallel RPC', () =>
 });
 
 describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
-  it('registers Stremio-only contextMenus item, captures video on click, and ignores non-Stremio tabs', async () => {
+  it('registers universal Pop out contextMenus item, handles Stremio and non-Stremio tabs, and ignores unrelated IDs', async () => {
     const createdMenus: chrome.contextMenus.CreateProperties[] = [];
     let removeAllCalls = 0;
     let onClickedListener:
@@ -1769,7 +1778,7 @@ describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
         sendMessage: (async (tabId: number, message: unknown) => {
           sentMessages.push({ tabId, message });
           const typed = message as { type?: string };
-          if (typed.type === 'floatplay:captureContextVideo') {
+          if (typed.type === 'floatplay:captureContextVideo' && tabId === 42) {
             return {
               ok: true,
               videoSrc: 'https://cdn.debrid.example/movie.mkv',
@@ -1812,17 +1821,14 @@ describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
     assert.equal(createdMenus.length, 2);
     const menu = createdMenus[0]!;
     assert.equal(menu.id, STREMIO_CONTEXT_MENU_ID);
+    assert.equal(menu.id, POPOUT_CONTEXT_MENU_ID);
     assert.equal(menu.id, 'floatplay-stremio-popout');
     assert.equal(menu.title, STREMIO_CONTEXT_MENU_TITLE);
+    assert.equal(menu.title, POPOUT_CONTEXT_MENU_TITLE);
     assert.equal(menu.title, 'Pop out to FloatPlay');
     assert.deepEqual(menu.contexts, ['video', 'page', 'link']);
-    assert.deepEqual(menu.documentUrlPatterns, [...STREMIO_CONTEXT_MENU_DOCUMENT_URL_PATTERNS]);
-    assert.deepEqual(menu.documentUrlPatterns, [
-      '*://web.stremio.com/*',
-      '*://app.stremio.com/*',
-      '*://strem.io/*',
-      '*://*.strem.io/*',
-    ]);
+    assert.deepEqual(menu.documentUrlPatterns, [...POPOUT_CONTEXT_MENU_DOCUMENT_URL_PATTERNS]);
+    assert.deepEqual(menu.documentUrlPatterns, ['http://*/*', 'https://*/*']);
 
     const queueMenu = createdMenus[1]!;
     assert.equal(queueMenu.id, QUEUE_CONTEXT_MENU_ID);
@@ -1857,19 +1863,7 @@ describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
       1000,
     );
 
-    // Non-Stremio tabs (e.g., YouTube) and unrelated menu IDs must be ignored completely
-    onClickedListener?.(
-      {
-        menuItemId: 'floatplay-stremio-popout',
-        editable: false,
-        pageUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
-      },
-      {
-        id: 77,
-        url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
-        title: 'YouTube',
-      } as chrome.tabs.Tab,
-    );
+    // Unrelated menu IDs must be ignored completely.
     onClickedListener?.(
       {
         menuItemId: 'unrelated-menu-id',
@@ -1885,6 +1879,26 @@ describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(sentMessages.length, 0);
     assert.equal(rpc.opened.length, 0);
+
+    // Non-Stremio HTTP(S) tabs (e.g., YouTube) now also work with the universal "Pop out to FloatPlay" menu.
+    onClickedListener?.(
+      {
+        menuItemId: POPOUT_CONTEXT_MENU_ID,
+        editable: false,
+        pageUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      },
+      {
+        id: 77,
+        url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        title: 'Never Gonna Give You Up - YouTube',
+      } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(rpc.opened.length, 1);
+    assert.equal(rpc.opened[0]?.payload.url, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    assert.equal(rpc.opened[0]?.payload.title, 'Never Gonna Give You Up');
+    assert.equal(rpc.opened[0]?.resolveWithYtdlp, true);
+    rpc.opened.length = 0;
 
     // Valid Stremio Web click captures video, merges Stremio metadata + sniffed headers, and opens FloatPlay
     onClickedListener?.(
@@ -2414,7 +2428,7 @@ describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
       assert.equal(captureRes!.currentTimeSec, 142.25);
       assert.equal(captureRes!.durationSec, 2800);
       assert.equal(captureRes!.isLive, false);
-      assert.equal(captureRes!.pageTitle, 'Game of Thrones S01E04 - Stremio');
+      assert.equal(captureRes!.pageTitle, 'Game of Thrones S01E04');
       assert.equal(mainVideo.paused, true);
 
       // videoDetector.syncTime coordinates cleanly with the popped mainVideo
@@ -2501,7 +2515,7 @@ describe('@floatplay/browser-extension Stremio Web right-click pop-out', () => {
       assert.equal(popMsg!.pageUrl, pageUrl);
       assert.equal(popMsg!.videoSrc, 'https://cdn.example.com/episode.mkv');
       assert.equal(popMsg!.startTimeSec, 512);
-      assert.equal(popMsg!.pageTitle, 'Game of Thrones S01E04 - Stremio');
+      assert.equal(popMsg!.pageTitle, 'Game of Thrones S01E04');
 
       // Off player route and NOT over a <video>, defaultPrevented must NOT show Shadow DOM menu
       (mockWindow.location as { href: string }).href = 'https://web.stremio.com/#/discover';
@@ -6450,19 +6464,24 @@ describe('@floatplay/browser-extension YouTube PiP progress sync', () => {
     assert.equal(injections.filter((i) => i.target.tabId === 2 && i.files?.includes('content/videoDetector.js')).length, 1);
     assert.equal(injections.filter((i) => i.target.tabId === 2 && i.files?.includes('content/stremioWebAdapter.js')).length, 1);
 
-    // 4. handleGetTabInfo reports hostPermissionMissing: true when permission is denied,
-    //    and auto-injects + re-queries videoState when permission is granted and videoState was null.
+    // 4. handleGetTabInfo reports hostPermissionMissing: true + tabOriginPattern when denied,
+    //    AND still injects + reads videoState immediately via activeTab when the popup is open.
     injectedTabs.clear();
     injections.length = 0;
     hasSitePerm = false;
     const deniedInfo = await ctrl.handleGetTabInfo(1);
     assert.equal(deniedInfo.hostPermissionMissing, true);
-    assert.equal(deniedInfo.videoState, null);
-    assert.equal(injections.length, 0);
+    assert.equal(deniedInfo.tabOriginPattern, 'https://www.youtube.com/*');
+    assert.equal(deniedInfo.videoState?.hasVideo, true);
+    assert.equal(deniedInfo.videoState?.title, 'Injected YT');
+    assert.equal(injections.filter((i) => i.target.tabId === 1 && i.files?.includes('content/videoDetector.js')).length, 1);
 
+    injectedTabs.clear();
+    injections.length = 0;
     hasSitePerm = true;
     const recoveredInfo = await ctrl.handleGetTabInfo(1);
     assert.equal(recoveredInfo.hostPermissionMissing, undefined);
+    assert.equal(recoveredInfo.tabOriginPattern, 'https://www.youtube.com/*');
     assert.equal(recoveredInfo.videoState?.hasVideo, true);
     assert.equal(recoveredInfo.videoState?.title, 'Injected YT');
     assert.equal(injections.filter((i) => i.target.tabId === 1 && i.files?.includes('content/videoDetector.js')).length, 1);
@@ -7086,7 +7105,7 @@ describe('@floatplay/browser-extension YouTube PiP progress sync', () => {
           ? { textContent: 'Old Popped Out Video' }
           : null,
     };
-    assert.equal(extractBestPageTitle(ytHomeDoc, 'www.youtube.com', '/'), 'YouTube');
+    assert.equal(extractBestPageTitle(ytHomeDoc, 'www.youtube.com', '/'), '');
     assert.equal(
       extractBestPageTitle(ytHomeDoc, 'www.youtube.com', '/watch'),
       'Old Popped Out Video',
@@ -7557,7 +7576,11 @@ describe('@floatplay/browser-extension YouTube PiP progress sync', () => {
           linkRes = res as Record<string, unknown>;
         },
       );
-      assert.deepEqual(linkRes, { ok: true, linkTitle: 'Second Card Title' });
+      assert.deepEqual(linkRes, {
+        ok: true,
+        linkTitle: 'Second Card Title',
+        thumbnailUrl: 'https://i.ytimg.com/vi/secondVid22/mqdefault.jpg',
+      });
       assert.equal(playingVideo.paused, false);
       assert.equal(mockWindow.__floatplayLastPoppedVideo, firstPoppedVideo);
 
@@ -7600,5 +7623,553 @@ describe('@floatplay/browser-extension YouTube PiP progress sync', () => {
       (globalThis as { HTMLVideoElement?: unknown }).HTMLVideoElement = origGlobalVideo;
       (globalThis as { MutationObserver?: unknown }).MutationObserver = origGlobalMO;
     }
+  });
+
+  it('extracts accurate YouTube/Shorts/Stremio titles, rejects badge noise, and prevents placeholder fall-through', () => {
+    // 1. Empty title="" attribute must fall back to textContent instead of stopping at "".
+    assert.equal(
+      extractTitleFromLinkElement(
+        {
+          href: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+          title: '',
+          textContent: '12:34',
+          getAttribute: (name: string) => (name === 'title' ? '' : null),
+          closest: (sel: string) =>
+            sel.includes('yt-lockup-view-model')
+              ? {
+                  querySelector: (inner: string) =>
+                    inner.includes('yt-lockup-metadata-view-model__title')
+                      ? {
+                          getAttribute: (attr: string) => (attr === 'title' ? '' : null),
+                          textContent: 'Modern Lockup Title',
+                        }
+                      : null,
+                }
+              : null,
+        },
+        'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      ),
+      'Modern Lockup Title',
+    );
+
+    // 2. Modern Shorts card container + title selector.
+    assert.equal(
+      extractTitleFromLinkElement(
+        {
+          href: 'https://www.youtube.com/shorts/abc12345678',
+          getAttribute: () => null,
+          closest: (sel: string) =>
+            sel.includes('ytm-shorts-lockup-view-model-v2')
+              ? {
+                  querySelector: (inner: string) =>
+                    inner.includes('shortsLockupViewModelHostMetadataTitle')
+                      ? { getAttribute: () => null, textContent: 'Cool Short Clip' }
+                      : null,
+                }
+              : null,
+        },
+        'https://www.youtube.com/shorts/abc12345678',
+      ),
+      'Cool Short Clip',
+    );
+
+    // 3. Noise badge strings and duration+badge hybrids are rejected.
+    for (const noise of [
+      'Now playing',
+      'Watch later',
+      'LIVE',
+      'Shorts',
+      'YouTube',
+      'Twitch',
+      'Stremio',
+      '12:34 Now playing',
+      'LIVE 1:23:45',
+    ]) {
+      assert.equal(
+        extractTitleFromLinkElement({ textContent: noise, getAttribute: () => null }),
+        undefined,
+        `expected noise title rejected: ${noise}`,
+      );
+    }
+
+    // 4. Leading notification counts are stripped cleanly.
+    assert.equal(
+      extractTitleFromLinkElement({ textContent: '(3) Real Video', getAttribute: () => null }),
+      'Real Video',
+    );
+
+    // 5. extractBestPageTitle never falls through to returning bare YouTube/Twitch/Stremio placeholders.
+    assert.equal(extractBestPageTitle({ title: 'YouTube' }, 'www.youtube.com', '/'), '');
+    assert.equal(extractBestPageTitle({ title: '(5) YouTube' }, 'www.youtube.com', '/feed/subscriptions'), '');
+    assert.equal(extractBestPageTitle({ title: 'Twitch' }, 'www.twitch.tv', '/'), '');
+    assert.equal(extractBestPageTitle({ title: 'Stremio - Freedom to Stream' }, 'web.stremio.com', '/'), '');
+    assert.equal(extractBestPageTitle({ title: 'Stremio' }, 'web.stremio.com', '/'), '');
+    assert.equal(
+      extractBestPageTitle(
+        {
+          title: 'YouTube',
+          querySelector: (sel: string) =>
+            sel.includes('ytd-reel-video-renderer')
+              ? { textContent: '(2) Active Short Title' }
+              : null,
+        },
+        'www.youtube.com',
+        '/shorts/abc12345678',
+      ),
+      'Active Short Title',
+    );
+
+    // 6. sanitizeTabTitleFallback strips notification badges and site suffixes, rejecting placeholders.
+    assert.equal(
+      sanitizeTabTitleFallback('(4) Deep Dive - YouTube', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'),
+      'Deep Dive',
+    );
+    assert.equal(sanitizeTabTitleFallback('YouTube', 'https://www.youtube.com/'), undefined);
+    assert.equal(sanitizeTabTitleFallback('Shroud - Twitch', 'https://www.twitch.tv/shroud'), 'Shroud');
+    assert.equal(sanitizeTabTitleFallback('Twitch', 'https://www.twitch.tv/'), undefined);
+    assert.equal(
+      sanitizeTabTitleFallback('Stremio - Freedom to Stream', 'https://web.stremio.com/#/discover'),
+      undefined,
+    );
+
+    // 7. Stremio hash prefers metaItem.name + SxxExx + video.name over noisy multi-line torrent stream title,
+    //    and derives deterministic Metahub thumbnails.
+    const stremioSeg = Buffer.from(
+      JSON.stringify({
+        metaItem: { id: 'tt0903747', name: 'Breaking Bad' },
+        video: { name: 'Pilot', thumbnail: '' },
+        stream: {
+          url: 'https://cdn.debrid.example/bb-s01e01.mkv',
+          title: 'Breaking.Bad.S01E01.1080p.WEB.x264\n👤 140 💾 1.8 GB',
+        },
+        videoId: 'tt0903747:1:1',
+      }),
+      'utf8',
+    ).toString('base64url');
+    const parsedEp = parseStremioWebHash(`https://web.stremio.com/#/player/${stremioSeg}`);
+    assert.equal(parsedEp.title, 'Breaking Bad S01E01 - Pilot');
+    assert.equal(
+      parsedEp.thumbnailUrl,
+      'https://episodes.metahub.space/tt0903747/1/1/w780.jpg',
+    );
+    assert.equal(
+      deriveStremioMetahubThumbnail('tt0133093'),
+      'https://images.metahub.space/background/medium/tt0133093/img',
+    );
+    assert.equal(deriveStremioMetahubThumbnail('kitsu:12345', 1, 2), undefined);
+
+    const stremioDomPlaceholder = extractStremioDomSnapshot({
+      title: 'Stremio - Freedom to Stream',
+      URL: 'https://web.stremio.com/',
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    } as unknown as Document);
+    assert.equal(stremioDomPlaceholder.title, undefined);
+  });
+
+  it('extracts thumbnails safely, forwards thumbnailUrl and durationSec on queue add, and isolates cross-link metadata', async () => {
+    // 1. YouTube URL derivation
+    assert.equal(
+      extractThumbnailForUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ'),
+      'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+    );
+    assert.equal(
+      extractThumbnailForUrl('https://youtu.be/9bZkp7q19f0'),
+      'https://i.ytimg.com/vi/9bZkp7q19f0/mqdefault.jpg',
+    );
+
+    // 2. Link card <img> skips data: placeholders and avatars/tiny images, picks real thumbnail.
+    const cardImgs = [
+      { src: 'data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==' },
+      { src: 'https://yt3.ggpht.com/ytc/avatar-image.jpg', className: 'channel-avatar' },
+      { src: 'https://cdn.example.com/tiny.png', naturalWidth: 32, naturalHeight: 32 },
+      { src: 'https://cdn.example.com/card-thumb.jpg', naturalWidth: 320, naturalHeight: 180 },
+    ];
+    assert.equal(
+      extractThumbnailFromLinkElement(
+        {
+          href: 'https://videos.example.com/watch/42',
+          closest: () => ({
+            querySelectorAll: () => cardImgs,
+          }),
+        },
+        'https://videos.example.com/watch/42',
+        'https://videos.example.com/',
+      ),
+      'https://cdn.example.com/card-thumb.jpg',
+    );
+
+    // 3. Page thumbnail: YouTube URL beats stale og:image; non-YouTube checks video poster then og:image.
+    assert.equal(
+      extractPageThumbnail(
+        {
+          URL: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+          querySelector: () => ({ getAttribute: () => 'https://stale.example.com/old.jpg' }),
+        },
+        { getAttribute: () => 'https://stale.example.com/poster.jpg' },
+        'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      ),
+      'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+    );
+    assert.equal(
+      extractPageThumbnail(
+        {
+          URL: 'https://videos.example.com/watch/9',
+          querySelector: () => ({ getAttribute: () => 'https://cdn.example.com/og.jpg' }),
+        },
+        { getAttribute: () => '/poster.jpg' },
+        'https://videos.example.com/watch/9',
+      ),
+      'https://videos.example.com/poster.jpg',
+    );
+    assert.equal(
+      extractPageThumbnail(
+        {
+          URL: 'https://videos.example.com/watch/9',
+          querySelector: (sel: string) =>
+            sel === 'meta[property="og:image"]'
+              ? { getAttribute: () => 'https://cdn.example.com/og.jpg' }
+              : null,
+        },
+        null,
+        'https://videos.example.com/watch/9',
+      ),
+      'https://cdn.example.com/og.jpg',
+    );
+
+    // 4. handleAddToQueue forwards thumbnailUrl & durationSec for active tab, passes frameId on context menu,
+    //    and never leaks active tab thumbnail/duration onto unrelated right-clicked links.
+    let onClicked:
+      | ((info: chrome.contextMenus.OnClickData, tab?: chrome.tabs.Tab) => void)
+      | undefined;
+    const queued: Array<{
+      payload: OpenMediaPayload;
+      options: Record<string, unknown> | undefined;
+    }> = [];
+    const sendMessageCalls: Array<{ tabId: number; msg: unknown; opts?: { frameId?: number } }> = [];
+
+    const base = createMockChromeApi({
+      tabUrl: 'https://videos.example.com/watch/1',
+      tabTitle: 'Active Page Video',
+    });
+    const chromeApi: ChromeApiSubset = {
+      ...base.chromeApi,
+      tabs: {
+        ...base.chromeApi.tabs,
+        query: async () => [
+          {
+            id: 30,
+            active: true,
+            url: 'https://videos.example.com/watch/1',
+            title: 'Active Page Video',
+          } as chrome.tabs.Tab,
+        ],
+        sendMessage: (async (tabId: number, msg: unknown, opts?: { frameId?: number }) => {
+          sendMessageCalls.push({ tabId, msg, opts });
+          const typed = msg as { type?: string; linkUrl?: string };
+          if (typed.type === 'floatplay:getVideoState') {
+            return {
+              hasVideo: true,
+              currentTime: 5,
+              duration: 185.5,
+              paused: false,
+              src: 'https://cdn.example.com/active.mp4',
+              title: 'Active Video Fresh Title',
+              thumbnailUrl: 'https://cdn.example.com/active-thumb.jpg',
+              subtitles: [],
+            };
+          }
+          if (typed.type === 'floatplay:captureContextVideo' && typed.linkUrl) {
+            return {
+              ok: true,
+              linkTitle: 'Iframe Card Title',
+              thumbnailUrl: 'https://cdn.example.com/iframe-card.jpg',
+            };
+          }
+          return { ok: true };
+        }) as unknown as ChromeApiSubset['tabs']['sendMessage'],
+      },
+      contextMenus: {
+        removeAll: (cb?: () => void) => cb?.(),
+        create: () => 'id',
+        onClicked: {
+          addListener: (fn: NonNullable<typeof onClicked>) => {
+            onClicked = fn;
+          },
+        } as unknown as NonNullable<ChromeApiSubset['contextMenus']>['onClicked'],
+      },
+    };
+    const rpc = createMockBackgroundRpc({ available: true });
+    rpc.rpcClient.addToQueue = async (payload, options) => {
+      queued.push({ payload, options: options as Record<string, unknown> });
+      return { ok: true, queueLength: queued.length };
+    };
+    const ctrl = createBackgroundController({ chromeApi, rpcClient: rpc.rpcClient });
+    ctrl.registerListeners();
+
+    // 4a. Popup + Queue forwards videoState thumbnailUrl & durationSec.
+    const popupRes = await ctrl.handleAddToQueue({ type: 'floatplay:addToQueue' });
+    assert.equal(popupRes.ok, true);
+    assert.equal(queued[0]?.payload.title, 'Active Video Fresh Title');
+    assert.equal(queued[0]?.options?.thumbnailUrl, 'https://cdn.example.com/active-thumb.jpg');
+    assert.equal(queued[0]?.options?.durationSec, 185.5);
+
+    // 4b. Context menu link click passes frameId and uses card linkTitle/thumbnailUrl without duration leak.
+    onClicked?.(
+      {
+        menuItemId: QUEUE_CONTEXT_MENU_ID,
+        editable: false,
+        frameId: 7,
+        pageUrl: 'https://videos.example.com/watch/1',
+        linkUrl: 'https://other.example.com/video/2',
+      },
+      {
+        id: 30,
+        url: 'https://videos.example.com/watch/1',
+        title: 'Active Page Video',
+      } as chrome.tabs.Tab,
+    );
+    await flushAsync(30);
+    const linkCall = sendMessageCalls.find(
+      (c) => (c.msg as { linkUrl?: string }).linkUrl === 'https://other.example.com/video/2',
+    );
+    assert.equal(linkCall?.opts?.frameId, 7);
+    assert.equal(queued[1]?.payload.title, 'Iframe Card Title');
+    assert.equal(queued[1]?.options?.thumbnailUrl, 'https://cdn.example.com/iframe-card.jpg');
+    assert.equal(queued[1]?.options?.durationSec, undefined);
+
+    // 4c. Cross-origin handleAddToQueue without explicit thumbnail/duration does not leak active tab values.
+    const crossRes = await ctrl.handleAddToQueue(
+      {
+        type: 'floatplay:addToQueue',
+        pageUrl: 'https://another.example.com/clip.mp4',
+      },
+      {
+        id: 30,
+        url: 'https://videos.example.com/watch/1',
+        title: 'Active Page Video',
+      } as chrome.tabs.Tab,
+    );
+    assert.equal(crossRes.ok, true);
+    assert.equal(queued[2]?.payload.title, undefined);
+    assert.equal(queued[2]?.options?.thumbnailUrl, undefined);
+    assert.equal(queued[2]?.options?.durationSec, undefined);
+  });
+
+  it('requests host permissions synchronously on click, handles Popup pending continuation/deny/Chrome fallback, and supports universal Pop out menu', async () => {
+    // 1. requestHostPermissionDetailed invokes request synchronously and distinguishes deny vs API error.
+    let syncCalled = false;
+    const syncFfApi = {
+      permissions: {
+        request: () => {
+          syncCalled = true;
+          return Promise.resolve(false);
+        },
+      },
+    };
+    const denyPromise = requestHostPermissionDetailed(syncFfApi, ['https://www.youtube.com/*']);
+    assert.equal(syncCalled, true, 'permissions.request must run synchronously before returning');
+    assert.deepEqual(await denyPromise, { granted: false });
+
+    const errorFfApi = {
+      permissions: {
+        request: () => Promise.reject(new Error('Only optional_host_permissions can be requested')),
+      },
+    };
+    const errRes = await requestHostPermissionDetailed(errorFfApi, ['https://www.youtube.com/*']);
+    assert.equal(errRes.granted, false);
+    assert.match(errRes.error ?? '', /optional_host_permissions/);
+
+    const chromeErrApi = {
+      runtime: { lastError: { message: 'Extension cannot request this permission' } },
+      permissions: {
+        request: (_perms: { origins?: string[] }, cb?: (granted: boolean) => void) => {
+          cb?.(false);
+          return undefined;
+        },
+      },
+    };
+    const crErrRes = await requestHostPermissionDetailed(chromeErrApi, ['https://example.com/*']);
+    assert.equal(crErrRes.granted, false);
+    assert.equal(crErrRes.error, 'Extension cannot request this permission');
+
+    // 2. armPendingPermissionAction + permissions.onAdded auto-injects and completes pop-out,
+    //    and clearPendingPermissionAction prevents double execution.
+    let onPermAdded: ((perms: { origins?: string[] }) => void) | undefined;
+    let onClicked:
+      | ((info: chrome.contextMenus.OnClickData, tab?: chrome.tabs.Tab) => void)
+      | undefined;
+    let onMessage:
+      | ((
+          msg: unknown,
+          sender: chrome.runtime.MessageSender,
+          sendResponse: (res?: unknown) => void,
+        ) => boolean)
+      | undefined;
+    let permOutcome: 'grant' | 'deny' | 'error' = 'grant';
+    let permReqCalls = 0;
+    let injected = false;
+    const ytTab = {
+      id: 88,
+      active: true,
+      url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      title: 'Popout Target - YouTube',
+    } as chrome.tabs.Tab;
+
+    const base = createMockChromeApi({ tabUrl: ytTab.url!, tabTitle: ytTab.title! });
+    const chromeApi: ChromeApiSubset = {
+      ...base.chromeApi,
+      runtime: {
+        ...base.chromeApi.runtime,
+        onMessage: {
+          addListener: (fn: NonNullable<typeof onMessage>) => {
+            onMessage = fn;
+          },
+        } as unknown as ChromeApiSubset['runtime']['onMessage'],
+      },
+      permissions: {
+        contains: async () => false,
+        getAll: async () => ({ origins: [] }),
+        request: () => {
+          permReqCalls += 1;
+          if (permOutcome === 'grant') return Promise.resolve(true);
+          if (permOutcome === 'deny') return Promise.resolve(false);
+          return Promise.reject(new Error('Non-optional host permission in Chrome'));
+        },
+        onAdded: { addListener: (fn) => { onPermAdded = fn; } },
+        onRemoved: { addListener: () => {} },
+      },
+      scripting: {
+        executeScript: async () => {
+          injected = true;
+          return [];
+        },
+      },
+      tabs: {
+        ...base.chromeApi.tabs,
+        get: (async () => ytTab) as unknown as ChromeApiSubset['tabs']['get'],
+        query: (async () => [ytTab]) as unknown as ChromeApiSubset['tabs']['query'],
+        sendMessage: (async (_tabId: number, msg: unknown) => {
+          const typed = msg as { type?: string };
+          if (typed.type === 'floatplay:ping') {
+            return injected ? { ok: true } : undefined;
+          }
+          if (typed.type === 'floatplay:getVideoState') {
+            if (!injected) throw new Error('Not injected');
+            return {
+              hasVideo: true,
+              currentTime: 33,
+              duration: 212,
+              paused: false,
+              title: 'Popout Target',
+              subtitles: [],
+            };
+          }
+          if (typed.type === 'floatplay:captureContextVideo') {
+            if (!injected) throw new Error('Not injected');
+            return {
+              ok: true,
+              currentTimeSec: 33,
+              durationSec: 212,
+              isLive: false,
+              pageTitle: 'Popout Target',
+            };
+          }
+          return { ok: true };
+        }) as unknown as ChromeApiSubset['tabs']['sendMessage'],
+      },
+      contextMenus: {
+        removeAll: (cb?: () => void) => cb?.(),
+        create: () => 'id',
+        onClicked: {
+          addListener: (fn: NonNullable<typeof onClicked>) => {
+            onClicked = fn;
+          },
+        } as unknown as NonNullable<ChromeApiSubset['contextMenus']>['onClicked'],
+      },
+    };
+    const rpc = createMockBackgroundRpc({ available: true });
+    const ctrl = createBackgroundController({ chromeApi, rpcClient: rpc.rpcClient });
+    ctrl.registerListeners();
+    await ctrl.ready;
+
+    // 2a. Armed pending action runs on permissions.onAdded and prevents duplicate clear.
+    let clearResp: { ok?: boolean; cleared?: boolean } | undefined;
+    onMessage?.(
+      {
+        type: 'floatplay:armPendingPermissionAction',
+        pending: {
+          nonce: 'n-123',
+          action: 'popOut',
+          tabId: 88,
+          originPattern: 'https://www.youtube.com/*',
+          expiresAt: Date.now() + 30_000,
+        },
+      },
+      {},
+      () => {},
+    );
+    onPermAdded?.({ origins: ['https://www.youtube.com/*'] });
+    await flushAsync(40);
+    assert.equal(rpc.opened.length, 1);
+    assert.equal(rpc.opened[0]?.payload.url, ytTab.url);
+    assert.equal(rpc.opened[0]?.payload.title, 'Popout Target');
+    assert.equal(rpc.opened[0]?.payload.startTimeSec, 33);
+
+    onMessage?.({ type: 'floatplay:clearPendingPermissionAction', nonce: 'n-123' }, {}, (res) => {
+      clearResp = res as { ok?: boolean; cleared?: boolean };
+    });
+    assert.deepEqual(clearResp, { ok: true, cleared: false });
+
+    // 2b. Universal "Pop out to FloatPlay" context menu synchronously calls permissions.request on ungranted site,
+    //     respects explicit Deny, and falls back to activeTab on Chrome API error.
+    rpc.opened.length = 0;
+    injected = false;
+    permOutcome = 'deny';
+    const beforeDenyCalls = permReqCalls;
+    const ungrantedCtrl = createBackgroundController({
+      chromeApi: {
+        ...chromeApi,
+        permissions: {
+          ...chromeApi.permissions!,
+          getAll: async () => ({ origins: [] }),
+        },
+      },
+      rpcClient: rpc.rpcClient,
+    });
+    ungrantedCtrl.registerListeners();
+    await ungrantedCtrl.ready;
+
+    onClicked?.(
+      { menuItemId: POPOUT_CONTEXT_MENU_ID, editable: false, pageUrl: ytTab.url! },
+      ytTab,
+    );
+    assert.equal(permReqCalls, beforeDenyCalls + 1, 'permissions.request must fire synchronously inside onClicked');
+    await flushAsync(30);
+    assert.equal(rpc.opened.length, 0, 'explicit Deny must stop pop-out');
+
+    permOutcome = 'error';
+    onClicked?.(
+      { menuItemId: POPOUT_CONTEXT_MENU_ID, editable: false, pageUrl: ytTab.url! },
+      ytTab,
+    );
+    assert.equal(permReqCalls, beforeDenyCalls + 2);
+    await flushAsync(40);
+    assert.equal(rpc.opened.length, 1, 'Chrome API error must fall back seamlessly via activeTab');
+    assert.equal(rpc.opened[0]?.payload.title, 'Popout Target');
+
+    // 3. Popup.tsx always keeps "Pop out to FloatPlay" and "+ Queue" clickable without host permission
+    //    and calls requestHostPermissionDetailed synchronously before any await.
+    const popupSource = fs.readFileSync(
+      fileURLToPath(new URL('../src/popup/Popup.tsx', import.meta.url)),
+      'utf8',
+    );
+    assert.match(popupSource, /Pop out to FloatPlay/);
+    assert.doesNotMatch(popupSource, /Pop out Current Tab/);
+    assert.match(popupSource, /Site access not granted yet — click to allow on/);
+    assert.match(popupSource, /Allow all sites/);
+    assert.match(popupSource, /floatplay:armPendingPermissionAction/);
+    assert.match(popupSource, /requestHostPermissionDetailed\(getBrowserApi\(\), origins\)/);
+    assert.doesNotMatch(popupSource, /disabled=\{[^}]*hostPermissionMissing/);
   });
 });

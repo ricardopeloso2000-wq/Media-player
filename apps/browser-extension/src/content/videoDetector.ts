@@ -15,12 +15,15 @@ import {
   disableNativePictureInPicture,
   extractBestPageTitle,
   extractDirectVideoSrc,
+  extractPageThumbnail,
+  extractThumbnailFromLinkElement,
   extractTitleFromLinkElement,
   extractVideoTrackSubtitles,
   isEligibleVideoSize,
   isLiveVideoElement,
   restoreNativePictureInPicture,
 } from '../lib/videoUtils.ts';
+import { extractYouTubeVideoId } from '../lib/sniffer.ts';
 import { urlsMatchForSync } from '../lib/youtubeSync.ts';
 
 declare global {
@@ -35,6 +38,23 @@ declare global {
 
 function getBestPageTitle(): string {
   return extractBestPageTitle(document, window.location.hostname, window.location.pathname);
+}
+
+function linkMatchesContext(storedHref: string, requestedHref: string, baseUrl: string): boolean {
+  let reqResolved = requestedHref;
+  try {
+    reqResolved = new URL(requestedHref, baseUrl).href;
+  } catch {
+    // Keep raw value for exact fallback comparison.
+  }
+  if (storedHref === reqResolved || storedHref === requestedHref) {
+    return true;
+  }
+  const storedYtId = extractYouTubeVideoId(storedHref);
+  if (storedYtId && storedYtId === extractYouTubeVideoId(reqResolved)) {
+    return true;
+  }
+  return false;
 }
 
 function detectIsLiveVideo(video: HTMLVideoElement): boolean {
@@ -510,7 +530,7 @@ function initVideoDetector(): void {
   let hoveredVideo: HTMLVideoElement | null = null;
   let lastPoppedVideo: HTMLVideoElement | null = null;
   let lastContextVideo: HTMLVideoElement | null = null;
-  let lastContextLink: { href: string; title?: string } | null = null;
+  let lastContextLink: { href: string; title?: string; thumbnailUrl?: string } | null = null;
   let hideTimer: ReturnType<typeof setTimeout> | null = null;
   let rafScheduled = false;
   let pointerInsidePill = false;
@@ -1186,6 +1206,17 @@ function initVideoDetector(): void {
       if (e.target instanceof Element && typeof e.target.closest === 'function') {
         anchor = e.target.closest('a[href]');
       }
+      if (!anchor && typeof e.composedPath === 'function') {
+        for (const item of e.composedPath()) {
+          if (item instanceof Element && typeof item.closest === 'function') {
+            const closestAnchor = item.closest('a[href]');
+            if (closestAnchor) {
+              anchor = closestAnchor;
+              break;
+            }
+          }
+        }
+      }
       if (
         !anchor &&
         Number.isFinite(e.clientX) &&
@@ -1210,9 +1241,15 @@ function initVideoDetector(): void {
             const resolvedHref = new URL(rawHref, window.location.href).href;
             if (/^https?:\/\//i.test(resolvedHref)) {
               const linkTitle = extractTitleFromLinkElement(anchor, resolvedHref);
+              const linkThumb = extractThumbnailFromLinkElement(
+                anchor,
+                resolvedHref,
+                window.location.href,
+              );
               lastContextLink = {
                 href: resolvedHref,
                 ...(linkTitle ? { title: linkTitle } : {}),
+                ...(linkThumb ? { thumbnailUrl: linkThumb } : {}),
               };
             }
           } catch {
@@ -1402,12 +1439,16 @@ function initVideoDetector(): void {
           }
           scanVideos();
           const target = findPrimaryVideo();
+          const pageTitle = getBestPageTitle().trim() || undefined;
+          const pageThumb = extractPageThumbnail(document, target, window.location.href);
           if (!target) {
             const emptyState: ActiveTabVideoState = {
               hasVideo: false,
               currentTime: 0,
               duration: 0,
               paused: true,
+              ...(pageTitle ? { title: pageTitle } : {}),
+              ...(pageThumb ? { thumbnailUrl: pageThumb } : {}),
               subtitles: [],
             };
             sendResponse(emptyState);
@@ -1422,7 +1463,8 @@ function initVideoDetector(): void {
             paused: target.paused,
             ...(isLive ? { isLive: true } : {}),
             ...(directSrc ? { src: directSrc } : {}),
-            title: getBestPageTitle(),
+            ...(pageTitle ? { title: pageTitle } : {}),
+            ...(pageThumb ? { thumbnailUrl: pageThumb } : {}),
             subtitles: extractVideoTrackSubtitles(target),
           };
           sendResponse(state);
@@ -1437,31 +1479,31 @@ function initVideoDetector(): void {
           const preservePlayback = Boolean(message.preservePlayback);
           const requestedLinkUrl = message.linkUrl?.trim();
           let matchedLinkTitle: string | undefined;
+          let matchedLinkThumb: string | undefined;
           if (requestedLinkUrl && lastContextLink) {
-            try {
-              const reqHref = new URL(requestedLinkUrl, window.location.href).href;
-              if (lastContextLink.href === reqHref && lastContextLink.title) {
-                matchedLinkTitle = lastContextLink.title;
-              }
-            } catch {
-              if (lastContextLink.href === requestedLinkUrl && lastContextLink.title) {
-                matchedLinkTitle = lastContextLink.title;
-              }
+            if (linkMatchesContext(lastContextLink.href, requestedLinkUrl, window.location.href)) {
+              matchedLinkTitle = lastContextLink.title;
+              matchedLinkThumb = lastContextLink.thumbnailUrl;
             }
           }
           if (preservePlayback && requestedLinkUrl) {
             sendResponse({
               ok: true,
               ...(matchedLinkTitle ? { linkTitle: matchedLinkTitle } : {}),
+              ...(matchedLinkThumb ? { thumbnailUrl: matchedLinkThumb } : {}),
             } satisfies ContextVideoCaptureResponse);
             return false;
           }
           scanVideos();
           const target = findPrimaryVideo();
+          const pageTitle = getBestPageTitle().trim() || undefined;
+          const pageThumb = extractPageThumbnail(document, target, window.location.href);
           if (!target) {
             if (window.top === undefined || window === window.top) {
               sendResponse({
                 ok: false,
+                ...(pageTitle ? { pageTitle } : {}),
+                ...(pageThumb ? { thumbnailUrl: pageThumb } : {}),
                 ...(matchedLinkTitle ? { linkTitle: matchedLinkTitle } : {}),
               } satisfies ContextVideoCaptureResponse);
             }
@@ -1490,7 +1532,8 @@ function initVideoDetector(): void {
             ...(currentTimeSec !== undefined ? { currentTimeSec } : {}),
             ...(durationSec !== undefined ? { durationSec } : {}),
             isLive,
-            pageTitle: getBestPageTitle(),
+            ...(pageTitle ? { pageTitle } : {}),
+            ...(pageThumb ? { thumbnailUrl: pageThumb } : {}),
             ...(matchedLinkTitle ? { linkTitle: matchedLinkTitle } : {}),
           };
           sendResponse(captured);
